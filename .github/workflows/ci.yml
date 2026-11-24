@@ -20,6 +20,9 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  # Equal to GO_VERSION in tools/cnpg-fixtures/commits.env, which generate.sh
+  # checks.
+  GO_VERSION: 1.27.4
 
 jobs:
   lint:
@@ -30,7 +33,6 @@ jobs:
     env:
       CARGO_DENY_VERSION: 0.22.1
       ACTIONLINT_VERSION: 1.7.12
-      GO_VERSION: 1.27.4
       SHELLCHECK_VERSION: 0.11.0
       # sha256 of shellcheck-v0.11.0.linux.x86_64.tar.gz, as published in the
       # release asset digest.
@@ -108,6 +110,39 @@ jobs:
         run: git ls-files -z '*.sh' | xargs -0 --no-run-if-empty shellcheck
       - name: Workflows
         run: actionlint
+
+  generated:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - name: Cache Go modules and builds
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-fixtures-${{ runner.os }}-${{ runner.arch }}-go${{ env.GO_VERSION }}-${{ hashFiles('tools/cnpg-fixtures/commits.env') }}
+      - name: Generate the fixtures
+        run: tools/cnpg-fixtures/generate.sh "$RUNNER_TEMP/cnpg-fixtures"
+      - name: Compare with the committed fixtures
+        run: |
+          set -euo pipefail
+          git diff --exit-code -- crates/argus-core/tests/fixtures
+          status=$(git status --porcelain)
+          if [[ -n $status ]]; then
+            printf '%s\n' "$status"
+            exit 1
+          fi
 
   test:
     runs-on: ubuntu-24.04
