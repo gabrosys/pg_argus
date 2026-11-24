@@ -1,0 +1,117 @@
+# Working notes, not part of the project
+/.draft/
+
+# Rust. Cargo.lock is committed: the extension is built as a library that ships.
+/target/
+**/target/
+**/*.rs.bk
+*.pdb
+rustc-ice-*.txt
+.cargo/config.local.toml
+
+# pgrx and pg_regress
+.pgrx/
+*.so
+*.dylib
+*.dll
+*.o
+*.bc
+/tests/pg_regress/results/
+regression.diffs
+regression.out
+tmp_check/
+output_iso/
+/results/
+
+# Local PostgreSQL clusters and logs
+/pgdata/
+/data/
+*.log
+postmaster.pid
+current_logfiles
+core.[0-9]*
+vgcore.*
+
+# cargo-fuzz: keep the corpus seeds in fuzz/seeds
+/fuzz/artifacts/
+/fuzz/corpus/
+/fuzz/coverage/
+
+# Coverage and profiling
+*.profraw
+*.profdata
+lcov.info
+/coverage/
+tarpaulin-report.*
+perf.data
+perf.data.old
+flamegraph*.svg
+heaptrack.*
+callgrind.out.*
+massif.out.*
+*.strace
+
+# Stress harness: reports and raw output. Baselines in stress/baselines are committed.
+/stress/out/
+/stress/data/
+/stress/reports/
+
+# Packages and images
+/dist/
+/pkg/
+*.deb
+*.rpm
+*.tar.gz
+*.tar.zst
+*.oci
+*.sbom.json
+
+# kind and Kubernetes
+kubeconfig
+kubeconfig.*
+*.kubeconfig
+/.kind/
+
+# Secrets and generated certificates
+.env
+.env.*
+!.env.example
+*.key
+*.p12
+*.pfx
+*.srl
+*.csr
+/tls/
+headers.secret
+
+# Go helpers that generate the CNPG conformance fixtures
+/tools/**/bin/
+go.work
+go.work.sum
+*.test
+*.prof
+
+# Python helpers
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Editors and operating systems
+.idea/
+*.iml
+.vscode/
+*.swp
+*.swo
+*~
+.#*
+\#*\#
+.DS_Store
+Thumbs.db
+.direnv/
+
+# Claude Code local settings
+.claude/settings.local.json
+.claude/worktrees/
+CLAUDE.local.md
