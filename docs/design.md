@@ -313,7 +313,7 @@ A value column produces the metric `<prefix>_<name or key>_<name or column>`. `D
 
 | Usage | OTLP data | Value conversion (as CNPG) |
 |---|---|---|
-| `COUNTER` | Sum, monotonic, cumulative | Numbers as is; text parsed as float; `timestamp` as Unix seconds; booleans 1 or 0; NULL becomes NaN. |
+| `COUNTER` | Sum, monotonic, cumulative | Numbers as is; text parsed as float (correctly rounded, where Go is wrong by a power of ten beyond 800 digits); `timestamp` as Unix seconds; booleans 1 or 0; NULL becomes NaN. |
 | `GAUGE` | Gauge | Same as `COUNTER`. |
 | `HISTOGRAM` | Histogram, explicit bounds, cumulative | The column holds the bounds (`float8[]`), `<column>_bucket` the counts (`int8[]`), and `<column>_sum` and `<column>_count` the totals. The three extra columns count in the mapping, so the result must have them. A bound without a count is ignored, a repeated bound keeps its last count, negative bucket counts become 0. Empty arrays (`{}` and `{{}}`) give a histogram with the overflow bucket only. A NULL count is 0 and a NULL sum is NaN. A NULL, malformed or multi-dimensional array, a NaN bound, a sum or count column that the result lacks, a sum or count that cannot be converted, a count that is NaN, infinite or above 2^64 - 1, a count below zero after its fraction is cut off, or more than 512 elements in the bounds array drops the histogram (`conversion`) and leaves the other metrics of the row. |
 | `MAPPEDMETRIC` | Gauge | The text value looked up in the mapping. Unmapped text drops the sample (`conversion`). |
