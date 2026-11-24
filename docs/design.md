@@ -1234,6 +1234,6 @@ pg_argus reads YAML 1.2 with `granit-parser` 2.2.0 and CNPG reads it with `go.ya
 | A byte order mark in the prefix of a later document | Text | Refused |
 | A first line that starts with a tab, before a scalar at the root | Refused | Read, then refused as it is not a mapping |
 | A block scalar at the root whose text holds `---` or `...` lines | Part of the text | Document marks |
-| A `|+` scalar that ends the file on a line of blanks | One line feed more | One line feed fewer |
+| A `\|+` scalar that ends the file on a line of blanks | One line feed more | One line feed fewer |
 | Two byte order marks at the start | Loses a character of a later line | Reads the text |
 | The line number of a left-out node in a message | As in Go | May differ |
