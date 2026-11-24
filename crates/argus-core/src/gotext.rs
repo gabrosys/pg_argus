@@ -13,7 +13,8 @@
 //! | [`parse_duration_ms`] | `time.ParseDuration`, in whole milliseconds |
 //! | [`parse_bool`] | `driver.Bool.ConvertValue` on text |
 //!
-//! The Go code is Copyright 2009 The Go Authors, under a BSD-style licence.
+//! The Go code is Copyright 2009 The Go Authors, under a BSD-style licence;
+//! the notice is in `THIRD-PARTY-NOTICES` at the root of the repository.
 //! Differences from it:
 //!
 //! - Input is `&str`, so text that is not valid UTF-8 has no representation
@@ -22,11 +23,17 @@
 //!   rounded as Go's is, after the text has been checked against Go's
 //!   grammar. Hexadecimal floats use a port of Go's `atofHex`.
 //! - A range error is `None`, as is any syntax error.
+//! - A decimal number with more than 800 significant digits before the
+//!   decimal point (or without one) can give a different value than Go's.
+//!   When a text is too close to halfway between two floats for Go's fast
+//!   paths, Go falls back to a decimal type of 800 digits whose decimal
+//!   point is capped at 800, so it reads such a number as 10^k times too
+//!   small. [`parse_float`] returns the correctly rounded value there.
 
 use std::fmt::Write;
 
-/// Most decimal digits of the exponent that Go reads; further digits are
-/// ignored once the value reaches this (`readFloat`).
+/// Go stops accumulating the exponent once its value reaches this, so the
+/// exponent of a longer number is read as at least this large (`readFloat`).
 const EXP_CAP: i64 = 10_000;
 
 /// Parses a float as `strconv.ParseFloat(s, 64)`.
@@ -36,6 +43,14 @@ const EXP_CAP: i64 = 10_000;
 /// underscores where Go's syntax allows them. The result is correctly
 /// rounded. A value out of range and any text that Go refuses give `None`;
 /// a value that underflows gives zero or a subnormal number, as in Go.
+///
+/// One input class differs from Go: a decimal number with more than 800
+/// significant digits before the decimal point, or without one. Go's slow
+/// path (reached only when the text is too close to a rounding boundary for
+/// its fast paths) keeps 800 digits and caps the decimal point at 800, so
+/// it reads the number as a power of ten too small. This function returns
+/// the correctly rounded value instead. Up to 800 digits, and for any
+/// number of digits after the point, it agrees with Go.
 #[must_use]
 pub fn parse_float(s: &str) -> Option<f64> {
     let b = s.as_bytes();
@@ -393,12 +408,11 @@ pub fn format_float(v: f64) -> String {
     if v == 0.0 {
         return format!("{sign}0");
     }
-    // `{:e}` prints the shortest digits that round-trip, as `d.ddde-x`.
-    let sci = format!("{:e}", v.abs());
-    let (mantissa, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
-    // std wrote the exponent, so it always parses.
-    let x: i64 = exp.parse().unwrap_or(0);
-    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let Some((digits, x)) = shortest_digits(v.abs()) else {
+        // std's `{:e}` changed shape; give its own text, which a test of the
+        // Go fixture would flag.
+        return format!("{v:e}");
+    };
     let mut out = String::from(sign);
     if !(-4..6).contains(&x) {
         let mut chars = digits.chars();
@@ -414,11 +428,10 @@ pub fn format_float(v: f64) -> String {
             if x < 0 { '-' } else { '+' },
             x.unsigned_abs()
         );
-    } else if x >= 0 {
-        let int_len = usize::try_from(x).unwrap_or(0).saturating_add(1);
-        for k in 0..int_len {
-            out.push(digits.chars().nth(k).unwrap_or('0'));
-        }
+    } else if let Ok(last) = usize::try_from(x) {
+        // Digits up to the point, padded with zeros, then the fraction.
+        let int_len = last.saturating_add(1);
+        out.extend(digits.chars().chain(std::iter::repeat('0')).take(int_len));
         let frac: String = digits.chars().skip(int_len).collect();
         if !frac.is_empty() {
             out.push('.');
@@ -432,6 +445,16 @@ pub fn format_float(v: f64) -> String {
         out.push_str(&digits);
     }
     out
+}
+
+/// The shortest decimal digits that read back as `v` (positive, finite) and
+/// the decimal exponent of the first digit, from std's `{:e}` (`d.ddde-x`).
+fn shortest_digits(v: f64) -> Option<(String, i64)> {
+    let sci = format!("{v:e}");
+    let (mantissa, exp) = sci.split_once('e')?;
+    let x: i64 = exp.parse().ok()?;
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    (!digits.is_empty()).then_some((digits, x))
 }
 
 /// Parses a duration as `time.ParseDuration` and returns whole milliseconds
@@ -501,7 +524,11 @@ pub fn parse_duration_ms(s: &str) -> Option<f64> {
         }
         v = v.checked_mul(unit)?;
         if f > 0 {
-            // float64 keeps nanosecond accuracy for fractions of hours.
+            // As Go: float64 keeps nanosecond accuracy for fractions of
+            // hours. `f` and `unit` are exact in a float64 for the values
+            // that matter, and `as` saturates where Go's conversion has no
+            // defined result, which the product (below `unit`) never
+            // reaches.
             let extra = (f as f64 * (unit as f64 / scale)) as u64;
             v = v.checked_add(extra)?;
             if v > LIMIT {
