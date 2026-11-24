@@ -244,7 +244,14 @@ func suiteDocuments(suite string) ([]document, error) {
 
 // defaultQueries returns the queries of the ConfigMap that CNPG installs.
 func defaultQueries(cnpg string) ([]document, error) {
-	content, err := os.ReadFile(filepath.Join(cnpg, "config/manager/default-monitoring.yaml"))
+	return defaultQueriesFile(filepath.Join(cnpg, defaultMonitoringPath))
+}
+
+// defaultMonitoringPath is the ConfigMap of the default queries in a CNPG clone.
+const defaultMonitoringPath = "config/manager/default-monitoring.yaml"
+
+func defaultQueriesFile(path string) ([]document, error) {
+	content, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}

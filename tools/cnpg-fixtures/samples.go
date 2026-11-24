@@ -70,25 +70,36 @@ type metric struct {
 	Buckets [][]any `json:"buckets,omitempty"`
 }
 
-// tagged writes a driver value with its Go type.
+// tagged writes a driver value with its Go type. The values of the fixtures
+// are driver values by construction.
 func tagged(v any) any {
+	t, err := tag(v)
+	if err != nil {
+		panic(err)
+	}
+	return t
+}
+
+// tag writes a driver value with its Go type, or fails for a type that a
+// driver.Value cannot have.
+func tag(v any) (any, error) {
 	switch v := v.(type) {
 	case nil:
-		return nil
+		return nil, nil
 	case int64:
-		return map[string]int64{"int64": v}
+		return map[string]int64{"int64": v}, nil
 	case float64:
-		return map[string]bits{"float64": bits(v)}
+		return map[string]bits{"float64": bits(v)}, nil
 	case bool:
-		return map[string]bool{"bool": v}
+		return map[string]bool{"bool": v}, nil
 	case string:
-		return map[string]text{"string": text(v)}
+		return map[string]text{"string": text(v)}, nil
 	case []byte:
-		return map[string]text{"bytes": text(v)}
+		return map[string]text{"bytes": text(v)}, nil
 	case time.Time:
-		return map[string][]int64{"time": {v.Unix(), int64(v.Nanosecond())}}
+		return map[string][]int64{"time": {v.Unix(), int64(v.Nanosecond())}}, nil
 	default:
-		panic(fmt.Sprintf("%T is not a driver value", v))
+		return nil, fmt.Errorf("%T is not a driver value", v)
 	}
 }
 
@@ -319,6 +330,26 @@ func collectSamples(documents []document) ([]sample, error) {
 	return samples, nil
 }
 
+// querySources returns the text of each query of a file, from its key to the
+// next one, so that a sample can hold one query.
+func querySources(input []byte) (map[string]string, error) {
+	var node yaml.Node
+	if err := yaml.Unmarshal(input, &node); err != nil {
+		return nil, err
+	}
+	lines := strings.SplitAfter(string(input), "\n")
+	sources := map[string]string{}
+	top := node.Content[0].Content
+	for i := 0; i+1 < len(top); i += 2 {
+		end := len(lines)
+		if i+2 < len(top) {
+			end = top[i+2].Line - 1
+		}
+		sources[top[i].Value] = strings.Join(lines[top[i].Line-1:end], "")
+	}
+	return sources, nil
+}
+
 // syntheticSamples gives every query of a file rows of values that suit its
 // columns: two rows, or one when it has no label to tell them apart.
 func syntheticSamples(d document) ([]sample, error) {
@@ -329,20 +360,9 @@ func syntheticSamples(d document) ([]sample, error) {
 		}
 		return nil, nil // A manifest on the page.
 	}
-	var node yaml.Node
-	if err := yaml.Unmarshal(d.input, &node); err != nil {
+	sources, err := querySources(d.input)
+	if err != nil {
 		return nil, err
-	}
-	// The text of each query, from its key to the next one.
-	lines := strings.SplitAfter(string(d.input), "\n")
-	sources := map[string]string{}
-	top := node.Content[0].Content
-	for i := 0; i+1 < len(top); i += 2 {
-		end := len(lines)
-		if i+2 < len(top) {
-			end = top[i+2].Line - 1
-		}
-		sources[top[i].Value] = strings.Join(lines[top[i].Line-1:end], "")
 	}
 
 	var samples []sample

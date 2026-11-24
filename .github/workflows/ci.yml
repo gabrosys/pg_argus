@@ -132,6 +132,15 @@ jobs:
             ~/go/pkg/mod
             ~/.cache/go-build
           key: go-fixtures-${{ runner.os }}-${{ runner.arch }}-go${{ env.GO_VERSION }}-${{ hashFiles('tools/cnpg-fixtures/commits.env') }}
+      # The default result sets hold times, PIDs and sizes, so only their
+      # checksums are verified. A file that is not expected in recorded/ fails
+      # here, and in the record step.
+      - name: Check the recorded result sets
+        run: tools/cnpg-fixtures/record.sh check
+      # Both servers run from images pinned by digest. The type files are
+      # written again and compared below.
+      - name: Record the type result sets
+        run: tools/cnpg-fixtures/record.sh types "$RUNNER_TEMP/cnpg-fixtures"
       # The script refuses a fixtures directory with a file that it does not
       # produce, so a committed file that nothing generates fails here.
       - name: Generate the fixtures

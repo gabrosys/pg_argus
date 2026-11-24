@@ -7,6 +7,7 @@ import (
 	"cmp"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"math"
@@ -32,21 +33,37 @@ type file struct {
 type record interface{ key() string }
 
 func main() {
-	cnpg := flag.String("cnpg", "", "directory of the CNPG clone")
-	suite := flag.String("suite", "", "directory of the YAML test suite clone")
-	out := flag.String("out", "", "output directory")
-	flag.Parse()
-
 	// CNPG logs every dropped sample.
 	log.SetLogger(logr.Discard())
 
-	if err := run(*cnpg, *suite, *out); err != nil {
+	var err error
+	switch {
+	case len(os.Args) > 1 && os.Args[1] == "generate":
+		err = generateCommand(os.Args[2:])
+	case len(os.Args) > 1 && os.Args[1] == "record":
+		err = recordCommand(os.Args[2:])
+	default:
+		err = errors.New("usage: pgargusfixture generate|record FLAGS")
+	}
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "pgargusfixture:", err)
 		os.Exit(1)
 	}
 }
 
-func run(cnpg, suite, out string) error {
+func generateCommand(args []string) error {
+	flags := flag.NewFlagSet("generate", flag.ContinueOnError)
+	cnpg := flags.String("cnpg", "", "directory of the CNPG clone")
+	suite := flags.String("suite", "", "directory of the YAML test suite clone")
+	recorded := flags.String("recorded", "", "directory of the recorded result sets")
+	out := flags.String("out", "", "output directory")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	return run(*cnpg, *suite, *recorded, *out)
+}
+
+func run(cnpg, suite, recorded, out string) error {
 	documents, err := collectDocuments(cnpg, suite)
 	if err != nil {
 		return err
@@ -55,7 +72,11 @@ func run(cnpg, suite, out string) error {
 	if err != nil {
 		return err
 	}
-	// Recorded result sets belong here: each is one more sample.
+	replayed, err := recordedSamples(recorded, documents)
+	if err != nil {
+		return err
+	}
+	samples = append(samples, replayed...)
 
 	sampleRecords, err := sampleRecords(samples)
 	if err != nil {
