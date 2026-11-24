@@ -364,7 +364,11 @@ impl<'a> Reader<'a> {
                 Event::MapEnd
             }
             ParserEvent::Anchor(_, name) => {
-                check_name(&name, line)?;
+                let after = part(self.text, offset(&span.end)?..self.text.len())?;
+                // An alias with a name that is refused here has no anchor.
+                if go_name(&name, after) != Some(&*name) {
+                    return Err(YamlError::at(line, Reason::Name));
+                }
                 self.name_anchor(&name, line);
                 return Ok(());
             }
@@ -524,9 +528,22 @@ impl<'a> Reader<'a> {
 fn check_tokens(rest: &str, followed: bool) -> Result<(), YamlError> {
     let tokens = Scanner::with_options(StrInput::new(rest), parser_options(rest));
     // The start of the stream and the marker come first.
-    for token in tokens.take(TOKENS_AFTER_FIRST_DOCUMENT.saturating_add(2)) {
+    let mut left = TOKENS_AFTER_FIRST_DOCUMENT.saturating_add(2);
+    // The tokens of an implicit key are scanned before the one of the key,
+    // which the parser gives first, with an empty position.
+    let mut implicit_key = false;
+    for token in tokens {
+        if left == 0 && !implicit_key {
+            break;
+        }
+        left = left.saturating_sub(1);
         let token = token.map_err(|e| YamlError::from_scan(&e))?;
         let (span, token) = token.into_parts();
+        match token {
+            TokenType::Key => implicit_key = span.is_empty(),
+            TokenType::Value => implicit_key = false,
+            _ => {}
+        }
         let reason = match token {
             TokenType::BlockSequenceStart | TokenType::BlockMappingStart
                 if last_line(part(rest, 0..offset(&span.start)?)?).contains('\t') =>
@@ -536,6 +553,12 @@ fn check_tokens(rest: &str, followed: bool) -> Result<(), YamlError> {
             TokenType::Scalar(style, _) => {
                 check_escapes(rest, style, &span)?;
                 continue;
+            }
+            // Go reads no more than the name.
+            TokenType::Anchor(name) | TokenType::Alias(name)
+                if go_name(&name, part(rest, offset(&span.end)?..rest.len())?).is_none() =>
+            {
+                Reason::Name
             }
             TokenType::ReservedDirective(..) => Reason::UnknownDirective,
             TokenType::VersionDirective(major, minor) if !followed && (major, minor) != (1, 1) => {
@@ -548,13 +571,22 @@ fn check_tokens(rest: &str, followed: bool) -> Result<(), YamlError> {
     Ok(())
 }
 
-/// Refuses the name of an anchor that ends in a colon, which Go does not read
-/// as a part of it. An alias with such a name then has no anchor.
-fn check_name(name: &str, line: u32) -> Result<(), YamlError> {
-    if name.ends_with(':') {
-        return Err(YamlError::at(line, Reason::Name));
-    }
-    Ok(())
+/// The name that Go reads for the anchor or the alias that the parser reads as
+/// `name`, with `after` behind it. `None` when Go refuses it.
+///
+/// The parser ends a name at a blank, a line break or a flow indicator. Go
+/// refuses one at an opening bracket or a byte order mark. It also ends a name at a character that
+/// is not ASCII, and before the colons that it then would end with; what
+/// follows has to be one of those colons.
+fn go_name<'n>(name: &'n str, after: &str) -> Option<&'n str> {
+    let ascii = name.split(|c: char| !c.is_ascii()).next()?;
+    let read = ascii.trim_end_matches(':');
+    let followed = if read.len() == name.len() {
+        !after.starts_with(['[', '{', '\u{feff}'])
+    } else {
+        read.len() < ascii.len()
+    };
+    (followed && !read.is_empty()).then_some(read)
 }
 
 /// Refuses an escape of half a surrogate pair in a double-quoted scalar.

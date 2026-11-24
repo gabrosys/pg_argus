@@ -22,13 +22,11 @@ const YAML: &str = include_str!("fixtures/yaml.json");
 enum Difference {
     /// Go reads it; the reader refuses it with this error.
     Refused(&'static str),
-    /// Go refuses it; the reader reads it.
-    Read,
     /// The trees are equal but for the lines of nodes that the document
     /// leaves out.
     Lines,
 }
-use Difference::{Lines, Read, Refused};
+use Difference::{Lines, Refused};
 
 const CONTROL: &str = "section 5: a control character anywhere in the file is refused";
 const UTF8: &str = "section 5: invalid UTF-8 anywhere in the file is refused";
@@ -37,7 +35,6 @@ const BINARY: &str = "section 5: !!binary text that is not UTF-8 is refused";
 const DEPTH: &str = "section 5: nesting is limited to 255 levels";
 const VERSION: &str = "section 5: %YAML other than 1.1 before a later document is refused";
 const KEY: &str = "section 5: an implicit key of more than 1024 characters is refused";
-const ANCHOR: &str = "section 5: anchor names that Go refuses are accepted";
 const BLOCK_SCALAR: &str =
     "section 5: a block scalar with a blank line and then an indented # line is refused";
 const TAB: &str = "section 5: a tab as indentation inside a flow collection is refused";
@@ -49,7 +46,6 @@ const NEXT_DOCUMENT: &str = "appendix D: the start of the document after the fir
 /// The documents whose tree is not Go's, with what differs and where the
 /// specification states it.
 const KNOWN_DIFFERENCES: &[(&str, Difference, &str)] = &[
-    ("edge/alias_name_unicode", Read, ANCHOR),
     (
         "edge/bom_in_plain",
         Refused("line 1: byte order mark is not at the start of the file"),
@@ -331,7 +327,6 @@ const KNOWN_DIFFERENCES: &[(&str, Difference, &str)] = &[
         BINARY,
     ),
     ("suite/6XDY", Lines, ABSENT),
-    ("suite/8XYN", Read, ANCHOR),
     ("suite/C2DT", Lines, ABSENT),
     ("suite/MUS6/02", Lines, ABSENT),
     ("suite/MUS6/03", Lines, ABSENT),
@@ -646,7 +641,7 @@ fn tree_matches_go() {
         let ours = ours.map(|events| events.iter().map(our_line).collect::<Vec<_>>());
         let found = match (&d.tree, &ours) {
             (None, Err(_)) => "same".to_owned(),
-            (None, Ok(_)) => "Read".to_owned(),
+            (None, Ok(_)) => "Go refuses it".to_owned(),
             (Some(_), Err(e)) => format!("Refused({:?})", e.to_string()),
             (Some(go), Ok(ours)) if go == ours => "same".to_owned(),
             (Some(go), Ok(ours)) if without_absent_lines(go) == without_absent_lines(ours) => {
@@ -675,7 +670,7 @@ fn tree_matches_go() {
     assert!(report.is_empty(), "{report}");
     assert_eq!(go_errors, 324, "documents that Go refuses");
     assert_eq!(go_empty, 14, "empty documents");
-    assert_eq!(differing, 99, "differences");
+    assert_eq!(differing, 97, "differences");
 }
 
 /// Runs `f` on a thread with a 2 MiB stack.
@@ -803,6 +798,9 @@ fn only_the_first_document_is_read() {
         // on directives covers the prefixes of the first two documents.
         "a: b\n---\nc: d\n  e: [\n",
         "a: b\n---\nc: *nope\n",
+        "a: b\n---\n? &é c\n",
+        "a: b\n---\nc: &é d\n",
+        "a: b\n---\n- &é d\n",
         "a: b\n---\nc: d\n...\n%FOO\n---\ne: f\n",
     ] {
         assert_eq!(root(input), first, "{input:?}");
@@ -815,6 +813,7 @@ fn only_the_first_document_is_read() {
         "a: b\n---\n@x\n",
         "a: b\n---\n\"\\ud83d\\ude00\"\n",
         "a: b\n---\n\"x\" \"\\uD83D\"\n",
+        "a: b\n---\n\"\\ud83d\\ude00\": c\n",
     ] {
         error_text(input.as_bytes());
     }
@@ -974,32 +973,84 @@ fn alias_chain_is_limited_after_expansion() {
 }
 
 #[test]
-fn a_name_that_ends_in_a_colon_is_refused() {
+fn anchor_names_are_those_of_go() {
+    let error = "invalid anchor or alias name";
     for input in [
+        // Go: the name ends before the colons, which stay for what follows.
         "&a: x",
         "&a: x\n",
         "? &a: x\n",
         "a: &b: c\n",
         "- &a: [x]\n",
         "- &a:b: x\n",
-        "- &a x\n- *a:\n",
-        // No anchor can have the name of these aliases.
+        "- &a:: x\n",
+        "- &a:\n",
+        "[&a:, b]",
+        "- &a:é x\n",
+        "- &a::é x\n",
+        "- &a:b:é x\n",
+        // Go: an error.
+        "- &: x\n",
+        "- &:: x\n",
+        "- &é x\n",
+        "- &:é x\n",
+        "- &aé x\n",
+        "- &a\u{a0}b x\n",
+        "- &a😀\n",
+        "é: &a x\nb: &é y\n",
+        "a: b\n---\n&é c\n",
+        "a: b\n---\n*aé\n",
+        "a: b\n---\n&: c\n",
+        "a: b\n---\n&:é c\n",
+        "[&a[]]",
+        "{a: &b{}}",
+        "a: b\n---\n[&a[]]\n",
+        "a: b\n---\n*a{}\n",
+        "a: b\n---\n&a[]\n",
+        "a: b\n---\n&a\u{feff} c\n",
+        // Go scans an implicit key before it knows that it is one.
+        "a: b\n---\n&aé c: d\n",
+        "a: b\n---\n*aé : d\n",
+        "a: b\n---\n&a\u{feff}: d\n",
+        "a: b\n---\n!t &é c: d\n",
+    ] {
+        let text = error_text(input.as_bytes());
+        assert!(text.ends_with(error), "{input:?}: {text}");
+    }
+    // Go: an alias key or an error. No anchor has the name of these aliases.
+    for input in [
         "x: &a k\n*a: v\n",
         "x: &a k\ny: {*a:, b}\n",
-        "- &: x\n",
+        "- &a x\n- *a:\n",
+        "- &a x\n- *a:é\n",
+        "- &a x\n- [*a:é]\n",
+        "- &a x\n- *aé\n",
     ] {
         error_text(input.as_bytes());
     }
-    assert_eq!(
-        error_text(b"x:\n- &a: x\n"),
-        "line 2: anchor name ends in a colon"
-    );
+    // Go's names have any ASCII character that is printable, but no flow
+    // indicator, and a colon where a name character follows.
+    let graphic: Vec<char> = ('!'..='~').filter(|c| !",[]{}".contains(*c)).collect();
+    assert_eq!(graphic.len(), 89);
+    for c in graphic {
+        for name in [format!("{c}x"), format!("x{c}y"), format!("x:{c}y")] {
+            let tree = root(&format!("- &{name} v\n- *{name}\n"));
+            assert_eq!(alias(&items(&tree)[1]), Some((&*name, 2)), "{name}");
+        }
+        let last = format!("x{c}");
+        let input = format!("- &{last} v\n- *{last}\n");
+        assert_eq!(parse(input.as_bytes()).is_ok(), c != ':', "{last}");
+    }
     for input in [
-        "- &a:b x\n- *a:b\n",
         "- &:a x\n- *:a\n",
         "x: &a k\n*a : v\n",
+        "- &a::b x\n- *a::b\n",
     ] {
         assert!(parse(input.as_bytes()).is_ok(), "{input:?}");
+    }
+    // Go reads the names `x` here, in the tokens after the first document.
+    for input in ["a: b\n---\n&x: c\n", "a: b\n---\n&x:é c\n"] {
+        assert_eq!(root(input), root("a: b\n"), "{input:?}");
     }
 }
 
@@ -1591,7 +1642,7 @@ fn every_document_parses_or_fails_as_its_events() {
             "edge/merge_self",
         ]
     );
-    assert_eq!((none, some), (13, 3347));
+    assert_eq!((none, some), (13, 3345));
 }
 
 #[test]
@@ -1638,5 +1689,5 @@ fn error_messages_follow_the_style_guide() {
             d.name
         );
     }
-    assert_eq!(errors, 405);
+    assert_eq!(errors, 407);
 }

@@ -30,7 +30,7 @@ pub(super) enum Reason {
     Binary,
     Tab,
     Surrogate,
-    /// The name of an anchor.
+    /// The name of an anchor or an alias.
     Name,
     Depth,
     Nodes,
@@ -204,7 +204,7 @@ impl fmt::Display for YamlError {
             Reason::Binary => f.write_str("!!binary text is not valid UTF-8"),
             Reason::Tab => f.write_str("block collection is indented with a tab"),
             Reason::Surrogate => f.write_str("escape of a surrogate code point"),
-            Reason::Name => f.write_str("anchor name ends in a colon"),
+            Reason::Name => f.write_str("invalid anchor or alias name"),
             Reason::Depth => write!(f, "collections are nested deeper than {MAX_DEPTH} levels"),
             Reason::Nodes => write!(f, "document has more than {MAX_NODES} nodes"),
             Reason::TagBytes => write!(f, "tags have more than {MAX_TAG_BYTES} bytes"),
