@@ -9,3 +9,4 @@
 pub mod gotext;
 pub mod pattern;
 pub mod version;
+pub mod yaml;
