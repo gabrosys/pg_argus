@@ -5,3 +5,5 @@
 //! nor an async runtime (design sections 1.3 and S1).
 
 #![forbid(unsafe_code)]
+
+pub mod pattern;
