@@ -10,7 +10,7 @@ permissions: {}
 
 # In a called workflow the github context is the caller's: event_name is
 # "push" and ref is the pushed ref. The group has a literal prefix so it never
-# equals the caller's own group (which would cancel the caller). A pull-request
+# equals the "release" group of the caller's release job. A pull-request
 # run shares a group with its predecessor and cancels it; any other run gets a
 # group of its own (the commit) and never cancels anything.
 concurrency:

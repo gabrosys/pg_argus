@@ -9,14 +9,6 @@ on:
 
 permissions: {}
 
-# One release run at a time; a later push waits instead of cancelling a run
-# that may be in the middle of tagging. The called ci.yml uses the group
-# "ci-<sha>" (see there), which never equals "release", and the called group
-# never cancels (cancel-in-progress is false for a push).
-concurrency:
-  group: release
-  cancel-in-progress: false
-
 jobs:
   ci:
     # A called workflow can only narrow the caller's token, so this job
@@ -29,6 +21,14 @@ jobs:
     needs: ci
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    # One release job at a time, and none cancelled while it may be tagging.
+    # GitHub keeps one pending run per group: a newer one replaces it, and
+    # covers both commits because release-please reads the head of main. The
+    # group is on this job so that every push runs CI. It never equals the
+    # "ci-<sha>" of ci.yml.
+    concurrency:
+      group: release
+      cancel-in-progress: false
     permissions:
       contents: write
       issues: write
