@@ -1223,6 +1223,9 @@ pg_argus reads YAML 1.2 with `granit-parser` 2.2.0 and CNPG reads it with `go.ya
 | Form | CNPG | pg_argus |
 |---|---|---|
 | U+2028 or U+2029 anywhere | Line break | Refused |
+| An anchor or alias name that ends in `:` | A mapping key or an alias key | Refused |
+| A tab after an anchor at the start of a line, before its text | Refused | Read |
+| A multi-line flow mapping whose `:` or closing bracket is at its key's indentation | Refused | Read |
 | An anchor that contains itself | Accepted where it is not read | Refused |
 | The start of the document after the first | Read up to two tokens | Errors there are refused in some cases that CNPG accepts |
 | A directive after `...` with no document after it, such as `%YAML 1.2` at the end of the file | Accepted in some forms | Refused in some of them |
