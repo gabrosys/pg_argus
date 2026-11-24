@@ -5,7 +5,8 @@
 //! answer it gives. This is a port of `constraints.go` and of the parts of
 //! `version.go` that it needs, at v3.5.0, with the same regular expressions
 //! on `regex-lite`. That source is Copyright (C) 2014-2019, Matt Butcher and
-//! Matt Farina, under the MIT licence.
+//! Matt Farina, under the MIT licence; the notice is in `THIRD-PARTY-NOTICES`
+//! at the root of the repository.
 //!
 //! Differences from the Go code, none of which changes an answer:
 //!
@@ -73,8 +74,9 @@ pub enum ConstraintError {
     TooLong,
     /// The range has more than 32 alternatives.
     TooManyGroups,
-    /// The range, or a part of it, does not follow the grammar.
-    Improper,
+    /// An alternative of the range does not follow the grammar; the number
+    /// is its index, counted from 0 (`||` separates alternatives).
+    Improper(usize),
     /// A regular expression of the grammar did not compile.
     Internal(String),
 }
@@ -87,7 +89,13 @@ impl fmt::Display for ConstraintError {
                 f,
                 "version range has more than {MAX_CONSTRAINT_GROUPS} alternatives"
             ),
-            Self::Improper => f.write_str("version range is malformed"),
+            Self::Improper(i) => {
+                write!(
+                    f,
+                    "version range is malformed in alternative {}",
+                    i.saturating_add(1)
+                )
+            }
             Self::Internal(e) => write!(f, "cannot compile the version range grammar: {e}"),
         }
     }
@@ -215,6 +223,8 @@ fn is_x(s: &str) -> bool {
 impl Constraint {
     /// Parses a range such as `>=17.0.0`, `16 - 18 || 19` or `~17.x`.
     ///
+    /// An empty string is an error, as in Go.
+    ///
     /// # Errors
     ///
     /// Returns an error when the range is longer than 512 bytes, has more
@@ -231,9 +241,10 @@ impl Constraint {
             return Err(ConstraintError::TooManyGroups);
         }
         let mut groups = Vec::with_capacity(segments.len());
-        for segment in segments {
+        for (index, segment) in segments.into_iter().enumerate() {
+            let improper = ConstraintError::Improper(index);
             if !g.valid.is_match(segment) {
-                return Err(ConstraintError::Improper);
+                return Err(improper);
             }
             let mut found: Vec<&str> = g.find.find_iter(segment).map(|m| m.as_str()).collect();
             if found.is_empty() {
@@ -242,7 +253,8 @@ impl Constraint {
             let comparisons = found
                 .into_iter()
                 .map(|s| parse_comparison(g, s))
-                .collect::<Result<Vec<_>, _>>()?;
+                .collect::<Option<Vec<_>>>()
+                .ok_or(improper)?;
             groups.push(comparisons);
         }
         Ok(Self { groups })
@@ -272,9 +284,9 @@ fn rewrite_range(g: &Grammar, text: &str) -> String {
     out
 }
 
-fn parse_comparison(g: &Grammar, text: &str) -> Result<Comparison, ConstraintError> {
-    let caps = g.one.captures(text).ok_or(ConstraintError::Improper)?;
-    let op = Op::from_text(group(&caps, 1)).ok_or(ConstraintError::Improper)?;
+fn parse_comparison(g: &Grammar, text: &str) -> Option<Comparison> {
+    let caps = g.one.captures(text)?;
+    let op = Op::from_text(group(&caps, 1))?;
     let (major, minor, patch, pre) = (
         group(&caps, 3),
         group(&caps, 4),
@@ -296,7 +308,7 @@ fn parse_comparison(g: &Grammar, text: &str) -> Result<Comparison, ConstraintErr
         ver = format!("{major}{minor}.0{pre}");
     }
     let con = parse_bound(g, &ver)?;
-    Ok(Comparison {
+    Some(Comparison {
         op,
         con,
         minor_dirty,
@@ -306,27 +318,27 @@ fn parse_comparison(g: &Grammar, text: &str) -> Result<Comparison, ConstraintErr
 }
 
 /// `NewVersion` with `CoerceNewVersion` on, its default.
-fn parse_bound(g: &Grammar, text: &str) -> Result<Bound, ConstraintError> {
+fn parse_bound(g: &Grammar, text: &str) -> Option<Bound> {
     if text.len() > MAX_VERSION_LEN {
-        return Err(ConstraintError::Improper);
+        return None;
     }
-    let caps = g.loose.captures(text).ok_or(ConstraintError::Improper)?;
-    let number = |s: &str| -> Result<u64, ConstraintError> {
+    let caps = g.loose.captures(text)?;
+    let number = |s: &str| -> Option<u64> {
         let digits = s.trim_start_matches('.');
         if digits.is_empty() {
-            return Ok(0);
+            return Some(0);
         }
-        digits.parse().map_err(|_| ConstraintError::Improper)
+        digits.parse().ok()
     };
     let pre = group(&caps, 5);
     let meta = group(&caps, 8);
-    if !pre.is_empty() {
-        validate_prerelease(pre)?;
+    if !pre.is_empty() && !valid_prerelease(pre) {
+        return None;
     }
-    if !meta.is_empty() {
-        validate_metadata(meta)?;
+    if !meta.is_empty() && !valid_metadata(meta) {
+        return None;
     }
-    Ok(Bound {
+    Some(Bound {
         major: number(group(&caps, 1))?,
         minor: number(group(&caps, 2))?,
         patch: number(group(&caps, 3))?,
@@ -342,29 +354,21 @@ fn is_identifier_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '-'
 }
 
-fn validate_prerelease(p: &str) -> Result<(), ConstraintError> {
-    for part in p.split('.') {
+fn valid_prerelease(p: &str) -> bool {
+    p.split('.').all(|part| {
         if part.is_empty() {
-            return Err(ConstraintError::Improper);
+            false
+        } else if all_in(part, |c| c.is_ascii_digit()) {
+            part.len() <= 1 || !part.starts_with('0')
+        } else {
+            all_in(part, is_identifier_char)
         }
-        if all_in(part, |c| c.is_ascii_digit()) {
-            if part.len() > 1 && part.starts_with('0') {
-                return Err(ConstraintError::Improper);
-            }
-        } else if !all_in(part, is_identifier_char) {
-            return Err(ConstraintError::Improper);
-        }
-    }
-    Ok(())
+    })
 }
 
-fn validate_metadata(m: &str) -> Result<(), ConstraintError> {
-    for part in m.split('.') {
-        if part.is_empty() || !all_in(part, is_identifier_char) {
-            return Err(ConstraintError::Improper);
-        }
-    }
-    Ok(())
+fn valid_metadata(m: &str) -> bool {
+    m.split('.')
+        .all(|part| !part.is_empty() && all_in(part, is_identifier_char))
 }
 
 /// `comparePrerelease`: dot-separated parts, numbers below text, a missing

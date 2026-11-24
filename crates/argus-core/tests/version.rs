@@ -121,7 +121,26 @@ fn whitespace_is_that_of_go() {
 }
 
 #[test]
+fn improper_error_names_the_alternative() {
+    assert_eq!(Constraint::parse(""), Err(ConstraintError::Improper(0)));
+    assert_eq!(
+        Constraint::parse("17||>="),
+        Err(ConstraintError::Improper(1))
+    );
+    // A range `a - b` does not add alternatives.
+    assert_eq!(
+        Constraint::parse("1 - 2 || 3 || x y"),
+        Err(ConstraintError::Improper(2))
+    );
+    let text = Constraint::parse("17||>=").unwrap_err().to_string();
+    assert!(text.contains("alternative 2"), "{text}");
+}
+
+#[test]
 fn prerelease_of_the_constraint_compares_as_in_go() {
+    // The expected values were checked against Masterminds semver v3.5.0 by
+    // running the same ranges and versions through `NewConstraint` and
+    // `Check`.
     let at = |s: &str, version: PgVersion| Constraint::parse(s).unwrap().check(&version);
     // A release is above every prerelease of the same numbers.
     assert!(at(">17.0.0-rc1", v(17, 0, 0)));
@@ -132,28 +151,28 @@ fn prerelease_of_the_constraint_compares_as_in_go() {
     assert!(!at("=17.0.0-rc1", v(17, 0, 0)));
 }
 
+/// `unit` repeated and cut to exactly the 512 bytes that a range may have.
+fn full_size(unit: &str) -> String {
+    unit.chars().cycle().take(512).collect()
+}
+
 #[test]
 fn adversarial_input_takes_bounded_time() {
-    let start = Instant::now();
-    let cases = [
-        "1".repeat(512),
-        "x".repeat(512),
-        "1 - ".repeat(128),
-        ">=1,".repeat(128),
-        ">= 1 ".repeat(85),
-        "-a".repeat(256),
-        format!("1.1.1-{}", "a.".repeat(250)),
-        "1 - 2 ".repeat(85),
-        " ".repeat(512),
-        "||".repeat(256),
-        "=".repeat(512),
-        format!("{}!", "1.".repeat(255)),
-        format!("{}a", ">=1,".repeat(127)),
+    let units = [
+        "1", "x", "1 - ", ">=1,", ">= 1 ", "-a", "1.", "a.", "1 - 2 ", " ", "||", "=", ">=1,a",
+        "1.1.1-a.", "~>", "^ ", "v", "1||",
     ];
+    // Every case is as long as the grammar allows, so that a regular
+    // expression that took time quadratic or worse in the length shows.
+    let cases: Vec<String> = units.iter().map(|u| full_size(u)).collect();
+    assert_eq!(cases.len(), 18);
+    assert!(cases.iter().all(|c| c.len() == 512));
+    let start = Instant::now();
     for case in &cases {
-        assert!(case.len() <= 512, "{}", case.len());
         let _ = Constraint::parse(case);
     }
+    // A coarse guard: a debug build on a loaded machine needs well under a
+    // second for 18 inputs. The sizes above carry the test.
     assert!(
         start.elapsed() < Duration::from_secs(1),
         "took {:?}",
@@ -165,6 +184,7 @@ fn adversarial_input_takes_bounded_time() {
 fn error_message_follows_the_style_guide() {
     for e in [
         Constraint::parse("").unwrap_err(),
+        Constraint::parse("17||>=").unwrap_err(),
         Constraint::parse(&"1".repeat(513)).unwrap_err(),
         Constraint::parse(&vec!["1"; 33].join("||")).unwrap_err(),
     ] {
