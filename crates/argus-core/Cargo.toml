@@ -1,0 +1,31 @@
+[package]
+name = "argus-core"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "PostgreSQL-independent core of pg_argus"
+
+[features]
+# Test helpers shared with integration tests and benches; no code yet.
+test-support = []
+
+[dependencies]
+granit-parser = { version = "=2.2.0", default-features = false, features = ["std", "error_messages"] }
+regex-lite = "=0.1.9"
+sha2 = { version = "=0.11.1", default-features = false }
+opentelemetry-proto = { version = "=0.33.1", default-features = false, features = ["gen-tonic-messages", "metrics", "logs"] }
+prost = { version = "=0.14.6", default-features = false, features = ["std"] }
+flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
+ureq = { version = "=3.5.2", default-features = false }
+rustls = { version = "=0.23.46", default-features = false, features = ["std", "tls12", "ring"] }
+rustls-native-certs = "=0.8.5"
+rustix = { version = "=1.1.6", default-features = false, features = ["std", "net", "fs", "process", "event", "time"] }
+
+[dev-dependencies]
+serde_json = "=1.0.154"
+rcgen = "=0.14.10"
+
+[lints]
+workspace = true
