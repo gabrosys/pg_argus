@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -208,6 +209,10 @@ func readRecorded(dir, name string) ([]storedRecord, error) {
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&records); err != nil {
 		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	// Unlike json.Unmarshal, the decoder leaves data after the array unread.
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("%s: data after the array", name)
 	}
 	if len(records) == 0 {
 		return nil, fmt.Errorf("%s has no record", name)
