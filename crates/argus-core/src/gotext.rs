@@ -23,8 +23,8 @@
 //!   rounded as Go's is, after the text has been checked against Go's
 //!   grammar. Hexadecimal floats use a port of Go's `atofHex`.
 //! - A range error is `None`, as is any syntax error.
-//! - A decimal number with more than 800 significant digits before the
-//!   decimal point (or without one) can give a different value than Go's.
+//! - A decimal number with more than 800 digits after leading zeros
+//!   before the decimal point (or without one) can give a different value than Go's.
 //!   When a text is too close to halfway between two floats for Go's fast
 //!   paths, Go falls back to a decimal type of 800 digits whose decimal
 //!   point is capped at 800, so it reads such a number as 10^k times too
@@ -45,7 +45,7 @@ const EXP_CAP: i64 = 10_000;
 /// a value that underflows gives zero or a subnormal number, as in Go.
 ///
 /// One input class differs from Go: a decimal number with more than 800
-/// significant digits before the decimal point, or without one. Go's slow
+/// digits after leading zeros before the decimal point, or without one. Go's slow
 /// path (reached only when the text is too close to a rounding boundary for
 /// its fast paths) keeps 800 digits and caps the decimal point at 800, so
 /// it reads the number as a power of ten too small. This function returns
@@ -449,8 +449,28 @@ pub fn format_float(v: f64) -> String {
 
 /// The shortest decimal digits that read back as `v` (positive, finite) and
 /// the decimal exponent of the first digit, from std's `{:e}` (`d.ddde-x`).
+///
+/// When two candidates of the shortest length are equally near `v`, std
+/// takes the larger and Go the one with the even last digit. So the length
+/// is taken from the shortest form, and the digits from `v` rounded exactly
+/// to that length (std rounds an exact tie to even), which is used when it
+/// still reads back as `v`.
 fn shortest_digits(v: f64) -> Option<(String, i64)> {
-    let sci = format!("{v:e}");
+    let (digits, x) = split_sci(&format!("{v:e}"))?;
+    let precision = digits.len().checked_sub(1)?;
+    let exact = format!("{v:.precision$e}");
+    if let Some((exact_digits, exact_x)) = split_sci(&exact)
+        && exact_x == x
+        && exact_digits.len() == digits.len()
+        && exact.parse::<f64>().is_ok_and(|back| back == v)
+    {
+        return Some((exact_digits, exact_x));
+    }
+    Some((digits, x))
+}
+
+/// Splits std's `d.ddde-x` into the digits and the exponent.
+fn split_sci(sci: &str) -> Option<(String, i64)> {
     let (mantissa, exp) = sci.split_once('e')?;
     let x: i64 = exp.parse().ok()?;
     let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
