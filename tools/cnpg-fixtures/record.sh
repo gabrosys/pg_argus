@@ -81,7 +81,7 @@ private=()
 containers=()
 cleanup() {
     local c
-    for c in "${containers[@]}"; do
+    [[ ${#containers[@]} -eq 0 ]] || for c in "${containers[@]}"; do
         docker rm --force --volumes "$c" > /dev/null 2>&1 || true
     done
     [[ ${#private[@]} -eq 0 ]] || rm -rf -- "${private[@]}"
@@ -149,7 +149,9 @@ for major in "${majors[@]}"; do
 done
 
 # The files are renamed into place from a private directory beside them, so
-# that nothing else there is touched and a stop in between is harmless.
+# that nothing else there is touched. A stop between two renames leaves a mixed
+# set (the new types file beside the old default file, or no checksums for the new
+# ones): "check" and CI catch it.
 stage=$(mktemp -d "$output/.record.XXXXXXXXXX")
 private+=("$stage")
 for major in "${majors[@]}"; do

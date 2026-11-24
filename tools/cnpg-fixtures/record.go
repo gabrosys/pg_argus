@@ -95,16 +95,24 @@ func recordCommand(args []string) error {
 	return nil
 }
 
+// queryer is what a connection and a transaction have in common.
+type queryer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
 // recordRun runs a query as the exporter does, through database/sql with the
 // pgx driver, and keeps the driver values. The type OIDs come from the
-// description of the statement, which database/sql does not show.
-func recordRun(ctx context.Context, conn *sql.Conn, query string) (recordedResult, error) {
+// description of the statement, which database/sql does not show. A query that
+// fails keeps the error, the columns that the description gave and the rows
+// read before it.
+func recordRun(ctx context.Context, conn *sql.Conn, q queryer, query string) (recordedResult, error) {
 	result := recordedResult{
 		Query: text(query), Columns: []text{}, OIDs: []uint32{}, Rows: [][]any{},
 	}
 	fail := func(err error) (recordedResult, error) {
 		t := text(err.Error())
-		return recordedResult{Query: result.Query, Columns: []text{}, OIDs: []uint32{}, Rows: [][]any{}, Error: &t}, nil
+		result.Error = &t
+		return result, nil
 	}
 	err := conn.Raw(func(driverConn any) error {
 		c, ok := driverConn.(*stdlib.Conn)
@@ -124,7 +132,7 @@ func recordRun(ctx context.Context, conn *sql.Conn, query string) (recordedResul
 	if err != nil {
 		return fail(err)
 	}
-	rows, err := conn.QueryContext(ctx, query)
+	rows, err := q.QueryContext(ctx, query)
 	if err != nil {
 		return fail(err)
 	}
@@ -156,8 +164,27 @@ func recordRun(ctx context.Context, conn *sql.Conn, query string) (recordedResul
 	return result, nil
 }
 
+// monitoringTx begins the transaction of CNPG's createMonitoringTx: read only,
+// with the search path and standard_conforming_strings it sets.
+func monitoringTx(ctx context.Context, conn *sql.Conn) (*sql.Tx, error) {
+	tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	for _, statement := range []string{
+		"SET LOCAL search_path = pg_catalog, public, pg_temp",
+		"SET standard_conforming_strings TO on",
+	} {
+		if _, err := tx.ExecContext(ctx, statement); err != nil {
+			_ = tx.Rollback()
+			return nil, fmt.Errorf("%s: %w", statement, err)
+		}
+	}
+	return tx, nil
+}
+
 // recordDefaults runs every default query, and the predicate query when it has
-// one, in the database postgres of a plain server. A query that fails there,
+// one, in the database postgres of a plain server, in a monitoring transaction. A query that fails there,
 // for example because it needs an object that CNPG creates, keeps its error.
 func recordDefaults(ctx context.Context, conn *sql.Conn, path string) ([]record, error) {
 	documents, err := defaultQueriesFile(path)
@@ -172,15 +199,34 @@ func recordDefaults(ctx context.Context, conn *sql.Conn, path string) ([]record,
 	for _, key := range sortedKeys(queries) {
 		q := queries[key]
 		r := recordedRecord{Name: text(key)}
-		if r.Result, err = recordRun(ctx, conn, q.Query); err != nil {
+		// As CNPG: the predicate and the query share one monitoring
+		// transaction. A statement that fails aborts it, so the query of a
+		// failed predicate gets another.
+		tx, err := monitoringTx(ctx, conn)
+		if err != nil {
 			return nil, fmt.Errorf("%s: %w", key, err)
 		}
 		if q.PredicateQuery != "" {
-			p, err := recordRun(ctx, conn, q.PredicateQuery)
+			p, err := recordRun(ctx, conn, tx, q.PredicateQuery)
 			if err != nil {
+				_ = tx.Rollback()
 				return nil, fmt.Errorf("%s: %w", key, err)
 			}
 			r.Predicate = &p
+			if p.Error != nil {
+				_ = tx.Rollback()
+				if tx, err = monitoringTx(ctx, conn); err != nil {
+					return nil, fmt.Errorf("%s: %w", key, err)
+				}
+			}
+		}
+		if r.Result, err = recordRun(ctx, conn, tx, q.Query); err != nil {
+			_ = tx.Rollback()
+			return nil, fmt.Errorf("%s: %w", key, err)
+		}
+		// A transaction that failed cannot commit; rolling back is the same.
+		if err := tx.Rollback(); err != nil {
+			return nil, fmt.Errorf("%s: %w", key, err)
 		}
 		records = append(records, r)
 	}
@@ -355,7 +401,7 @@ func recordTypes(ctx context.Context, conn *sql.Conn) ([]record, error) {
 	}
 	var records []record
 	for _, c := range typeCases {
-		result, err := recordRun(ctx, conn, typesQuery(c))
+		result, err := recordRun(ctx, conn, conn, typesQuery(c))
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", c.name, err)
 		}
