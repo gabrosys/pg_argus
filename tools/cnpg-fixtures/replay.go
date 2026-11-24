@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,7 +25,8 @@ type storedResult struct {
 	OIDs    []uint32            `json:"oids"`
 	Rows    [][]json.RawMessage `json:"rows"`
 	Error   json.RawMessage     `json:"error"`
-	Skipped bool                `json:"skipped"`
+	// A pointer, so that a file that has the key where it must not is seen.
+	Skipped *bool `json:"skipped"`
 }
 
 type storedRecord struct {
@@ -48,6 +50,9 @@ func recordedSamples(dir string, documents []document) ([]sample, error) {
 			name, err := stringOf(r.Name)
 			if err != nil {
 				return nil, err
+			}
+			if r.Result.Skipped != nil || r.Predicate != nil {
+				return nil, fmt.Errorf("types-%d.json: %s: the key skipped or a predicate where there is none", major, name)
 			}
 			if r.Result.Error != nil && string(r.Result.Error) != "null" {
 				return nil, fmt.Errorf("types-%d.json: %s: the query failed", major, name)
@@ -81,11 +86,14 @@ func recordedSamples(dir string, documents []document) ([]sample, error) {
 	return samples, nil
 }
 
-// defaultSamples replays default-<major>.json. A query that has no result
-// because it failed gives no sample: its error stays in the file. A query that
-// its predicate skipped is replayed with the predicate result and no rows, as
-// CNPG never runs it. Every query
-// of the file has to be a default query of CNPG and the reverse.
+// defaultSamples replays default-<major>.json.
+//
+// The marker "skipped" is checked first, for every record: it has to agree
+// with the predicate result, and a skipped result has nothing else in it.
+// A query that has no result because it failed gives no sample: its error
+// stays in the file. A skipped query is replayed with the predicate result and
+// no rows, as CNPG never runs it. Every query of the file has to be a default
+// query of CNPG and the reverse.
 func defaultSamples(dir string, major int, documents []document) ([]sample, error) {
 	file := fmt.Sprintf("default-%d.json", major)
 	records, err := readRecorded(dir, file)
@@ -123,7 +131,11 @@ func defaultSamples(dir string, major int, documents []document) ([]sample, erro
 		if (q.PredicateQuery != "") != (r.Predicate != nil) {
 			return nil, fmt.Errorf("%s: %s: the predicate query does not match", file, key)
 		}
-		if failed(r.Result) || (r.Predicate != nil && failed(*r.Predicate)) {
+		if err := checkSkipped(r); err != nil {
+			return nil, fmt.Errorf("%s: %s: %w", file, key, err)
+		}
+		skipped := r.Result.Skipped != nil && *r.Result.Skipped
+		if (!skipped && failed(r.Result)) || (r.Predicate != nil && failed(*r.Predicate)) {
 			continue
 		}
 		var set resultSet
@@ -134,13 +146,8 @@ func defaultSamples(dir string, major int, documents []document) ([]sample, erro
 				return nil, fmt.Errorf("%s: %s: %w", file, key, err)
 			}
 			predicate = &p
-			if allowed := predicateAllows(false, len(p.columns), p.rows); allowed == r.Result.Skipped {
-				return nil, fmt.Errorf("%s: %s: skipped is %t, but the predicate gives %t", file, key, r.Result.Skipped, allowed)
-			}
-		} else if r.Result.Skipped {
-			return nil, fmt.Errorf("%s: %s: skipped without a predicate", file, key)
 		}
-		if !r.Result.Skipped {
+		if !skipped {
 			if set, err = r.Result.resultSet(); err != nil {
 				return nil, fmt.Errorf("%s: %s: %w", file, key, err)
 			}
@@ -158,6 +165,37 @@ func defaultSamples(dir string, major int, documents []document) ([]sample, erro
 	return samples, nil
 }
 
+// checkSkipped requires that "skipped" is true exactly when CNPG would not run
+// the query: its predicate failed or does not allow it. A skipped result has no
+// column, OID, row or error, and no other result has the key.
+func checkSkipped(r storedRecord) error {
+	skipped := r.Result.Skipped != nil && *r.Result.Skipped
+	if r.Predicate != nil && r.Predicate.Skipped != nil {
+		return errors.New("the predicate result has the key skipped")
+	}
+	if r.Result.Skipped != nil && !skipped {
+		return errors.New("skipped is false: the key is written only when true")
+	}
+	if r.Predicate == nil {
+		if skipped {
+			return errors.New("skipped without a predicate query")
+		}
+		return nil
+	}
+	p, err := r.Predicate.resultSet()
+	if err != nil {
+		return err
+	}
+	allowed := predicateAllows(failed(*r.Predicate), len(p.columns), p.rows)
+	if skipped == allowed {
+		return fmt.Errorf("skipped is %t, but the predicate result allows the query: %t", skipped, allowed)
+	}
+	if skipped && (len(r.Result.Columns) != 0 || len(r.Result.OIDs) != 0 || len(r.Result.Rows) != 0 || failed(r.Result)) {
+		return errors.New("a skipped result has columns, OIDs, rows or an error")
+	}
+	return nil
+}
+
 func failed(r storedResult) bool { return r.Error != nil && string(r.Error) != "null" }
 
 func readRecorded(dir, name string) ([]storedRecord, error) {
@@ -166,7 +204,9 @@ func readRecorded(dir, name string) ([]storedRecord, error) {
 		return nil, err
 	}
 	var records []storedRecord
-	if err := json.Unmarshal(content, &records); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(content))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&records); err != nil {
 		return nil, fmt.Errorf("%s: %w", name, err)
 	}
 	if len(records) == 0 {
