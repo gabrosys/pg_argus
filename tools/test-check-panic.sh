@@ -25,7 +25,7 @@ put() {
 # expect_fail NAME FILE: the check must exit 1 and name FILE.
 expect_fail() {
     local out rc=0
-    out=$("$script" "$root" 2>&1) || rc=$?
+    out=$("$script" "${run_root:-$root}" 2>&1) || rc=$?
     if [ "$rc" -ne 1 ] || ! grep -Fq "$2" <<<"$out"; then
         printf 'FAIL %s: want exit 1 naming %s, got exit %s: %s\n' "$1" "$2" "$rc" "$out" >&2
         exit 1
@@ -35,7 +35,7 @@ expect_fail() {
 
 expect_pass() {
     local out rc=0
-    out=$("$script" "$root" 2>&1) || rc=$?
+    out=$("$script" "${run_root:-$root}" 2>&1) || rc=$?
     if [ "$rc" -ne 0 ]; then
         printf 'FAIL %s: want exit 0, got exit %s: %s\n' "$1" "$rc" "$out" >&2
         exit 1
@@ -83,6 +83,34 @@ case_pass trailing-comment Cargo.toml '[profile.release]\npanic = "unwind" # not
 case_pass root-target-skipped target/debug/Cargo.toml 'panic = "abort"\n'
 case_pass fuzz-target-skipped fuzz/target/x/Cargo.toml 'panic = "abort"\n'
 case_fail nested-target-scanned crates/target/Cargo.toml '[profile.dev]\npanic = "abort"\n'
+
+# Cargo reads profile settings from the environment too.
+case_fail env-workflow .github/workflows/ci.yml 'env:\n  CARGO_PROFILE_RELEASE_PANIC: abort\n'
+case_fail env-workflow-quoted .github/workflows/ci.yml 'env:\n  CARGO_PROFILE_RELEASE_PANIC: "abort"\n'
+case_fail env-run-line .github/workflows/ci.yml 'run: CARGO_PROFILE_DEV_PANIC=abort cargo build\n'
+case_fail env-custom-profile .github/workflows/ci.yml 'env:\n  CARGO_PROFILE_FUZZ_PANIC: abort\n'
+case_fail env-cargo-table .cargo/config.toml '[env]\nCARGO_PROFILE_RELEASE_PANIC = "abort"\n'
+case_pass env-unwind .github/workflows/ci.yml 'env:\n  CARGO_PROFILE_RELEASE_PANIC: unwind\n'
+
+# Backslash escapes.
+case_fail escaped-quote-hash Cargo.toml '[build]\nrustflags = ["a\\"#b", "-C", "panic=abort"]\n'
+case_fail escaped-quote-cli .github/workflows/ci.yml 'run: cargo build --config "profile.release.panic=\\"abort\\""\n'
+case_fail unicode-escape-key Cargo.toml '[profile.release]\n"\\u0070anic" = "abort"\n'
+case_fail unicode-escape-long Cargo.toml '[profile.release]\n"\\U00000070anic" = "abort"\n'
+
+# The root may have a trailing slash or glob characters.
+new_tree trailing-slash
+put target/debug/Cargo.toml 'panic = "abort"\n'
+put crates/target/Cargo.toml 'panic = "abort"\n'
+run_root="$root/" expect_fail trailing-slash crates/target/Cargo.toml
+rm -r "$root/crates"
+run_root="$root/" expect_pass trailing-slash-pruned
+new_tree 'w[x]y*z'
+put target/debug/Cargo.toml 'panic = "abort"\n'
+put fuzz/target/Cargo.toml 'panic = "abort"\n'
+expect_pass glob-root-pruned
+put crates/target/Cargo.toml 'panic = "abort"\n'
+expect_fail glob-root-scans crates/target/Cargo.toml
 
 # Toolchain.
 new_tree old-toolchain
