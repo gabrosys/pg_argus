@@ -6,5 +6,6 @@
 
 #![forbid(unsafe_code)]
 
+pub mod gotext;
 pub mod pattern;
 pub mod version;
