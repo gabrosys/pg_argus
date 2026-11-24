@@ -185,6 +185,10 @@ impl Pattern {
     /// Tells whether the single-character `token` accepts `c`.
     fn accepts(&self, token: &Token, c: char) -> bool {
         match *token {
+            // Not reachable: `matches` handles `Token::Star` before it calls
+            // this function, and no other caller exists. The arm stays
+            // because the type cannot exclude one variant without a second
+            // enum or an unreachable-code construct the crate denies.
             Token::Star => false,
             Token::Any => c != '/',
             Token::Literal(l) => l == c,

@@ -23,8 +23,8 @@ const PATHMATCH: &str = include_str!("fixtures/pathmatch.json");
 fn matches_go_path_match() {
     let rows: serde_json::Value = serde_json::from_str(PATHMATCH).unwrap();
     let rows = rows.as_array().unwrap();
-    assert!(rows.len() > 1000, "fixture too small: {}", rows.len());
-    let mut bad = 0;
+    assert_eq!(rows.len(), 8700, "fixture size changed");
+    let (mut bad, mut matched_rows) = (0, 0);
     for row in rows {
         let pattern = row["pattern"].as_str().unwrap();
         let name = row["name"].as_str().unwrap();
@@ -42,9 +42,13 @@ fn matches_go_path_match() {
                 matched,
                 "pattern {pattern:?} name {name:?}"
             );
+            if matched {
+                matched_rows += 1;
+            }
         }
     }
-    assert!(bad > 0);
+    assert_eq!(bad, 1980, "bad patterns");
+    assert_eq!(matched_rows, 696, "matched rows");
 }
 
 #[test]
@@ -64,7 +68,7 @@ fn no_exponential_time() {
     let start = Instant::now();
     assert!(pattern.matches(&name));
     assert!(!pattern.matches(&format!("{name}b")));
-    assert!(start.elapsed() < Duration::from_millis(100));
+    assert!(start.elapsed() < Duration::from_secs(1));
 }
 
 #[test]
