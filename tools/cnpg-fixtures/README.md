@@ -104,4 +104,4 @@ A metric has `name`, `help`, `type` (`counter`, `gauge`, `histogram`), `labels` 
 
 ## Sources
 
-The inputs under `suite/` come from the [YAML test suite](https://github.com/yaml/yaml-test-suite) (MIT), those under `default/` and `page/` from [CloudNativePG](https://github.com/cloudnative-pg/cloudnative-pg) (Apache-2.0).
+The inputs under `suite/` come from the [YAML test suite](https://github.com/yaml/yaml-test-suite) (MIT), those under `default/` from [CloudNativePG](https://github.com/cloudnative-pg/cloudnative-pg) (`config/manager`, Apache-2.0), and those under `page/` from its `docs` folder (CC-BY-4.0, `docs/LICENSE` of the clone). The notices and licence texts are in `THIRD-PARTY-NOTICES` at the repository root.
