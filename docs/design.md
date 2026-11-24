@@ -1224,10 +1224,13 @@ pg_argus reads YAML 1.2 with `granit-parser` 2.2.0 and CNPG reads it with `go.ya
 |---|---|---|
 | U+2028 or U+2029 anywhere | Line break | Refused |
 | An anchor or alias name that ends in `:` | A mapping key or an alias key | Refused |
-| A tab after an anchor at the start of a line, before its text | Refused | Read |
-| A multi-line flow mapping whose `:` or closing bracket is at its key's indentation | Refused | Read |
+| A tab after an anchor, a tag, `?` or `:` at the start of a line, before its text | Refused | Read |
+| A multi-line flow collection with a `:` or an entry's key at or below its key's indentation | Refused | Read |
+| A `%TAG` directive without a blank before its prefix | Refused | Read |
+| `{:{a: b}}` and `{:[a]}` | A null key | Refused |
+| A comment directly after `:` in a flow collection | Refused | Read |
 | An anchor that contains itself | Accepted where it is not read | Refused |
-| The start of the document after the first | Read up to two tokens | Errors there are refused in some cases that CNPG accepts |
+| The start of the document after the first | Read up to two tokens | Some errors there are refused where CNPG accepts them, and some accepted where CNPG refuses them |
 | A directive after `...` with no document after it, such as `%YAML 1.2` at the end of the file | Accepted in some forms | Refused in some of them |
 | A tag or an anchor followed by plain text that starts with `:` in a flow collection | A key, or an error | Refused, also where it would be text (`[!!str ::1/128]`) |
 | A byte order mark after the first characters of the first document, outside quoted and block text | Text, or ignored | Refused |
