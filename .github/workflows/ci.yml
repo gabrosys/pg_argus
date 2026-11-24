@@ -1,0 +1,148 @@
+name: ci
+
+# Pull requests run this directly. A push to main reaches it through
+# release.yml, which calls it with workflow_call.
+on:
+  pull_request:
+  workflow_call:
+
+permissions: {}
+
+# In a called workflow the github context is the caller's: event_name is
+# "push" and ref is the pushed ref. The group has a literal prefix so it never
+# equals the caller's own group (which would cancel the caller). A pull-request
+# run shares a group with its predecessor and cancels it; any other run gets a
+# group of its own (the commit) and never cancels anything.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      CARGO_DENY_VERSION: 0.22.1
+      ACTIONLINT_VERSION: 1.7.12
+      SHELLCHECK_VERSION: 0.11.0
+      # sha256 of shellcheck-v0.11.0.linux.x86_64.tar.gz, as published in the
+      # release asset digest.
+      SHELLCHECK_SHA256: b7af85e41cc99489dcc21d66c6d5f3685138f06d34651e6d34b42ec6d54fe6f6
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Cache the cargo registry
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-registry-${{ runner.os }}-
+      - name: Install the toolchain
+        run: rustup toolchain install --profile minimal
+      - name: Cache cargo-deny
+        id: cache-deny
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/cargo-deny
+          key: cargo-deny-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ env.CARGO_DENY_VERSION }}
+      - name: Install cargo-deny
+        if: steps.cache-deny.outputs.cache-hit != 'true'
+        run: cargo install --locked --version "$CARGO_DENY_VERSION" --root ~/.local/cargo-deny cargo-deny
+      - name: Install shellcheck
+        run: |
+          set -euo pipefail
+          archive="shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.gz"
+          dir=$(mktemp -d)
+          curl --fail --silent --show-error --location --retry 3 --output "$dir/$archive" \
+            "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/${archive}"
+          echo "${SHELLCHECK_SHA256}  $dir/$archive" | sha256sum --check --strict -
+          tar --extract --gzip --file "$dir/$archive" --directory "$dir"
+          install -D "$dir/shellcheck-v${SHELLCHECK_VERSION}/shellcheck" ~/.local/bin/shellcheck
+      - name: Install actionlint
+        run: go install "github.com/rhysd/actionlint/cmd/actionlint@v${ACTIONLINT_VERSION}"
+      - name: Put the tools on PATH
+        run: |
+          {
+            echo "$HOME/.local/bin"
+            echo "$HOME/.local/cargo-deny/bin"
+            echo "$(go env GOPATH)/bin"
+          } >> "$GITHUB_PATH"
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked --features test-support -- -D warnings
+      - name: Documentation
+        run: cargo doc --workspace --no-deps --locked --features test-support
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - name: Dependency policy
+        run: cargo deny --locked check
+      - name: Panic strategy
+        run: |
+          tools/test-check-panic.sh
+          tools/check-panic.sh
+      - name: Shell scripts
+        run: git ls-files -z '*.sh' | xargs -0 --no-run-if-empty shellcheck
+      - name: Workflows
+        run: actionlint
+
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Cache the cargo registry
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-registry-${{ runner.os }}-
+      - name: Install the toolchain
+        run: rustup toolchain install --profile minimal
+      - name: Test
+        run: cargo test --workspace --locked --features test-support
+
+  build:
+    name: build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Cache the cargo registry
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-registry-${{ runner.os }}-${{ runner.arch }}-
+      - name: Install the toolchain
+        run: rustup toolchain install --profile minimal
+      - name: Build
+        run: cargo build --release --workspace --locked
