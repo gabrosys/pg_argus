@@ -24,6 +24,7 @@ type storedResult struct {
 	OIDs    []uint32            `json:"oids"`
 	Rows    [][]json.RawMessage `json:"rows"`
 	Error   json.RawMessage     `json:"error"`
+	Skipped bool                `json:"skipped"`
 }
 
 type storedRecord struct {
@@ -81,7 +82,9 @@ func recordedSamples(dir string, documents []document) ([]sample, error) {
 }
 
 // defaultSamples replays default-<major>.json. A query that has no result
-// because it failed gives no sample: its error stays in the file. Every query
+// because it failed gives no sample: its error stays in the file. A query that
+// its predicate skipped is replayed with the predicate result and no rows, as
+// CNPG never runs it. Every query
 // of the file has to be a default query of CNPG and the reverse.
 func defaultSamples(dir string, major int, documents []document) ([]sample, error) {
 	file := fmt.Sprintf("default-%d.json", major)
@@ -123,22 +126,32 @@ func defaultSamples(dir string, major int, documents []document) ([]sample, erro
 		if failed(r.Result) || (r.Predicate != nil && failed(*r.Predicate)) {
 			continue
 		}
-		set, err := r.Result.resultSet()
-		if err != nil {
-			return nil, fmt.Errorf("%s: %s: %w", file, key, err)
+		var set resultSet
+		var predicate *resultSet
+		if r.Predicate != nil {
+			p, err := r.Predicate.resultSet()
+			if err != nil {
+				return nil, fmt.Errorf("%s: %s: %w", file, key, err)
+			}
+			predicate = &p
+			if allowed := predicateAllows(false, len(p.columns), p.rows); allowed == r.Result.Skipped {
+				return nil, fmt.Errorf("%s: %s: skipped is %t, but the predicate gives %t", file, key, r.Result.Skipped, allowed)
+			}
+		} else if r.Result.Skipped {
+			return nil, fmt.Errorf("%s: %s: skipped without a predicate", file, key)
+		}
+		if !r.Result.Skipped {
+			if set, err = r.Result.resultSet(); err != nil {
+				return nil, fmt.Errorf("%s: %s: %w", file, key, err)
+			}
 		}
 		s := sample{
 			name:    fmt.Sprintf("recorded/default-%d/%s", major, key),
 			yaml:    sources[key],
 			columns: set.columns,
 			rows:    set.rows,
-		}
-		if r.Predicate != nil {
-			p, err := r.Predicate.resultSet()
-			if err != nil {
-				return nil, fmt.Errorf("%s: %s: %w", file, key, err)
-			}
-			s.predicate = &p
+			// A skipped query has no result set: CNPG never asks for it.
+			predicate: predicate,
 		}
 		samples = append(samples, s)
 	}

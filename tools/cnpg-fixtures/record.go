@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"flag"
 	"fmt"
@@ -24,6 +25,12 @@ type recordedResult struct {
 	OIDs    []uint32 `json:"oids"`
 	Rows    [][]any  `json:"rows"`
 	Error   *text    `json:"error"`
+	// Skipped is set, and only then written, on the result of a query that was
+	// not run because its predicate refused it. A query that ran and returned
+	// no row has none.
+	Skipped bool `json:"skipped,omitempty"`
+	// The driver values of the rows, before they are given their Go type.
+	raw [][]any
 }
 
 // recordedRecord is one record of types-<major>.json or default-<major>.json.
@@ -157,6 +164,7 @@ func recordRun(ctx context.Context, conn *sql.Conn, q queryer, query string) (re
 			row[i] = t
 		}
 		result.Rows = append(result.Rows, row)
+		result.raw = append(result.raw, values)
 	}
 	if err := rows.Err(); err != nil {
 		return fail(err)
@@ -183,9 +191,20 @@ func monitoringTx(ctx context.Context, conn *sql.Conn) (*sql.Tx, error) {
 	return tx, nil
 }
 
-// recordDefaults runs every default query, and the predicate query when it has
-// one, in the database postgres of a plain server, in a monitoring transaction. A query that fails there,
-// for example because it needs an object that CNPG creates, keeps its error.
+// predicateAllows says whether CNPG runs the query after its predicate query
+// (UserQuery.isCollectable): the first row of the result is scanned into a
+// sql.NullBool, so an error, no row, more or less than one column, a NULL, a
+// value that driver.Bool refuses and false all skip it. columns is the number
+// of columns, rows the driver values.
+func predicateAllows(failed bool, columns int, rows [][]any) bool {
+	if failed || len(rows) == 0 || columns != 1 || rows[0][0] == nil {
+		return false
+	}
+	allowed, err := driver.Bool.ConvertValue(rows[0][0])
+	return err == nil && allowed == true
+}
+
+// recordDefaults records the default queries of the file at path.
 func recordDefaults(ctx context.Context, conn *sql.Conn, path string) ([]record, error) {
 	documents, err := defaultQueriesFile(path)
 	if err != nil {
@@ -195,17 +214,31 @@ func recordDefaults(ctx context.Context, conn *sql.Conn, path string) ([]record,
 	if err != nil {
 		return nil, err
 	}
+	records, err := recordQueries(ctx, conn, queries)
+	if err != nil {
+		return nil, err
+	}
+	if len(records) == 0 {
+		return nil, errors.New("no default queries")
+	}
+	return records, nil
+}
+
+// recordQueries runs every query, and its predicate query when it has one, in
+// the database postgres of a plain server, in a monitoring transaction. A
+// query that fails there, for example because it needs an object that CNPG
+// creates, keeps its error. As in CNPG, the query is not run when its
+// predicate fails or does not allow it; its result then has skipped set.
+func recordQueries(ctx context.Context, conn *sql.Conn, queries map[string]metrics.UserQuery) ([]record, error) {
 	var records []record
 	for _, key := range sortedKeys(queries) {
 		q := queries[key]
 		r := recordedRecord{Name: text(key)}
-		// As CNPG: the predicate and the query share one monitoring
-		// transaction. A statement that fails aborts it, so the query of a
-		// failed predicate gets another.
 		tx, err := monitoringTx(ctx, conn)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", key, err)
 		}
+		skipped := false
 		if q.PredicateQuery != "" {
 			p, err := recordRun(ctx, conn, tx, q.PredicateQuery)
 			if err != nil {
@@ -213,25 +246,22 @@ func recordDefaults(ctx context.Context, conn *sql.Conn, path string) ([]record,
 				return nil, fmt.Errorf("%s: %w", key, err)
 			}
 			r.Predicate = &p
-			if p.Error != nil {
-				_ = tx.Rollback()
-				if tx, err = monitoringTx(ctx, conn); err != nil {
-					return nil, fmt.Errorf("%s: %w", key, err)
-				}
-			}
+			skipped = !predicateAllows(p.Error != nil, len(p.Columns), p.raw)
 		}
-		if r.Result, err = recordRun(ctx, conn, tx, q.Query); err != nil {
+		if skipped {
+			r.Result = recordedResult{
+				Query: text(q.Query), Columns: []text{}, OIDs: []uint32{}, Rows: [][]any{}, Skipped: true,
+			}
+		} else if r.Result, err = recordRun(ctx, conn, tx, q.Query); err != nil {
 			_ = tx.Rollback()
 			return nil, fmt.Errorf("%s: %w", key, err)
 		}
-		// A transaction that failed cannot commit; rolling back is the same.
+		// Rolling back a read-only transaction is the same as committing it,
+		// and a transaction that failed cannot commit.
 		if err := tx.Rollback(); err != nil {
 			return nil, fmt.Errorf("%s: %w", key, err)
 		}
 		records = append(records, r)
-	}
-	if len(records) == 0 {
-		return nil, errors.New("no default queries")
 	}
 	return records, nil
 }
