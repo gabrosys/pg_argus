@@ -13,27 +13,45 @@ report() {
     fail=1
 }
 
-prune=(-name target -o -name .git -o -name .draft -o -name .superpowers)
+# Build output and local notes at the workspace root are not scanned. Only the
+# root ones: a member crate may be called target.
+prune=(-path "$root/target" -o -path "$root/fuzz/target" -o -path "$root/.git"
+    -o -path "$root/.draft" -o -path "$root/.superpowers")
 
-# panic = "abort" in any Cargo manifest or cargo config.
-while IFS= read -r -d '' f; do
-    if grep -Eq '^[[:space:]]*panic[[:space:]]*=[[:space:]]*["'\'']abort["'\'']' "$f"; then
-        report "$f" 'sets panic = "abort"'
-    fi
-done < <(find "$root" \( "${prune[@]}" \) -prune -o \
-    \( -name Cargo.toml -o -path '*/.cargo/config.toml' -o -path '*/.cargo/config' \) \
-    -type f -print0)
+# Print FILE without comments, with whitespace and quotes removed, so that
+# every spelling of the setting reduces to "panic=abort": `panic = "abort"`,
+# `"panic" = 'abort'`, `profile.release.panic = "abort"`, an inline table,
+# `-Cpanic=abort`, `-C panic=abort` and `"-C", "panic=abort"`. A `#` inside
+# a quoted string does not start a comment.
+normalize() {
+    awk '
+    {
+        out = ""; q = ""
+        for (i = 1; i <= length($0); i++) {
+            c = substr($0, i, 1)
+            if (q != "") {
+                if (c == q) q = ""
+            } else if (c == "\"" || c == "\047") {
+                q = c
+            } else if (c == "#") {
+                break
+            }
+            out = out c
+        }
+        print out
+    }' "$1" | tr -d ' \t\r\n"'"'"
+}
 
-# panic=abort in rustflags (also -Cpanic=abort, -C panic=abort) in cargo
-# configs, workflows and composite actions.
+# panic=abort in any Cargo manifest, cargo config, workflow or composite
+# action: as a profile setting or in rustflags.
 while IFS= read -r -d '' f; do
-    if grep -Eq 'panic[[:space:]]*=[[:space:]]*["'\'']?abort' "$f"; then
-        report "$f" 'holds panic=abort'
+    if normalize "$f" | grep -Fq 'panic=abort'; then
+        report "$f" 'sets panic=abort'
     fi
-done < <(find "$root" \( "${prune[@]}" \) -prune -o \
-    -type f \( -path '*/.cargo/config*' -o -path '*/.github/workflows/*.yml' \
-    -o -path '*/.github/workflows/*.yaml' -o -path '*/.github/actions/*.yml' \
-    -o -path '*/.github/actions/*.yaml' \) -print0)
+done < <(find "$root" \( "${prune[@]}" \) -prune -o -type f \
+    \( -name Cargo.toml -o -path '*/.cargo/config.toml' -o -path '*/.cargo/config' \
+    -o -path '*/.github/workflows/*.yml' -o -path '*/.github/workflows/*.yaml' \
+    -o -path '*/.github/actions/*.yml' -o -path '*/.github/actions/*.yaml' \) -print0)
 
 # Toolchain version.
 tc="$root/rust-toolchain.toml"
