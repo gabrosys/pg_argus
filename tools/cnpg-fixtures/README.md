@@ -6,7 +6,7 @@
 tools/cnpg-fixtures/generate.sh WORK_DIR [OUTPUT_DIR]
 ```
 
-It needs git, the Go version of `commits.env` and an amd64 host: Go does not define conversions from float to integer out of range, and they differ between architectures. `WORK_DIR` receives a checkout of CNPG and one of the YAML test suite, at the commits of `commits.env`, and can be used again. The Go files here are added to the CNPG build with an overlay. The checkouts are not modified, and every Go dependency comes from CNPG's `go.sum`.
+It needs git, the Go version of `commits.env` and an amd64 host: Go does not define conversions from float to integer out of range, and they differ between architectures. `WORK_DIR` receives a checkout of CNPG and one of the YAML test suite, in directories named after the commits of `commits.env`, and can be used again, also after an interrupted run. `OUTPUT_DIR` may hold only the generated files and `recorded`: the script refuses any other file, and removes none. The Go files here are added to the CNPG build with an overlay. The checkouts are not modified, and every Go dependency comes from CNPG's `go.sum`.
 
 | File | Content |
 |---|---|
@@ -47,7 +47,7 @@ The `page` documents are all the YAML blocks of the CNPG Monitoring page, the da
 
 ### pathmatch.json
 
-`pattern`, `name`, `matched`, and `bad_pattern` for `path.ErrBadPattern`, which Go reports only when the match reaches the bad part.
+`pattern`, `name`, `matched`, and `bad_pattern` for `path.ErrBadPattern`. With the Go version used, every malformed pattern here is reported for every name.
 
 ### gotext.json
 
@@ -65,14 +65,15 @@ The `page` documents are all the YAML blocks of the CNPG Monitoring page, the da
 
 | Key | Value |
 |---|---|
-| `name` | `type/<usage>/<Go type>`, `histogram/<column>_<Go type>`, or a case |
+| `name` | `type/<usage>/<Go type>`, `histogram/<column>_<Go type>`, `predicate/value/<typed value>`, `synthetic/<document>/<query>`, or a case |
 | `yaml` | A file with one query. The metric prefix is `cnpg` |
 | `columns`, `rows` | The result set, with typed values |
+| `predicate` | The result set of the predicate query (`columns`, `rows`), or `null` when the query has none |
 | `decode_errors` | CNPG's errors, or `null`. A refused file has no metrics |
 | `error` | The error of the run, or `null` |
-| `metrics` | What CNPG exports, sorted by name and labels |
+| `metrics` | What CNPG's `computeMetrics` returns, sorted by name and labels |
 
-A metric has `name`, `help`, `type` (`counter`, `gauge`, `histogram`), `labels` (pairs sorted by name) and `value`, or for a histogram `count`, `sum` and `buckets` (pairs of bound and cumulative count, sorted by bound, NaN first). `buckets` is left out when it is empty. A series that repeats within a run appears each time. Every sample is run several times, and the generator fails when the results differ, because CNPG reads maps in random order.
+A metric has `name`, `help`, `type` (`counter`, `gauge`, `histogram`), `labels` (pairs sorted by name) and `value`, or for a histogram `count`, `sum` and `buckets` (pairs of bound and cumulative count, sorted by bound, NaN first). `buckets` is left out when it is empty. This is not what CNPG's metrics endpoint serves: the Prometheus registry checks the metrics of all queries together, and refuses repeated series and inconsistent types. Here a series that repeats within a run appears each time. Every sample is run several times, and the generator fails when the results differ, because CNPG reads maps in random order.
 
 ## Sources
 

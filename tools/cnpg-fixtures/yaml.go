@@ -19,6 +19,9 @@ import (
 type document struct {
 	name  string
 	input []byte
+	// queries states that the document is a query file, and that each of its
+	// queries has to become a sample.
+	queries bool
 }
 
 type yamlRecord struct {
@@ -230,7 +233,7 @@ func suiteDocuments(suite string) ([]document, error) {
 			if err != nil {
 				return nil, err
 			}
-			documents = append(documents, document{"suite/" + id, input})
+			documents = append(documents, document{name: "suite/" + id, input: input})
 		}
 	}
 	if len(documents) < 400 {
@@ -249,7 +252,7 @@ func defaultQueries(cnpg string) ([]document, error) {
 	if data["queries"] == "" {
 		return nil, errors.New("no default queries found")
 	}
-	return []document{{"default/queries", []byte(data["queries"])}}, nil
+	return []document{{"default/queries", []byte(data["queries"]), true}}, nil
 }
 
 func configMapData(content []byte) map[string]string {
@@ -281,16 +284,16 @@ func pageExamples(cnpg string) ([]document, error) {
 	corrected, embedded := 0, 0
 	for i, block := range yamlBlock.FindAllSubmatch(page, -1) {
 		name, input := fmt.Sprintf("page/%02d", i), block[1]
-		documents = append(documents, document{name, input})
+		documents = append(documents, document{name: name, input: input})
 		data := configMapData(input)
 		for _, key := range sortedKeys(data) {
 			embedded++
-			documents = append(documents, document{name + "/" + key, []byte(data[key])})
+			documents = append(documents, document{name + "/" + key, []byte(data[key]), true})
 		}
 		if literalQuery.Match(input) {
 			corrected++
 			documents = append(documents, document{
-				name + "/corrected", literalQuery.ReplaceAll(input, []byte("${1}:\n")),
+				name + "/corrected", literalQuery.ReplaceAll(input, []byte("${1}:\n")), true,
 			})
 		}
 	}
@@ -382,7 +385,7 @@ func scalarCases() []document {
 	for _, p := range scalarPlaces {
 		for _, s := range p.scalars {
 			documents = append(documents, document{
-				fmt.Sprintf("scalar/%s/%s", p.name, s), fmt.Appendf(nil, p.format, s),
+				name: fmt.Sprintf("scalar/%s/%s", p.name, s), input: fmt.Appendf(nil, p.format, s),
 			})
 		}
 	}
@@ -447,6 +450,72 @@ func aliasedUnknown(length, aliases int) string {
 		strings.Join(slices.Repeat([]string{"*x"}, aliases), ", ") + "]\n"
 }
 
+// laterDocumentCases have a fault in the second document. Go scans that
+// document up to its first token, and reads 512 bytes at a time: a byte that is
+// not allowed is found only in a block it reads. Other faults are found only
+// when they are in the first token or before it.
+func laterDocumentCases() map[string]string {
+	const second = "a: {query: q}\n---\n"
+	cases := map[string]string{
+		"control_comments_only":           second + strings.Repeat("# x\n", 2000) + "b: \x01\n",
+		"invalid_utf8_comments_only":      second + strings.Repeat("# x\n", 2000) + "b: \xff\n",
+		"control_block_50_lines":          second + strings.Repeat("b: 1\n", 50) + "c: x\x01\n",
+		"control_block_100_lines":         second + strings.Repeat("b: 1\n", 100) + "c: x\x01\n",
+		"invalid_utf8_block_50_lines":     second + strings.Repeat("b: 1\n", 50) + "c: x\xff\n",
+		"invalid_utf8_block_100_lines":    second + strings.Repeat("b: 1\n", 100) + "c: x\xff\n",
+		"control_sequence_20_lines":       second + "b:\n" + strings.Repeat("  - x\n", 20) + "c: \x01\n",
+		"control_sequence_100_lines":      second + "b:\n" + strings.Repeat("  - x\n", 100) + "c: \x01\n",
+		"invalid_utf8_sequence_20_lines":  second + "b:\n" + strings.Repeat("  - x\n", 20) + "c: \xff\n",
+		"invalid_utf8_sequence_100_lines": second + "b:\n" + strings.Repeat("  - x\n", 100) + "c: \xff\n",
+		"control_flow_20_lines":           second + "b: [\n" + strings.Repeat("# x\n", 20) + "\x01\n",
+		"control_flow_80k":                second + "b: [\n" + strings.Repeat("# x\n", 20000) + "\x01\n",
+		"invalid_utf8_flow_20_lines":      second + "b: [\n" + strings.Repeat("# x\n", 20) + "\xff\n",
+		"invalid_utf8_flow_8k":            second + "b: [\n" + strings.Repeat("# x\n", 2000) + "\xff\n",
+		"first_token_long_control":        second + strings.Repeat("x", 3000) + "\x01\n",
+		"first_token_long_invalid_utf8":   second + strings.Repeat("x", 3000) + "\xff\n",
+		"first_token_quoted_control":      second + "\"" + strings.Repeat("x", 3000) + "\x01\"\n",
+		"first_token_quoted_unclosed":     second + "\"" + strings.Repeat("x", 3000) + "\n",
+		"first_token_literal_control":     second + "|\n " + strings.Repeat("x", 3000) + "\x01\n",
+		"first_token_bad":                 second + "@x\n",
+		"first_token_bad_same_line":       "a: {query: q}\n--- @x\n",
+		"first_token_tab":                 second + "\tb: 1\n",
+		"second_token_bad":                second + "b: @x\n",
+		"second_token_tab":                second + "b: 1\n\tc: 1\n",
+		"control_second_token_long":       second + "b: 1\n" + strings.Repeat("x", 3000) + "\x01\n",
+		"tag_bad":                         "a: {query: q}\n...\n%TAG x y\n---\nb: 1\n",
+		"yaml_bad":                        "a: {query: q}\n...\n%YAML 1\n---\nb: 1\n",
+		"empty_then_directive_unknown":    second + "...\n%FOO x\n---\nc: 1\n",
+		"third_directive_unknown":         second + "b: 1\n...\n%FOO x\n---\nc: 1\n",
+		"third_directive_tag_bad":         second + "b: 1\n...\n%TAG x y\n---\nc: 1\n",
+		"third_directive_yaml_bad":        second + "b: 1\n...\n%YAML 1\n---\nc: 1\n",
+	}
+	for name, bad := range map[string]string{"control": "\x01", "invalid_utf8": "\xff"} {
+		// The last byte of a block that is read, and the first of one that is not.
+		at := func(first, offset int) string {
+			s := "a: {query: q}\n---\nb: 1\nc: "
+			if first > 0 {
+				s = "# " + strings.Repeat("x", first) + "\n" + s
+			}
+			return s + strings.Repeat("x", offset-len(s)) + bad + "\n"
+		}
+		for _, c := range []struct {
+			name          string
+			first, offset int
+		}{
+			{"offset_511", 0, 511},
+			{"offset_512", 0, 512},
+			// The second document starts at offset 507 and 2017.
+			{"across_blocks_offset_1023", 490, 1023},
+			{"across_blocks_offset_1024", 490, 1024},
+			{"far_document_offset_2047", 2000, 2047},
+			{"far_document_offset_2048", 2000, 2048},
+		} {
+			cases[name+"_"+c.name] = at(c.first, c.offset)
+		}
+	}
+	return cases
+}
+
 func edgeCases() []document {
 	cases := map[string]string{
 		// Streams.
@@ -474,8 +543,6 @@ func edgeCases() []document {
 		"multi_second_directive_unknown": "a: {query: q}\n...\n%FOO bar\n---\nb: {query: r}\n",
 		"multi_second_directive_12":      "a: {query: q}\n...\n%YAML 1.2\n---\nb: {query: r}\n",
 		"multi_second_no_end_directive":  "a: {query: q}\n%YAML 1.1\n---\nb: {query: r}\n",
-		"multi_second_invalid_utf8_far":  "a: {query: q}\n---\n" + strings.Repeat("# x\n", 20000) + "b: \xff\n",
-		"multi_second_control_far":       "a: {query: q}\n---\n" + strings.Repeat("# x\n", 20000) + "b: \x01\n",
 		"multi_second_invalid_utf8":      "a: {query: q}\n---\nb: \xff\n",
 		"trailing_after_flow":            "{a: {query: q}}\nx\n",
 		"trailing_after_flow_map":        "{a: {query: q}}\nb: {query: r}\n",
@@ -995,9 +1062,12 @@ func edgeCases() []document {
 		"reserved":                          "argus_self_x:\n  query: q\n  metrics:\n  - c: {usage: GAUGE}\n",
 		"full":                              "a:\n  query: |\n    SELECT 1\n  predicate_query: SELECT true\n  primary: true\n  master: false\n  cache_seconds: 30\n  runonserver: \">=16.0.0 <19\"\n  target_databases: [\"*\", app]\n  name: b\n  metrics:\n  - l: {usage: LABEL, description: l}\n  - c: {usage: COUNTER, description: \"é\", name: n, pg_version: \"<10\"}\n  - m: {usage: MAPPEDMETRIC, metric_mapping: {on: 1, off: 0}}\n",
 	}
+	for name, input := range laterDocumentCases() {
+		cases["multi_second_"+name] = input
+	}
 	documents := make([]document, 0, len(cases))
 	for name, input := range cases {
-		documents = append(documents, document{"edge/" + name, []byte(input)})
+		documents = append(documents, document{name: "edge/" + name, input: []byte(input)})
 	}
 	slices.SortFunc(documents, func(a, b document) int { return strings.Compare(a.name, b.name) })
 	return documents

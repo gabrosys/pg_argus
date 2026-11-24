@@ -132,6 +132,8 @@ jobs:
             ~/go/pkg/mod
             ~/.cache/go-build
           key: go-fixtures-${{ runner.os }}-${{ runner.arch }}-go${{ env.GO_VERSION }}-${{ hashFiles('tools/cnpg-fixtures/commits.env') }}
+      # The script refuses a fixtures directory with a file that it does not
+      # produce, so a committed file that nothing generates fails here.
       - name: Generate the fixtures
         run: tools/cnpg-fixtures/generate.sh "$RUNNER_TEMP/cnpg-fixtures"
       - name: Compare with the committed fixtures
