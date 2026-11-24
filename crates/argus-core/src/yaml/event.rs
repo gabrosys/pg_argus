@@ -159,6 +159,13 @@ fn last_line(text: &str) -> &str {
     text.rsplit(['\n', '\r']).next().unwrap_or_default()
 }
 
+/// The byte order marks at the start of `text`, in bytes: the mark of the
+/// encoding, and one more that Go skips.
+fn start_marks(text: &str) -> usize {
+    let marks = text.chars().take(2).take_while(|&c| c == '\u{feff}');
+    marks.map(char::len_utf8).sum()
+}
+
 /// Tells whether `text` starts with the `-` of an entry of a block sequence.
 fn is_block_entry(text: &str) -> bool {
     text.strip_prefix('-')
@@ -186,12 +193,16 @@ struct Reader<'a> {
     events: Vec<Event>,
     /// The event of each anchor, by the number that the parser gives it.
     anchors: HashMap<usize, usize>,
-    /// The collections that are open.
+    /// The collections that are open, and the flow collections among them,
+    /// which are the innermost ones.
     depth: usize,
+    flow_depth: usize,
     /// The text of every empty scalar.
     empty: Arc<str>,
     /// How far the text is searched for tabs in the indentation.
     indented: usize,
+    /// How far the text is searched for byte order marks.
+    unmarked: usize,
     /// The nodes of the events; each alias is at least one.
     nodes: usize,
     /// The bytes of the tags.
@@ -206,8 +217,10 @@ impl<'a> Reader<'a> {
             events: Vec::new(),
             anchors: HashMap::new(),
             depth: 0,
+            flow_depth: 0,
             empty: Arc::from(""),
             indented: 0,
+            unmarked: start_marks(text),
             nodes: 0,
             tag_bytes: 0,
         }
@@ -218,9 +231,9 @@ impl<'a> Reader<'a> {
         while let Some((event, span)) = self.next()? {
             match event {
                 ParserEvent::StreamStart => {}
-                ParserEvent::StreamEnd => break,
+                ParserEvent::StreamEnd => return self.check_marks(self.text.len()),
                 ParserEvent::DocumentStart(_, version) => {
-                    self.check_prefix(0..offset(&span.start)?, version, true)?;
+                    self.check_prefix(0..offset(&span.start)?, version)?;
                 }
                 ParserEvent::DocumentEnd => return self.check_rest(&span),
                 event => self.add(event, &span)?,
@@ -239,10 +252,9 @@ impl<'a> Reader<'a> {
         &self,
         range: Range<usize>,
         version: Option<YamlVersion>,
-        first: bool,
     ) -> Result<(), YamlError> {
         let line = next_line(part(self.text, 0..range.start)?);
-        check_prefix(part(self.text, range)?, line, first, version)
+        check_prefix(part(self.text, range)?, line, version)
     }
 
     /// Checks what follows the first document, whose end is at `end`.
@@ -251,9 +263,13 @@ impl<'a> Reader<'a> {
         // The end is empty when no `...` stands there.
         let explicit = !end.is_empty();
         let (marker, followed) = match self.parser.next_event() {
-            None | Some(Ok((ParserEvent::StreamEnd, _))) => return Ok(()),
+            None | Some(Ok((ParserEvent::StreamEnd, _))) => {
+                return self.check_marks(self.text.len());
+            }
             Some(Ok((ParserEvent::DocumentStart(_, version), span))) => {
-                self.check_prefix(prefix..offset(&span.start)?, version, false)?;
+                let start = offset(&span.start)?;
+                self.check_marks(start)?;
+                self.check_prefix(prefix..start, version)?;
                 (if explicit { end.start } else { span.start }, true)
             }
             // Go accepts directives after `...` that no document follows, as
@@ -263,6 +279,7 @@ impl<'a> Reader<'a> {
                     && *e.kind() == ErrorKind::ExpectedDocumentStart
                     && offset(e.marker())? == self.text.len() =>
             {
+                self.check_marks(self.text.len())?;
                 (end.start, false)
             }
             Some(Err(e)) => return Err(YamlError::from_scan(&e)),
@@ -291,6 +308,15 @@ impl<'a> Reader<'a> {
             ParserEvent::Scalar(value, style, id, tag) => {
                 self.define(id);
                 check_escapes(self.text, style, span)?;
+                if style == ScalarStyle::Plain {
+                    let property = id != 0 || tag.is_some();
+                    if property && self.flow_depth > 0 && value.starts_with(':') {
+                        return Err(YamlError::at(line_of(&span.start), Reason::Colon));
+                    }
+                } else if value.contains('\u{feff}') {
+                    self.check_marks(offset(&span.start)?)?;
+                    self.unmarked = offset(&span.end)?;
+                }
                 let line = line.min(self.scalar_line(&value, style, span)?);
                 let tag = self.tag(tag.as_deref(), line)?;
                 let value = self.scalar_text(value, style, span)?;
@@ -310,7 +336,7 @@ impl<'a> Reader<'a> {
             ParserEvent::SequenceStart(style, id, tag) => {
                 self.define(id);
                 self.check_indentation(style, true, span)?;
-                self.open(line)?;
+                self.open(style, line)?;
                 let tag = self.tag(tag.as_deref(), line)?;
                 Event::SeqStart {
                     tag,
@@ -321,7 +347,7 @@ impl<'a> Reader<'a> {
             ParserEvent::MappingStart(style, id, tag) => {
                 self.define(id);
                 self.check_indentation(style, false, span)?;
-                self.open(line)?;
+                self.open(style, line)?;
                 let tag = self.tag(tag.as_deref(), line)?;
                 Event::MapStart {
                     tag,
@@ -330,11 +356,11 @@ impl<'a> Reader<'a> {
                 }
             }
             ParserEvent::SequenceEnd => {
-                self.depth = self.depth.saturating_sub(1);
+                self.close();
                 Event::SeqEnd
             }
             ParserEvent::MappingEnd => {
-                self.depth = self.depth.saturating_sub(1);
+                self.close();
                 Event::MapEnd
             }
             ParserEvent::Anchor(_, name) => {
@@ -425,12 +451,36 @@ impl<'a> Reader<'a> {
         Ok(line.saturating_sub(next_line(blanks).saturating_sub(1)))
     }
 
-    /// Opens a collection.
-    fn open(&mut self, line: u32) -> Result<(), YamlError> {
+    /// Opens a collection. One inside a flow collection is a flow collection.
+    fn open(&mut self, style: StructureStyle, line: u32) -> Result<(), YamlError> {
         self.depth = self.depth.saturating_add(1);
         if self.depth > MAX_DEPTH {
             return Err(YamlError::at(line, Reason::Depth));
         }
+        if style == StructureStyle::Flow {
+            self.flow_depth = self.flow_depth.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    /// Closes the innermost collection.
+    fn close(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+        self.flow_depth = self.flow_depth.saturating_sub(1);
+    }
+
+    /// Refuses a byte order mark between the last quoted or block scalar and
+    /// the byte offset `to`.
+    ///
+    /// Go keeps a mark as text, also in front of a key, or loses it. Only the
+    /// text of a quoted or a block scalar may have one. The marks of a later
+    /// document are not searched: its scalars are not read.
+    fn check_marks(&mut self, to: usize) -> Result<(), YamlError> {
+        if let Some(at) = part(self.text, self.unmarked..to)?.find('\u{feff}') {
+            let before = part(self.text, 0..self.unmarked.saturating_add(at))?;
+            return Err(YamlError::at(next_line(before), Reason::ByteOrderMark));
+        }
+        self.unmarked = to;
         Ok(())
     }
 

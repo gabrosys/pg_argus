@@ -42,6 +42,7 @@ const BLOCK_SCALAR: &str =
     "section 5: a block scalar with a blank line and then an indented # line is refused";
 const TAB: &str = "section 5: a tab as indentation inside a flow collection is refused";
 const SEPARATOR: &str = "appendix D: U+2028 and U+2029 are refused";
+const MARK: &str = "appendix D: a byte order mark outside quoted and block text is refused";
 const ABSENT: &str = "appendix D: the line number of a left-out node";
 const NEXT_DOCUMENT: &str = "appendix D: the start of the document after the first";
 
@@ -49,6 +50,16 @@ const NEXT_DOCUMENT: &str = "appendix D: the start of the document after the fir
 /// specification states it.
 const KNOWN_DIFFERENCES: &[(&str, Difference, &str)] = &[
     ("edge/alias_name_unicode", Read, ANCHOR),
+    (
+        "edge/bom_in_plain",
+        Refused("line 1: byte order mark is not at the start of the file"),
+        MARK,
+    ),
+    (
+        "edge/bom_inside",
+        Refused("line 2: byte order mark is not at the start of the file"),
+        MARK,
+    ),
     (
         "edge/control_2028",
         Refused("line 1: line separator U+2028 is not allowed"),
@@ -664,7 +675,7 @@ fn tree_matches_go() {
     assert!(report.is_empty(), "{report}");
     assert_eq!(go_errors, 324, "documents that Go refuses");
     assert_eq!(go_empty, 14, "empty documents");
-    assert_eq!(differing, 97, "differences");
+    assert_eq!(differing, 99, "differences");
 }
 
 /// Runs `f` on a thread with a 2 MiB stack.
@@ -989,6 +1000,163 @@ fn a_name_that_ends_in_a_colon_is_refused() {
         "x: &a k\n*a : v\n",
     ] {
         assert!(parse(input.as_bytes()).is_ok(), "{input:?}");
+    }
+}
+
+#[test]
+fn a_colon_after_a_property_in_a_flow_collection_is_refused() {
+    let error =
+        "line 1: plain scalar after an anchor or tag starts with \":\" in a flow collection";
+    for input in [
+        // Go: a mapping, whose key is the empty node with the property.
+        "[!!str :x]",
+        "[!foo :x]",
+        "[! :x]",
+        "[!<!x> :y]",
+        "[&a :x]",
+        "[!!str &a :x]",
+        "[&a !!str :x]",
+        "[!!str ::1/128]",
+        "[!!str :x y]",
+        "{!!str :x}",
+        "{? !!str :x}",
+        "a: [!!str :x]",
+        "{a: [!!str :x]}",
+        "[{a: b}, [c], !!str :x]",
+        // Go: an error.
+        "{b: !!str :x}",
+        "{b: &a :x}",
+        "{!!str :x: y}",
+        "{&a :x: y}",
+        "{? !!str :x : y}",
+        "[a: !!str :x]",
+        "[!!str\n:x]",
+        "[!!str # c\n :x]",
+    ] {
+        assert_eq!(
+            error_text(input.as_bytes()).replace("line 2", "line 1"),
+            error,
+            "{input:?}"
+        );
+    }
+    // Go reads these as the reader does.
+    for (input, text) in [
+        ("[:x]", ":x"),
+        ("[a, :x]", "a"),
+        ("[!!str a:x]", "a:x"),
+        ("[!!str \":x\"]", ":x"),
+        ("[!!str ':x']", ":x"),
+        ("[!!str a, :x]", "a"),
+        ("- !!str :x", ":x"),
+        ("- &a :x", ":x"),
+        ("- [a]\n- !!str :x", ":x"),
+        ("- {a: b}\n- !!str :x", ":x"),
+        ("- [[a], {b: c}]\n- !!str :x", ":x"),
+    ] {
+        let tree = root(input);
+        let found = items(&tree)
+            .iter()
+            .any(|node| matches!(node, Node::Scalar { value, .. } if **value == *text));
+        assert!(found, "{input:?}: {tree:?}");
+    }
+    for input in [
+        "{:x}",
+        "{a: :x}",
+        "{a: b, :x: c}",
+        "!!str :x",
+        "a: !!str :x",
+        "!!str :x: y",
+        "a: [b]\nc: !!str :x",
+        // The property belongs to an empty key, as for Go.
+        "[!!str : x]",
+        "[!!str :, a]",
+        "{!!str : x}",
+    ] {
+        assert!(parse(input.as_bytes()).is_ok(), "{input:?}");
+    }
+}
+
+#[test]
+fn a_byte_order_mark_is_at_the_start_or_in_quoted_or_block_text() {
+    for input in [
+        // Go: the text "\u{feff}", which is no query file.
+        "\u{feff}\u{feff}\u{feff}",
+        "\n\u{feff}",
+        "# c\n\u{feff}",
+        "\u{feff}\n\u{feff}",
+        "...\n\u{feff}",
+        // Go: the key "\u{feff}a", or "\u{feff}c".
+        "\n\u{feff}a: b",
+        "\u{feff}\u{feff}\u{feff}a: b",
+        " \u{feff}a: b",
+        "---\n\u{feff}a: b",
+        "a: b\n\u{feff}c: d",
+        "{\u{feff}a: b}",
+        "a\u{feff}: b",
+        // Go: a part of plain text.
+        "a: x\u{feff}y",
+        "a: \u{feff}b",
+        "a: x\n  \u{feff}y",
+        "[a\u{feff}]",
+        "- \u{feff}\n- a",
+        "a:\u{feff} b",
+        "---\u{feff}\na",
+        // Go: ignored, or not read.
+        "# c\u{feff}\na: b",
+        "a: b\n# \u{feff}",
+        "a: # \u{feff}\n  b",
+        "a: | # \u{feff}\n  b",
+        "a: \"b\" # \u{feff}\nc: d",
+        "a: | # \u{feff}",
+        "a: | # \u{feff}\n",
+        "a: |+ # \u{feff}\n\n",
+        "a: | # \u{feff}\n# c\nb: c",
+        "a: |\n  x\u{feff}\n# \u{feff}\n",
+        "a: |\n  x\u{feff}\n\n # \u{feff}\nb: c\n",
+        "a: \"x\u{feff}\" # \u{feff}\n",
+        "a: b\n... #\u{feff}\n",
+        "a: b\n...\n\u{feff}",
+        "a: b\n...\n\u{feff}c: d",
+        "a: b\n...\n\u{feff}---\nc: d",
+        "a: b\n...\n%TAG ! x\n# \u{feff}\n",
+        "%YAML 1.1 #\u{feff}\n---\na",
+        // Go: an error.
+        "a: &x\u{feff} y",
+        "a: b\n\u{feff}",
+        "{a: b}\n\u{feff}",
+        "%YAML 1.1\n\u{feff}---\na",
+        "a: |\u{feff}\n  x",
+    ] {
+        error_text(input.as_bytes());
+    }
+    assert_eq!(
+        error_text("a: b\nc: 'd'\n\u{feff}e: f\n".as_bytes()),
+        "line 3: byte order mark is not at the start of the file"
+    );
+    // Go reads these as the reader does.
+    for (input, value) in [
+        ("\u{feff}a: b", "b"),
+        ("\u{feff}\u{feff}a: b", "b"),
+        ("\u{feff}---\na: b", "b"),
+        ("\u{feff}%YAML 1.1\n---\na: b", "b"),
+        ("a: \"x\u{feff}\"", "x\u{feff}"),
+        ("a: \"x\n  \u{feff}y\"", "x \u{feff}y"),
+        ("a: '\u{feff}'", "\u{feff}"),
+        ("a: |\n  x\u{feff}\n", "x\u{feff}\n"),
+        ("a: |\n  \u{feff}x\n", "\u{feff}x\n"),
+        ("a: |\n\n  \u{feff}x\n", "\n\u{feff}x\n"),
+        ("a: >\n  x\n  \u{feff}y\n", "x \u{feff}y\n"),
+        ("a: \"\\uFEFF\"", "\u{feff}"),
+        // Beyond the start of the second document nothing is read.
+        ("a: b\n---\nc: \"\u{feff}\"", "b"),
+        ("a: b\n---\n- c\n- d\n- \u{feff}", "b"),
+    ] {
+        assert_eq!(scalar(&entries(&root(input))[0].1), value, "{input:?}");
+    }
+    let key = root("\"\u{feff}a\": b");
+    assert_eq!(scalar(&entries(&key)[0].0), "\u{feff}a");
+    for input in ["\u{feff}", "\u{feff}\u{feff}", "\u{feff}# c\n"] {
+        assert_eq!(parse(input.as_bytes()), Ok(None), "{input:?}");
     }
 }
 
@@ -1423,7 +1591,7 @@ fn every_document_parses_or_fails_as_its_events() {
             "edge/merge_self",
         ]
     );
-    assert_eq!((none, some), (13, 3349));
+    assert_eq!((none, some), (13, 3347));
 }
 
 #[test]
@@ -1470,5 +1638,5 @@ fn error_messages_follow_the_style_guide() {
             d.name
         );
     }
-    assert_eq!(errors, 403);
+    assert_eq!(errors, 405);
 }

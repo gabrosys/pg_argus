@@ -25,6 +25,8 @@ pub(super) enum Reason {
     ByteOrderMark,
     Version,
     UnknownDirective,
+    /// A plain scalar that starts with a colon, after a property.
+    Colon,
     Binary,
     Tab,
     Surrogate,
@@ -196,6 +198,9 @@ impl fmt::Display for YamlError {
             Reason::ByteOrderMark => f.write_str("byte order mark is not at the start of the file"),
             Reason::Version => f.write_str("%YAML directive is not 1.1"),
             Reason::UnknownDirective => f.write_str("unknown directive"),
+            Reason::Colon => f.write_str(
+                "plain scalar after an anchor or tag starts with \":\" in a flow collection",
+            ),
             Reason::Binary => f.write_str("!!binary text is not valid UTF-8"),
             Reason::Tab => f.write_str("block collection is indented with a tab"),
             Reason::Surrogate => f.write_str("escape of a surrogate code point"),
