@@ -2,16 +2,17 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 use granit_parser::{
-    Event as ParserEvent, Options, Parser, ScalarStyle, Scanner, Span, StrInput, StructureStyle,
-    Tag, TokenType, YamlVersion, options,
+    ErrorKind, Event as ParserEvent, Marker, Options, Parser, ScalarStyle, Scanner, Span, StrInput,
+    StructureStyle, Tag, TokenType, YamlVersion, options,
 };
 
 use super::directive::check_prefix;
 use super::error::{Reason, YamlError, line_of};
-use super::{MAX_DEPTH, binary};
+use super::{MAX_DEPTH, MAX_NODES, MAX_TAG_BYTES, binary};
 
 /// The prefix of the tags that `!!` abbreviates.
 const CORE_PREFIX: &str = "tag:yaml.org,2002:";
@@ -65,14 +66,21 @@ pub enum Event {
     MapEnd,
     /// An alias.
     Alias {
-        /// The name of the anchor.
-        name: Box<str>,
+        /// What the document has here.
+        alias: Arc<Alias>,
         /// The index of the event that has the anchor. It is lower than the
         /// index of the alias.
         target: usize,
-        /// The line, counted from 1.
-        line: u32,
     },
+}
+
+/// An alias as the document has it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Alias {
+    /// The name of the anchor.
+    pub name: Box<str>,
+    /// The line, counted from 1.
+    pub line: u32,
 }
 
 /// Reads the events of the first document of `input`. There are none when the
@@ -89,7 +97,7 @@ pub fn events(input: &[u8]) -> Result<Vec<Event>, YamlError> {
     Ok(reader.events)
 }
 
-/// Checks that `input` is UTF-8 without control characters.
+/// Checks that `input` is UTF-8 with the characters that a file may contain.
 ///
 /// The whole input is checked, so that it does not depend on how far the
 /// parser reads. The parser also takes a NUL for the end of the input.
@@ -105,17 +113,18 @@ fn check_text(input: &[u8]) -> Result<&str, YamlError> {
     match text.char_indices().find(|&(_, c)| !is_allowed(c)) {
         Some((at, c)) => Err(YamlError::at(
             next_line(text.get(..at).unwrap_or_default()),
-            Reason::ControlCharacter(c),
+            Reason::Character(c),
         )),
         None => Ok(text),
     }
 }
 
 /// Tells whether a file may contain `c`: not a control character, apart from
-/// the tab and the line breaks, and not one of the two noncharacters that
-/// YAML excludes.
+/// the tab and the line breaks, not one of the two noncharacters that YAML
+/// excludes, and not a separator that Go reads as a line break.
 fn is_allowed(c: char) -> bool {
-    matches!(c, '\t' | '\n' | '\r') || !(c.is_control() || matches!(c, '\u{fffe}' | '\u{ffff}'))
+    matches!(c, '\t' | '\n' | '\r')
+        || !(c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{fffe}' | '\u{ffff}'))
 }
 
 /// The line, counted from 1, of what follows `text`.
@@ -126,6 +135,23 @@ fn next_line(text: &str) -> u32 {
         b == b'\r' || (b == b'\n' && i.checked_sub(1).and_then(|i| bytes.get(i)) != Some(&b'\r'))
     });
     u32::try_from(breaks.count().saturating_add(1)).unwrap_or(u32::MAX)
+}
+
+/// The byte offset of a position. The parser knows it for a text in memory.
+fn offset(marker: &Marker) -> Result<usize, YamlError> {
+    let internal = || YamlError::at(line_of(marker), Reason::Internal);
+    marker.byte_offset().ok_or_else(internal)
+}
+
+/// A part of `text` that a position of the parser limits.
+fn part(text: &str, range: Range<usize>) -> Result<&str, YamlError> {
+    text.get(range)
+        .ok_or(YamlError::new(None, Reason::Internal))
+}
+
+/// What is written at `span`.
+fn written<'t>(text: &'t str, span: &Span) -> Result<&'t str, YamlError> {
+    part(text, offset(&span.start)?..offset(&span.end)?)
 }
 
 /// What follows the last line break of `text`.
@@ -166,6 +192,10 @@ struct Reader<'a> {
     empty: Arc<str>,
     /// How far the text is searched for tabs in the indentation.
     indented: usize,
+    /// The nodes of the events; each alias is at least one.
+    nodes: usize,
+    /// The bytes of the tags.
+    tag_bytes: usize,
 }
 
 impl<'a> Reader<'a> {
@@ -178,6 +208,8 @@ impl<'a> Reader<'a> {
             depth: 0,
             empty: Arc::from(""),
             indented: 0,
+            nodes: 0,
+            tag_bytes: 0,
         }
     }
 
@@ -188,7 +220,7 @@ impl<'a> Reader<'a> {
                 ParserEvent::StreamStart => {}
                 ParserEvent::StreamEnd => break,
                 ParserEvent::DocumentStart(_, version) => {
-                    self.check_document_start(0, &span, version, true)?;
+                    self.check_prefix(0..offset(&span.start)?, version, true)?;
                 }
                 ParserEvent::DocumentEnd => return self.check_rest(&span),
                 event => self.add(event, &span)?,
@@ -198,60 +230,48 @@ impl<'a> Reader<'a> {
     }
 
     fn next(&mut self) -> Result<Option<(ParserEvent<'a>, Span)>, YamlError> {
-        Ok(self.parser.next_event().transpose()?)
+        let event = self.parser.next_event().transpose();
+        event.map_err(|e| YamlError::from_scan(&e))
     }
 
-    /// Checks the directives of a document that starts at `span`, and whose
-    /// prefix starts at the byte offset `from`.
-    fn check_document_start(
+    /// Checks the directives of a document whose prefix is at `range`.
+    fn check_prefix(
         &self,
-        from: usize,
-        span: &Span,
+        range: Range<usize>,
         version: Option<YamlVersion>,
         first: bool,
     ) -> Result<(), YamlError> {
-        let to = span.start.byte_offset().unwrap_or(self.text.len());
-        let prefix = self.text.get(from..to).unwrap_or_default();
-        let line = next_line(self.text.get(..from).unwrap_or_default());
-        check_prefix(prefix, line, first, version)
+        let line = next_line(part(self.text, 0..range.start)?);
+        check_prefix(part(self.text, range)?, line, first, version)
     }
 
     /// Checks what follows the first document, whose end is at `end`.
     fn check_rest(&mut self, end: &Span) -> Result<(), YamlError> {
-        let end_offset = end.end.byte_offset().unwrap_or(self.text.len());
-        let Some((ParserEvent::DocumentStart(_, version), span)) = self.next()? else {
-            return Ok(());
+        let prefix = offset(&end.end)?;
+        // The end is empty when no `...` stands there.
+        let explicit = !end.is_empty();
+        let (marker, followed) = match self.parser.next_event() {
+            None | Some(Ok((ParserEvent::StreamEnd, _))) => return Ok(()),
+            Some(Ok((ParserEvent::DocumentStart(_, version), span))) => {
+                self.check_prefix(prefix..offset(&span.start)?, version, false)?;
+                (if explicit { end.start } else { span.start }, true)
+            }
+            // Go accepts directives after `...` that no document follows, as
+            // far as it scans them.
+            Some(Err(e))
+                if explicit
+                    && *e.kind() == ErrorKind::ExpectedDocumentStart
+                    && offset(e.marker())? == self.text.len() =>
+            {
+                (end.start, false)
+            }
+            Some(Err(e)) => return Err(YamlError::from_scan(&e)),
+            Some(Ok((_, span))) => {
+                return Err(YamlError::at(line_of(&span.start), Reason::Internal));
+            }
         };
-        self.check_document_start(end_offset, &span, version, false)?;
-        // The tokens after the marker that ends the first document: `...`
-        // when there is one, and otherwise the `---` of the second.
-        let marker = if end.is_empty() { &span } else { end };
-        let from = marker.start.byte_offset().unwrap_or(self.text.len());
-        let rest = self.text.get(from..).unwrap_or_default();
-        let line = line_of(&marker.start).saturating_sub(1);
-        let tokens = Scanner::with_options(StrInput::new(rest), parser_options(rest));
-        // The start of the stream and the marker come first.
-        for token in tokens.take(TOKENS_AFTER_FIRST_DOCUMENT.saturating_add(2)) {
-            let (span, token) = token
-                .map_err(|e| YamlError::from(e).after(line))?
-                .into_parts();
-            let start = span.start.byte_offset().unwrap_or_default();
-            let before = rest.get(..start).unwrap_or_default();
-            let reason = match token {
-                TokenType::BlockSequenceStart | TokenType::BlockMappingStart
-                    if last_line(before).contains('\t') =>
-                {
-                    Reason::Tab
-                }
-                TokenType::ReservedDirective(..) => Reason::UnknownDirective,
-                TokenType::VersionDirective(major, minor) if (major, minor) != (1, 1) => {
-                    Reason::Version
-                }
-                _ => continue,
-            };
-            return Err(YamlError::at(line_of(&span.start), reason).after(line));
-        }
-        Ok(())
+        let rest = part(self.text, offset(&marker)?..self.text.len())?;
+        check_tokens(rest, followed).map_err(|e| e.after(line_of(&marker).saturating_sub(1)))
     }
 
     fn add(&mut self, event: ParserEvent<'a>, span: &Span) -> Result<(), YamlError> {
@@ -261,13 +281,19 @@ impl<'a> Reader<'a> {
             .filter(|tag| tag.index() < span.start.index())
             .unwrap_or(&span.start);
         let line = line_of(start);
+        if event.is_node() {
+            self.nodes = self.nodes.saturating_add(1);
+            if self.nodes > MAX_NODES {
+                return Err(YamlError::at(line, Reason::Nodes));
+            }
+        }
         let event = match event {
             ParserEvent::Scalar(value, style, id, tag) => {
                 self.define(id);
-                self.check_escapes(style, span)?;
-                let line = line.min(self.scalar_line(&value, style, span));
-                let value = self.scalar_text(value, style, span);
-                let tag = tag.as_deref().map(short_tag);
+                check_escapes(self.text, style, span)?;
+                let line = line.min(self.scalar_line(&value, style, span)?);
+                let tag = self.tag(tag.as_deref(), line)?;
+                let value = self.scalar_text(value, style, span)?;
                 if tag.as_deref() == Some("!!binary")
                     && binary::decode(&value).is_some_and(|b| std::str::from_utf8(&b).is_err())
                 {
@@ -285,8 +311,9 @@ impl<'a> Reader<'a> {
                 self.define(id);
                 self.check_indentation(style, true, span)?;
                 self.open(line)?;
+                let tag = self.tag(tag.as_deref(), line)?;
                 Event::SeqStart {
-                    tag: tag.as_deref().map(short_tag),
+                    tag,
                     anchor: None,
                     line,
                 }
@@ -295,8 +322,9 @@ impl<'a> Reader<'a> {
                 self.define(id);
                 self.check_indentation(style, false, span)?;
                 self.open(line)?;
+                let tag = self.tag(tag.as_deref(), line)?;
                 Event::MapStart {
-                    tag: tag.as_deref().map(short_tag),
+                    tag,
                     anchor: None,
                     line,
                 }
@@ -310,23 +338,26 @@ impl<'a> Reader<'a> {
                 Event::MapEnd
             }
             ParserEvent::Anchor(_, name) => {
-                self.name_anchor(&name, span);
+                check_name(&name, line)?;
+                self.name_anchor(&name, line);
                 return Ok(());
             }
             ParserEvent::Alias(id) => {
-                let target = self.anchors.get(&id).copied();
-                let name = span.slice(self.text).and_then(|s| s.strip_prefix('*'));
-                let (Some(target), Some(name)) = (target, name) else {
-                    return Err(YamlError::at(line, Reason::Unbalanced));
-                };
+                let internal = || YamlError::at(line, Reason::Internal);
+                let target = self.anchors.get(&id).copied().ok_or_else(internal)?;
+                let name = written(self.text, span)?
+                    .strip_prefix('*')
+                    .ok_or_else(internal)?;
                 Event::Alias {
-                    name: name.into(),
+                    alias: Arc::new(Alias {
+                        name: name.into(),
+                        line,
+                    }),
                     target,
-                    line,
                 }
             }
             // The parser gives these between the documents or not at all.
-            _ => return Err(YamlError::at(line, Reason::Unbalanced)),
+            _ => return Err(YamlError::at(line, Reason::Internal)),
         };
         self.events.push(event);
         Ok(())
@@ -339,8 +370,8 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Gives the last event the name of its anchor, which starts at `span`.
-    fn name_anchor(&mut self, name: &str, span: &Span) {
+    /// Gives the last event the name of its anchor, which is on line `at`.
+    fn name_anchor(&mut self, name: &str, at: u32) {
         if let Some(
             Event::Scalar { anchor, line, .. }
             | Event::SeqStart { anchor, line, .. }
@@ -348,7 +379,7 @@ impl<'a> Reader<'a> {
         ) = self.events.last_mut()
         {
             *anchor = Some(name.into());
-            *line = line_of(&span.start).min(*line);
+            *line = at.min(*line);
         }
     }
 
@@ -363,12 +394,12 @@ impl<'a> Reader<'a> {
         sequence: bool,
         span: &Span,
     ) -> Result<(), YamlError> {
-        let start = span.start.byte_offset().unwrap_or(self.indented);
-        let after = self.text.get(start..).unwrap_or_default();
+        let start = offset(&span.start)?;
+        let after = part(self.text, start..self.text.len())?;
         if style == StructureStyle::Flow || (sequence && !is_block_entry(after)) {
             return Ok(());
         }
-        let before = self.text.get(self.indented..start).unwrap_or_default();
+        let before = part(self.text, self.indented..start)?;
         if last_line(before).contains('\t') {
             return Err(YamlError::at(line_of(&span.start), Reason::Tab));
         }
@@ -376,45 +407,22 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    /// Refuses an escape of half a surrogate pair in a double-quoted scalar.
-    /// The parser reads a pair of them as one character, Go does not.
-    fn check_escapes(&self, style: ScalarStyle, span: &Span) -> Result<(), YamlError> {
-        if style != ScalarStyle::DoubleQuoted {
-            return Ok(());
-        }
-        let mut rest = span.slice(self.text).unwrap_or_default();
-        while let Some((_, escape)) = rest.split_once('\\') {
-            let mut chars = escape.chars();
-            if chars.next() == Some('u')
-                && chars.next().is_some_and(|c| c.eq_ignore_ascii_case(&'d'))
-                && chars
-                    .next()
-                    .is_some_and(|c| matches!(c, '8'..='9' | 'a'..='f' | 'A'..='F'))
-            {
-                return Err(YamlError::at(line_of(&span.start), Reason::Surrogate));
-            }
-            rest = escape.get(1..).unwrap_or_default();
-        }
-        Ok(())
-    }
-
     /// The line of a scalar. The position of a block scalar is that of its
     /// content, when it has some; its line is that of its header, which
     /// nothing but blanks separates from the content.
-    fn scalar_line(&self, value: &str, style: ScalarStyle, span: &Span) -> u32 {
+    fn scalar_line(&self, value: &str, style: ScalarStyle, span: &Span) -> Result<u32, YamlError> {
         let line = line_of(&span.start);
         if !matches!(style, ScalarStyle::Literal | ScalarStyle::Folded) {
-            return line;
+            return Ok(line);
         }
-        let written = span.slice(self.text).unwrap_or_default();
-        if value.trim_matches('\n').is_empty() && written.starts_with(['|', '>']) {
-            return line;
+        if value.trim_matches('\n').is_empty() && written(self.text, span)?.starts_with(['|', '>'])
+        {
+            return Ok(line);
         }
-        let start = span.start.byte_offset().unwrap_or_default();
-        let before = self.text.get(..start).unwrap_or_default();
+        let before = part(self.text, 0..offset(&span.start)?)?;
         let header = before.trim_end_matches([' ', '\t', '\n', '\r']);
-        let blanks = before.get(header.len()..).unwrap_or_default();
-        line.saturating_sub(next_line(blanks).saturating_sub(1))
+        let blanks = part(before, header.len()..before.len())?;
+        Ok(line.saturating_sub(next_line(blanks).saturating_sub(1)))
     }
 
     /// Opens a collection.
@@ -428,18 +436,97 @@ impl<'a> Reader<'a> {
 
     /// The text of a scalar. The parser gives `~` for a scalar that is not
     /// there; only a `~` that is written has the position of one.
-    fn scalar_text(&self, value: Cow<'_, str>, style: ScalarStyle, span: &Span) -> Arc<str> {
+    fn scalar_text(
+        &self,
+        value: Cow<'_, str>,
+        style: ScalarStyle,
+        span: &Span,
+    ) -> Result<Arc<str>, YamlError> {
         let absent = style == ScalarStyle::Plain
             && value == "~"
-            && !span
-                .slice(self.text)
-                .is_some_and(|written| written.starts_with('~'));
-        if absent || value.is_empty() {
+            && !written(self.text, span)?.starts_with('~');
+        Ok(if absent || value.is_empty() {
             Arc::clone(&self.empty)
         } else {
             Arc::from(value)
-        }
+        })
     }
+
+    /// The tag of a node. Its length is checked before it is copied: a
+    /// `%TAG` directive makes a long tag of a short one.
+    fn tag(&mut self, tag: Option<&Tag>, line: u32) -> Result<Option<Arc<str>>, YamlError> {
+        let Some(tag) = tag else { return Ok(None) };
+        let (prefix, suffix) = tag.parts();
+        self.tag_bytes = self
+            .tag_bytes
+            .saturating_add(prefix.len())
+            .saturating_add(suffix.len());
+        if self.tag_bytes > MAX_TAG_BYTES {
+            return Err(YamlError::at(line, Reason::TagBytes));
+        }
+        Ok(Some(short_tag(tag)))
+    }
+}
+
+/// Checks the tokens that Go scans after the first document. `rest` starts
+/// with the marker that ends it, and `followed` tells that a document follows,
+/// whose version is checked.
+fn check_tokens(rest: &str, followed: bool) -> Result<(), YamlError> {
+    let tokens = Scanner::with_options(StrInput::new(rest), parser_options(rest));
+    // The start of the stream and the marker come first.
+    for token in tokens.take(TOKENS_AFTER_FIRST_DOCUMENT.saturating_add(2)) {
+        let token = token.map_err(|e| YamlError::from_scan(&e))?;
+        let (span, token) = token.into_parts();
+        let reason = match token {
+            TokenType::BlockSequenceStart | TokenType::BlockMappingStart
+                if last_line(part(rest, 0..offset(&span.start)?)?).contains('\t') =>
+            {
+                Reason::Tab
+            }
+            TokenType::Scalar(style, _) => {
+                check_escapes(rest, style, &span)?;
+                continue;
+            }
+            TokenType::ReservedDirective(..) => Reason::UnknownDirective,
+            TokenType::VersionDirective(major, minor) if !followed && (major, minor) != (1, 1) => {
+                Reason::Version
+            }
+            _ => continue,
+        };
+        return Err(YamlError::at(line_of(&span.start), reason));
+    }
+    Ok(())
+}
+
+/// Refuses the name of an anchor that ends in a colon, which Go does not read
+/// as a part of it. An alias with such a name then has no anchor.
+fn check_name(name: &str, line: u32) -> Result<(), YamlError> {
+    if name.ends_with(':') {
+        return Err(YamlError::at(line, Reason::Name));
+    }
+    Ok(())
+}
+
+/// Refuses an escape of half a surrogate pair in a double-quoted scalar.
+/// The parser reads a pair of them as one character, Go does not.
+fn check_escapes(text: &str, style: ScalarStyle, span: &Span) -> Result<(), YamlError> {
+    if style != ScalarStyle::DoubleQuoted {
+        return Ok(());
+    }
+    let mut rest = written(text, span)?;
+    while let Some((_, escape)) = rest.split_once('\\') {
+        let mut chars = escape.chars();
+        if chars.next() == Some('u')
+            && chars.next().is_some_and(|c| c.eq_ignore_ascii_case(&'d'))
+            && chars
+                .next()
+                .is_some_and(|c| matches!(c, '8'..='9' | 'a'..='f' | 'A'..='F'))
+        {
+            return Err(YamlError::at(line_of(&span.start), Reason::Surrogate));
+        }
+        rest = escape.get(1..).unwrap_or_default();
+    }
+    Ok(())
 }
 
 /// A tag in its short form, as Go writes it.

@@ -17,6 +17,19 @@ use argus_core::yaml::{Event, Node, events, parse};
 
 const YAML: &str = include_str!("fixtures/yaml.json");
 
+/// How the reader differs from Go on a document.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Difference {
+    /// Go reads it; the reader refuses it with this error.
+    Refused(&'static str),
+    /// Go refuses it; the reader reads it.
+    Read,
+    /// The trees are equal but for the lines of nodes that the document
+    /// leaves out.
+    Lines,
+}
+use Difference::{Lines, Read, Refused};
+
 const CONTROL: &str = "section 5: a control character anywhere in the file is refused";
 const UTF8: &str = "section 5: invalid UTF-8 anywhere in the file is refused";
 const UTF16: &str = "section 5: UTF-16 is refused";
@@ -28,124 +41,426 @@ const ANCHOR: &str = "section 5: anchor names that Go refuses are accepted";
 const BLOCK_SCALAR: &str =
     "section 5: a block scalar with a blank line and then an indented # line is refused";
 const TAB: &str = "section 5: a tab as indentation inside a flow collection is refused";
-const ABSENT: &str = "unstated: the line of a node that the document leaves out";
-const SEPARATOR: &str = "unstated: U+2028 and U+2029 are line breaks for Go alone";
-const NEXT_DOCUMENT: &str = "unstated: an error in the first tokens of the next document";
+const SEPARATOR: &str = "appendix D: U+2028 and U+2029 are refused";
+const ABSENT: &str = "appendix D: the line number of a left-out node";
+const NEXT_DOCUMENT: &str = "appendix D: the start of the document after the first";
 
-/// The documents whose tree is not Go's, with the reason. A reason refers to
-/// section 5 of the specification; one that starts with `unstated` is a
-/// difference section 5 does not state.
-const KNOWN_DIFFERENCES: &[(&str, &str)] = &[
-    ("edge/alias_name_unicode", ANCHOR),
-    ("edge/control_2028_break", SEPARATOR),
-    ("edge/control_2028_literal", SEPARATOR),
-    ("edge/control_7f", CONTROL),
-    ("edge/control_80", CONTROL),
-    ("edge/control_85", CONTROL),
-    ("edge/control_85_break", CONTROL),
-    ("edge/control_85_quoted", CONTROL),
-    ("edge/control_9f", CONTROL),
-    ("edge/deep_block_256", DEPTH),
-    ("edge/deep_block_300", DEPTH),
-    ("edge/deep_block_and_flow", DEPTH),
-    ("edge/deep_dashes_1000", DEPTH),
-    ("edge/deep_dashes_256", DEPTH),
-    ("edge/deep_flow_map_1000", DEPTH),
-    ("edge/deep_flow_map_256", DEPTH),
-    ("edge/deep_flow_sequence_1000", DEPTH),
-    ("edge/deep_flow_sequence_255", DEPTH),
-    ("edge/deep_flow_sequence_256", DEPTH),
-    ("edge/deep_questions_1000", DEPTH),
-    ("edge/deep_unknown_1000", DEPTH),
-    ("edge/deep_unknown_254", DEPTH),
-    ("edge/key_1025", KEY),
-    ("edge/key_1025_multibyte", KEY),
-    ("edge/key_1200", KEY),
-    ("edge/key_binary_invalid_utf8", BINARY),
-    ("edge/key_flow_1200", KEY),
-    ("edge/key_flow_collection_1200", KEY),
-    ("edge/key_nested_1200", KEY),
-    ("edge/key_quoted_1023", KEY),
-    ("edge/key_quoted_1200", KEY),
-    ("edge/key_single_1200", KEY),
-    ("edge/key_spaces_1200", KEY),
-    ("edge/multi_first_empty", ABSENT),
+/// The documents whose tree is not Go's, with what differs and where the
+/// specification states it.
+const KNOWN_DIFFERENCES: &[(&str, Difference, &str)] = &[
+    ("edge/alias_name_unicode", Read, ANCHOR),
+    (
+        "edge/control_2028",
+        Refused("line 1: line separator U+2028 is not allowed"),
+        SEPARATOR,
+    ),
+    (
+        "edge/control_2028_break",
+        Refused("line 1: line separator U+2028 is not allowed"),
+        SEPARATOR,
+    ),
+    (
+        "edge/control_2028_literal",
+        Refused("line 3: line separator U+2028 is not allowed"),
+        SEPARATOR,
+    ),
+    (
+        "edge/control_2028_quoted",
+        Refused("line 1: line separator U+2028 is not allowed"),
+        SEPARATOR,
+    ),
+    (
+        "edge/control_2029",
+        Refused("line 1: paragraph separator U+2029 is not allowed"),
+        SEPARATOR,
+    ),
+    (
+        "edge/control_7f",
+        Refused("line 1: control character U+007F is not allowed"),
+        CONTROL,
+    ),
+    (
+        "edge/control_80",
+        Refused("line 1: control character U+0080 is not allowed"),
+        CONTROL,
+    ),
+    (
+        "edge/control_85",
+        Refused("line 1: control character U+0085 is not allowed"),
+        CONTROL,
+    ),
+    (
+        "edge/control_85_break",
+        Refused("line 1: control character U+0085 is not allowed"),
+        CONTROL,
+    ),
+    (
+        "edge/control_85_quoted",
+        Refused("line 1: control character U+0085 is not allowed"),
+        CONTROL,
+    ),
+    (
+        "edge/control_9f",
+        Refused("line 1: control character U+009F is not allowed"),
+        CONTROL,
+    ),
+    (
+        "edge/deep_block_256",
+        Refused("line 256: collections are nested deeper than 255 levels"),
+        DEPTH,
+    ),
+    (
+        "edge/deep_block_300",
+        Refused("line 256: collections are nested deeper than 255 levels"),
+        DEPTH,
+    ),
+    (
+        "edge/deep_block_and_flow",
+        Refused("line 1: collections are nested deeper than 255 levels"),
+        DEPTH,
+    ),
+    (
+        "edge/deep_dashes_1000",
+        Refused("line 1: collections are nested deeper than 255 levels"),
+        DEPTH,
+    ),
+    (
+        "edge/deep_dashes_256",
+        Refused("line 1: collections are nested deeper than 255 levels"),
+        DEPTH,
+    ),
+    (
+        "edge/deep_flow_map_1000",
+        Refused("line 1: collections are nested deeper than 255 levels"),
+        DEPTH,
+    ),
+    (
+        "edge/deep_flow_map_256",
+        Refused("line 1: collections are nested deeper than 255 levels"),
+        DEPTH,
+    ),
+    (
+        "edge/deep_flow_sequence_1000",
+        Refused("line 1: collections are nested deeper than 255 levels"),
+        DEPTH,
+    ),
+    (
+        "edge/deep_flow_sequence_255",
+        Refused("line 1: collections are nested deeper than 255 levels"),
+        DEPTH,
+    ),
+    (
+        "edge/deep_flow_sequence_256",
+        Refused("line 1: collections are nested deeper than 255 levels"),
+        DEPTH,
+    ),
+    (
+        "edge/deep_questions_1000",
+        Refused("line 1: collections are nested deeper than 255 levels"),
+        DEPTH,
+    ),
+    (
+        "edge/deep_unknown_1000",
+        Refused("line 1: collections are nested deeper than 255 levels"),
+        DEPTH,
+    ),
+    (
+        "edge/deep_unknown_254",
+        Refused("line 1: collections are nested deeper than 255 levels"),
+        DEPTH,
+    ),
+    (
+        "edge/key_1025",
+        Refused("line 1: mapping value is not allowed here"),
+        KEY,
+    ),
+    (
+        "edge/key_1025_multibyte",
+        Refused("line 1: mapping value is not allowed here"),
+        KEY,
+    ),
+    (
+        "edge/key_1200",
+        Refused("line 1: mapping value is not allowed here"),
+        KEY,
+    ),
+    (
+        "edge/key_binary_invalid_utf8",
+        Refused("line 1: !!binary text is not valid UTF-8"),
+        BINARY,
+    ),
+    (
+        "edge/key_flow_1200",
+        Refused("line 1: expected \",\" or \"}\""),
+        KEY,
+    ),
+    (
+        "edge/key_flow_collection_1200",
+        Refused("line 1: expected \",\" or \"}\""),
+        KEY,
+    ),
+    (
+        "edge/key_nested_1200",
+        Refused("line 4: mapping value is not allowed here"),
+        KEY,
+    ),
+    (
+        "edge/key_quoted_1023",
+        Refused("line 1: mapping value is not allowed here"),
+        KEY,
+    ),
+    (
+        "edge/key_quoted_1200",
+        Refused("line 1: mapping value is not allowed here"),
+        KEY,
+    ),
+    (
+        "edge/key_single_1200",
+        Refused("line 1: mapping value is not allowed here"),
+        KEY,
+    ),
+    (
+        "edge/key_spaces_1200",
+        Refused("line 1: mapping value is not allowed here"),
+        KEY,
+    ),
+    ("edge/multi_first_empty", Lines, ABSENT),
     (
         "edge/multi_second_control_across_blocks_offset_1024",
+        Refused("line 5: control character U+0001 is not allowed"),
         CONTROL,
     ),
-    ("edge/multi_second_control_block_100_lines", CONTROL),
+    (
+        "edge/multi_second_control_block_100_lines",
+        Refused("line 103: control character U+0001 is not allowed"),
+        CONTROL,
+    ),
     (
         "edge/multi_second_control_far_document_offset_2048",
+        Refused("line 5: control character U+0001 is not allowed"),
         CONTROL,
     ),
-    ("edge/multi_second_control_flow_80k", CONTROL),
-    ("edge/multi_second_control_offset_512", CONTROL),
-    ("edge/multi_second_control_second_token_long", CONTROL),
-    ("edge/multi_second_control_sequence_100_lines", CONTROL),
-    ("edge/multi_second_directive_12", VERSION),
+    (
+        "edge/multi_second_control_flow_80k",
+        Refused("line 20004: control character U+0001 is not allowed"),
+        CONTROL,
+    ),
+    (
+        "edge/multi_second_control_offset_512",
+        Refused("line 4: control character U+0001 is not allowed"),
+        CONTROL,
+    ),
+    (
+        "edge/multi_second_control_second_token_long",
+        Refused("line 4: control character U+0001 is not allowed"),
+        CONTROL,
+    ),
+    (
+        "edge/multi_second_control_sequence_100_lines",
+        Refused("line 104: control character U+0001 is not allowed"),
+        CONTROL,
+    ),
+    (
+        "edge/multi_second_directive_12",
+        Refused("line 3: %YAML directive is not 1.1"),
+        VERSION,
+    ),
     (
         "edge/multi_second_invalid_utf8_across_blocks_offset_1024",
+        Refused("line 5: invalid UTF-8"),
         UTF8,
     ),
-    ("edge/multi_second_invalid_utf8_block_100_lines", UTF8),
+    (
+        "edge/multi_second_invalid_utf8_block_100_lines",
+        Refused("line 103: invalid UTF-8"),
+        UTF8,
+    ),
     (
         "edge/multi_second_invalid_utf8_far_document_offset_2048",
+        Refused("line 5: invalid UTF-8"),
         UTF8,
     ),
-    ("edge/multi_second_invalid_utf8_flow_8k", UTF8),
-    ("edge/multi_second_invalid_utf8_offset_512", UTF8),
-    ("edge/multi_second_invalid_utf8_sequence_100_lines", UTF8),
-    ("edge/only_start", ABSENT),
-    ("edge/start_and_end", ABSENT),
-    ("edge/start_comment", ABSENT),
-    ("edge/trailing_after_end_bad", NEXT_DOCUMENT),
-    ("edge/utf16_be", UTF16),
-    ("edge/utf16_bom_only", UTF16),
-    ("edge/utf16_le", UTF16),
-    (r#"scalar/cache_seconds/!!binary "/w==""#, BINARY),
-    ("scalar/column/", ABSENT),
-    (r#"scalar/column/!!binary "/w==""#, BINARY),
-    (r#"scalar/column_name/!!binary "/w==""#, BINARY),
-    (r#"scalar/columns/!!binary "/w==""#, BINARY),
-    (r#"scalar/description/!!binary "/w==""#, BINARY),
-    (r#"scalar/mapping/!!binary "/w==""#, BINARY),
-    ("scalar/mapping_key/", ABSENT),
-    (r#"scalar/mapping_key/!!binary "/w==""#, BINARY),
-    (r#"scalar/mapping_value/!!binary "/w==""#, BINARY),
-    (r#"scalar/master/!!binary "/w==""#, BINARY),
-    (r#"scalar/metrics/!!binary "/w==""#, BINARY),
-    (r#"scalar/metrics_element/!!binary "/w==""#, BINARY),
-    (r#"scalar/name/!!binary "/w==""#, BINARY),
-    (r#"scalar/pg_version/!!binary "/w==""#, BINARY),
-    (r#"scalar/predicate_query/!!binary "/w==""#, BINARY),
-    (r#"scalar/primary/!!binary "/w==""#, BINARY),
-    (r#"scalar/query/!!binary "/w==""#, BINARY),
-    ("scalar/query_key/", ABSENT),
-    (r#"scalar/query_key/!!binary "/w==""#, BINARY),
-    (r#"scalar/query_value/!!binary "/w==""#, BINARY),
-    (r#"scalar/root/!!binary "/w==""#, BINARY),
-    (r#"scalar/runonserver/!!binary "/w==""#, BINARY),
-    (r#"scalar/target_databases/!!binary "/w==""#, BINARY),
-    (r#"scalar/target_databases_element/!!binary "/w==""#, BINARY),
-    (r#"scalar/unknown/!!binary "/w==""#, BINARY),
-    ("scalar/unknown_key/", ABSENT),
-    (r#"scalar/unknown_key/!!binary "/w==""#, BINARY),
-    (r#"scalar/usage/!!binary "/w==""#, BINARY),
-    ("suite/2SXE", ANCHOR),
-    ("suite/565N", BINARY),
-    ("suite/6XDY", ABSENT),
-    ("suite/6ZKB", VERSION),
-    ("suite/8XYN", ANCHOR),
-    ("suite/9DXL", VERSION),
-    ("suite/C2DT", ABSENT),
-    ("suite/MUS6/02", ABSENT),
-    ("suite/MUS6/03", ABSENT),
-    ("suite/MUS6/04", ABSENT),
-    ("suite/PW8X", ABSENT),
-    ("suite/S98Z", BLOCK_SCALAR),
-    ("suite/W5VH", ANCHOR),
-    ("suite/Y79Y/003", TAB),
+    (
+        "edge/multi_second_invalid_utf8_flow_8k",
+        Refused("line 2004: invalid UTF-8"),
+        UTF8,
+    ),
+    (
+        "edge/multi_second_invalid_utf8_offset_512",
+        Refused("line 4: invalid UTF-8"),
+        UTF8,
+    ),
+    (
+        "edge/multi_second_invalid_utf8_sequence_100_lines",
+        Refused("line 104: invalid UTF-8"),
+        UTF8,
+    ),
+    ("edge/only_start", Lines, ABSENT),
+    ("edge/start_and_end", Lines, ABSENT),
+    ("edge/start_comment", Lines, ABSENT),
+    (
+        "edge/trailing_after_end_bad",
+        Refused("line 3: bracket does not match the open one"),
+        NEXT_DOCUMENT,
+    ),
+    ("edge/utf16_be", Refused("UTF-16 is not supported"), UTF16),
+    (
+        "edge/utf16_bom_only",
+        Refused("UTF-16 is not supported"),
+        UTF16,
+    ),
+    ("edge/utf16_le", Refused("UTF-16 is not supported"), UTF16),
+    ("scalar/column/", Lines, ABSENT),
+    ("scalar/mapping_key/", Lines, ABSENT),
+    ("scalar/query_key/", Lines, ABSENT),
+    ("scalar/unknown_key/", Lines, ABSENT),
+    (
+        "suite/565N",
+        Refused("line 1: !!binary text is not valid UTF-8"),
+        BINARY,
+    ),
+    ("suite/6XDY", Lines, ABSENT),
+    ("suite/8XYN", Read, ANCHOR),
+    ("suite/C2DT", Lines, ABSENT),
+    ("suite/MUS6/02", Lines, ABSENT),
+    ("suite/MUS6/03", Lines, ABSENT),
+    ("suite/MUS6/04", Lines, ABSENT),
+    ("suite/PW8X", Lines, ABSENT),
+    (
+        "suite/S98Z",
+        Refused("line 5: invalid indentation of a block scalar"),
+        BLOCK_SCALAR,
+    ),
+    (
+        "suite/Y79Y/003",
+        Refused("line 2: tab is not allowed here"),
+        TAB,
+    ),
+    (
+        r#"scalar/cache_seconds/!!binary "/w==""#,
+        Refused("line 2: !!binary text is not valid UTF-8"),
+        BINARY,
+    ),
+    (
+        r#"scalar/column/!!binary "/w==""#,
+        Refused("line 3: !!binary text is not valid UTF-8"),
+        BINARY,
+    ),
+    (
+        r#"scalar/column_name/!!binary "/w==""#,
+        Refused("line 4: !!binary text is not valid UTF-8"),
+        BINARY,
+    ),
+    (
+        r#"scalar/columns/!!binary "/w==""#,
+        Refused("line 3: !!binary text is not valid UTF-8"),
+        BINARY,
+    ),
+    (
+        r#"scalar/description/!!binary "/w==""#,
+        Refused("line 4: !!binary text is not valid UTF-8"),
+        BINARY,
+    ),
+    (
+        r#"scalar/mapping/!!binary "/w==""#,
+        Refused("line 4: !!binary text is not valid UTF-8"),
+        BINARY,
+    ),
+    (
+        r#"scalar/mapping_key/!!binary "/w==""#,
+        Refused("line 5: !!binary text is not valid UTF-8"),
+        BINARY,
+    ),
+    (
+        r#"scalar/mapping_value/!!binary "/w==""#,
+        Refused("line 5: !!binary text is not valid UTF-8"),
+        BINARY,
+    ),
+    (
+        r#"scalar/master/!!binary "/w==""#,
+        Refused("line 2: !!binary text is not valid UTF-8"),
+        BINARY,
+    ),
+    (
+        r#"scalar/metrics/!!binary "/w==""#,
+        Refused("line 2: !!binary text is not valid UTF-8"),
+        BINARY,
+    ),
+    (
+        r#"scalar/metrics_element/!!binary "/w==""#,
+        Refused("line 3: !!binary text is not valid UTF-8"),
+        BINARY,
+    ),
+    (
+        r#"scalar/name/!!binary "/w==""#,
+        Refused("line 2: !!binary text is not valid UTF-8"),
+        BINARY,
+    ),
+    (
+        r#"scalar/pg_version/!!binary "/w==""#,
+        Refused("line 4: !!binary text is not valid UTF-8"),
+        BINARY,
+    ),
+    (
+        r#"scalar/predicate_query/!!binary "/w==""#,
+        Refused("line 2: !!binary text is not valid UTF-8"),
+        BINARY,
+    ),
+    (
+        r#"scalar/primary/!!binary "/w==""#,
+        Refused("line 2: !!binary text is not valid UTF-8"),
+        BINARY,
+    ),
+    (
+        r#"scalar/query/!!binary "/w==""#,
+        Refused("line 2: !!binary text is not valid UTF-8"),
+        BINARY,
+    ),
+    (
+        r#"scalar/query_key/!!binary "/w==""#,
+        Refused("line 1: !!binary text is not valid UTF-8"),
+        BINARY,
+    ),
+    (
+        r#"scalar/query_value/!!binary "/w==""#,
+        Refused("line 1: !!binary text is not valid UTF-8"),
+        BINARY,
+    ),
+    (
+        r#"scalar/root/!!binary "/w==""#,
+        Refused("line 1: !!binary text is not valid UTF-8"),
+        BINARY,
+    ),
+    (
+        r#"scalar/runonserver/!!binary "/w==""#,
+        Refused("line 2: !!binary text is not valid UTF-8"),
+        BINARY,
+    ),
+    (
+        r#"scalar/target_databases/!!binary "/w==""#,
+        Refused("line 2: !!binary text is not valid UTF-8"),
+        BINARY,
+    ),
+    (
+        r#"scalar/target_databases_element/!!binary "/w==""#,
+        Refused("line 3: !!binary text is not valid UTF-8"),
+        BINARY,
+    ),
+    (
+        r#"scalar/unknown/!!binary "/w==""#,
+        Refused("line 2: !!binary text is not valid UTF-8"),
+        BINARY,
+    ),
+    (
+        r#"scalar/unknown_key/!!binary "/w==""#,
+        Refused("line 3: !!binary text is not valid UTF-8"),
+        BINARY,
+    ),
+    (
+        r#"scalar/usage/!!binary "/w==""#,
+        Refused("line 4: !!binary text is not valid UTF-8"),
+        BINARY,
+    ),
 ];
 
 struct Document {
@@ -237,9 +552,14 @@ fn our_line(event: &Event) -> String {
         ),
         Event::SeqEnd => describe("-seq", 0, None, None, None, false),
         Event::MapEnd => describe("-map", 0, None, None, None, false),
-        Event::Alias { name, line, .. } => {
-            describe("alias", u64::from(*line), None, None, Some(name), false)
-        }
+        Event::Alias { alias, .. } => describe(
+            "alias",
+            u64::from(alias.line),
+            None,
+            None,
+            Some(&alias.name),
+            false,
+        ),
     }
 }
 
@@ -254,15 +574,54 @@ fn describe(
     format!("{event} line={line} tag={tag:?} anchor={anchor:?} value={value:?} plain={plain}")
 }
 
+/// Our events without the lines of the nodes that the document leaves out: a
+/// plain, empty scalar without properties. The same line without them.
+fn without_absent_lines(tree: &[String]) -> Vec<String> {
+    let absent = " tag=None anchor=None value=Some(\"\") plain=true";
+    tree.iter()
+        .map(|line| {
+            if line.starts_with("scalar ") && line.ends_with(absent) {
+                "scalar".to_owned()
+            } else {
+                line.clone()
+            }
+        })
+        .collect()
+}
+
+/// Checks that each alias names the last anchor before it with its name.
+fn check_targets(name: &str, events: &[Event]) {
+    let mut last: BTreeMap<&str, usize> = BTreeMap::new();
+    for (i, event) in events.iter().enumerate() {
+        match event {
+            Event::Scalar { anchor, .. }
+            | Event::SeqStart { anchor, .. }
+            | Event::MapStart { anchor, .. } => {
+                if let Some(anchor) = anchor {
+                    last.insert(anchor, i);
+                }
+            }
+            Event::Alias { alias, target } => {
+                assert_eq!(last.get(&*alias.name), Some(target), "{name}: {alias:?}");
+            }
+            Event::SeqEnd | Event::MapEnd => {}
+        }
+    }
+}
+
 #[test]
 fn tree_matches_go() {
     let documents = documents();
     assert_eq!(documents.len(), 3774, "fixture size changed");
-    let known: BTreeMap<&str, &str> = KNOWN_DIFFERENCES.iter().copied().collect();
+    let known: BTreeMap<&str, Difference> = KNOWN_DIFFERENCES
+        .iter()
+        .map(|&(name, difference, _)| (name, difference))
+        .collect();
     assert_eq!(known.len(), KNOWN_DIFFERENCES.len(), "repeated document");
 
     let (mut go_errors, mut go_empty) = (0, 0);
-    let mut differing: BTreeMap<&str, String> = BTreeMap::new();
+    let mut report = String::new();
+    let mut differing = 0;
     for d in &documents {
         match &d.tree {
             None => go_errors += 1,
@@ -270,43 +629,42 @@ fn tree_matches_go() {
             Some(_) => {}
         }
         let ours = events(&d.input);
-        match (&d.tree, &ours) {
-            (None, Err(_)) => {}
-            (None, Ok(_)) => {
-                differing.insert(&d.name, "Go reports an error".to_owned());
-            }
-            (Some(_), Err(e)) => {
-                differing.insert(&d.name, format!("error: {e}"));
+        if let Ok(events) = &ours {
+            check_targets(&d.name, events);
+        }
+        let ours = ours.map(|events| events.iter().map(our_line).collect::<Vec<_>>());
+        let found = match (&d.tree, &ours) {
+            (None, Err(_)) => "same".to_owned(),
+            (None, Ok(_)) => "Read".to_owned(),
+            (Some(_), Err(e)) => format!("Refused({:?})", e.to_string()),
+            (Some(go), Ok(ours)) if go == ours => "same".to_owned(),
+            (Some(go), Ok(ours)) if without_absent_lines(go) == without_absent_lines(ours) => {
+                "Lines".to_owned()
             }
             (Some(go), Ok(ours)) => {
-                let ours: Vec<String> = ours.iter().map(our_line).collect();
-                if *go != ours {
-                    let at = go.iter().zip(&ours).take_while(|(a, b)| a == b).count();
-                    differing.insert(
-                        &d.name,
-                        format!("event {at}: Go {:?}, ours {:?}", go.get(at), ours.get(at)),
-                    );
-                }
+                let at = go.iter().zip(ours).take_while(|(a, b)| a == b).count();
+                format!("event {at}: Go {:?}, ours {:?}", go.get(at), ours.get(at))
             }
+        };
+        let expected = known
+            .get(&*d.name)
+            .map_or("same".to_owned(), |difference| format!("{difference:?}"));
+        if found != "same" {
+            differing += 1;
         }
-    }
-    assert_eq!(go_errors, 324, "documents that Go refuses");
-    assert_eq!(go_empty, 14, "empty documents");
-
-    let mut report = String::new();
-    for (name, what) in &differing {
-        if !known.contains_key(name) {
-            writeln!(report, "not listed: {name}: {what}").unwrap();
+        if found != expected {
+            writeln!(report, "{}: expected {expected}, found {found}", d.name).unwrap();
         }
     }
     for name in known.keys() {
-        if !differing.contains_key(name) {
-            writeln!(report, "no longer differs: {name}").unwrap();
+        if !documents.iter().any(|d| d.name == *name) {
+            writeln!(report, "{name}: no such document").unwrap();
         }
     }
-    assert!(report.is_empty(), "{} differ\n{report}", differing.len());
-    let unstated = known.values().filter(|r| r.starts_with("unstated")).count();
-    assert_eq!((differing.len(), unstated), (98, 17), "differences");
+    assert!(report.is_empty(), "{report}");
+    assert_eq!(go_errors, 324, "documents that Go refuses");
+    assert_eq!(go_empty, 14, "empty documents");
+    assert_eq!(differing, 97, "differences");
 }
 
 /// Runs `f` on a thread with a 2 MiB stack.
@@ -322,8 +680,8 @@ fn on_small_stack(f: impl FnOnce() + Send + 'static) {
 fn error_text(input: &[u8]) -> String {
     match parse(input) {
         Err(e) => e.to_string(),
-        Ok(tree) => panic!(
-            "{:?} must be refused, got {tree:?}",
+        Ok(_) => panic!(
+            "{:?} must be refused",
             String::from_utf8_lossy(&input[..input.len().min(80)])
         ),
     }
@@ -350,6 +708,11 @@ fn entries(node: &Node) -> &[(Node, Node)] {
     }
 }
 
+/// The name and the line of the alias that stands for `node`.
+fn alias(node: &Node) -> Option<(&str, u32)> {
+    node.alias().map(|alias| (&*alias.name, alias.line))
+}
+
 fn root(input: &str) -> Node {
     parse(input.as_bytes())
         .unwrap_or_else(|e| panic!("{input:?}: {e}"))
@@ -367,6 +730,14 @@ fn directives() {
         "a\n%FOO\n",
         "---\n|\n%FOO\n",
         "\"a\n%FOO\"\n",
+        // Directives after `...` that no document follows.
+        "a: b\n...\n%YAML 1.1\n",
+        "a: b\n...\n%YAML 1.1",
+        "a: b\n...\n%TAG ! x\n",
+        "a: b\n... # x\n# y\n%TAG ! x\n%YAML 1.1 # z\n\n",
+        "a: b\n...\n%TAG ! x\n%TAG !b! y\n%FOO\n",
+        // The `%YAML` directive of a third document is not read.
+        "a: b\n---\n...\n%YAML 1.2\n---\nc: d\n",
     ] {
         assert!(parse(input.as_bytes()).is_ok(), "{input:?}");
     }
@@ -386,9 +757,14 @@ fn directives() {
         "a: b\n...\n%FOO\n---\nc: d\n",
         "a: b\n... # x\n# y\n\n%FOO\n---\nc: d\n",
         "a: b\n---\n...\n%FOO\n---\nc: d\n",
-        "a: b\n---\n...\n%YAML 1.2\n---\nc: d\n",
         "a: b\n%FOO\n---\nc: d\n",
         "a: b\n%YAML 1.1\n---\nc: d\n",
+        "a: b\n...\n%YAML 1.2\n",
+        "a: b\n...\n%FOO\n",
+        "a: b\n...\n%TAG ! x\nfoo\n",
+        "a: b\n...\n%TAG ! x\n%FOO\n",
+        "a: b\n%YAML 1.1\n",
+        "%YAML 1.1\n",
     ] {
         error_text(input.as_bytes());
     }
@@ -412,7 +788,8 @@ fn only_the_first_document_is_read() {
         "a: b\n...\n...\n",
         "a: b\n...\nc: d\n",
         "a: b\n...\n# c\n%YAML 1.1\n---\nc: d\n",
-        // Errors beyond the start of the second document are not read.
+        // Beyond the start of the second document nothing is read: the rule
+        // on directives covers the prefixes of the first two documents.
         "a: b\n---\nc: d\n  e: [\n",
         "a: b\n---\nc: *nope\n",
         "a: b\n---\nc: d\n...\n%FOO\n---\ne: f\n",
@@ -425,6 +802,8 @@ fn only_the_first_document_is_read() {
         "'a'\nb\n",
         "a: b\n... c: d\n",
         "a: b\n---\n@x\n",
+        "a: b\n---\n\"\\ud83d\\ude00\"\n",
+        "a: b\n---\n\"x\" \"\\uD83D\"\n",
     ] {
         error_text(input.as_bytes());
     }
@@ -458,6 +837,10 @@ fn encodings_and_control_characters() {
         "a: \u{9f}\n".as_bytes(),
         "a: \u{fffe}\n".as_bytes(),
         "a: \u{ffff}\n".as_bytes(),
+        "a: \u{2028}\n".as_bytes(),
+        "a: |\n  x\u{2029}\n".as_bytes(),
+        "# \u{2028}\n".as_bytes(),
+        "a: b\n---\nc: d\n---\n\u{2029}".as_bytes(),
     ] {
         error_text(input);
     }
@@ -474,8 +857,24 @@ fn encodings_and_control_characters() {
         "line 2: control character U+0001 is not allowed"
     );
     assert_eq!(error_text(b"\xff\xfe"), "UTF-16 is not supported");
-    // An escape is not a control character of the file.
-    assert_eq!(scalar(&root("\"\\x01\"")), "\u{1}");
+    for (c, what) in [
+        ('\u{85}', "control character U+0085"),
+        ('\u{fffe}', "noncharacter U+FFFE"),
+        ('\u{ffff}', "noncharacter U+FFFF"),
+        ('\u{2028}', "line separator U+2028"),
+        ('\u{2029}', "paragraph separator U+2029"),
+    ] {
+        assert_eq!(
+            error_text(format!("a: b\n# {c}\n").as_bytes()),
+            format!("line 2: {what} is not allowed")
+        );
+    }
+    // An escape is not a character of the file.
+    assert_eq!(
+        scalar(&root("\"\\0\\x01\\u2028\\uFFFE\"")),
+        "\0\u{1}\u{2028}\u{fffe}"
+    );
+    assert_eq!(root("!a%00 b").tag(), Some("!a\0"));
 }
 
 #[test]
@@ -564,24 +963,124 @@ fn alias_chain_is_limited_after_expansion() {
 }
 
 #[test]
-fn aliases_expand_to_100_000_nodes() {
-    // An anchor of 100 nodes, 1000 times.
-    let anchor = format!("&a [{}]", ["x"; 99].join(","));
-    let document = |aliases: usize| format!("- {anchor}\n- [{}]\n", vec!["*a"; aliases].join(","));
-    let tree = root(&document(1000));
-    assert_eq!(items(&items(&tree)[1]).len(), 1000);
-    let error = error_text(document(1001).as_bytes());
-    assert_eq!(error, "line 2: aliases expand to more than 100000 nodes");
-    // The limit is on the whole document, not on one alias.
-    let split = format!(
-        "- {anchor}\n- [{}]\n- [{}]\n",
-        ["*a"; 500].join(","),
-        ["*a"; 501].join(",")
+fn a_name_that_ends_in_a_colon_is_refused() {
+    for input in [
+        "&a: x",
+        "&a: x\n",
+        "? &a: x\n",
+        "a: &b: c\n",
+        "- &a: [x]\n",
+        "- &a:b: x\n",
+        "- &a x\n- *a:\n",
+        // No anchor can have the name of these aliases.
+        "x: &a k\n*a: v\n",
+        "x: &a k\ny: {*a:, b}\n",
+        "- &: x\n",
+    ] {
+        error_text(input.as_bytes());
+    }
+    assert_eq!(
+        error_text(b"x:\n- &a: x\n"),
+        "line 2: anchor name ends in a colon"
     );
-    assert!(error_text(split.as_bytes()).contains("100000 nodes"));
-    // Nodes that no alias makes do not count.
-    let wide = format!("[{}]", ["x"; 150_000].join(","));
-    assert_eq!(items(&root(&wide)).len(), 150_000);
+    for input in [
+        "- &a:b x\n- *a:b\n",
+        "- &:a x\n- *:a\n",
+        "x: &a k\n*a : v\n",
+    ] {
+        assert!(parse(input.as_bytes()).is_ok(), "{input:?}");
+    }
+}
+
+#[test]
+fn a_document_has_at_most_100_000_nodes() {
+    let flat = |n: usize| format!("[{}]", vec!["x"; n].join(","));
+    assert_eq!(items(&root(&flat(99_999))).len(), 99_999);
+    assert_eq!(
+        error_text(flat(100_000).as_bytes()),
+        "line 1: document has more than 100000 nodes"
+    );
+    // The events are limited as well, where each alias is a node: the limit
+    // holds before the tree is built.
+    let aliases = |n: usize| format!("[&a x,{}]", vec!["*a"; n].join(","));
+    for (input, ok) in [
+        (flat(99_999), true),
+        (flat(100_000), false),
+        (aliases(99_998), true),
+        (aliases(99_999), false),
+    ] {
+        assert_eq!(events(input.as_bytes()).is_ok(), ok);
+    }
+    // Nodes that the document leaves out count as well.
+    for (unit, nodes) in [("{},", 1), ("? ,", 3), (":,", 3), ("a: ,", 3)] {
+        let count = (100_000 - 1) / nodes;
+        assert!(parse(format!("[{}]", unit.repeat(count)).as_bytes()).is_ok());
+        error_text(format!("[{}]", unit.repeat(count + 1)).as_bytes());
+    }
+    // Written and expanded: the anchor has 100 nodes, and the sequences 3.
+    let document = |aliases: usize, written: usize| {
+        format!(
+            "- &a [{}]\n- [{}]\n- [{}]\n",
+            ["x"; 99].join(","),
+            vec!["*a"; aliases].join(","),
+            vec!["x"; written].join(",")
+        )
+    };
+    let tree = root(&document(900, 9_897));
+    assert_eq!(items(&items(&tree)[1]).len(), 900);
+    for (aliases, written) in [(900, 9_898), (901, 9_798), (1_000, 0), (20_000, 0)] {
+        assert!(
+            error_text(document(aliases, written).as_bytes())
+                .ends_with("document has more than 100000 nodes")
+        );
+    }
+    assert!(parse(document(901, 9_797).as_bytes()).is_ok());
+    // An error in an expansion has the line of the alias.
+    assert!(error_text(document(1_000, 0).as_bytes()).starts_with("line 2: "));
+}
+
+#[test]
+fn tags_have_at_most_1_mib() {
+    const LIMIT: usize = 1 << 20;
+    let one = |n: usize| format!("!{} x", "a".repeat(n - 1));
+    assert!(parse(one(LIMIT).as_bytes()).is_ok());
+    assert_eq!(
+        error_text(one(LIMIT + 1).as_bytes()),
+        "line 1: tags have more than 1048576 bytes"
+    );
+    // The length is that of the resolved tag.
+    let prefix = "t".repeat(1_000);
+    let many = |tag: &str, n: usize| format!("%TAG ! {prefix}\n---\n[{}]", vec![tag; n].join(","));
+    for tag in ["!a x", "!a []", "!a {}", "!a"] {
+        assert!(parse(many(tag, LIMIT / 1_001).as_bytes()).is_ok(), "{tag}");
+        error_text(many(tag, LIMIT / 1_001 + 1).as_bytes());
+    }
+    let core = "tag:yaml.org,2002:str".len();
+    let short = |n: usize| format!("[{}]", vec!["!!str x"; n].join(","));
+    assert!(parse(short(LIMIT / core).as_bytes()).is_ok());
+    error_text(short(LIMIT / core + 1).as_bytes());
+    // Each alias shares the tag of its anchor.
+    let shared = format!(
+        "- &a {} \n- [{}]\n",
+        one(LIMIT),
+        vec!["*a"; 1_000].join(",")
+    );
+    assert!(parse(shared.as_bytes()).is_ok());
+}
+
+#[test]
+fn aliases_expand_to_at_most_16_mib_of_text() {
+    let text = "x".repeat(1 << 20);
+    let document = |n: usize| format!("- &a {text}\n- [{}]\n", vec!["*a"; n].join(","));
+    assert!(parse(document(16).as_bytes()).is_ok());
+    assert_eq!(
+        error_text(document(17).as_bytes()),
+        "line 2: aliases expand to more than 16777216 bytes of text"
+    );
+    // The limit is on the whole document, at any depth.
+    let nested = format!("- &a {text}\n- &b [*a, *a, *a]\n- [*b, *b, *b, *b, *b]\n");
+    // An error in an expansion has the line of the outermost alias.
+    assert!(error_text(nested.as_bytes()).starts_with("line 3: "));
 }
 
 #[test]
@@ -594,21 +1093,19 @@ fn alias_bomb_fails_fast() {
     }
     assert_eq!(bombs.len(), 2);
     for bomb in bombs {
-        let start = Instant::now();
         let error = error_text(&bomb);
-        assert!(start.elapsed() < Duration::from_millis(100), "{error}");
-        assert!(error.contains("100000 nodes"), "{error}");
+        assert!(time(&bomb) < Duration::from_millis(100), "{error}");
+        assert!(error.contains("more than 100000 nodes"), "{error}");
     }
 }
 
 #[test]
 fn expanded_aliases_share_their_text() {
-    // 10 000 copies of 20 kB would be 200 MB; the limits allow far more.
     let input = format!(
         "- &a !<tag:{}> {}\n- [{}]\n",
         "t".repeat(10_000),
         "x".repeat(10_000),
-        ["*a"; 10_000].join(",")
+        ["*a"; 1_000].join(",")
     );
     let tree = root(&input);
     let (
@@ -618,7 +1115,7 @@ fn expanded_aliases_share_their_text() {
         Node::Scalar {
             value: b, tag: tb, ..
         },
-    ) = (&items(&tree)[0], &items(&items(&tree)[1])[9_999])
+    ) = (&items(&tree)[0], &items(&items(&tree)[1])[999])
     else {
         panic!("not scalars");
     };
@@ -635,17 +1132,83 @@ fn aliases_stand_for_their_anchor() {
     let map = entries(&items_[4]);
     assert_eq!(scalar(&map[0].0), "<<");
     assert_eq!(scalar(&items(&map[1].0)[0]), "y");
-    // The line is that of the anchor, and the node states that it is an alias.
-    let marks: Vec<(u32, bool)> = items_.iter().map(|n| (n.line(), n.is_alias())).collect();
+    // The line is that of the anchor; the alias has its own.
+    let marks: Vec<(u32, Option<(&str, u32)>)> =
+        items_.iter().map(|n| (n.line(), alias(n))).collect();
     assert_eq!(
         marks,
-        [(1, false), (1, true), (3, false), (3, true), (5, false)]
+        [
+            (1, None),
+            (1, Some(("a", 2))),
+            (3, None),
+            (3, Some(("a", 4))),
+            (5, None)
+        ]
     );
+    assert_eq!(alias(&map[0].1), Some(("a", 5)));
+    assert_eq!(alias(&map[1].0), Some(("a", 5)));
     // Only the node itself, not what it contains.
-    assert!(!items(&items_[3])[0].is_alias());
+    assert_eq!(alias(&items(&items_[3])[0]), None);
+    // An alias inside an anchor keeps its own place wherever it is expanded.
+    let nested = root("- &a x\n- &b [*a]\n- *b\n");
+    let last = &items(&nested)[2];
+    assert_eq!(alias(last), Some(("b", 3)));
+    assert_eq!(alias(&items(last)[0]), Some(("a", 2)));
 
     error_text(b"- *a\n- &a x\n");
     error_text(b"- &a x\n- &b *a\n");
+}
+
+/// The repeated keys of a mapping as Go finds them (`checkMappingKeys`): two
+/// keys of the same kind with the same value, where the value of an alias is
+/// its name. Each is the name of the key with the lines of the second and the
+/// first.
+fn repeated_keys(map: &Node) -> Vec<(String, u32, u32)> {
+    let keys: Vec<(bool, &str, u32)> = entries(map)
+        .iter()
+        .map(|(key, _)| match alias(key) {
+            Some((name, line)) => (true, name, line),
+            None => (false, scalar(key), key.line()),
+        })
+        .collect();
+    let mut out = vec![];
+    for (i, first) in keys.iter().enumerate() {
+        for second in &keys[i + 1..] {
+            if (first.0, first.1) == (second.0, second.1) {
+                out.push((second.1.to_owned(), second.2, first.2));
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn alias_keys_can_be_compared_as_go_does() {
+    // The errors are those of go.yaml.in/yaml/v4 4.0.0, "line 3: mapping key
+    // "a" already defined at line 2" for the second.
+    for (input, repeated) in [
+        // Two anchors with the same text: accepted, the last wins.
+        ("x: {p: &a k, q: &b k}\n*a : 1\n*b : 2\n", vec![]),
+        ("x: {p: &a k}\n*a : 1\n*a : 2\n", vec![("a", 3, 2)]),
+        // The anchor is another one the second time, the name is not.
+        (
+            "x: {p: &a k}\n*a : 1\ny: {p: &a l}\n*a : 2\n",
+            vec![("a", 4, 2)],
+        ),
+        // Null keys are ignored, but not those.
+        ("x: {p: &a ~}\n*a : 1\n*a : 2\n", vec![("a", 3, 2)]),
+        // A key and an alias of the same text are two kinds.
+        ("x: {p: &a k}\n*a : 1\nk: 2\n", vec![]),
+    ] {
+        let repeated: Vec<(String, u32, u32)> = repeated
+            .into_iter()
+            .map(|(name, second, first)| (name.to_owned(), second, first))
+            .collect();
+        assert_eq!(repeated_keys(&root(input)), repeated, "{input:?}");
+    }
+    let tree = root("x: {p: &a k, q: &b k}\n*a : 1\n*b : 2\n");
+    let texts: Vec<&str> = entries(&tree).iter().map(|(key, _)| scalar(key)).collect();
+    assert_eq!(texts, ["x", "k", "k"]);
 }
 
 #[test]
@@ -756,9 +1319,21 @@ fn nesting_never_overflows_the_stack() {
     });
 }
 
+/// The best of three runs of `parse`.
+fn time(input: &[u8]) -> Duration {
+    (0..3)
+        .map(|_| {
+            let start = Instant::now();
+            let _ = parse(input);
+            start.elapsed()
+        })
+        .min()
+        .unwrap()
+}
+
 #[test]
 fn time_is_linear() {
-    const SIZE: usize = 1 << 18;
+    const SIZE: usize = 1 << 16;
     let units = [
         "a",
         "a ",
@@ -788,21 +1363,28 @@ fn time_is_linear() {
         "%TAG ! !\n",
         "- |\n a\n",
         "\r\n",
-        "\\ud83d",
+        "\\n",
+        "- &a x\n- *a\n",
+    ];
+    type Frame = fn(String) -> String;
+    let frames: [Frame; 5] = [
+        |text| format!("[{text}]"),
+        |text| format!("\"{text}\""),
+        |text| format!("|\n {text}"),
+        |text| format!("a: b\n---\n{text}"),
+        |text| text,
     ];
     for unit in units {
-        let text = unit.repeat(SIZE / unit.len());
-        for input in [
-            format!("[{text}]"),
-            format!("\"{text}\""),
-            format!("|\n {text}"),
-            format!("a: b\n---\n{text}"),
-            text,
-        ] {
-            let start = Instant::now();
-            let _ = parse(input.as_bytes());
-            let elapsed = start.elapsed();
-            assert!(elapsed < Duration::from_secs(1), "{unit:?}: {elapsed:?}");
+        for frame in frames {
+            let sized = |size: usize| frame(unit.repeat(size / unit.len())).into_bytes();
+            let (small, large) = (time(&sized(SIZE)), time(&sized(4 * SIZE)));
+            assert!(large < Duration::from_secs(5), "{unit:?}: {large:?}");
+            // Four times the size takes four times the time, and sixteen times
+            // when it grows with the square. Short times are mostly noise.
+            assert!(
+                large < Duration::from_millis(50) || large < small * 10,
+                "{unit:?}: {small:?}, then {large:?}"
+            );
         }
     }
 }
@@ -841,23 +1423,52 @@ fn every_document_parses_or_fails_as_its_events() {
             "edge/merge_self",
         ]
     );
-    assert_eq!((none, some), (13, 3354));
+    assert_eq!((none, some), (13, 3349));
 }
 
 #[test]
 fn error_messages_follow_the_style_guide() {
-    for input in [
-        "a: [,", "a: 'b", "\t- a", "a: *b", "!x!y z", "[[]", "a: b: c",
+    for (input, message) in [
+        ("a: [,", "expected a value"),
+        ("a: 'b", "quoted scalar is not closed"),
+        ("-\t- a", "tab is not allowed here"),
+        ("\t- a", "block collection is indented with a tab"),
+        ("a: *b", "alias refers to an undefined anchor"),
+        ("!x!y z", "tag handle is not declared"),
+        ("[[]", "bracket is not closed"),
+        ("a: b: c", "mapping value is not allowed here"),
+        ("@", "unexpected character \"@\""),
+        ("{a: b]", "bracket does not match the open one"),
     ] {
         let e = parse(input.as_bytes()).unwrap_err();
         assert_eq!(e.line(), Some(1), "{input:?}");
-        let text = e.to_string();
-        let message = text.strip_prefix("line 1: ").expect(&text);
-        assert!(!message.ends_with(['.', '\n']), "{text}");
-        assert!(
-            !message.starts_with(|c: char| c.is_uppercase()),
-            "{input:?}: {text}"
-        );
+        assert_eq!(e.to_string(), format!("line 1: {message}"));
         let _: &dyn std::error::Error = &e;
     }
+    // Every error of the fixtures has a text of its own.
+    let mut errors = 0;
+    for d in documents() {
+        let Err(e) = events(&d.input) else { continue };
+        errors += 1;
+        let text = e.to_string();
+        let message = match e.line() {
+            Some(line) => text.strip_prefix(&format!("line {line}: ")).expect(&text),
+            None => &text,
+        };
+        assert_ne!(message, "invalid syntax", "{}", d.name);
+        assert!(!message.ends_with(['.', '\n']), "{}: {text}", d.name);
+        // Quotation marks are double, but for a character that is quoted.
+        assert!(
+            message.starts_with("unexpected character ") || !message.contains(['`', '\'']),
+            "{}: {text}",
+            d.name
+        );
+        assert!(
+            message.starts_with(|c: char| c.is_lowercase() || matches!(c, '%' | '!'))
+                || message.starts_with("UTF-16"),
+            "{}: {text}",
+            d.name
+        );
+    }
+    assert_eq!(errors, 403);
 }

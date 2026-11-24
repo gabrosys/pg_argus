@@ -3,15 +3,24 @@
 use std::sync::Arc;
 
 use super::error::{Reason, YamlError};
-use super::event::{Event, events};
-use super::{MAX_ALIAS_NODES, MAX_DEPTH};
+use super::event::{Alias, Event, events};
+use super::{MAX_ALIAS_TEXT, MAX_DEPTH, MAX_NODES};
 
 /// A node of the tree, with aliases expanded.
 ///
 /// The tags and the lines are those of [`Event`]. A node that an alias stands
-/// for has the line of the anchor. `alias` is true on that node alone, not on
-/// what it contains: Go does not treat an alias as what it stands for where a
-/// mapping is merged.
+/// for has the line of the anchor, and the alias with its own line. That node
+/// alone has it, not what it contains. It is kept because Go does not always
+/// treat an alias as what it stands for: it compares alias keys by name, and
+/// merges no sequence through an alias.
+///
+/// The text may have any character, also U+0000 and control characters: they
+/// come from the escapes of a double-quoted scalar. A tag may have them from
+/// `%` escapes such as `%00`.
+///
+/// `Clone`, `Drop`, `Debug` and `PartialEq` recurse as deep as the tree, at
+/// most 256 nodes. They are tested with a stack of 2 MiB, `Debug` also in its
+/// alternate form; nothing is known about a smaller stack.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Node {
     /// A scalar.
@@ -24,8 +33,8 @@ pub enum Node {
         tag: Option<Arc<str>>,
         /// The line, counted from 1.
         line: u32,
-        /// The document has an alias here.
-        alias: bool,
+        /// The alias, when the document has one here.
+        alias: Option<Arc<Alias>>,
     },
     /// A sequence.
     Seq {
@@ -35,8 +44,8 @@ pub enum Node {
         tag: Option<Arc<str>>,
         /// The line, counted from 1.
         line: u32,
-        /// The document has an alias here.
-        alias: bool,
+        /// The alias, when the document has one here.
+        alias: Option<Arc<Alias>>,
     },
     /// A mapping.
     Map {
@@ -47,8 +56,8 @@ pub enum Node {
         tag: Option<Arc<str>>,
         /// The line, counted from 1.
         line: u32,
-        /// The document has an alias here.
-        alias: bool,
+        /// The alias, when the document has one here.
+        alias: Option<Arc<Alias>>,
     },
 }
 
@@ -71,12 +80,12 @@ impl Node {
         }
     }
 
-    /// Tells whether the document has an alias here.
+    /// The alias, when the document has one here.
     #[must_use]
-    pub fn is_alias(&self) -> bool {
+    pub fn alias(&self) -> Option<&Alias> {
         match self {
             Self::Scalar { alias, .. } | Self::Seq { alias, .. } | Self::Map { alias, .. } => {
-                *alias
+                alias.as_deref()
             }
         }
     }
@@ -109,7 +118,7 @@ struct Open {
     frame: Frame,
     tag: Option<Arc<str>>,
     line: u32,
-    alias: bool,
+    alias: Option<Arc<Alias>>,
 }
 
 /// A position in the events: the document, or an alias that is being
@@ -119,40 +128,46 @@ struct Cursor {
     /// The collections that this cursor opened and did not close. The node of
     /// the cursor is complete when none is left.
     open: usize,
-    /// The next node is the one that the alias stands for.
-    alias: bool,
-    /// The line of the alias, for errors.
+    /// The alias that the next node stands for.
+    alias: Option<Arc<Alias>>,
+    /// The line of the outermost alias, for errors.
     line: Option<u32>,
 }
 
 /// Builds the tree, replaying the events of an anchor for each of its aliases.
 ///
-/// An anchor that contains its own alias never ends; the limit on the depth
-/// stops it. Each cursor but the first stands inside a collection that the
+/// An anchor that contains its own alias never ends; the limits stop it. Each cursor but the first stands inside a collection that the
 /// one before it opened, so the cursors are no more than the open collections.
 fn build(events: &[Event]) -> Result<Option<Node>, YamlError> {
     let mut cursors = vec![Cursor {
         next: 0,
         open: 0,
-        alias: false,
+        alias: None,
         line: None,
     }];
     let mut stack: Vec<Open> = Vec::new();
-    let mut alias_nodes: usize = 0;
+    let mut nodes: usize = 0;
+    let mut alias_text: usize = 0;
     while let Some(cursor) = cursors.last_mut() {
         let Some(event) = events.get(cursor.next) else {
             break;
         };
         cursor.next = cursor.next.saturating_add(1);
-        let alias = std::mem::take(&mut cursor.alias);
-        if let (
-            Some(line),
-            Event::Scalar { .. } | Event::SeqStart { .. } | Event::MapStart { .. },
-        ) = (cursor.line, event)
+        let alias = cursor.alias.take();
+        if let Event::Scalar { line, .. }
+        | Event::SeqStart { line, .. }
+        | Event::MapStart { line, .. } = event
         {
-            alias_nodes = alias_nodes.saturating_add(1);
-            if alias_nodes > MAX_ALIAS_NODES {
-                return Err(YamlError::at(line, Reason::AliasNodes));
+            nodes = nodes.saturating_add(1);
+            if nodes > MAX_NODES {
+                let line = cursor.line.unwrap_or(*line);
+                return Err(YamlError::at(line, Reason::Nodes));
+            }
+        }
+        if let (Event::Scalar { value, .. }, Some(line)) = (event, cursor.line) {
+            alias_text = alias_text.saturating_add(value.len());
+            if alias_text > MAX_ALIAS_TEXT {
+                return Err(YamlError::at(line, Reason::AliasText));
             }
         }
         let node = match event {
@@ -194,12 +209,12 @@ fn build(events: &[Event]) -> Result<Option<Node>, YamlError> {
                 cursor.open = cursor.open.saturating_sub(1);
                 close(stack.pop())?
             }
-            Event::Alias { target, line, .. } => {
-                let line = cursor.line.unwrap_or(*line);
+            Event::Alias { alias, target } => {
+                let line = cursor.line.unwrap_or(alias.line);
                 cursors.push(Cursor {
                     next: *target,
                     open: 0,
-                    alias: true,
+                    alias: Some(Arc::clone(alias)),
                     line: Some(line),
                 });
                 continue;
@@ -220,13 +235,13 @@ fn build(events: &[Event]) -> Result<Option<Node>, YamlError> {
     if events.is_empty() {
         Ok(None)
     } else {
-        Err(YamlError::new(None, Reason::Unbalanced))
+        Err(YamlError::new(None, Reason::Internal))
     }
 }
 
 /// The node of a collection that ends.
 fn close(open: Option<Open>) -> Result<Node, YamlError> {
-    let unbalanced = || YamlError::new(None, Reason::Unbalanced);
+    let unbalanced = || YamlError::new(None, Reason::Internal);
     let Open {
         frame,
         tag,
