@@ -148,9 +148,7 @@ mod test_wait {
     ///
     /// Available with the `test-support` feature. It waits in whole
     /// milliseconds rounded up, as PostgreSQL does, and ignores the
-    /// descriptor for [`Interest::None`]. It does not test the retry after
-    /// an interrupted system call: that needs a signal handler, and this is
-    /// test support only. [`TestWait::wake`] and
+    /// descriptor for [`Interest::None`]. [`TestWait::wake`] and
     /// [`TestWait::request_shutdown`] may be called from another thread,
     /// which is how tests play the signal handler. Threads are allowed in
     /// test support only: no pg_argus process runs one (design S2).
@@ -162,6 +160,7 @@ mod test_wait {
         tx: UnixStream,
         shutdown: AtomicBool,
         wakes: AtomicU64,
+        polls: AtomicU64,
     }
 
     impl TestWait {
@@ -179,6 +178,7 @@ mod test_wait {
                 tx,
                 shutdown: AtomicBool::new(false),
                 wakes: AtomicU64::new(0),
+                polls: AtomicU64::new(0),
             })
         }
 
@@ -211,6 +211,13 @@ mod test_wait {
         #[must_use]
         pub fn wakes(&self) -> u64 {
             self.wakes.load(Ordering::SeqCst)
+        }
+
+        /// How many times a wait has called `poll`. Without signals a wait
+        /// calls it once for each reset and once more for its end.
+        #[must_use]
+        pub fn polls(&self) -> u64 {
+            self.polls.load(Ordering::SeqCst)
         }
 
         /// Empties the latch and counts it.
@@ -262,6 +269,7 @@ mod test_wait {
                 if let (Some(fd), true) = (fd, interest != Interest::None) {
                     fds.push(PollFd::from_borrowed_fd(fd, flags(interest)));
                 }
+                self.polls.fetch_add(1, Ordering::SeqCst);
                 match poll(&mut fds, Some(&ts)) {
                     Ok(_) => {}
                     Err(Errno::INTR) => continue,

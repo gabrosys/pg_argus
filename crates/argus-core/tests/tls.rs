@@ -34,7 +34,9 @@ use std::time::{Duration, Instant};
 
 mod common;
 
-use argus_core::http::socket::{InterruptMode, SocketConnector, is_interrupted, is_interrupted_io};
+use argus_core::http::socket::{
+    InterruptMode, Received, SendSome, Sent, SocketConnector, is_interrupted, is_interrupted_io,
+};
 use argus_core::http::tls::{
     RootErrorKind, TlsConnector, TlsError, TlsSettings, TlsVersion, tls_error,
 };
@@ -45,17 +47,18 @@ use rcgen::{
     KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384, PKCS_ED25519, PKCS_RSA_SHA256,
     SanType, date_time_ymd,
 };
+use rustls::crypto::cipher::{MessageEncrypter, OutboundChunks, OutboundPlainMessage};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{
-    ProtocolVersion, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
-    SupportedProtocolVersion,
+    ConnectionTrafficSecrets, ContentType, ProtocolVersion, RootCertStore, ServerConfig,
+    ServerConnection, StreamOwned, SupportedCipherSuite, SupportedProtocolVersion,
 };
 use ureq::config::{Config, ConfigBuilder};
 use ureq::http::Uri;
 use ureq::typestate::AgentScope;
 use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
-use ureq::unversioned::transport::{Connector, NextTimeout};
+use ureq::unversioned::transport::{Buffers, ConnectionDetails, Connector, NextTimeout, Transport};
 use ureq::{Agent, Error, Timeout};
 
 static LOCK: Mutex<()> = Mutex::new(());
@@ -1257,6 +1260,599 @@ fn a_close_notify_without_a_fin_ends_the_connection() {
             s.conn.send_close_notify();
             s.conn.complete_io(&mut s.sock).unwrap();
         });
+    }
+}
+
+/// What the server sends on the first connection once its answer is read.
+type Late = fn(&mut Tls);
+
+/// Two requests on a client. The server runs `late` after the client has read
+/// the first answer, and the client sends its second request after that: on
+/// the same connection if `reused`, else on a new one.
+fn idle(cfg: Arc<ServerConfig>, dir: &Path, ca: &Ca, late: Late, reused: bool) {
+    idle_of(cfg, dir, ca, reused, move |cfg, stream, read| {
+        let mut s = handshake(stream, cfg).unwrap();
+        read_request(&mut s).unwrap();
+        respond(&mut s, b"first").unwrap();
+        read.recv().unwrap();
+        late(&mut s);
+        s
+    });
+}
+
+/// [`idle`] for a server that answers the first request in `first`, waits in
+/// it until the answer is read, and leaves what it wants on the connection.
+fn idle_of(
+    cfg: Arc<ServerConfig>,
+    dir: &Path,
+    ca: &Ca,
+    reused: bool,
+    first: impl Fn(&Arc<ServerConfig>, TcpStream, &mpsc::Receiver<()>) -> Tls + Send + Sync + 'static,
+) {
+    let (read_tx, read_rx) = mpsc::channel();
+    let (left_tx, left_rx) = mpsc::channel();
+    let read_rx = Mutex::new(read_rx);
+    // A connection that is not expected is never accepted: the second
+    // request then ends with the timeout of the client.
+    let (addr, h) = serve_conns(if reused { 1 } else { 2 }, move |i, stream| {
+        // So that what is left on the connection is sent at once.
+        stream.set_nodelay(true).unwrap();
+        if i == 0 {
+            let mut s = first(&cfg, stream, &read_rx.lock().unwrap());
+            left_tx.send(()).unwrap();
+            if reused {
+                read_request(&mut s).unwrap();
+                respond(&mut s, b"reused").unwrap();
+            }
+            until_closed(&mut s);
+        } else {
+            let mut s = handshake(stream, &cfg).unwrap();
+            read_request(&mut s).unwrap();
+            respond(&mut s, b"new").unwrap();
+            until_closed(&mut s);
+        }
+    });
+    let config = Config::builder().timeout_global(Some(scaled(Duration::from_secs(10))));
+    let c = client_of(addr, &settings(ca, dir), config).unwrap();
+    assert_eq!(c.get("localhost").unwrap(), "first");
+    read_tx.send(()).unwrap();
+    left_rx.recv().unwrap();
+    // It has been written; it arrives.
+    thread::sleep(scaled(Duration::from_millis(20)));
+    let want = if reused { "reused" } else { "new" };
+    assert_eq!(c.get("localhost").unwrap(), want);
+    drop(c);
+    h.join().unwrap();
+}
+
+/// A configuration whose server answers before it has the client's `Finished`,
+/// so that its `tickets` session tickets follow the answer.
+fn late_tickets(srv: &Leaf, tickets: usize) -> Arc<ServerConfig> {
+    let mut cfg = Arc::into_inner(server_config(srv, ONLY_13, None)).unwrap();
+    cfg.send_half_rtt_data = true;
+    cfg.send_tls13_tickets = tickets;
+    Arc::new(cfg)
+}
+
+/// Such a server: it has answered, and waits for the client's `Finished`.
+fn answer_early(cfg: &Arc<ServerConfig>, stream: &mut TcpStream) -> ServerConnection {
+    let mut conn = ServerConnection::new(cfg.clone()).unwrap();
+    while !conn.wants_write() {
+        conn.read_tls(stream).unwrap();
+        conn.process_new_packets().unwrap();
+    }
+    conn.writer().write_all(FIRST.as_bytes()).unwrap();
+    while conn.wants_write() {
+        conn.write_tls(stream).unwrap();
+    }
+    assert!(conn.is_handshaking());
+    conn
+}
+
+/// The end of its handshake. Returns the records of its tickets, which were
+/// not sent.
+fn end_handshake(conn: &mut ServerConnection, stream: &mut TcpStream) -> Vec<u8> {
+    while conn.is_handshaking() {
+        conn.read_tls(stream).unwrap();
+        conn.process_new_packets().unwrap();
+    }
+    let mut tickets = Vec::new();
+    while conn.wants_write() {
+        conn.write_tls(&mut tickets).unwrap();
+    }
+    tickets
+}
+
+/// The first request of such a server: the answer, then, once it is read, the
+/// end of the handshake with the tickets, then `late`.
+fn idle_tickets(dir: &str, tickets: usize, late: Late, reused: bool) {
+    let dir = scratch(dir);
+    let ca = root("ca");
+    let srv = leaf(&ca, &["localhost"]);
+    let cfg = late_tickets(&srv, tickets);
+    idle_of(cfg, &dir, &ca, reused, move |cfg, mut stream, read| {
+        let mut conn = answer_early(cfg, &mut stream);
+        read.recv().unwrap();
+        while conn.is_handshaking() {
+            conn.complete_io(&mut stream).unwrap();
+        }
+        while conn.wants_write() {
+            conn.write_tls(&mut stream).unwrap();
+        }
+        let mut s = StreamOwned::new(conn, stream);
+        read_request(&mut s).unwrap();
+        late(&mut s);
+        s
+    });
+}
+
+fn nothing(_: &mut Tls) {}
+
+fn key_update(s: &mut Tls) {
+    s.conn.refresh_traffic_keys().unwrap();
+    while s.conn.wants_write() {
+        s.conn.write_tls(&mut s.sock).unwrap();
+    }
+}
+
+fn unsolicited(s: &mut Tls) {
+    respond(s, b"STALE").unwrap();
+}
+
+fn close_notify(s: &mut Tls) {
+    // The socket stays open.
+    close(s);
+}
+
+fn fin(s: &mut Tls) {
+    s.sock.shutdown(std::net::Shutdown::Write).unwrap();
+}
+
+fn garbage(s: &mut Tls) {
+    s.sock.write_all(b"this is no TLS record at all").unwrap();
+}
+
+/// A whole record that does not decrypt.
+fn forged(s: &mut Tls) {
+    let mut record = vec![23, 3, 3, 0, 40];
+    record.extend_from_slice(&[7; 40]);
+    s.sock.write_all(&record).unwrap();
+}
+
+/// The start of a record whose rest does not come.
+fn half_record(s: &mut Tls) {
+    s.sock.write_all(&[23, 3, 3, 0, 40, 1, 2, 3]).unwrap();
+}
+
+fn half_header(s: &mut Tls) {
+    s.sock.write_all(&[23, 3]).unwrap();
+}
+
+/// A server, its configuration for `versions`, and the second request of a
+/// client after `late`.
+fn idle_with(versions: &[&'static SupportedProtocolVersion], dir: &str, late: Late, reused: bool) {
+    let dir = scratch(dir);
+    let ca = root("ca");
+    let srv = leaf(&ca, &["localhost"]);
+    idle(server_config(&srv, versions, None), &dir, &ca, late, reused);
+}
+
+#[test]
+fn a_connection_with_late_session_tickets_is_reused() {
+    let _l = lock();
+    for tickets in [1, 2, 8] {
+        idle_tickets("late-tickets", tickets, nothing, true);
+    }
+}
+
+#[test]
+fn a_connection_with_a_late_key_update_is_reused() {
+    let _l = lock();
+    idle_with(ONLY_13, "late-update", key_update, true);
+    let three: Late = |s| (0..3).for_each(|_| key_update(s));
+    idle_with(ONLY_13, "late-updates", three, true);
+    idle_tickets("late-ticket-update", 2, key_update, true);
+}
+
+#[test]
+fn a_connection_with_a_key_update_in_parts_is_reused_once_it_is_whole() {
+    let _l = lock();
+    idle_with(
+        ONLY_13,
+        "late-update-parts",
+        |s| {
+            s.conn.refresh_traffic_keys().unwrap();
+            let mut record = Vec::new();
+            while s.conn.wants_write() {
+                s.conn.write_tls(&mut record).unwrap();
+            }
+            for part in record.chunks(3) {
+                s.sock.write_all(part).unwrap();
+            }
+        },
+        true,
+    );
+}
+
+#[test]
+fn what_is_no_ticket_or_key_update_on_an_idle_connection_ends_it() {
+    let _l = lock();
+    let cases: [(&str, Late); 7] = [
+        ("unsolicited", unsolicited),
+        ("close-notify", close_notify),
+        ("fin", fin),
+        ("garbage", garbage),
+        ("forged", forged),
+        ("half-record", half_record),
+        ("half-header", half_header),
+    ];
+    for (name, late) in cases {
+        for (v, versions) in [("13", ONLY_13), ("12", ONLY_12)] {
+            idle_with(versions, &format!("late-{name}{v}"), late, false);
+        }
+        // After a ticket, which alone would not end it.
+        idle_tickets(&format!("late-ticket-{name}"), 1, late, false);
+    }
+}
+
+#[test]
+fn a_key_update_does_not_hide_what_follows_it() {
+    let _l = lock();
+    let cases: [(&str, Late); 3] = [
+        ("data", |s| {
+            key_update(s);
+            unsolicited(s);
+        }),
+        ("notify", |s| {
+            key_update(s);
+            close_notify(s);
+        }),
+        ("half", |s| {
+            key_update(s);
+            half_record(s);
+        }),
+    ];
+    for (name, late) in cases {
+        idle_with(ONLY_13, &format!("update-{name}"), late, false);
+    }
+}
+
+/// The records of a server, made here: the one of rustls sends neither a
+/// `HelloRequest` nor a warning on a connection that goes on, nor data before
+/// the rest of a handshake message.
+struct Records {
+    encrypter: Box<dyn MessageEncrypter>,
+    seq: u64,
+}
+
+impl Records {
+    /// Goes on where `conn` is. Its configuration allows the extraction.
+    fn after(conn: ServerConnection) -> Self {
+        let suite = conn.negotiated_cipher_suite().unwrap();
+        let (seq, secrets) = conn.dangerous_extract_secrets().unwrap().tx;
+        let ConnectionTrafficSecrets::Aes256Gcm { key, iv } = secrets else {
+            panic!("not AES-256-GCM")
+        };
+        let encrypter = match suite {
+            SupportedCipherSuite::Tls12(suite) => {
+                let (fixed, explicit) = iv.as_ref().split_at(4);
+                suite.aead_alg.encrypter(key, fixed, explicit)
+            }
+            SupportedCipherSuite::Tls13(suite) => suite.aead_alg.encrypter(key, iv),
+        };
+        Self { encrypter, seq }
+    }
+
+    fn record(&mut self, typ: ContentType, payload: &[u8]) -> Vec<u8> {
+        let message = OutboundPlainMessage {
+            typ,
+            version: ProtocolVersion::TLSv1_2,
+            payload: OutboundChunks::Single(payload),
+        };
+        let record = self.encrypter.encrypt(message, self.seq).unwrap();
+        self.seq += 1;
+        record.encode()
+    }
+}
+
+/// rustls ignores the one and refuses the other with a warning of its own, so
+/// that only `is_open` can tell that the connection is not idle.
+#[test]
+fn what_tls12_ignores_on_an_idle_connection_ends_it() {
+    let _l = lock();
+    const WARNING: (ContentType, &[u8]) = (ContentType::Alert, &[1, 90]);
+    const HELLO_REQUEST: (ContentType, &[u8]) = (ContentType::Handshake, &[0; 4]);
+    for (name, (typ, payload)) in [("warning", WARNING), ("hello-request", HELLO_REQUEST)] {
+        let dir = scratch(&format!("late12-{name}"));
+        let ca = root("ca");
+        let srv = leaf(&ca, &["localhost"]);
+        let mut cfg = Arc::into_inner(server_config(&srv, ONLY_12, None)).unwrap();
+        cfg.enable_secret_extraction = true;
+        idle_of(Arc::new(cfg), &dir, &ca, false, move |cfg, stream, read| {
+            let mut s = handshake(stream, cfg).unwrap();
+            read_request(&mut s).unwrap();
+            let StreamOwned { conn, mut sock } = s;
+            let mut records = Records::after(conn);
+            // The client takes these records: a warning before the answer
+            // does not disturb it.
+            let (warning, text) = WARNING;
+            let mut answer = records.record(warning, text);
+            answer.extend(records.record(ContentType::ApplicationData, FIRST.as_bytes()));
+            sock.write_all(&answer).unwrap();
+            read.recv().unwrap();
+            sock.write_all(&records.record(typ, payload)).unwrap();
+            // Only its socket is used from here on.
+            StreamOwned::new(ServerConnection::new(cfg.clone()).unwrap(), sock)
+        });
+    }
+}
+
+/// A ticket that arrives in two parts, the second one after the next request.
+/// Cut inside a record, it ends the connection; between two records, it does
+/// not show, and the answer is read behind the rest.
+#[test]
+fn a_session_ticket_in_parts_ends_the_connection_unless_it_is_cut_between_records() {
+    let _l = lock();
+    for inside in [true, false] {
+        let dir = scratch("late-ticket-parts");
+        let ca = root("ca");
+        let srv = leaf(&ca, &["localhost"]);
+        let mut cfg = Arc::into_inner(late_tickets(&srv, 1)).unwrap();
+        // The ticket takes more than one record of this size.
+        cfg.max_fragment_size = Some(64);
+        let cfg = Arc::new(cfg);
+        let (read_tx, read_rx) = mpsc::channel();
+        let (left_tx, left_rx) = mpsc::channel();
+        let read_rx = Mutex::new(read_rx);
+        let (addr, h) = serve_conns(if inside { 2 } else { 1 }, move |i, mut stream| {
+            stream.set_nodelay(true).unwrap();
+            if i == 1 {
+                let mut s = handshake(stream, &cfg).unwrap();
+                read_request(&mut s).unwrap();
+                respond(&mut s, b"new").unwrap();
+                until_closed(&mut s);
+                return;
+            }
+            let mut conn = answer_early(&cfg, &mut stream);
+            read_rx.lock().unwrap().recv().unwrap();
+            let ticket = end_handshake(&mut conn, &mut stream);
+            let first = 5 + usize::from(u16::from_be_bytes([ticket[3], ticket[4]]));
+            assert!(ticket.len() > first + 5, "one record");
+            let (now, later) = ticket.split_at(if inside { first + 7 } else { first });
+            let mut s = StreamOwned::new(conn, stream);
+            read_request(&mut s).unwrap();
+            s.sock.write_all(now).unwrap();
+            left_tx.send(()).unwrap();
+            if inside {
+                until_closed(&mut s);
+                return;
+            }
+            read_request(&mut s).unwrap();
+            s.sock.write_all(later).unwrap();
+            respond(&mut s, b"reused").unwrap();
+            until_closed(&mut s);
+        });
+        let config = Config::builder().timeout_global(Some(scaled(Duration::from_secs(10))));
+        let c = client_of(addr, &settings(&ca, &dir), config).unwrap();
+        assert_eq!(c.get("localhost").unwrap(), "first");
+        read_tx.send(()).unwrap();
+        left_rx.recv().unwrap();
+        // It has been written; it arrives.
+        thread::sleep(scaled(Duration::from_millis(20)));
+        let want = if inside { "new" } else { "reused" };
+        assert_eq!(c.get("localhost").unwrap(), want);
+        drop(c);
+        h.join().unwrap();
+    }
+}
+
+/// A ticket cut between two records is safe because rustls takes no data
+/// before the rest: it fails the read, and nothing of the data is an answer.
+#[test]
+fn data_before_the_rest_of_a_session_ticket_fails_the_read() {
+    let _l = lock();
+    let dir = scratch("late-ticket-interleaved");
+    let ca = root("ca");
+    let srv = leaf(&ca, &["localhost"]);
+    // With the rest of the ticket the same data is the answer.
+    for rest in [true, false] {
+        let mut cfg = Arc::into_inner(late_tickets(&srv, 1)).unwrap();
+        cfg.max_fragment_size = Some(64);
+        cfg.enable_secret_extraction = true;
+        let cfg = Arc::new(cfg);
+        let (read_tx, read_rx) = mpsc::channel::<()>();
+        let (left_tx, left_rx) = mpsc::channel();
+        let read_rx = Mutex::new(read_rx);
+        let (addr, h) = serve_conns(1, move |_, mut stream| {
+            stream.set_nodelay(true).unwrap();
+            let mut conn = answer_early(&cfg, &mut stream);
+            read_rx.lock().unwrap().recv().unwrap();
+            let ticket = end_handshake(&mut conn, &mut stream);
+            let mut ends = Vec::new();
+            let mut end = 0;
+            while end < ticket.len() {
+                end += 5 + usize::from(u16::from_be_bytes([ticket[end + 3], ticket[end + 4]]));
+                ends.push(end);
+            }
+            assert!(ends.len() > 1, "one record");
+            let mut s = StreamOwned::new(conn, stream);
+            read_request(&mut s).unwrap();
+            s.sock.write_all(&ticket[..ends[0]]).unwrap();
+            left_tx.send(()).unwrap();
+            read_request(&mut s).unwrap();
+            let StreamOwned { conn, mut sock } = s;
+            let mut records = Records::after(conn);
+            if rest {
+                sock.write_all(&ticket[ends[0]..]).unwrap();
+            } else {
+                // In place of the records of the rest.
+                records.seq -= u64::try_from(ends.len() - 1).unwrap();
+            }
+            let answer = FIRST.replace("first", "other");
+            let data = records.record(ContentType::ApplicationData, answer.as_bytes());
+            sock.write_all(&data).unwrap();
+            // Until the client closes.
+            while sock.read(&mut [0; 256]).is_ok_and(|n| n > 0) {}
+        });
+        let config = Config::builder().timeout_global(Some(scaled(Duration::from_secs(10))));
+        let c = client_of(addr, &settings(&ca, &dir), config).unwrap();
+        assert_eq!(c.get("localhost").unwrap(), "first");
+        read_tx.send(()).unwrap();
+        left_rx.recv().unwrap();
+        // It has been written; it arrives.
+        thread::sleep(scaled(Duration::from_millis(20)));
+        match c.get("localhost") {
+            Ok(text) if rest => assert_eq!(text, "other"),
+            Err(e) if !rest => {
+                let text = tls_debug(&e);
+                assert!(
+                    text.contains("MessageInterleavedWithHandshakeMessage"),
+                    "{text}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        drop(c);
+        h.join().unwrap();
+    }
+}
+
+/// A transport that forgets that a request on it was cut short, and calls
+/// itself open.
+#[derive(Debug)]
+struct Forgetful<In>(In);
+
+impl<In: SendSome> Connector<In> for Forgetful<()> {
+    type Out = Forgetful<In>;
+
+    fn connect(
+        &self,
+        _: &ConnectionDetails,
+        chained: Option<In>,
+    ) -> Result<Option<Self::Out>, Error> {
+        Ok(chained.map(Forgetful))
+    }
+}
+
+impl<In: SendSome> Transport for Forgetful<In> {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        self.0.buffers()
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), Error> {
+        self.0.transmit_output(amount, timeout)
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, Error> {
+        self.0.await_input(timeout)
+    }
+
+    fn is_open(&mut self) -> bool {
+        true
+    }
+}
+
+impl<In: SendSome> SendSome for Forgetful<In> {
+    fn send_some(&mut self, data: &[u8], watch: bool, timeout: NextTimeout) -> Result<Sent, Error> {
+        self.0.send_some(data, watch, timeout)
+    }
+
+    fn discard_output(&mut self) {}
+
+    fn receive_now(&mut self, max: usize) -> Result<Received, Error> {
+        self.0.receive_now(max)
+    }
+}
+
+/// The TLS layer knows by itself that a request on it was cut short, whatever
+/// the transport below says.
+#[test]
+fn a_connection_on_which_a_request_was_cut_short_is_not_reused() {
+    let _l = lock();
+    for (name, v) in [("cut13", ONLY_13), ("cut12", ONLY_12)] {
+        let dir = scratch(name);
+        let ca = root("ca");
+        let srv = leaf(&ca, &["localhost"]);
+        let cfg = server_config(&srv, v, None);
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let done_rx = Mutex::new(done_rx);
+        let (addr, h) = serve_conns(2, move |i, stream| {
+            let mut s = handshake(stream, &cfg).unwrap();
+            if i == 0 {
+                // The start of the request, and no more until the client is
+                // done.
+                assert!(s.read(&mut [0; 64]).unwrap() > 0);
+                respond(&mut s, b"first").unwrap();
+                let _ = done_rx.lock().unwrap().recv();
+            } else {
+                read_request(&mut s).unwrap();
+                respond(&mut s, b"new").unwrap();
+                until_closed(&mut s);
+            }
+        });
+        let sock = SocketConnector::new(Arc::new(TestWait::new().unwrap()));
+        let config = Config::builder()
+            .timeout_global(Some(scaled(Duration::from_secs(10))))
+            .proxy(None)
+            .build();
+        let tls = TlsConnector::new(&settings(&ca, &dir)).unwrap();
+        let agent = Agent::with_parts(config, sock.chain(Forgetful(())).chain(tls), Fixed(addr));
+        let url = format!("https://localhost:{}/", addr.port());
+        // More than the buffers of a connection hold.
+        let mut r = agent.post(&url).send(&vec![0; 16 << 20][..]).unwrap();
+        assert_eq!(r.body_mut().read_to_string().unwrap(), "first");
+        let mut r = agent.get(&url).call().unwrap();
+        assert_eq!(r.body_mut().read_to_string().unwrap(), "new");
+        drop(agent);
+        drop(done_tx);
+        h.join().unwrap();
+    }
+}
+
+/// Tickets above what is read on an idle connection.
+#[test]
+fn a_flood_of_session_tickets_ends_the_connection() {
+    let _l = lock();
+    idle_tickets("late-flood", 300, nothing, false);
+}
+
+/// rustls refuses more than 32 of them without data in between.
+#[test]
+fn a_flood_of_key_updates_ends_the_connection() {
+    let _l = lock();
+    idle_with(
+        ONLY_13,
+        "late-update-flood",
+        |s| (0..33).for_each(|_| key_update(s)),
+        false,
+    );
+}
+
+/// The half record comes with the answer, so that rustls already holds it
+/// and the socket has nothing.
+#[test]
+fn half_a_record_behind_the_answer_ends_the_connection() {
+    let _l = lock();
+    for (name, v) in [("half13", ONLY_13), ("half12", ONLY_12)] {
+        for half in [&[23, 3][..], &[23, 3, 3, 0, 40, 1, 2, 3][..]] {
+            let dir = scratch(name);
+            let ca = root("ca");
+            let srv = leaf(&ca, &["localhost"]);
+            let cfg = server_config(&srv, v, None);
+            idle_of(cfg, &dir, &ca, false, move |cfg, stream, read| {
+                let mut s = handshake(stream, cfg).unwrap();
+                read_request(&mut s).unwrap();
+                s.conn.writer().write_all(FIRST.as_bytes()).unwrap();
+                let mut bytes = Vec::new();
+                while s.conn.wants_write() {
+                    s.conn.write_tls(&mut bytes).unwrap();
+                }
+                bytes.extend_from_slice(half);
+                s.sock.write_all(&bytes).unwrap();
+                read.recv().unwrap();
+                s
+            });
+        }
     }
 }
 

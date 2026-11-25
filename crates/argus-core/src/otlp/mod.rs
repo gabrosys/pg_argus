@@ -15,6 +15,8 @@
 mod metrics;
 mod resource;
 pub mod split;
+mod winners;
+mod wire;
 
 pub use metrics::{Cursor, EncodedRequest, Encoder};
 pub use resource::{Resource, ResourceAttributeError, ResourceInput, parse_resource_attributes};

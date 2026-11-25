@@ -4,7 +4,9 @@
 //! through the public API (compile, `RunBuilder`, `Snapshot::apply`,
 //! `Encoder`), and the first shape again at 500 000 series. A scenario runs
 //! every query twice, the second time with other values, and S5 holds for the
-//! highest resident growth of the two rounds and their exports. Each one runs
+//! highest resident growth of the two rounds and their exports; at 500 000
+//! series, where the byte limit is raised as tier L does, the figure per
+//! series of design section 13.4 holds instead. Each one runs
 //! in a child process of its own, so that the resident figures of one do not
 //! carry the heap of another. With `--bench` and a scenario name only that
 //! scenario runs: `mix`, `own-labels`, `mix-500k`, `bytes`,
@@ -139,6 +141,14 @@ const OWN_LABELS: [&str; 4] = ["tablespace", "schemaname", "clientaddr", "backen
 
 /// S5: the private memory of the launcher at 50 000 series.
 const S5_BYTES: usize = 96 * 1024 * 1024;
+
+/// What tier L sets for `max_snapshot_bytes`: its 500 000 series take
+/// 33 782 000 bytes, above the default of 32 MiB.
+const TIER_L_BYTES: usize = 64 * 1024 * 1024;
+
+/// The most resident memory of a series in the mix of tier L. A series with
+/// labels of its own takes more: the figures of design appendix B.7.
+const RESIDENT_PER_SERIES: usize = 505;
 
 /// How a row is made.
 #[derive(Clone, Copy)]
@@ -332,8 +342,16 @@ fn ms(d: Duration) -> f64 {
 }
 
 /// Runs every query of the shape once and applies the results. Gives the
-/// time that `apply` takes.
-fn run_all(snapshot: &mut Snapshot, parts: &[Part], series: usize, at: u64, add: i64) -> Duration {
+/// time that `apply` takes. The rows are those from `first` on, so that another
+/// `first` gives other series.
+fn run_all(
+    snapshot: &mut Snapshot,
+    parts: &[Part],
+    series: usize,
+    at: u64,
+    add: i64,
+    first: usize,
+) -> Duration {
     let mut apply_time = Duration::ZERO;
     let mut defs: Vec<(&str, Arc<QueryDef>, Compiled)> = Vec::new();
     for (n, p) in parts.iter().enumerate() {
@@ -351,7 +369,7 @@ fn run_all(snapshot: &mut Snapshot, parts: &[Part], series: usize, at: u64, add:
         let mut b = RunBuilder::new(c, limits);
         b.columns(&names).unwrap();
         for i in 0..p.rows {
-            let cells = row(p.kind, n, i, add);
+            let cells = row(p.kind, n, first + i, add);
             let values: Vec<Value<'_>> = cells
                 .iter()
                 .map(|c| match c {
@@ -405,7 +423,10 @@ fn scenario(name: &str) {
     };
     let calls0 = CALLS.load(Ordering::Relaxed);
     let mut snapshot = Snapshot::new(10 * series);
-    let apply_time = run_all(&mut snapshot, &parts, series, 1_000, 0);
+    if name == "mix-500k" {
+        snapshot.set_max_bytes(TIER_L_BYTES);
+    }
+    let apply_time = run_all(&mut snapshot, &parts, series, 1_000, 0, 0);
     let held = snapshot.series_total();
     assert_eq!(held, series, "the shape gave another number of series");
     let allocated = live() - live0;
@@ -442,6 +463,7 @@ fn scenario(name: &str) {
     let encoder = Encoder {
         max_points: 2_000,
         max_bytes: 4 * 1024 * 1024,
+        version: "0",
     };
     let resource = Resource::new(&ResourceInput::default());
     let (mut times, mut bytes, mut points, mut largest, mut requests) =
@@ -492,7 +514,7 @@ fn scenario(name: &str) {
     // entry, and the series it replaces are released.
     let before = live();
     reset_peak();
-    let apply_time = run_all(&mut snapshot, &parts, series, 2_000, 1);
+    let apply_time = run_all(&mut snapshot, &parts, series, 2_000, 1, 0);
     assert_eq!(snapshot.series_total(), series);
     let extra = peak().saturating_sub(before);
     let left = live().abs_diff(before);
@@ -518,6 +540,67 @@ fn scenario(name: &str) {
         .is_some()
     {}
     memory.note("after its encoding", series);
+
+    // An entry goes after the first request: the rest of the export has the
+    // winners it began with (design section 6.3).
+    let gone = snapshot.iter().next().unwrap().key.clone();
+    let before = live();
+    reset_peak();
+    let mut cursor = Cursor::start_after(None);
+    let started = Instant::now();
+    let first = encoder
+        .next_request(&snapshot, &resource, 3_000_000_000, &mut cursor)
+        .unwrap();
+    let first_time = started.elapsed();
+    drop(first);
+    let kept = live().saturating_sub(before);
+    snapshot.retain(&|k, _| *k != gone);
+    let started = Instant::now();
+    assert!(snapshot.iter().count() < series);
+    let view_time = started.elapsed();
+    let started = Instant::now();
+    while encoder
+        .next_request(&snapshot, &resource, 3_000_000_000, &mut cursor)
+        .is_some()
+    {}
+    println!(
+        "export with a change after its first request: first {:.1} ms, duplicate bookkeeping \
+         {:.1} ms, the rest {:.1} ms; {kept} B kept for the winners",
+        ms(first_time),
+        ms(view_time),
+        ms(started.elapsed())
+    );
+    memory.note("after a change during an export", series);
+
+    // Every series is another one after the first request: what is sent of
+    // them is remembered until the end of the export.
+    run_all(&mut snapshot, &parts, series, 4_000, 2, 0);
+    let mut cursor = Cursor::start_after(None);
+    let mut next = |snapshot: &Snapshot| {
+        let request = encoder.next_request(snapshot, &resource, 4_000_000_000, &mut cursor);
+        request.map(|r| r.points)
+    };
+    let sent = next(&snapshot).unwrap();
+    run_all(&mut snapshot, &parts, series, 5_000, 3, series);
+    assert_eq!(snapshot.iter().count(), series);
+    // Once the export is done, nothing is kept for it.
+    let before = live();
+    let started = Instant::now();
+    let (mut added, mut most) = (0, before);
+    while let Some(points) = next(&snapshot) {
+        added += points;
+        most = most.max(live());
+    }
+    let time = started.elapsed();
+    println!(
+        "export with other series after its first request of {sent} points: {added} points added; \
+         at most {} B kept for the export, {} B of them for what was added; the rest {:.1} ms",
+        most.saturating_sub(live()),
+        most - before,
+        ms(time)
+    );
+    assert!(added >= series - sent && added <= series, "{added}");
+    memory.note("after other series during an export", series);
     drop(snapshot);
 
     let resident_growth = memory.highest;
@@ -531,7 +614,15 @@ fn scenario(name: &str) {
             mib(resident_growth)
         );
     } else {
-        println!("S5 does not apply at 500 000 series (tier L); not asserted");
+        assert!(
+            resident_growth <= RESIDENT_PER_SERIES * series,
+            "tier L: resident growth {resident_growth} B"
+        );
+        println!(
+            "tier L: highest resident growth {:.1} MiB, at most {RESIDENT_PER_SERIES} B per \
+             series: ok; S5 does not apply at 500 000 series",
+            mib(resident_growth)
+        );
     }
 }
 

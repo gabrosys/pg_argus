@@ -64,14 +64,16 @@ use std::sync::Arc;
 
 use rustls::pki_types::pem::{self, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use rustls::{ClientConfig, ClientConnection, RootCertStore, SupportedProtocolVersion};
+use rustls::{
+    ClientConfig, ClientConnection, ProtocolVersion, RootCertStore, SupportedProtocolVersion,
+};
 use ureq::unversioned::transport::time::{Duration as UDuration, Instant as UInstant};
 use ureq::unversioned::transport::{
     Buffers, ConnectionDetails, Connector, Either, LazyBuffers, NextTimeout, Transport,
 };
 use ureq::{Error, Timeout};
 
-use super::socket::{SendSome, Sent, elapsed, is_interim, not_an_end};
+use super::socket::{Received, SendSome, Sent, elapsed, is_interim, not_an_end};
 
 /// The oldest TLS version the client offers (`pg_argus.otlp_tls_min_version`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -492,6 +494,49 @@ enum Stop {
     Broken,
 }
 
+/// The length of the header of a TLS record.
+const RECORD_HEADER: u8 = 5;
+
+/// Follows the TLS records in what rustls is given: rustls does not say
+/// whether it holds the start of one.
+#[derive(Debug, Default)]
+struct Records {
+    /// The bytes of the current header, none between two records.
+    header: u8,
+    /// The length in the header, as far as it is known.
+    length: u16,
+    /// The bytes of the current record that are still to come.
+    left: u16,
+}
+
+impl Records {
+    fn feed(&mut self, mut bytes: &[u8]) {
+        while let Some((first, rest)) = bytes.split_first() {
+            if self.left > 0 {
+                let n = bytes.len().min(usize::from(self.left));
+                self.left = self
+                    .left
+                    .saturating_sub(u16::try_from(n).unwrap_or(u16::MAX));
+                bytes = bytes.get(n..).unwrap_or_default();
+                continue;
+            }
+            // The length is the last two bytes of the header.
+            self.length = (self.length << 8) | u16::from(*first);
+            self.header = self.header.saturating_add(1);
+            if self.header == RECORD_HEADER {
+                self.header = 0;
+                self.left = self.length;
+            }
+            bytes = rest;
+        }
+    }
+
+    /// Whether the bytes so far end with a whole record.
+    fn whole(&self) -> bool {
+        self.header == 0 && self.left == 0
+    }
+}
+
 /// The transport below as the [`Read`] and [`Write`] that rustls wants, with
 /// the time that is left for the call.
 struct Stream<In: SendSome> {
@@ -506,6 +551,8 @@ struct Stream<In: SendSome> {
     established: bool,
     /// Why the last write stopped, when it did.
     stop: Option<Stop>,
+    /// The records that were read.
+    records: Records,
 }
 
 impl<In: SendSome> Stream<In> {
@@ -523,6 +570,7 @@ impl<In: SendSome> Stream<In> {
             watch: false,
             established: false,
             stop: None,
+            records: Records::default(),
         }
     }
 
@@ -550,6 +598,7 @@ impl<In: SendSome> Read for Stream<In> {
         let n = buf.len().min(input.len());
         if let (Some(to), Some(from)) = (buf.get_mut(..n), input.get(..n)) {
             to.copy_from_slice(from);
+            self.records.feed(from);
         }
         self.inner.buffers().input_consume(n);
         Ok(n)
@@ -576,6 +625,11 @@ impl<In: SendSome> Write for Stream<In> {
         Ok(())
     }
 }
+
+/// The most that a look at an idle connection reads of session tickets and
+/// key updates: 16 KiB, where a ticket is mostly below 1 KiB. A connection on
+/// which more has arrived is not reused.
+const IDLE_INPUT: usize = 16 * 1024;
 
 /// A transport in TLS, over the transport of the connector before.
 ///
@@ -652,9 +706,9 @@ impl<In: SendSome> TlsTransport<In> {
         Ok(())
     }
 
-    /// Whether rustls holds nothing from the peer: it processes what it has
-    /// already read and looks for plaintext, an end or an error. It reads
-    /// nothing from the socket.
+    /// Whether rustls holds nothing from the peer, not even the start of a
+    /// record: it processes what it has already read and looks for plaintext,
+    /// an end or an error. It reads nothing from the socket.
     fn nothing_pending(&mut self) -> bool {
         if self.conn.process_new_packets().is_err() {
             return false;
@@ -665,7 +719,43 @@ impl<In: SendSome> TlsTransport<In> {
         matches!(
             self.conn.reader().read(&mut [0_u8; 1]),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock
-        )
+        ) && self.sock.records.whole()
+    }
+
+    /// Reads and processes what has arrived on an idle connection, without a
+    /// wait, and tells whether all of it was whole records of session tickets
+    /// and key updates. The answer to a key update goes with the next send:
+    /// rustls keeps it until then.
+    fn settle(&mut self) -> bool {
+        let mut left = IDLE_INPUT;
+        loop {
+            let waiting = self.sock.inner.buffers().input();
+            if waiting.is_empty() {
+                if left == 0 {
+                    return false;
+                }
+                match self.sock.inner.receive_now(left) {
+                    Ok(Received::Some) => continue,
+                    Ok(Received::Nothing) => return self.nothing_pending(),
+                    Err(_) => return false,
+                }
+            }
+            if waiting.len() > left {
+                return false;
+            }
+            // From the buffer, not through the `Read` of the stream, which
+            // can wait.
+            let n = match self.conn.read_tls(&mut &*waiting) {
+                Ok(n) if n > 0 => n,
+                _ => return false,
+            };
+            self.sock.records.feed(waiting.get(..n).unwrap_or_default());
+            self.sock.inner.buffers().input_consume(n);
+            left = left.saturating_sub(n);
+            if self.conn.process_new_packets().is_err() {
+                return false;
+            }
+        }
     }
 
     fn receive(&mut self) -> Result<bool, Error> {
@@ -770,19 +860,37 @@ impl<In: SendSome> Transport for TlsTransport<In> {
         r
     }
 
-    /// Open when no request was cut short on it and nothing is waiting on an
-    /// idle connection, at any layer:
-    /// the socket has no byte and is not closed, the transport below holds no
-    /// input, and rustls has no plaintext, no alert and no `close_notify`
-    /// (a peer may send it and keep the socket open). Anything there is
-    /// not the answer to the next request, so the connection is not reused.
+    /// Open when no request was cut short on it and nothing waits on an idle
+    /// connection, at any layer: the socket has no byte and is not closed, the
+    /// transport below holds no input, and rustls has no plaintext, no alert,
+    /// no `close_notify` (a peer may send it and keep the socket open) and no
+    /// part of a record. Anything there is not the answer to the next request,
+    /// so the connection is not reused.
+    ///
+    /// A TLS 1.3 server may send session tickets and key updates at any time.
+    /// They are read here, without a wait and at most 16 KiB a call, and do
+    /// not end the connection, with one exception: a record of which only a
+    /// part has arrived does, when the connection goes back to the pool as
+    /// when it is taken from it. What the rest will be cannot be known before
+    /// it can be decrypted, so it could be an answer that nobody asked for,
+    /// and the next request makes a handshake instead. A ticket in several
+    /// records of which some have arrived whole does not show, so the
+    /// connection stays open. That is safe: rustls takes no data before the
+    /// rest of the ticket, and fails the read otherwise.
+    ///
+    /// Before TLS 1.3 nothing is due on an idle connection, so any byte ends
+    /// it, also one of a `HelloRequest` or of a warning.
     fn is_open(&mut self) -> bool {
         if self.closed || self.stopped {
             return false;
         }
-        let open = self.sock.inner.buffers().input().is_empty()
-            && self.sock.inner.is_open()
-            && self.nothing_pending();
+        let open = if self.conn.protocol_version() == Some(ProtocolVersion::TLSv1_3) {
+            self.settle()
+        } else {
+            self.sock.inner.buffers().input().is_empty()
+                && self.sock.inner.is_open()
+                && self.nothing_pending()
+        };
         if !open {
             self.closed = true;
         }
@@ -800,6 +908,35 @@ mod tests {
 
     fn name(host: &str) -> ServerName<'static> {
         url_server_name(host).unwrap()
+    }
+
+    #[test]
+    fn records_are_followed_however_they_are_cut() {
+        // Records of 3, 0 and 258 bytes.
+        let mut bytes = vec![22, 3, 3, 0, 3, 9, 9, 9, 20, 3, 3, 0, 0, 23, 3, 3, 1, 2];
+        bytes.resize(bytes.len() + 258, 23);
+        let ends = [0, 8, 13, bytes.len()];
+        for size in 1..=bytes.len() {
+            let mut r = Records::default();
+            let mut fed = 0;
+            for part in bytes.chunks(size) {
+                r.feed(part);
+                fed += part.len();
+                assert_eq!(r.whole(), ends.contains(&fed), "{fed} in parts of {size}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_record_of_the_greatest_length_is_followed() {
+        let mut r = Records::default();
+        r.feed(&[23, 3, 3, 255, 255]);
+        r.feed(&[0; 65_534]);
+        assert!(!r.whole());
+        r.feed(&[0]);
+        assert!(r.whole());
+        r.feed(&[0]);
+        assert!(!r.whole());
     }
 
     #[test]

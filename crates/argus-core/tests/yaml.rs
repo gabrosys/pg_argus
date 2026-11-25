@@ -11,12 +11,13 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 mod common;
 
 use argus_core::yaml::{Event, Node, events, parse};
 use common::within;
+use rustix::time::{ClockId, clock_gettime};
 
 const YAML: &str = include_str!("fixtures/yaml.json");
 
@@ -1629,13 +1630,22 @@ fn nesting_never_overflows_the_stack() {
     });
 }
 
-/// The best of three runs of `parse`.
+/// The processor time of this thread, which other processes do not add to.
+fn thread_cpu() -> Duration {
+    let t = clock_gettime(ClockId::ThreadCPUTime);
+    Duration::new(
+        u64::try_from(t.tv_sec).unwrap(),
+        u32::try_from(t.tv_nsec).unwrap(),
+    )
+}
+
+/// The processor time of `parse`, best of three runs.
 fn time(input: &[u8]) -> Duration {
     (0..3)
         .map(|_| {
-            let start = Instant::now();
+            let start = thread_cpu();
             let _ = parse(input);
-            start.elapsed()
+            thread_cpu() - start
         })
         .min()
         .unwrap()
@@ -1693,9 +1703,10 @@ fn time_is_linear() {
                 "{unit:?}: {large:?}"
             );
             // Four times the size takes four times the time, and sixteen times
-            // when it grows with the square. Short times are mostly noise.
+            // when it grows with the square. Short times are mostly noise. Both
+            // are processor time, so that this holds on a machine under load.
             assert!(
-                large < within(Duration::from_millis(50)) || large < small * 10,
+                large < Duration::from_millis(50) || large < small * 10,
                 "{unit:?}: {small:?}, then {large:?}"
             );
         }

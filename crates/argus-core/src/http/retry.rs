@@ -66,6 +66,14 @@
 //! single point or record that is still refused is dropped and counted; a
 //! body that cannot be decoded is dropped as a whole.
 //!
+//! A body above [`Request::max_bytes`] is halved in the same way before it is
+//! posted, so that a single record above the limit does not hold up the rest
+//! (section 9.2). Before each of these halvings the deadline, a shutdown and
+//! [`Watch::cancelled`] are looked at, and the send ends as it does in a wait.
+//! A body that the server refused is not halved after the deadline or with a
+//! shutdown pending, and the refusal of a single point or record stands. One
+//! halving is not interrupted.
+//!
 //! # What the caller learns
 //!
 //! [`SendOutcome`] counts the items accepted, rejected (by
@@ -544,13 +552,20 @@ impl<P: Poster + ?Sized> Poster for Arc<P> {
     }
 }
 
-/// Why the last attempt that did not succeed failed, for a log line.
+/// Why something was not accepted, for a log line.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Failure {
     /// The server answered with this status.
     Status(u16),
     /// No answer came.
     Error(PostError),
+    /// A point or record is alone above [`Request::max_bytes`]. It was not
+    /// posted.
+    TooLarge,
+    /// A body above [`Request::max_bytes`] cannot be decoded, so it cannot be
+    /// halved. It was not posted.
+    Undecodable,
 }
 
 /// How a [`Sender::send`] ended.
@@ -589,7 +604,8 @@ pub enum Leftover {
     Whole,
     /// Bodies of the parts that were not delivered, in the order to send
     /// them. Parts that were delivered, rejected or dropped are not among
-    /// them. The caller sends each as a request of its own.
+    /// them. The caller sends each as a request of its own. A part that was
+    /// not reached can be above [`Request::max_bytes`]: its send halves it.
     Parts(Vec<LeftPart>),
 }
 
@@ -628,6 +644,11 @@ pub struct Request<'a> {
     /// The split of a count that is wrong is wrong in the same way; the
     /// halving itself works on the bodies.
     pub items: u64,
+    /// `pg_argus.otlp_max_request_bytes`: no body above it is posted (section
+    /// 9.2). A `body` that is larger is halved first, as one that the server
+    /// refused, and a single point or record above it is counted as one that
+    /// was refused. 0 counts as 1.
+    pub max_bytes: usize,
     /// What `body` holds, which decides the column of the table.
     pub signal: Signal,
     /// When the request ends at the latest.
@@ -645,6 +666,7 @@ impl fmt::Debug for Request<'_> {
         f.debug_struct("Request")
             .field("bytes", &self.body.len())
             .field("items", &self.items)
+            .field("max_bytes", &self.max_bytes)
             .field("signal", &self.signal)
             .field("deadline", &self.deadline)
             .field("headers", &self.headers)
@@ -662,7 +684,9 @@ pub trait Watch {
     /// Whether the send has to end, for example because a reload changed the
     /// endpoint or turned the export off.
     ///
-    /// It is asked after each post and at least once a second in a wait. The
+    /// It is asked after each post, before a body above
+    /// [`Request::max_bytes`] is halved, and at least once a second in a
+    /// wait. The
     /// [`Wait`] has consumed the wake of a reload by then, so the answer comes
     /// from the caller's own state. On `true` no further post is made and the
     /// send ends in [`State::Cancelled`], unless it has ended otherwise.
@@ -673,7 +697,8 @@ pub trait Watch {
     /// An attempt failed: the server did not accept the data. Called for
     /// each one, so that an outage can be logged when it starts (section
     /// 10.2), and before [`cancelled`](Self::cancelled) is asked. An attempt
-    /// that a shutdown ended is none.
+    /// that a shutdown ended is none, and neither is what was not posted
+    /// ([`Failure::TooLarge`], [`Failure::Undecodable`]).
     fn attempt_failed(&mut self, class: Class, failure: &Failure) {
         let _ = (class, failure);
     }
@@ -689,16 +714,21 @@ pub struct SendOutcome {
     /// Items the server took.
     pub accepted: u64,
     /// Items the server listed in `partial_success`, and logs records that it
-    /// still refused alone, or that were in a body that cannot be decoded.
+    /// still refused alone, that are alone above [`Request::max_bytes`], or
+    /// that were in a body that cannot be decoded.
     pub rejected: u64,
     /// Items not sent: the deadline, a block, a shutdown or a cancel came
     /// first.
     pub unsent: u64,
-    /// Metrics only: points given up. A single point that was refused, a
-    /// body that cannot be decoded, and a request that got a status of the
-    /// last row of the table (with the parts of the request that had not
-    /// been sent yet).
+    /// Metrics only: points given up. A single point that was refused or is
+    /// alone above [`Request::max_bytes`], a body that cannot be decoded, and
+    /// a request that got a status of the last row of the table (with the
+    /// parts of the request that had not been sent yet).
     pub dropped: u64,
+    /// How many of `rejected` and `dropped` are alone above
+    /// [`Request::max_bytes`] and were not posted, whatever came after them:
+    /// [`last_failure`](Self::last_failure) can be a later one.
+    pub too_large: u64,
     /// Attempts that repeated an earlier one. The first post of a half is
     /// none.
     pub retries: u32,
@@ -707,8 +737,8 @@ pub struct SendOutcome {
     pub message: Option<String>,
     /// The status of the last answer that accepted data.
     pub last_success: Option<u16>,
-    /// Why the last attempt that did not succeed failed, if one did. An
-    /// attempt that a shutdown ended does not count.
+    /// The last failure: of an attempt, or of what could not be posted at
+    /// all. An attempt that a shutdown ended does not count.
     pub last_failure: Option<Failure>,
     /// What to send later.
     pub leftover: Leftover,
@@ -799,6 +829,7 @@ impl<P: Poster> Sender<P> {
         let Request {
             body,
             items,
+            max_bytes,
             signal,
             deadline,
             headers,
@@ -809,6 +840,7 @@ impl<P: Poster> Sender<P> {
             rejected: 0,
             unsent: 0,
             dropped: 0,
+            too_large: 0,
             retries: 0,
             message: None,
             last_success: None,
@@ -823,6 +855,28 @@ impl<P: Poster> Sender<P> {
         let mut split = false;
         let mut backoff = Backoff::new(|| self.random.unit());
         'parts: while let Some(part) = stack.pop() {
+            if part.body.len() > max_bytes.max(1) {
+                let end = self.ended(deadline, mode);
+                let end = end.or_else(|| watch.cancelled().then_some(State::Cancelled));
+                if let Some(state) = end {
+                    stack.push(part);
+                    out.state = state;
+                    break;
+                }
+                match halve(&mut stack, part, signal) {
+                    Ok(()) => split = true,
+                    Err(Unsplit { items, undecodable }) => {
+                        refuse(&mut out, signal, items);
+                        out.last_failure = Some(if undecodable {
+                            Failure::Undecodable
+                        } else {
+                            out.too_large = out.too_large.saturating_add(items);
+                            Failure::TooLarge
+                        });
+                    }
+                }
+                continue;
+            }
             let prepared = self.poster.prepare(&part.body);
             let mut repeated = false;
             loop {
@@ -892,28 +946,18 @@ impl<P: Poster> Sender<P> {
                         repeated = true;
                     }
                     Action::Split => {
-                        let halves = match signal {
-                            Signal::Metrics => halve_metrics(&part.body),
-                            Signal::Logs => halve_logs(&part.body),
-                        };
-                        match halves {
-                            Halves::Two(first, second) => {
-                                split = true;
-                                let head = part.items / 2;
-                                let tail = part.items.saturating_sub(head);
-                                // The first half is sent first.
-                                stack.push(Part {
-                                    body: Cow::Owned(second),
-                                    items: tail,
-                                });
-                                stack.push(Part {
-                                    body: Cow::Owned(first),
-                                    items: head,
-                                });
-                            }
-                            Halves::Single | Halves::Undecodable => {
-                                refuse(&mut out, signal, part.items);
-                            }
+                        // A refusal of a single item stands.
+                        if part.items > 1
+                            && let Some(state) = self.ended(deadline, mode)
+                        {
+                            drop(prepared);
+                            stack.push(part);
+                            out.state = state;
+                            break 'parts;
+                        }
+                        match halve(&mut stack, part, signal) {
+                            Ok(()) => split = true,
+                            Err(Unsplit { items, .. }) => refuse(&mut out, signal, items),
                         }
                         break;
                     }
@@ -962,6 +1006,21 @@ impl<P: Poster> Sender<P> {
         out
     }
 
+    /// How the request ends now, when the deadline has passed or a shutdown is
+    /// pending that `mode` does not ignore.
+    fn ended(&self, deadline: Deadline, mode: Interrupt) -> Option<State> {
+        if deadline
+            .remaining(self.clock.now())
+            .is_some_and(|l| l.is_zero())
+        {
+            Some(State::Expired)
+        } else if mode == Interrupt::OnShutdown && self.wait.shutdown_requested() {
+            Some(State::Stopped)
+        } else {
+            None
+        }
+    }
+
     /// Waits `delay` through [`Wait`], asking `watch` at least every
     /// [`CANCEL_CHECK`]; a wake that is no shutdown goes on with what is left.
     /// Gives how the request ends, when it has to.
@@ -988,8 +1047,49 @@ impl<P: Poster> Sender<P> {
     }
 }
 
-/// Counts `items` that the server refused and no split can narrow: logs
-/// records as rejected, metrics points as dropped.
+/// A part that cannot be halved.
+struct Unsplit {
+    items: u64,
+    /// Whether it does not decode. Else it has no more than one item.
+    undecodable: bool,
+}
+
+/// Puts the halves of `part` on the stack, the first one on top.
+fn halve(stack: &mut Vec<Part<'_>>, part: Part<'_>, signal: Signal) -> Result<(), Unsplit> {
+    let halves = match signal {
+        Signal::Metrics => halve_metrics(&part.body),
+        Signal::Logs => halve_logs(&part.body),
+    };
+    let items = part.items;
+    match halves {
+        Halves::Two(first, second) => {
+            let head = items / 2;
+            let tail = items.saturating_sub(head);
+            // The first half is sent first.
+            stack.push(Part {
+                body: Cow::Owned(second),
+                items: tail,
+            });
+            stack.push(Part {
+                body: Cow::Owned(first),
+                items: head,
+            });
+            Ok(())
+        }
+        Halves::Single => Err(Unsplit {
+            items,
+            undecodable: false,
+        }),
+        Halves::Undecodable => Err(Unsplit {
+            items,
+            undecodable: true,
+        }),
+    }
+}
+
+/// Counts `items` that the server refused, or that are above the byte limit,
+/// and that no split can narrow: logs records as rejected, metrics points as
+/// dropped.
 fn refuse(out: &mut SendOutcome, signal: Signal, items: u64) {
     match signal {
         Signal::Logs => out.rejected = out.rejected.saturating_add(items),

@@ -32,12 +32,16 @@ use argus_core::http::client::{
 use argus_core::http::endpoint::{Endpoint, Headers, Signal};
 use argus_core::http::lookup::{AddressCache, HostName, Lookup, LookupError};
 use argus_core::http::retry::{
-    Action, Backoff, Class, Failure, Leftover, Poster, Random, Reason, Request, SendOutcome,
-    Sender, State, Watch, Xorshift, classify, parse_retry_after,
+    Action, Backoff, Class, Failure, LeftPart, Leftover, Poster, Random, Reason, Request,
+    SendOutcome, Sender, State, Watch, Xorshift, classify, parse_retry_after,
 };
 use argus_core::http::tls::TlsSettings;
 use argus_core::http::wait::{Interest, Interrupt, TestWait, Wait, Woken};
-use common::{scaled, within};
+use argus_core::otlp::{Cursor, Encoder, Resource, ResourceInput};
+use argus_core::result::{Limits, RunBuilder};
+use argus_core::snapshot::{Applied, EntryKey, QueryDef, Snapshot};
+use argus_core::value::Value;
+use common::{Planned, built, scaled, within};
 use flate2::read::GzDecoder;
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::metrics::v1::{
@@ -658,6 +662,7 @@ fn request(
     Request {
         body,
         items,
+        max_bytes: 1 << 24,
         signal,
         deadline,
         headers: &NO_HEADERS,
@@ -993,6 +998,111 @@ fn metrics_stop_at_the_deadline_and_count_what_was_not_sent() {
     assert!(f.clock.now() <= end);
 }
 
+// ---- an export of several requests ----
+
+/// A snapshot with a gauge in each of `n` entries, with the entry in the
+/// attribute `id`.
+fn entries(n: usize) -> Snapshot {
+    let c = built("q:\n  query: q\n  metrics:\n  - id: {usage: LABEL}\n  - g: {usage: GAUGE}\n");
+    let def = Arc::new(QueryDef::new(&c));
+    let mut s = Snapshot::new(1000);
+    for id in ids(n) {
+        let limits = Limits {
+            max_series: 10,
+            max_label_len: 100,
+        };
+        let mut b = RunBuilder::new(&c, limits);
+        b.columns(&["id", "g"]).unwrap();
+        assert!(b.row(&[Value::Text(&id), Value::Float(1.0)]).is_continue());
+        let key = EntryKey::new("q", id.as_str());
+        let applied = s.hold_and_apply(key, Arc::clone(&def), 10, b.finish());
+        assert_eq!(applied, Applied::Replaced);
+    }
+    s
+}
+
+/// One export as the exporter makes it, requests of one point up to
+/// `deadline`. Gives how many points were accepted and how many not sent, and
+/// the cursor of the next export.
+fn export(f: &Fx, snapshot: &Snapshot, from: Cursor, deadline: Deadline) -> (u64, u64, Cursor) {
+    let encoder = Encoder {
+        max_points: 1,
+        max_bytes: 1 << 20,
+        version: "0",
+    };
+    let resource = Resource::new(&ResourceInput::default());
+    let mut cursor = from;
+    let mut accepted = 0;
+    loop {
+        // A request that does not go through is the first of the next export.
+        let here = cursor.position();
+        let Some(r) = encoder.next_request(snapshot, &resource, 1, &mut cursor) else {
+            return (accepted, 0, Cursor::start_after(None));
+        };
+        let o = f.send(&r.body, r.points as u64, Signal::Metrics, deadline);
+        accepted += o.accepted;
+        if o.state == State::Expired {
+            let unsent = o.unsent + cursor.remaining_points(snapshot) as u64;
+            return (accepted, unsent, Cursor::start_after(here));
+        }
+    }
+}
+
+#[test]
+fn an_export_cut_short_resumes_at_the_first_entry_that_was_not_sent() {
+    let snapshot = entries(7);
+    // Each post takes 1 s; the endpoint of the second export fails at once.
+    let down = Arc::new(AtomicBool::new(false));
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let f = {
+        let (down, seen) = (down.clone(), seen.clone());
+        fx_with(
+            move |call, _| {
+                if down.load(Ordering::SeqCst) {
+                    return status(503);
+                }
+                seen.lock()
+                    .unwrap()
+                    .extend(ids_of(&call.body, Signal::Metrics).unwrap());
+                status(200)
+            },
+            S,
+            &[],
+            secs(10),
+        )
+    };
+    let took = || std::mem::take(&mut *seen.lock().unwrap());
+    let at = |i: usize| ids(7)[i].clone();
+
+    // The deadline is the same for all requests of an export: three fit.
+    let (accepted, unsent, next) = export(
+        &f,
+        &snapshot,
+        Cursor::start_after(None),
+        f.deadline(secs(3)),
+    );
+    assert_eq!((accepted, unsent), (3, 4));
+    assert_eq!(took(), [at(0), at(1), at(2)]);
+
+    // An export of which nothing goes through changes the start of none.
+    down.store(true, Ordering::SeqCst);
+    let (accepted, unsent, next) = export(&f, &snapshot, next, f.deadline(secs(8)));
+    assert_eq!((accepted, unsent), (0, 7));
+    down.store(false, Ordering::SeqCst);
+
+    // It goes on with the first that was not sent and wraps around.
+    let start = f.clock.now().saturating_since(START);
+    let (accepted, unsent, next) = export(&f, &snapshot, next, f.deadline(start + secs(5)));
+    assert_eq!((accepted, unsent), (5, 2));
+    assert_eq!(took(), [at(3), at(4), at(5), at(6), at(0)]);
+
+    // With the time it needs, the next is whole.
+    let start = f.clock.now().saturating_since(START);
+    let (accepted, unsent, _) = export(&f, &snapshot, next, f.deadline(start + secs(60)));
+    assert_eq!((accepted, unsent), (7, 0));
+    assert_eq!(took(), [at(1), at(2), at(3), at(4), at(5), at(6), at(0)]);
+}
+
 #[test]
 fn no_attempt_starts_when_no_time_is_left() {
     let f = fx(|_, _| status(200));
@@ -1111,6 +1221,41 @@ fn a_single_record_refused_as_a_cancel_arrives_is_kept() {
     let o = f.send_watched(&body, 1, Signal::Logs, Deadline::None, &mut caller);
     assert_eq!(o.state, State::Cancelled);
     assert_eq!((o.rejected, o.unsent), (0, 1));
+}
+
+/// It is kept to be sent again after the reload, also with the deadline past
+/// or a shutdown pending, and as a part of a request that was split.
+#[test]
+fn a_single_item_refused_with_a_reload_pending_is_left_to_be_sent_again() {
+    for (signal, code) in [(Signal::Metrics, 400), (Signal::Logs, 413)] {
+        let body = |n| match signal {
+            Signal::Metrics => metrics_body(&ids(n)),
+            Signal::Logs => logs_body(&ids(n)),
+        };
+        for shutdown in [false, true] {
+            // The answer takes all the time there is.
+            let f = fx_with(move |_, _| status(code), secs(5), &[], secs(10));
+            f.wait.shutdown.store(shutdown, Ordering::SeqCst);
+            let mut caller = Caller::cancelling(1);
+            let o = f.send_watched(&body(1), 1, signal, f.deadline(secs(5)), &mut caller);
+            assert_eq!((o.state, o.unsent), (State::Cancelled, 1));
+            assert_eq!((o.rejected, o.dropped), (0, 0));
+            assert_eq!(o.leftover, Leftover::Whole);
+            assert_eq!(o.last_failure, Some(Failure::Status(code)));
+        }
+        // Two items are refused and split; the reload comes with the refusal
+        // of the first.
+        let f = fx(move |_, _| status(code));
+        let mut caller = Caller::cancelling(2);
+        let o = f.send_watched(&body(2), 2, signal, Deadline::None, &mut caller);
+        assert_eq!((o.state, o.unsent), (State::Cancelled, 2));
+        assert_eq!((o.rejected, o.dropped), (0, 0));
+        let Leftover::Parts(parts) = &o.leftover else {
+            panic!("{:?}", o.leftover)
+        };
+        assert_eq!(ids_of_parts(parts, signal), ids(2));
+        assert_eq!(f.poster.calls().len(), 2);
+    }
 }
 
 #[test]
@@ -1479,6 +1624,486 @@ fn a_single_log_record_that_is_refused_is_rejected_and_the_rest_go_through() {
 }
 
 #[test]
+fn a_single_log_record_that_is_too_large_for_the_server_is_rejected() {
+    for code in [400, 413] {
+        let f = fx(move |_, _| status(code));
+        let o = f.send(&logs_body(&ids(1)), 1, Signal::Logs, Deadline::None);
+        assert_eq!(o.state, State::Done);
+        assert_eq!((o.accepted, o.rejected, o.dropped, o.unsent), (0, 1, 0, 0));
+        assert_eq!(o.last_failure, Some(Failure::Status(code)));
+        assert_eq!(o.too_large, 0);
+        assert_eq!(o.leftover, Leftover::Nothing);
+        assert_eq!(f.poster.calls().len(), 1);
+        assert!(f.pauses().is_empty());
+    }
+}
+
+/// Sends `names` with a limit of `max_bytes`, to a server that accepts all.
+fn capped(names: &[String], signal: Signal, max_bytes: usize) -> (SendOutcome, Vec<Vec<String>>) {
+    let f = fx(|_, _| status(200));
+    let body = match signal {
+        Signal::Metrics => metrics_body(names),
+        Signal::Logs => logs_body(names),
+    };
+    let items = names.len() as u64;
+    let request = Request {
+        max_bytes,
+        ..request(&body, items, signal, Deadline::None, Interrupt::OnShutdown)
+    };
+    let o = f.sender.send(&request, &mut ());
+    let calls = f.poster.calls();
+    assert!(calls.iter().all(|c| c.body.len() <= max_bytes.max(1)));
+    let sent = calls
+        .iter()
+        .map(|c| ids_of(&c.body, signal).unwrap())
+        .collect();
+    (o, sent)
+}
+
+#[test]
+fn a_record_above_the_byte_limit_is_never_posted_and_the_rest_is() {
+    for at in 0..5 {
+        let mut names = ids(5);
+        names[at] = "x".repeat(2_000);
+        let (o, sent) = capped(&names, Signal::Logs, 1_000);
+        assert_eq!(o.state, State::Done, "{at}");
+        assert_eq!((o.accepted, o.rejected, o.dropped, o.unsent), (4, 1, 0, 0));
+        assert_eq!(o.leftover, Leftover::Nothing, "{at}");
+        assert_eq!((o.retries, &o.last_failure), (0, &Some(Failure::TooLarge)));
+        let mut want = names.clone();
+        want.remove(at);
+        assert_eq!(sent.concat(), want, "{at}");
+    }
+    // Alone, and nothing is left of it.
+    let (o, sent) = capped(&["x".repeat(2_000)], Signal::Logs, 1_000);
+    assert_eq!((o.rejected, o.unsent), (1, 0));
+    assert_eq!((o.state, &o.leftover), (State::Done, &Leftover::Nothing));
+    assert!(sent.is_empty());
+    // A point counts as dropped, as one that the server refused.
+    let (o, _) = capped(&["x".repeat(2_000)], Signal::Metrics, 1_000);
+    assert_eq!((o.dropped, o.rejected, o.unsent), (1, 0, 0));
+    assert_eq!(o.last_failure, Some(Failure::TooLarge));
+}
+
+#[test]
+fn a_record_above_the_byte_limit_is_no_failed_attempt() {
+    let mut names = ids(3);
+    names[2] = "x".repeat(2_000);
+    let f = fx(|_, n| if n == 0 { status(503) } else { status(200) });
+    let body = logs_body(&names);
+    let request = Request {
+        max_bytes: 1_000,
+        ..request(
+            &body,
+            3,
+            Signal::Logs,
+            Deadline::None,
+            Interrupt::OnShutdown,
+        )
+    };
+    let mut caller = Caller::default();
+    let o = f.sender.send(&request, &mut caller);
+    assert_eq!((o.accepted, o.rejected, o.retries), (2, 1, 1));
+    // The last failure is the one that rejected a record.
+    assert_eq!(o.last_failure, Some(Failure::TooLarge));
+    let got: Vec<Reason> = caller.failures.iter().map(|f| f.0.reason).collect();
+    assert_eq!(got, [Reason::Status(503)]);
+}
+
+#[test]
+fn what_is_above_the_byte_limit_is_counted_whatever_fails_after_it() {
+    for signal in [Signal::Metrics, Signal::Logs] {
+        for at in [0, 2] {
+            let mut names = ids(3);
+            names[at] = "x".repeat(2_000);
+            let body = match signal {
+                Signal::Metrics => metrics_body(&names),
+                Signal::Logs => logs_body(&names),
+            };
+            let f = fx(|_, n| if n == 0 { status(503) } else { status(200) });
+            let request = Request {
+                max_bytes: 1_000,
+                ..request(&body, 3, signal, Deadline::None, Interrupt::OnShutdown)
+            };
+            let o = f.sender.send(&request, &mut ());
+            assert_eq!(o.too_large, 1, "{at}");
+            assert_eq!((o.accepted, o.rejected + o.dropped, o.retries), (2, 1, 1));
+            let last = if at == 0 {
+                Failure::Status(503)
+            } else {
+                Failure::TooLarge
+            };
+            assert_eq!(o.last_failure, Some(last), "{at}");
+        }
+    }
+    // Each is counted, and one that the server refused is not.
+    let mut names = ids(4);
+    names[0] = "x".repeat(2_000);
+    names[3] = "y".repeat(2_000);
+    let body = logs_body(&names);
+    let f = fx(refuse_bad(Signal::Logs, "id00001", 413));
+    let request = Request {
+        max_bytes: 1_000,
+        ..request(
+            &body,
+            4,
+            Signal::Logs,
+            Deadline::None,
+            Interrupt::OnShutdown,
+        )
+    };
+    let o = f.sender.send(&request, &mut ());
+    assert_eq!((o.too_large, o.rejected, o.accepted), (2, 3, 1));
+}
+
+#[test]
+fn a_body_above_the_byte_limit_is_halved_until_it_fits() {
+    for signal in [Signal::Metrics, Signal::Logs] {
+        let names = ids(64);
+        let whole = match signal {
+            Signal::Metrics => metrics_body(&names),
+            Signal::Logs => logs_body(&names),
+        };
+        let (o, sent) = capped(&names, signal, whole.len());
+        assert_eq!((o.accepted, sent.len()), (64, 1), "the limit is included");
+        let (o, sent) = capped(&names, signal, whole.len() - 1);
+        assert_eq!((o.accepted, sent.len()), (64, 2));
+        assert_eq!(sent.concat(), names);
+    }
+    // Nothing fits in zero bytes, as nothing fits in one.
+    let (o, sent) = capped(&ids(3), Signal::Logs, 0);
+    assert_eq!((o.rejected, sent.len()), (3, 0));
+}
+
+#[test]
+fn a_body_above_the_byte_limit_that_does_not_decode_is_dropped_as_a_whole() {
+    let junk = vec![0xff_u8; 40];
+    let f = fx(|_, _| status(200));
+    let request = Request {
+        max_bytes: 39,
+        ..request(
+            &junk,
+            7,
+            Signal::Logs,
+            Deadline::None,
+            Interrupt::OnShutdown,
+        )
+    };
+    let o = f.sender.send(&request, &mut ());
+    assert_eq!((o.rejected, o.unsent, o.state), (7, 0, State::Done));
+    assert_eq!(o.too_large, 0);
+    assert_eq!(o.last_failure, Some(Failure::Undecodable));
+    assert!(f.poster.calls().is_empty());
+}
+
+/// What a block leaves of `names`, of which the one at `at` is above a limit
+/// of 1 000 bytes.
+fn left_by_a_block(at: usize) -> (Vec<String>, SendOutcome, Vec<LeftPart>) {
+    let mut names = ids(4);
+    names[at] = "x".repeat(2_000);
+    let body = logs_body(&names);
+    let f = fx(|_, _| status(401));
+    let request = Request {
+        max_bytes: 1_000,
+        ..request(
+            &body,
+            4,
+            Signal::Logs,
+            Deadline::None,
+            Interrupt::OnShutdown,
+        )
+    };
+    let o = f.sender.send(&request, &mut ());
+    assert!(matches!(o.state, State::Blocked { .. }), "{:?}", o.state);
+    assert_eq!(o.last_failure, Some(Failure::Status(401)));
+    let Leftover::Parts(parts) = o.leftover.clone() else {
+        panic!("{:?}", o.leftover)
+    };
+    (names, o, parts)
+}
+
+fn ids_of_parts(parts: &[LeftPart], signal: Signal) -> Vec<String> {
+    parts
+        .iter()
+        .flat_map(|p| ids_of(&p.body, signal).unwrap())
+        .collect()
+}
+
+#[test]
+fn what_is_left_behind_a_record_above_the_byte_limit_holds_nothing_above_it() {
+    let (names, o, parts) = left_by_a_block(0);
+    assert_eq!((o.rejected, o.unsent), (1, 3));
+    assert_eq!(ids_of_parts(&parts, Signal::Logs), names[1..]);
+    assert!(parts.iter().all(|p| p.body.len() <= 1_000));
+}
+
+/// What was not reached is left as it was split so far, also above the limit:
+/// the send of that part halves it.
+#[test]
+fn a_part_that_is_left_above_the_byte_limit_is_halved_when_it_is_sent() {
+    for at in 0..4 {
+        let (names, o, parts) = left_by_a_block(at);
+        // The records before the first post are dealt with.
+        let reached = usize::from(at == 0);
+        assert_eq!((o.rejected, o.unsent), (reached as u64, 4 - reached as u64));
+        assert_eq!(ids_of_parts(&parts, Signal::Logs), names[reached..]);
+        let above = parts.iter().filter(|p| p.body.len() > 1_000).count();
+        assert_eq!(above, 1 - reached, "{at}");
+        let (mut sent, mut rejected) = (Vec::new(), 0);
+        for p in &parts {
+            let names = ids_of(&p.body, Signal::Logs).unwrap();
+            assert_eq!(names.len() as u64, p.items);
+            // It never posts a body above the limit.
+            let (o, posted) = capped(&names, Signal::Logs, 1_000);
+            assert_eq!(o.state, State::Done);
+            rejected += o.rejected;
+            sent.extend(posted.concat());
+        }
+        let mut want = names.clone();
+        want.remove(at);
+        assert_eq!(sent, want[..], "{at}");
+        assert_eq!(rejected + o.rejected, 1, "{at}");
+    }
+}
+
+/// A clock that moves by a second whenever it is read.
+#[derive(Debug)]
+struct Ticking(Arc<TestClock>);
+
+impl Clock for Ticking {
+    fn now(&self) -> Mono {
+        let now = self.0.now();
+        self.0.advance(S);
+        now
+    }
+}
+
+/// A wait with a shutdown that is requested when it is asked about for the
+/// `at`-th time.
+#[derive(Debug)]
+struct ShutdownAt {
+    at: usize,
+    asked: AtomicUsize,
+}
+
+impl Wait for ShutdownAt {
+    fn wait(
+        &self,
+        _: Option<BorrowedFd<'_>>,
+        _: Interest,
+        _: Duration,
+        _: Interrupt,
+    ) -> io::Result<Woken> {
+        panic!("nothing waits");
+    }
+
+    fn shutdown_requested(&self) -> bool {
+        self.asked.fetch_add(1, Ordering::SeqCst) + 1 >= self.at
+    }
+}
+
+/// A sender as that of `fx`, with this wait and clock.
+fn sender_on(f: &Fx, wait: Arc<dyn Wait>, clock: Arc<dyn Clock>) -> Sender<Arc<FakePoster>> {
+    Sender::with_parts(
+        f.poster.clone(),
+        wait,
+        clock,
+        Arc::new(Fixed(0.0)),
+        Arc::new(|| AT),
+        secs(10),
+    )
+}
+
+/// 64 records, the first above any limit of these tests and each body of more
+/// than one record too: halving would go on to that record and reject it.
+fn uneven(signal: Signal) -> (Vec<String>, Vec<u8>) {
+    let mut names = ids(64);
+    names[0] = "x".repeat(2_000);
+    let body = match signal {
+        Signal::Metrics => metrics_body(&names),
+        Signal::Logs => logs_body(&names),
+    };
+    (names, body)
+}
+
+/// The outcome of a send of [`uneven`] that ended as `state` after `halvings`:
+/// each leaves one part more, and nothing was posted, rejected or dropped.
+fn assert_ended(o: &SendOutcome, f: &Fx, signal: Signal, state: State, halvings: usize) {
+    assert_eq!(o.state, state);
+    assert_eq!((o.accepted, o.rejected, o.dropped, o.unsent), (0, 0, 0, 64));
+    assert_eq!(o.last_failure, None);
+    assert!(f.poster.calls().is_empty());
+    assert_eq!(f.poster.prepares.load(Ordering::SeqCst), 0);
+    if halvings == 0 {
+        assert_eq!(o.leftover, Leftover::Whole);
+        return;
+    }
+    let Leftover::Parts(parts) = &o.leftover else {
+        panic!("{:?}", o.leftover)
+    };
+    assert_eq!(parts.len(), halvings + 1);
+    assert_eq!(ids_of_parts(parts, signal), uneven(signal).0);
+}
+
+fn capped_request<'a>(
+    body: &'a [u8],
+    signal: Signal,
+    deadline: Deadline,
+    mode: Interrupt,
+) -> Request<'a> {
+    Request {
+        max_bytes: 100,
+        ..request(body, 64, signal, deadline, mode)
+    }
+}
+
+#[test]
+fn halving_for_the_byte_limit_ends_at_the_deadline() {
+    for signal in [Signal::Metrics, Signal::Logs] {
+        let body = uneven(signal).1;
+        for halvings in 0..4 {
+            let f = fx(|_, _| status(200));
+            let sender = sender_on(&f, f.wait.clone(), Arc::new(Ticking(f.clock.clone())));
+            // The clock is read once before each halving.
+            let deadline = f.deadline(secs(halvings as u64));
+            let request = capped_request(&body, signal, deadline, Interrupt::OnShutdown);
+            let o = sender.send(&request, &mut ());
+            assert_ended(&o, &f, signal, State::Expired, halvings);
+        }
+    }
+}
+
+#[test]
+fn halving_for_the_byte_limit_ends_at_a_shutdown() {
+    let body = uneven(Signal::Logs).1;
+    for halvings in 0..4 {
+        let f = fx(|_, _| status(200));
+        let wait = Arc::new(ShutdownAt {
+            at: halvings + 1,
+            asked: AtomicUsize::new(0),
+        });
+        let sender = sender_on(&f, wait, f.clock.clone());
+        let request = capped_request(&body, Signal::Logs, Deadline::None, Interrupt::OnShutdown);
+        let o = sender.send(&request, &mut ());
+        assert_ended(&o, &f, Signal::Logs, State::Stopped, halvings);
+    }
+    // The last send after SIGTERM goes on.
+    let f = fx(|_, _| status(200));
+    f.wait.shutdown.store(true, Ordering::SeqCst);
+    let request = capped_request(&body, Signal::Logs, Deadline::None, Interrupt::Ignore);
+    let o = f.sender.send(&request, &mut ());
+    assert_eq!((o.state, o.unsent, o.rejected), (State::Done, 0, 1));
+    assert_eq!(o.accepted, 63);
+}
+
+#[test]
+fn halving_for_the_byte_limit_ends_at_a_cancel() {
+    let body = uneven(Signal::Logs).1;
+    for halvings in 0..4 {
+        let f = fx(|_, _| status(200));
+        let mut caller = Caller::cancelling(halvings + 1);
+        let request = capped_request(&body, Signal::Logs, Deadline::None, Interrupt::OnShutdown);
+        let o = f.sender.send(&request, &mut caller);
+        assert_ended(&o, &f, Signal::Logs, State::Cancelled, halvings);
+        assert_eq!(caller.asked, halvings + 1);
+    }
+}
+
+/// The deadline comes before a shutdown, and both before a cancel.
+#[test]
+fn the_deadline_and_a_shutdown_win_over_a_cancel_before_a_halving() {
+    let body = uneven(Signal::Logs).1;
+    for (expired, shutdown, state) in [
+        (true, true, State::Expired),
+        (true, false, State::Expired),
+        (false, true, State::Stopped),
+        (false, false, State::Cancelled),
+    ] {
+        let f = fx(|_, _| status(200));
+        f.wait.shutdown.store(shutdown, Ordering::SeqCst);
+        let deadline = f.deadline(secs(u64::from(!expired)));
+        let request = capped_request(&body, Signal::Logs, deadline, Interrupt::OnShutdown);
+        let o = f.sender.send(&request, &mut Caller::cancelling(1));
+        assert_ended(&o, &f, Signal::Logs, state, 0);
+    }
+}
+
+#[test]
+fn a_refused_body_is_not_halved_after_the_deadline_or_a_shutdown() {
+    for (n, unsent) in [(8, 8), (2, 2), (1, 0)] {
+        let body = logs_body(&ids(n));
+        // The answer takes all the time there is.
+        let f = fx_with(|_, _| status(413), secs(5), &[], secs(10));
+        let o = f.send(&body, n as u64, Signal::Logs, f.deadline(secs(5)));
+        assert_eq!((o.unsent, o.rejected), (unsent, 1 - unsent.min(1)));
+        // A single record was refused, and that stands.
+        let (state, left) = if n == 1 {
+            (State::Done, Leftover::Nothing)
+        } else {
+            (State::Expired, Leftover::Whole)
+        };
+        assert_eq!((o.state, &o.leftover), (state, &left));
+        // A shutdown that the post does not see.
+        for mode in [Interrupt::OnShutdown, Interrupt::Ignore] {
+            let f = fx(move |c, _| {
+                let records = ids_of(&c.body, Signal::Logs).unwrap().len();
+                status(if n > 1 && records == 1 { 200 } else { 413 })
+            });
+            f.wait.shutdown.store(true, Ordering::SeqCst);
+            let request = request(&body, n as u64, Signal::Logs, Deadline::None, mode);
+            let o = f.sender.send(&request, &mut ());
+            if n == 1 {
+                assert_eq!(o.state, State::Done);
+            } else if mode == Interrupt::OnShutdown {
+                assert_eq!((o.state, &o.leftover), (State::Stopped, &Leftover::Whole));
+                assert_eq!(f.poster.calls().len(), 1);
+            } else {
+                assert_eq!((o.state, o.accepted), (State::Done, n as u64));
+            }
+        }
+    }
+}
+
+/// The same between two refusals: what was split so far is left.
+#[test]
+fn a_refused_half_is_not_halved_after_the_deadline_or_a_shutdown() {
+    let refuse = |c: &Call, _| {
+        let records = ids_of(&c.body, Signal::Logs).unwrap().len();
+        status(if records == 1 { 200 } else { 413 })
+    };
+    let body = logs_body(&ids(8));
+    let assert_left = |f: &Fx, o: &SendOutcome, state| {
+        assert_eq!((o.state, o.unsent, o.accepted), (state, 8, 0));
+        assert_eq!(f.poster.calls().len(), 2);
+        let Leftover::Parts(parts) = &o.leftover else {
+            panic!("{:?}", o.leftover)
+        };
+        assert_eq!(parts.iter().map(|p| p.items).collect::<Vec<_>>(), [4, 4]);
+        assert_eq!(ids_of_parts(parts, Signal::Logs), ids(8));
+    };
+    // The second answer takes the rest of the time.
+    let f = fx_with(refuse, S, &[], secs(10));
+    let o = f.send(&body, 8, Signal::Logs, f.deadline(secs(2)));
+    assert_left(&f, &o, State::Expired);
+    // A shutdown that comes between the two, looked at once for each refusal.
+    let f = fx(refuse);
+    let wait = Arc::new(ShutdownAt {
+        at: 2,
+        asked: AtomicUsize::new(0),
+    });
+    let sender = sender_on(&f, wait, f.clock.clone());
+    let request = request(
+        &body,
+        8,
+        Signal::Logs,
+        Deadline::None,
+        Interrupt::OnShutdown,
+    );
+    let o = sender.send(&request, &mut ());
+    assert_left(&f, &o, State::Stopped);
+}
+
+#[test]
 fn the_calls_of_a_split_are_bounded_by_the_halvings() {
     let n = 1024;
     let f = fx(refuse_bad(Signal::Logs, "id00500", 413));
@@ -1723,6 +2348,7 @@ fn options(url: &str) -> ClientOptions {
         compression: Compression::Gzip,
         tls: TlsSettings::default(),
         otlp_timeout: secs(5),
+        version: "0",
     }
 }
 
