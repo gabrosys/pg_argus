@@ -108,11 +108,11 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 
-4. CloudNativePG code (commit b379692e218f1527b4fced8231533e01fe580d26)
+4. CloudNativePG code (commit 1a61c1ac9f8d18b31857a6ad874bd2021ae4309c)
 ------------------------------------------------------------------------
 
 Source:  https://github.com/cloudnative-pg/cloudnative-pg, commit
-         b379692e218f1527b4fced8231533e01fe580d26
+         1a61c1ac9f8d18b31857a6ad874bd2021ae4309c
 Used in: the default queries of CNPG embedded in or recorded by the fixtures
          (crates/argus-core/tests/fixtures/recorded/ and samples.json), and
          the Go code that tools/cnpg-fixtures builds and runs.
@@ -325,11 +325,11 @@ Licence: Apache License, Version 2.0. The repository has no NOTICE file.
    limitations under the License.
 
 
-5. CloudNativePG documentation (commit b379692e218f1527b4fced8231533e01fe580d26)
+5. CloudNativePG documentation (commit 1a61c1ac9f8d18b31857a6ad874bd2021ae4309c)
 --------------------------------------------------------------------------------
 
 Source:  https://github.com/cloudnative-pg/cloudnative-pg, folder docs, commit
-         b379692e218f1527b4fced8231533e01fe580d26
+         1a61c1ac9f8d18b31857a6ad874bd2021ae4309c
 Used in: the examples of the Monitoring page and other pages, embedded in the
          documents of crates/argus-core/tests/fixtures/yaml.json (the page/
          entries) and in samples.json. The examples are copied, and the

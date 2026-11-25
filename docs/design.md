@@ -14,7 +14,7 @@ On CNPG, pg_argus is loaded as an image-volume extension. Elsewhere it is instal
 
 ### 1.1 Goals for v1
 
-1. Run unmodified CNPG custom-query files and export the series that CNPG documents for the same input: same metric names (with `pg_argus.metric_prefix = 'cnpg'`), label sets, metric types and values (section 6). The parity target is the CNPG Monitoring page for 1.31. That version has no release candidate as of 2026-11-24, so the target is the page on CNPG `main` at commit `b379692e` (<https://cloudnative-pg.io/docs/devel/monitoring/>). It moves to the 1.31 release candidate and then to 1.31.0 when they appear. Where this document states a rule, the document applies; where it is silent, the page applies; and where the page gives no detail, the exporter code of the same commit decides.
+1. Run unmodified CNPG custom-query files and export the series that CNPG documents for the same input: same metric names (with `pg_argus.metric_prefix = 'cnpg'`), label sets, metric types and values (section 6). The parity target is the CNPG Monitoring page for 1.31. The target is the page of 1.31.0-rc1, commit `1a61c1ac` (<https://cloudnative-pg.io/docs/devel/monitoring/>), and it moves to 1.31.0 when that appears. Where this document states a rule, the document applies; where it is silent, the page applies; and where the page gives no detail, the exporter code of the same commit decides.
 2. Export the rows of any configured SQL query as OTLP log records, either as a snapshot on every run or incrementally with a persisted cursor (section 7).
 3. Ship PostgreSQL server logs from `jsonlog` files on servers not managed by CNPG (section 8).
 4. Need no sidecar, no database password, no `pg_hba.conf` entry and no client connection slot.
@@ -1026,7 +1026,7 @@ The prototype did not cover these points:
 
 ## Appendix A. Upstream facts this design depends on
 
-Versions: PostgreSQL `REL_18_STABLE` (rows added after the prototype checked against 18.7); CNPG `main` at `b379692e`, the parity target; pgrx v0.20.1; ureq 3.5.2; opentelemetry-proto 0.33.1; OpenTelemetry Collector `main` (release v0.166.0).
+Versions: PostgreSQL `REL_18_STABLE` (rows added after the prototype checked against 18.7); CNPG `main` at `b379692e`, whose monitoring page, default queries and metrics code are the same in the parity target, 1.31.0-rc1; pgrx v0.20.1; ureq 3.5.2; opentelemetry-proto 0.33.1; OpenTelemetry Collector `main` (release v0.166.0).
 
 | Fact | Source |
 |---|---|
