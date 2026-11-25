@@ -20,7 +20,12 @@ pub enum Interest {
     Write,
     /// Readable or writable.
     ReadWrite,
-    /// Neither; only hangup and error end the wait early.
+    /// No descriptor event: the wait ends only at the timeout or a
+    /// shutdown, and the descriptor, hangup and error included, is ignored.
+    /// `WaitLatchOrSocket` adds the socket to its wait set only when a
+    /// `WL_SOCKET_*` bit is set (`backend/storage/ipc/latch.c`, PostgreSQL
+    /// 16 to 19: `if (wakeEvents & WL_SOCKET_MASK)`), and an event mask of
+    /// none is what this variant maps to.
     None,
 }
 
@@ -28,7 +33,8 @@ pub enum Interest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Woken {
     /// The descriptor is ready for the interest. Hangup and error count as
-    /// ready, so the next read or write reports them.
+    /// ready, so the next read or write reports them. Never returned for
+    /// [`Interest::None`].
     Ready,
     /// The timeout has passed on the monotonic clock.
     TimedOut,
@@ -52,12 +58,15 @@ pub enum Interrupt {
 /// Contract of [`Wait::wait`]:
 ///
 /// - It returns [`Woken::Ready`] when `fd` is ready for `interest`; hangup
-///   and error count as ready.
+///   and error count as ready. With [`Interest::None`] the descriptor is
+///   ignored, as `WaitLatchOrSocket` ignores a socket without a `WL_SOCKET_*`
+///   bit.
 /// - It returns [`Woken::TimedOut`] only when `timeout` has passed on the
 ///   monotonic clock.
 /// - With [`Interrupt::OnShutdown`] it returns [`Woken::Shutdown`] when a
 ///   shutdown is pending on entry or arrives during the wait. A pending
-///   shutdown wins over a ready descriptor.
+///   shutdown wins over a ready descriptor on every return, also when both
+///   are found by the same wake.
 /// - A wake without a shutdown, for example a reload, resets the latch and
 ///   the wait goes on for the time that is left. The postmaster's death does
 ///   not return; the implementation exits the process.
@@ -67,6 +76,15 @@ pub enum Interrupt {
 ///   as far as the clock goes, without overflow.
 /// - `fd` may be `None`: a pure wait for the timeout or a shutdown.
 /// - An interrupted system call is retried inside.
+///
+/// Notes for implementers. PostgreSQL waits in whole milliseconds: the
+/// `timeout` of `WaitLatchOrSocket` is a `long` between 0 and `INT_MAX`
+/// (`Assert(timeout >= 0 && timeout <= INT_MAX)` in `WaitEventSetWait`,
+/// `backend/storage/ipc/latch.c` and `waiteventset.c`). An implementation
+/// rounds the time left up to whole milliseconds (never down, which would
+/// return early or spin on a sub-millisecond rest), clamps it to `INT_MAX`
+/// and loops until the monotonic deadline has passed. A caller therefore
+/// cannot count on a wait finer than 1 ms.
 pub trait Wait: std::fmt::Debug + Send + Sync + 'static {
     /// Waits as described in the trait documentation.
     ///
@@ -120,13 +138,17 @@ mod test_wait {
     use super::{Interest, Interrupt, Wait, Woken};
     use crate::clock::Mono;
 
-    /// The longest single `poll`, so that a very long timeout never reaches
-    /// the kernel's limits; the wait loops for the rest.
-    const SLICE: Duration = Duration::from_secs(3600);
+    /// The longest single `poll` in milliseconds: `INT_MAX`, as PostgreSQL
+    /// clamps; the wait loops for the rest.
+    const MAX_MS: u128 = i32::MAX as u128;
 
     /// A [`Wait`] on `poll`, with a socket pair as its latch.
     ///
-    /// Available with the `test-support` feature. [`TestWait::wake`] and
+    /// Available with the `test-support` feature. It waits in whole
+    /// milliseconds rounded up, as PostgreSQL does, and ignores the
+    /// descriptor for [`Interest::None`]. It does not test the retry after
+    /// an interrupted system call: that needs a signal handler, and this is
+    /// test support only. [`TestWait::wake`] and
     /// [`TestWait::request_shutdown`] may be called from another thread,
     /// which is how tests play the signal handler. Threads are allowed in
     /// test support only: no pg_argus process runs one (design S2).
@@ -172,8 +194,18 @@ mod test_wait {
             self.wake();
         }
 
-        /// How many times a wait has found the latch set and reset it.
-        /// Several [`TestWait::wake`] calls before one reset count once.
+        /// Marks a shutdown pending without setting the latch: a signal
+        /// handler that has set its flag and not yet reached `SetLatch`.
+        /// A test uses it to reach the ordering that `request_shutdown`
+        /// hides.
+        pub fn set_shutdown_without_wake(&self) {
+            self.shutdown.store(true, Ordering::SeqCst);
+        }
+
+        /// How many resets a wait has made: each time it found the latch
+        /// set it emptied it and counted once, however many
+        /// [`TestWait::wake`] calls came before. A return of
+        /// [`Woken::Shutdown`] on entry resets nothing and counts nothing.
         #[must_use]
         pub fn wakes(&self) -> u64 {
             self.wakes.load(Ordering::SeqCst)
@@ -215,13 +247,17 @@ mod test_wait {
                 if mode == Interrupt::OnShutdown && self.shutdown_requested() {
                     return Ok(Woken::Shutdown);
                 }
-                let slice = deadline.saturating_since(Mono::now()).min(SLICE);
+                let left = deadline.saturating_since(Mono::now());
+                let ms = left.as_nanos().div_ceil(1_000_000).min(MAX_MS);
+                let ms = u64::try_from(ms).unwrap_or(u64::from(i32::MAX.unsigned_abs()));
+                let slice = Duration::from_millis(ms);
                 let ts = Timespec {
                     tv_sec: i64::try_from(slice.as_secs()).unwrap_or(i64::MAX),
                     tv_nsec: i64::from(slice.subsec_nanos()),
                 };
                 let mut fds = vec![PollFd::new(&self.rx, PollFlags::IN)];
-                if let Some(fd) = fd {
+                // Without a socket bit PostgreSQL does not watch the socket.
+                if let (Some(fd), true) = (fd, interest != Interest::None) {
                     fds.push(PollFd::from_borrowed_fd(fd, flags(interest)));
                 }
                 match poll(&mut fds, Some(&ts)) {
@@ -241,8 +277,12 @@ mod test_wait {
                         ready = !rev.is_empty();
                     }
                 }
-                if mode == Interrupt::OnShutdown && latch && self.shutdown_requested() {
-                    self.reset();
+                // Shutdown wins over a descriptor found by the same poll, also
+                // when the handler has set its flag but not yet the latch.
+                if mode == Interrupt::OnShutdown && self.shutdown_requested() {
+                    if latch {
+                        self.reset();
+                    }
                     return Ok(Woken::Shutdown);
                 }
                 if ready {

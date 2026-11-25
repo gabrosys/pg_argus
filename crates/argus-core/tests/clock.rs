@@ -68,6 +68,18 @@ fn mono_arithmetic_is_checked() {
 }
 
 #[test]
+fn mono_checked_add_rejects_two_to_the_64_nanoseconds() {
+    // 2^64 ns = 18_446_744_073 s and 709_551_616 ns.
+    let d = Duration::new(18_446_744_073, 709_551_616);
+    assert_eq!(Mono::from_nanos(0).checked_add(d), None);
+    let just_under = Duration::new(18_446_744_073, 709_551_615);
+    assert_eq!(
+        Mono::from_nanos(0).checked_add(just_under),
+        Some(Mono::from_nanos(u64::MAX))
+    );
+}
+
+#[test]
 fn mono_now_does_not_go_back_and_moves() {
     let a = Mono::now();
     assert!(a.as_nanos() > 0);

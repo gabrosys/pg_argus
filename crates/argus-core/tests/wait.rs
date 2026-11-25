@@ -155,12 +155,7 @@ fn hangup_counts_as_ready() {
     let w = tw();
     let (a, b) = UnixStream::pair().unwrap();
     drop(b);
-    for interest in [
-        Interest::Read,
-        Interest::Write,
-        Interest::ReadWrite,
-        Interest::None,
-    ] {
+    for interest in [Interest::Read, Interest::Write, Interest::ReadWrite] {
         let r = w
             .wait(
                 Some(a.as_fd()),
@@ -301,33 +296,107 @@ fn shutdown_during_a_wait_returns_quickly() {
 
 #[test]
 fn shutdown_returns_within_20_ms_of_the_request() {
+    // Each run must be under 1 s even on a loaded machine; the best of five
+    // must meet the 20 ms of the brief.
+    let mut best = Duration::MAX;
+    for _ in 0..5 {
+        let w = tw();
+        let w2 = Arc::clone(&w);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            let at = Instant::now();
+            w2.request_shutdown();
+            tx.send(at).unwrap();
+        });
+        let r = w
+            .wait(
+                None,
+                Interest::None,
+                Duration::from_secs(30),
+                Interrupt::OnShutdown,
+            )
+            .unwrap();
+        let back = Instant::now();
+        h.join().unwrap();
+        let took = back.duration_since(rx.recv().unwrap());
+        assert_eq!(r, Woken::Shutdown);
+        assert!(took < SLACK, "{took:?}");
+        best = best.min(took);
+    }
+    assert!(best < Duration::from_millis(20), "best {best:?}");
+}
+
+#[test]
+fn interest_none_ignores_the_descriptor_hangup_included() {
+    // WaitLatchOrSocket adds the socket only with a WL_SOCKET_* bit.
     let w = tw();
+    let (a, b) = UnixStream::pair().unwrap();
+    drop(b);
+    let r = w
+        .wait(
+            Some(a.as_fd()),
+            Interest::None,
+            Duration::from_millis(20),
+            Interrupt::OnShutdown,
+        )
+        .unwrap();
+    assert_eq!(r, Woken::TimedOut);
+}
+
+#[test]
+fn timeouts_are_whole_milliseconds_rounded_up() {
+    let w = tw();
+    for timeout in [Duration::from_micros(100), Duration::from_micros(900)] {
+        let t = Instant::now();
+        let r = w
+            .wait(None, Interest::None, timeout, Interrupt::OnShutdown)
+            .unwrap();
+        assert_eq!(r, Woken::TimedOut);
+        assert!(t.elapsed() >= Duration::from_millis(1), "{timeout:?}");
+    }
+    // Zero stays a single poll.
+    let t = Instant::now();
+    w.wait(None, Interest::None, Duration::ZERO, Interrupt::OnShutdown)
+        .unwrap();
+    assert!(t.elapsed() < SLACK);
+}
+
+#[test]
+fn shutdown_wins_over_a_descriptor_that_becomes_ready_with_it() {
+    // The handler has set the flag but not yet the latch; the descriptor
+    // becomes ready after that, so poll reports only the descriptor.
+    let w = tw();
+    let (a, mut b) = UnixStream::pair().unwrap();
     let w2 = Arc::clone(&w);
-    let (tx, rx) = std::sync::mpsc::channel();
     let h = thread::spawn(move || {
         thread::sleep(Duration::from_millis(50));
-        let at = Instant::now();
-        w2.request_shutdown();
-        tx.send(at).unwrap();
+        w2.set_shutdown_without_wake();
+        b.write_all(b"x").unwrap();
+        b
     });
     let r = w
         .wait(
-            None,
-            Interest::None,
+            Some(a.as_fd()),
+            Interest::Read,
             Duration::from_secs(30),
             Interrupt::OnShutdown,
         )
         .unwrap();
-    let back = Instant::now();
-    h.join().unwrap();
-    let at = rx.recv().unwrap();
+    drop(h.join().unwrap());
     assert_eq!(r, Woken::Shutdown);
-    // The brief asks for 20 ms; a loaded machine gets a second of slack.
-    assert!(
-        back.duration_since(at) < SLACK,
-        "{:?}",
-        back.duration_since(at)
-    );
+    assert_eq!(w.wakes(), 0);
+}
+
+#[test]
+fn shutdown_return_on_entry_does_not_reset_the_latch() {
+    let w = tw();
+    w.request_shutdown();
+    let r = w
+        .wait(None, Interest::None, Duration::ZERO, Interrupt::OnShutdown)
+        .unwrap();
+    assert_eq!(r, Woken::Shutdown);
+    assert_eq!(w.wakes(), 0);
 }
 
 #[test]
