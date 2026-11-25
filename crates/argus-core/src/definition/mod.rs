@@ -29,6 +29,8 @@ use std::sync::Arc;
 pub use compile::{
     CompileOptions, Compiled, CompiledColumn, Disabled, Kind, MetricDef, Role, compile,
 };
+pub(crate) use fingerprint::of_shape;
+
 pub use error::{DefinitionError, Warning, WarningKind};
 
 use crate::yaml;

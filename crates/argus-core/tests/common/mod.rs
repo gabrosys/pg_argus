@@ -10,8 +10,12 @@
     reason = "each test binary uses some of these helpers, and a test reports a failure by panicking"
 )]
 
+use std::sync::Arc;
+
 use argus_core::convert::histogram::HistogramValue;
 use argus_core::definition::{CompileOptions, Compiled, compile, parse_file};
+use argus_core::result::RunResult;
+use argus_core::snapshot::{Applied, EntryKey, QueryDef, Snapshot};
 use argus_core::value::Value;
 use serde_json::Value as Json;
 
@@ -239,5 +243,31 @@ pub fn count_differs(cell: &Owned) -> bool {
         Owned::Int(i) | Owned::Unix(i) => *i < 0,
         Owned::Float(f) => !(f.trunc() >= 0.0 && *f < 18_446_744_073_709_551_616.0),
         _ => false,
+    }
+}
+
+/// Runs of a snapshot whose planning is up to date.
+pub trait Planned {
+    /// Tells the entry to hold `def`, then gives it a result of `def`.
+    fn hold_and_apply(
+        &mut self,
+        key: EntryKey,
+        def: Arc<QueryDef>,
+        observed_unix_nanos: u64,
+        result: RunResult,
+    ) -> Applied;
+}
+
+impl Planned for Snapshot {
+    fn hold_and_apply(
+        &mut self,
+        key: EntryKey,
+        def: Arc<QueryDef>,
+        observed_unix_nanos: u64,
+        result: RunResult,
+    ) -> Applied {
+        let fingerprint = def.fingerprint;
+        self.hold(key.clone(), def);
+        self.apply(&key, &fingerprint, observed_unix_nanos, result)
     }
 }

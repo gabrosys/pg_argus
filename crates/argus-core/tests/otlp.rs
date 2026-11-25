@@ -24,9 +24,9 @@ use argus_core::otlp::{
     Cursor, EncodedRequest, Encoder, Resource, ResourceInput, parse_resource_attributes,
 };
 use argus_core::result::{Limits, RunBuilder, RunResult};
-use argus_core::snapshot::{EntryKey, Position, QueryDef, Snapshot};
+use argus_core::snapshot::{EntryKey, Position, QueryDef, RunFailure, Snapshot};
 use argus_core::value::Value;
-use common::built;
+use common::{Planned, built};
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
@@ -90,7 +90,7 @@ fn add_counters(s: &mut Snapshot, c: &Compiled, d: &Arc<QueryDef>, db: &str, n: 
         .map(|l| vec![Value::Text(l), Value::Float(7.0)])
         .collect();
     let r = run(c, &["l", "c"], &rows);
-    s.apply(key("q", db), Arc::clone(d), at, r);
+    s.hold_and_apply(key("q", db), Arc::clone(d), at, r);
 }
 
 fn all(e: &Encoder, s: &Snapshot, r: &Resource, cursor: &mut Cursor) -> Vec<EncodedRequest> {
@@ -187,7 +187,7 @@ fn mixed() -> Snapshot {
         ],
     );
     let mut s = Snapshot::new(100);
-    s.apply(key("q", "a"), d, 1_000, r);
+    s.hold_and_apply(key("q", "a"), d, 1_000, r);
     s
 }
 
@@ -317,7 +317,7 @@ fn a_histogram_has_bounds_cumulative_counts_and_a_start_time() {
     ];
     let r = run(&c, &["l", "h", "h_bucket", "h_sum", "h_count"], &rows);
     let mut s = Snapshot::new(100);
-    s.apply(key("q", "a"), d, 900, r);
+    s.hold_and_apply(key("q", "a"), d, 900, r);
     let reqs = all(
         &encoder(2000, 1 << 24),
         &s,
@@ -388,7 +388,7 @@ fn points_of_one_metric_share_a_metric_in_order_of_appearance() {
                 Value::Float(2.0),
             ]],
         );
-        s.apply(key("q", db), Arc::clone(&d), 1, r);
+        s.hold_and_apply(key("q", db), Arc::clone(&d), 1, r);
     }
     let reqs = all(
         &encoder(2000, 1 << 24),
@@ -525,7 +525,7 @@ fn a_point_above_the_byte_limit_is_dropped_and_counted() {
     ];
     let r = run(&c, &["l", "c"], &rows);
     let mut s = Snapshot::new(100);
-    s.apply(key("q", "a"), d, 1, r);
+    s.hold_and_apply(key("q", "a"), d, 1, r);
     let reqs = all(
         &encoder(100, 1_000),
         &s,
@@ -560,7 +560,7 @@ fn a_dropped_point_at_the_end_of_the_export_is_reported() {
         &[vec![Value::Text(&big), Value::Float(2.0)]],
     );
     let mut s = Snapshot::new(100);
-    s.apply(key("q", "a"), d, 1, r);
+    s.hold_and_apply(key("q", "a"), d, 1, r);
     let reqs = all(
         &encoder(100, 1_000),
         &s,
@@ -597,7 +597,7 @@ fn put(s: &mut Snapshot, c: &Compiled, d: &Arc<QueryDef>, db: &str, labels: &[&s
         .map(|l| vec![Value::Text(l), Value::Float(1.0)])
         .collect();
     let r = run(c, &["l", "c"], &rows);
-    s.apply(key("q", db), Arc::clone(d), 10, r);
+    s.hold_and_apply(key("q", db), Arc::clone(d), 10, r);
 }
 
 /// The place of the series of `db` in [`per_database`].
@@ -802,7 +802,7 @@ fn shuffle(s: &mut Snapshot, c: &Compiled, d: &Arc<QueryDef>, db: &str, rng: &mu
         })
         .collect();
     let r = run(c, &["l", "m", "c", "g"], &rows);
-    s.apply(key("q", db), Arc::clone(d), 10, r);
+    s.hold_and_apply(key("q", db), Arc::clone(d), 10, r);
 }
 
 #[test]
@@ -837,7 +837,9 @@ fn a_series_that_stays_is_sent_exactly_once_whatever_the_others_do() {
                 let db = DATABASES[rng.below(DATABASES.len())];
                 match rng.below(6) {
                     0 => s.retain(&|k, _| &*k.database != db),
-                    1 => s.fail(&key("q", db), argus_core::snapshot::RunFailure::Error),
+                    1 => {
+                        s.fail(&key("q", db), &d.fingerprint, RunFailure::Error);
+                    }
                     _ => shuffle(&mut s, &c, &d, db, &mut rng),
                 }
                 let now = ids(&s);
@@ -910,7 +912,7 @@ fn the_remaining_points_are_counted_without_encoding() {
     let mut cur = Cursor::start_after(None);
     put(&mut s, &c, &d, "e", &["a", "e"]);
     assert_eq!(cur.remaining_points(&s), 5);
-    s.fail(&key("q", "b"), argus_core::snapshot::RunFailure::Error);
+    s.fail(&key("q", "b"), &d.fingerprint, RunFailure::Error);
     assert_eq!(cur.remaining_points(&s), 4);
     // Nothing is left of a finished export, also when series are added.
     all(&encoder(100, 1 << 20), &s, &resource(), &mut cur);
@@ -928,7 +930,7 @@ fn a_winner_that_changes_during_the_export_is_sent_from_both_entries() {
     put(&mut s, &c, &d, "b", &["x", "y"]);
     let mut cur = Cursor::start_after(None);
     assert_eq!(one_point(&e, &s, &mut cur).unwrap(), "cnpg_q_c|l=x");
-    s.fail(&key("q", "a"), argus_core::snapshot::RunFailure::Error);
+    s.fail(&key("q", "a"), &d.fingerprint, RunFailure::Error);
     let rest = ids_of(&all(&e, &s, &resource(), &mut cur));
     assert_eq!(rest, ["cnpg_q_c|l=x", "cnpg_q_c|l=y"]);
     // The next export has one winner.

@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
-use super::Usage;
+use super::{Kind, MetricDef, Usage};
 
 const NAMESPACE: u8 = 1;
 const SQL: u8 = 2;
@@ -35,6 +35,11 @@ const MAPPING_KEY: u8 = 9;
 const MAPPING_VALUE: u8 = 10;
 const EXCLUDED: u8 = 11;
 const COLUMN_COUNT: u8 = 12;
+// Of `of_shape` only.
+const METRIC_COUNT: u8 = 13;
+const METRIC: u8 = 14;
+const KIND: u8 = 15;
+const LABEL: u8 = 16;
 
 /// A column as the fingerprint sees it: the definition, and whether
 /// `exclude_metrics` removed it.
@@ -97,6 +102,34 @@ pub(super) fn compute(
             }
         }
         field(&mut hash, EXCLUDED, &[u8::from(column.excluded)]);
+    }
+    hash.finalize().into()
+}
+
+const fn kind_text(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Counter => "counter",
+        Kind::Gauge => "gauge",
+        Kind::Histogram => "histogram",
+    }
+}
+
+/// The fingerprint of metrics that no query defines. It begins with another
+/// field than [`compute`], so it is never that of a query.
+pub(crate) fn of_shape(metrics: &[MetricDef], labels: &[String]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    field(
+        &mut hash,
+        METRIC_COUNT,
+        &(metrics.len() as u64).to_le_bytes(),
+    );
+    for metric in metrics {
+        field(&mut hash, METRIC, metric.name.as_bytes());
+        field(&mut hash, KIND, kind_text(metric.kind).as_bytes());
+        field(&mut hash, DESCRIPTION, metric.description.as_bytes());
+    }
+    for label in labels {
+        field(&mut hash, LABEL, label.as_bytes());
     }
     hash.finalize().into()
 }

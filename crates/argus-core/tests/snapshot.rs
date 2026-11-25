@@ -17,13 +17,15 @@ mod common;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use argus_core::convert::LabelSet;
 use argus_core::definition::{Compiled, Kind, MetricDef};
-use argus_core::result::{Limits, RunBuilder, RunResult, Series};
+use argus_core::result::{Dropped, Limits, RunBuilder, RunResult, SampleValue, Series};
 use argus_core::snapshot::{
-    Applied, EntryKey, Exported, Position, QueryDef, RunFailure, SampleRef, Snapshot,
+    Applied, EntryClass, EntryKey, Exported, Failed, Position, QueryDef, RunFailure, SampleRef,
+    Snapshot,
 };
 use argus_core::value::Value;
-use common::built;
+use common::{Planned, built};
 
 /// One label and the counter `c`.
 const COUNTER: &str =
@@ -99,7 +101,8 @@ impl One {
 
     fn apply(&mut self, at: u64, rows: &[(&str, f64)]) -> Applied {
         let r = counters(&self.c, rows);
-        self.s.apply(key("q", "a"), Arc::clone(&self.d), at, r)
+        self.s
+            .hold_and_apply(key("q", "a"), Arc::clone(&self.d), at, r)
     }
 
     /// The start time of each exported series, by label.
@@ -252,7 +255,7 @@ fn a_nan_is_exported_with_its_bits() {
     let odd = f64::from_bits(0x7ff8_0000_0000_0123);
     let mut r = counters(&o.c, &[("x", 1.0)]);
     r.series[0].value = argus_core::result::SampleValue::Number(odd);
-    o.s.apply(key("q", "a"), Arc::clone(&o.d), 1, r);
+    o.s.hold_and_apply(key("q", "a"), Arc::clone(&o.d), 1, r);
     let bits: Vec<u64> = o.s.iter().map(|e| number(&e).to_bits()).collect();
     assert_eq!(bits, [odd.to_bits()]);
 }
@@ -281,7 +284,7 @@ fn gauges_have_no_start_time() {
             &["g", "m", "d"],
             &[vec![Value::Int(1), Value::Text("on"), Value::Text("1s")]],
         );
-        s.apply(key("q", "a"), def(&c), at, r);
+        s.hold_and_apply(key("q", "a"), def(&c), at, r);
         let starts: Vec<Option<u64>> = s.iter().map(|e| e.start_unix_nanos).collect();
         assert_eq!(starts, [None, None, None]);
     }
@@ -303,7 +306,7 @@ fn a_histogram_resets_on_its_count() {
                 Value::Int(count),
             ]],
         );
-        s.apply(key("q", "a"), Arc::clone(&d), t, r);
+        s.hold_and_apply(key("q", "a"), Arc::clone(&d), t, r);
         let e = s.iter().next().unwrap();
         assert_eq!(e.metric.kind, Kind::Histogram);
         let SampleRef::Histogram(h) = e.value else {
@@ -366,21 +369,21 @@ fn a_failed_run_stops_the_export_and_keeps_starts_and_share() {
     for failure in FAILURES {
         let mut o = One::with_max(3);
         o.apply(100, &[("x", 5.0), ("y", 9.0)]);
-        o.s.fail(&key("q", "a"), failure);
+        o.s.fail(&key("q", "a"), &o.c.fingerprint, failure);
         assert_eq!(o.s.iter().count(), 0, "{failure:?}");
         assert_eq!(o.s.series_total(), 2, "{failure:?}");
         // The share is held against the other entries.
         let r = counters(&o.c, &[("z", 1.0), ("w", 1.0)]);
         assert_eq!(
-            o.s.apply(key("q", "b"), Arc::clone(&o.d), 150, r),
+            o.s.hold_and_apply(key("q", "b"), Arc::clone(&o.d), 150, r),
             Applied::Capped,
             "{failure:?}"
         );
-        o.s.fail(&key("q", "a"), failure);
+        o.s.fail(&key("q", "a"), &o.c.fingerprint, failure);
         // The next success goes on, with the observation of the last success.
         o.apply(300, &[("x", 6.0), ("y", 1.0)]);
         assert_eq!(got(&o.starts()), [("x", 100), ("y", 100)], "{failure:?}");
-        o.s.fail(&key("q", "a"), failure);
+        o.s.fail(&key("q", "a"), &o.c.fingerprint, failure);
         o.apply(400, &[("x", 5.0), ("y", 1.0)]);
         assert_eq!(got(&o.starts()), [("x", 300), ("y", 100)], "{failure:?}");
     }
@@ -391,7 +394,7 @@ fn a_failure_of_an_unknown_entry_does_nothing() {
     let mut o = One::new();
     o.apply(100, &[("x", 5.0)]);
     for failure in FAILURES {
-        o.s.fail(&key("q", "zz"), failure);
+        o.s.fail(&key("q", "zz"), &o.c.fingerprint, failure);
     }
     assert_eq!(o.s.iter().count(), 1);
     assert_eq!(o.s.series_total(), 1);
@@ -418,15 +421,15 @@ fn a_run_capped_by_the_builder_is_capped() {
     ];
     let capped = run_limited(&o.c, &["l", "c"], &rows, 1);
     assert_eq!(capped.capped_series, Some(2));
-    // Of an unknown entry nothing is kept.
+    // An entry without series has nothing to keep.
     assert_eq!(
-        o.s.apply(key("q", "a"), Arc::clone(&o.d), 50, capped.clone()),
+        o.s.hold_and_apply(key("q", "a"), Arc::clone(&o.d), 50, capped.clone()),
         Applied::Capped
     );
     assert_eq!(o.s.series_total(), 0);
     o.apply(100, &[("x", 5.0)]);
     assert_eq!(
-        o.s.apply(key("q", "a"), Arc::clone(&o.d), 200, capped),
+        o.s.hold_and_apply(key("q", "a"), Arc::clone(&o.d), 200, capped),
         Applied::Capped
     );
     assert_eq!(o.s.iter().count(), 0);
@@ -443,13 +446,13 @@ fn a_result_over_the_total_is_capped_and_stops_the_export() {
     let r = counters(&o.c, &[("a", 1.0), ("b", 1.0)]);
     let other = key("q", "b");
     assert_eq!(
-        o.s.apply(other.clone(), Arc::clone(&o.d), 100, r),
+        o.s.hold_and_apply(other.clone(), Arc::clone(&o.d), 100, r),
         Applied::Capped
     );
     assert_eq!(o.s.series_total(), 2);
     let r = counters(&o.c, &[("a", 1.0)]);
     assert_eq!(
-        o.s.apply(other, Arc::clone(&o.d), 110, r),
+        o.s.hold_and_apply(other, Arc::clone(&o.d), 110, r),
         Applied::Replaced
     );
     assert_eq!(o.s.series_total(), 3);
@@ -483,7 +486,7 @@ fn a_new_fingerprint_restarts_every_series() {
     assert_ne!(changed.fingerprint, o.c.fingerprint);
     let r = counters(&changed, &[("x", 6.0)]);
     assert_eq!(
-        o.s.apply(key("q", "a"), def(&changed), 200, r),
+        o.s.hold_and_apply(key("q", "a"), def(&changed), 200, r),
         Applied::Replaced
     );
     assert_eq!(got(&o.starts()), [("x", 200)]);
@@ -496,7 +499,7 @@ fn a_new_fingerprint_drops_the_old_series_even_when_capped() {
     let changed = built(&COUNTER.replace("query: q", "query: r"));
     let r = counters(&changed, &[("x", 6.0), ("y", 6.0), ("z", 6.0)]);
     assert_eq!(
-        o.s.apply(key("q", "a"), def(&changed), 200, r),
+        o.s.hold_and_apply(key("q", "a"), def(&changed), 200, r),
         Applied::Capped
     );
     assert_eq!(o.s.iter().count(), 0);
@@ -511,7 +514,7 @@ fn an_equal_fingerprint_takes_the_new_definition() {
     o.apply(100, &[("x", 5.0)]);
     let again = def(&built(COUNTER));
     let r = counters(&o.c, &[("x", 6.0)]);
-    o.s.apply(key("q", "a"), Arc::clone(&again), 200, r);
+    o.s.hold_and_apply(key("q", "a"), Arc::clone(&again), 200, r);
     assert_eq!(got(&o.starts()), [("x", 100)]);
     assert_eq!(Arc::strong_count(&again), 2);
     assert_eq!(Arc::strong_count(&o.d), 1);
@@ -522,10 +525,10 @@ fn retain_sees_key_and_fingerprint() {
     let a = built(COUNTER);
     let b = built(&COUNTER.replace("query: q", "query: r"));
     let mut s = Snapshot::new(100);
-    s.apply(key("q", "a"), def(&a), 1, counters(&a, &[("x", 1.0)]));
-    s.apply(key("q", "b"), def(&a), 1, counters(&a, &[("y", 1.0)]));
-    s.apply(key("r", "a"), def(&b), 1, counters(&b, &[("z", 1.0)]));
-    s.fail(&key("q", "b"), RunFailure::Error);
+    s.hold_and_apply(key("q", "a"), def(&a), 1, counters(&a, &[("x", 1.0)]));
+    s.hold_and_apply(key("q", "b"), def(&a), 1, counters(&a, &[("y", 1.0)]));
+    s.hold_and_apply(key("r", "a"), def(&b), 1, counters(&b, &[("z", 1.0)]));
+    s.fail(&key("q", "b"), &a.fingerprint, RunFailure::Error);
     s.retain(&|_, _| true);
     assert_eq!(s.series_total(), 3);
     s.retain(&|k, f| &*k.database != "b" && *f == a.fingerprint);
@@ -534,7 +537,7 @@ fn retain_sees_key_and_fingerprint() {
     s.retain(&|_, _| false);
     assert_eq!(s.series_total(), 0);
     // The starts went with the entries.
-    s.apply(key("q", "a"), def(&a), 9, counters(&a, &[("x", 2.0)]));
+    s.hold_and_apply(key("q", "a"), def(&a), 9, counters(&a, &[("x", 2.0)]));
     assert_eq!(got(&starts(&s)), [("x", 9)]);
 }
 
@@ -572,7 +575,7 @@ fn the_export_is_ordered_by_query_database_metric_and_labels() {
                 ]
             })
             .collect();
-        s.apply(
+        s.hold_and_apply(
             key(q, db),
             def(&c),
             1,
@@ -587,7 +590,7 @@ fn the_export_is_ordered_by_query_database_metric_and_labels() {
         })
         .collect();
     assert_eq!(view(&s), want);
-    assert_eq!(s.dropped_duplicates(), 0);
+    assert_eq!(s.dropped_duplicates_total(), 0);
 }
 
 #[test]
@@ -596,10 +599,10 @@ fn the_second_entry_with_the_same_series_is_dropped_and_counted() {
     let d = def(&c);
     let mut s = Snapshot::new(100);
     let apply = |s: &mut Snapshot, db: &str, at: u64, rows: &[(&str, f64)]| {
-        s.apply(key("q", db), Arc::clone(&d), at, counters(&c, rows));
+        s.hold_and_apply(key("q", db), Arc::clone(&d), at, counters(&c, rows));
     };
     apply(&mut s, "b", 1, &[("x", 2.0), ("y", 2.0)]);
-    assert_eq!(s.dropped_duplicates(), 0);
+    assert_eq!(s.dropped_duplicates_total(), 0);
     apply(&mut s, "a", 1, &[("x", 1.0)]);
     apply(&mut s, "c", 1, &[("x", 3.0), ("z", 3.0)]);
     assert_eq!(
@@ -610,7 +613,7 @@ fn the_second_entry_with_the_same_series_is_dropped_and_counted() {
             "q/c cnpg_q_c l=z 3"
         ]
     );
-    assert_eq!(s.dropped_duplicates(), 2);
+    assert_eq!(s.dropped_duplicates_total(), 2);
     // They count in the total.
     assert_eq!(s.series_total(), 5);
     // The same series again: same view, new values.
@@ -625,7 +628,7 @@ fn the_second_entry_with_the_same_series_is_dropped_and_counted() {
         ]
     );
     // When the first stops, the next takes its place.
-    s.fail(&key("q", "a"), RunFailure::Error);
+    s.fail(&key("q", "a"), &d.fingerprint, RunFailure::Error);
     assert_eq!(
         view(&s),
         [
@@ -634,16 +637,16 @@ fn the_second_entry_with_the_same_series_is_dropped_and_counted() {
             "q/c cnpg_q_c l=z 3"
         ]
     );
-    assert_eq!(s.dropped_duplicates(), 1);
+    assert_eq!(s.dropped_duplicates_total(), 1);
     s.retain(&|k, _| &*k.database != "b");
     assert_eq!(view(&s), ["q/c cnpg_q_c l=x 3", "q/c cnpg_q_c l=z 3"]);
-    assert_eq!(s.dropped_duplicates(), 0);
+    assert_eq!(s.dropped_duplicates_total(), 0);
     // Back again, with the series of the last success.
     apply(&mut s, "a", 3, &[("x", 11.0)]);
     assert_eq!(view(&s), ["q/a cnpg_q_c l=x 11", "q/c cnpg_q_c l=z 3"]);
     // As many series, another label.
     apply(&mut s, "a", 4, &[("w", 11.0)]);
-    assert_eq!(s.dropped_duplicates(), 0);
+    assert_eq!(s.dropped_duplicates_total(), 0);
     assert_eq!(s.iter().count(), 3);
 }
 
@@ -657,13 +660,13 @@ fn attributes_are_the_same_whatever_their_order() {
     );
     let row = |x, y| vec![Value::Text(x), Value::Text(y), Value::Int(1)];
     let mut s = Snapshot::new(100);
-    s.apply(
+    s.hold_and_apply(
         key("a", "d"),
         def(&a),
         1,
         run(&a, &["l", "m", "c"], &[row("1", "2"), row("3", "4")]),
     );
-    s.apply(
+    s.hold_and_apply(
         key("b", "d"),
         def(&b),
         1,
@@ -678,7 +681,7 @@ fn attributes_are_the_same_whatever_their_order() {
             "b/d cnpg_n_c m=3,l=4 1"
         ]
     );
-    assert_eq!(s.dropped_duplicates(), 1);
+    assert_eq!(s.dropped_duplicates_total(), 1);
 }
 
 #[test]
@@ -692,15 +695,15 @@ fn another_label_name_is_another_series() {
     let e = built("e:\n  query: q\n  name: n\n  metrics:\n  - c: {usage: GAUGE}\n");
     let mut s = Snapshot::new(100);
     let row = [vec![Value::Text(""), Value::Int(1)]];
-    s.apply(key("a", "d"), def(&a), 1, run(&a, &["l", "c"], &row));
-    s.apply(key("b", "d"), def(&b), 1, run(&b, &["m", "c"], &row));
-    s.apply(
+    s.hold_and_apply(key("a", "d"), def(&a), 1, run(&a, &["l", "c"], &row));
+    s.hold_and_apply(key("b", "d"), def(&b), 1, run(&b, &["m", "c"], &row));
+    s.hold_and_apply(
         key("e", "d"),
         def(&e),
         1,
         run(&e, &["c"], &[vec![Value::Int(1)]]),
     );
-    assert_eq!(s.dropped_duplicates(), 0);
+    assert_eq!(s.dropped_duplicates_total(), 0);
     assert_eq!(s.iter().count(), 3);
 }
 
@@ -713,7 +716,7 @@ fn a_later_kind_of_the_same_name_is_dropped() {
         "b:\n  query: q\n  name: n\n  metrics:\n  - l: {usage: LABEL}\n  - c: {usage: COUNTER}\n  - other: {usage: COUNTER}\n",
     );
     let mut s = Snapshot::new(100);
-    s.apply(
+    s.hold_and_apply(
         key("b", "d"),
         def(&counter),
         1,
@@ -727,7 +730,7 @@ fn a_later_kind_of_the_same_name_is_dropped() {
         ),
     );
     assert_eq!(s.iter().count(), 4);
-    s.apply(
+    s.hold_and_apply(
         key("a", "d"),
         def(&gauge),
         1,
@@ -746,13 +749,13 @@ fn a_later_kind_of_the_same_name_is_dropped() {
             "b/d cnpg_n_other l=y 9"
         ]
     );
-    assert_eq!(s.dropped_duplicates(), 2);
+    assert_eq!(s.dropped_duplicates_total(), 2);
     // An entry that is not exported decides nothing.
-    s.fail(&key("a", "d"), RunFailure::Timeout);
+    s.fail(&key("a", "d"), &gauge.fingerprint, RunFailure::Timeout);
     assert_eq!(s.iter().count(), 4);
-    assert_eq!(s.dropped_duplicates(), 0);
+    assert_eq!(s.dropped_duplicates_total(), 0);
     // Neither does one whose metric has no point.
-    s.apply(key("a", "d"), def(&gauge), 2, run(&gauge, &["l", "c"], &[]));
+    s.hold_and_apply(key("a", "d"), def(&gauge), 2, run(&gauge, &["l", "c"], &[]));
     assert_eq!(s.iter().count(), 4);
 }
 
@@ -766,15 +769,15 @@ fn one_query_with_a_name_twice_exports_the_first_metric() {
     );
     let row = [vec![Value::Int(1), Value::Int(2)]];
     let mut s = Snapshot::new(100);
-    s.apply(key("q", "d"), def(&same), 1, run(&same, &["a", "b"], &row));
-    s.apply(
+    s.hold_and_apply(key("q", "d"), def(&same), 1, run(&same, &["a", "b"], &row));
+    s.hold_and_apply(
         key("r", "d"),
         def(&kinds),
         1,
         run(&kinds, &["a", "b"], &row),
     );
     assert_eq!(view(&s), ["q/d cnpg_q_x  1", "r/d cnpg_r_x  1"]);
-    assert_eq!(s.dropped_duplicates(), 2);
+    assert_eq!(s.dropped_duplicates_total(), 2);
 }
 
 #[test]
@@ -782,7 +785,7 @@ fn a_series_of_an_unknown_metric_is_not_exported() {
     let mut o = One::new();
     let mut r = counters(&o.c, &[("x", 1.0), ("y", 1.0)]);
     r.series[1].metric = 7;
-    o.s.apply(key("q", "a"), Arc::clone(&o.d), 1, r);
+    o.s.hold_and_apply(key("q", "a"), Arc::clone(&o.d), 1, r);
     assert_eq!(view(&o.s), ["q/a cnpg_q_c l=x 1"]);
 }
 
@@ -804,7 +807,7 @@ fn an_export_resumes_after_any_position() {
         ("d", &[]),
         ("e", &[("q", 1.0)]),
     ] {
-        s.apply(key("q", db), Arc::clone(&d), 1, counters(&c, rows));
+        s.hold_and_apply(key("q", db), Arc::clone(&d), 1, counters(&c, rows));
     }
     let all = view(&s);
     assert_eq!(all.len(), 5);
@@ -841,21 +844,21 @@ fn a_position_outlives_its_entry_and_its_series() {
     /// The place of the label `l` in the database `db`.
     fn place(c: &Compiled, db: &str, l: &str) -> Position {
         let mut s = Snapshot::new(1);
-        s.apply(key("q", db), def(c), 1, counters(c, &[(l, 1.0)]));
+        s.hold_and_apply(key("q", db), def(c), 1, counters(c, &[(l, 1.0)]));
         s.iter().next().unwrap().position()
     }
-    s.apply(key("q", "a"), Arc::clone(&d), 1, rows(&["a0"]));
-    s.apply(key("q", "b"), Arc::clone(&d), 1, rows(&["b0", "b1", "b2"]));
-    s.apply(key("q", "c"), Arc::clone(&d), 1, rows(&["c0"]));
+    s.hold_and_apply(key("q", "a"), Arc::clone(&d), 1, rows(&["a0"]));
+    s.hold_and_apply(key("q", "b"), Arc::clone(&d), 1, rows(&["b0", "b1", "b2"]));
+    s.hold_and_apply(key("q", "c"), Arc::clone(&d), 1, rows(&["c0"]));
     let p = place(&c, "b", "b1");
     assert_eq!(
         after(&s, &p),
         ["q/b cnpg_q_c l=b2 1", "q/c cnpg_q_c l=c0 1"]
     );
     // Series before the position come and go.
-    s.apply(key("q", "b"), Arc::clone(&d), 2, rows(&["b2"]));
+    s.hold_and_apply(key("q", "b"), Arc::clone(&d), 2, rows(&["b2"]));
     assert_eq!(after(&s, &p)[0], "q/b cnpg_q_c l=b2 1");
-    s.apply(
+    s.hold_and_apply(
         key("q", "b"),
         Arc::clone(&d),
         3,
@@ -863,17 +866,17 @@ fn a_position_outlives_its_entry_and_its_series() {
     );
     assert_eq!(after(&s, &p)[0], "q/b cnpg_q_c l=b2 1");
     // So do the series of the position and those after it.
-    s.apply(key("q", "b"), Arc::clone(&d), 4, rows(&["b0", "b10", "b2"]));
+    s.hold_and_apply(key("q", "b"), Arc::clone(&d), 4, rows(&["b0", "b10", "b2"]));
     assert_eq!(after(&s, &p)[0], "q/b cnpg_q_c l=b10 1");
-    s.apply(key("q", "b"), Arc::clone(&d), 5, rows(&["b0", "b1"]));
+    s.hold_and_apply(key("q", "b"), Arc::clone(&d), 5, rows(&["b0", "b1"]));
     assert_eq!(after(&s, &p), ["q/c cnpg_q_c l=c0 1"]);
     // Not exported, then gone.
-    s.fail(&key("q", "b"), RunFailure::Error);
+    s.fail(&key("q", "b"), &d.fingerprint, RunFailure::Error);
     assert_eq!(after(&s, &p)[0], "q/c cnpg_q_c l=c0 1");
     s.retain(&|k, _| &*k.database != "b");
     assert_eq!(after(&s, &p)[0], "q/c cnpg_q_c l=c0 1");
     // An entry that comes between is found.
-    s.apply(key("q", "bb"), Arc::clone(&d), 6, rows(&["0"]));
+    s.hold_and_apply(key("q", "bb"), Arc::clone(&d), 6, rows(&["0"]));
     assert_eq!(after(&s, &p)[0], "q/bb cnpg_q_c l=0 1");
     // Past the end, before the beginning, and the extremes.
     let mut last = place(&c, "c", "c0");
@@ -891,7 +894,7 @@ fn a_result_that_is_not_sorted_is_sorted() {
     let sorted = view(&o.s);
     let mut r = counters(&o.c, &[("a", 1.0), ("b", 2.0), ("c", 3.0)]);
     r.series.reverse();
-    o.s.apply(key("q", "a"), Arc::clone(&o.d), 200, r);
+    o.s.hold_and_apply(key("q", "a"), Arc::clone(&o.d), 200, r);
     assert_eq!(view(&o.s), sorted);
     assert_eq!(got(&o.starts()), [("a", 100), ("b", 100), ("c", 100)]);
 }
@@ -989,10 +992,20 @@ fn random_runs_match_a_naive_model() {
         let at = step * 10;
         match rng.below(10) {
             0 => {
-                snapshot.fail(&key(&id.0, &id.1), RunFailure::Error);
-                if let Some(e) = model.get_mut(&id) {
-                    e.exported = false;
-                }
+                // Of an older definition, a failure changes nothing.
+                let same = model
+                    .get_mut(&id)
+                    .filter(|e| e.fingerprint == c.fingerprint);
+                let want = match same {
+                    Some(e) => {
+                        e.exported = false;
+                        Failed::Stopped
+                    }
+                    None => Failed::Outdated,
+                };
+                let failure = RunFailure::Error;
+                let failed = snapshot.fail(&key(&id.0, &id.1), &c.fingerprint, failure);
+                assert_eq!(failed, want);
             }
             1 if rng.below(4) == 0 => {
                 snapshot.retain(&|k, _| *k != key(&id.0, &id.1));
@@ -1061,10 +1074,12 @@ fn random_runs_match_a_naive_model() {
                 };
                 if over {
                     capped += 1;
-                    if let Some(mut e) = old {
-                        e.exported = false;
-                        model.insert(id.clone(), e);
-                    }
+                    let mut e = old.unwrap_or(ModelEntry {
+                        series: BTreeMap::new(),
+                        ..new
+                    });
+                    e.exported = false;
+                    model.insert(id.clone(), e);
                 } else {
                     model.insert(id.clone(), new);
                 }
@@ -1073,7 +1088,10 @@ fn random_runs_match_a_naive_model() {
                 } else {
                     Applied::Replaced
                 };
-                assert_eq!(snapshot.apply(key(&id.0, &id.1), def(c), at, r), want);
+                assert_eq!(
+                    snapshot.hold_and_apply(key(&id.0, &id.1), def(c), at, r),
+                    want
+                );
             }
         }
         // Not read after every step, so that changes also add up.
@@ -1096,7 +1114,12 @@ fn random_runs_match_a_naive_model() {
                 })
                 .collect();
             assert_eq!(got, lines, "step {step}");
-            assert_eq!(snapshot.dropped_duplicates(), dropped, "step {step}");
+            assert_eq!(snapshot.dropped_duplicates_total(), dropped, "step {step}");
+            let by_entry: usize = model
+                .keys()
+                .map(|(q, db)| snapshot.dropped_duplicates(&key(q, db)))
+                .sum();
+            assert_eq!(by_entry, dropped, "step {step}");
             duplicates += dropped;
         }
         let total: usize = model.values().map(|e| e.series.len()).sum();
@@ -1130,7 +1153,7 @@ fn a_lower_series_limit_drops_nothing_held_and_caps_later_runs() {
     // Another entry would take the total past the new limit.
     let r = counters(&o.c, &[("w", 1.0)]);
     assert_eq!(
-        o.s.apply(key("q", "b"), Arc::clone(&o.d), 2, r),
+        o.s.hold_and_apply(key("q", "b"), Arc::clone(&o.d), 2, r),
         Applied::Capped
     );
     assert_eq!(o.s.series_total(), 3);
@@ -1153,4 +1176,280 @@ fn a_lower_series_limit_drops_nothing_held_and_caps_later_runs() {
     // As for a new snapshot, the limit never passes what the index can hold.
     o.s.set_max_series_total(usize::MAX);
     assert_eq!(o.apply(6, &[("x", 1.0)]), Applied::Replaced);
+}
+
+// --- definitions -------------------------------------------------------------
+
+#[test]
+fn a_result_of_another_definition_is_refused() {
+    let a = built(COUNTER);
+    let b = built(&COUNTER.replace("query: q", "query: r"));
+    let k = key("q", "a");
+    let mut s = Snapshot::new(100);
+    let late = |s: &mut Snapshot, at| s.apply(&k, &a.fingerprint, at, counters(&a, &[("x", 1.0)]));
+    // An entry that was never planned.
+    assert_eq!(late(&mut s, 1), Applied::Outdated);
+    assert_eq!(
+        s.fail(&k, &a.fingerprint, RunFailure::Error),
+        Failed::Outdated
+    );
+    s.hold(k.clone(), def(&a));
+    assert_eq!(late(&mut s, 2), Applied::Replaced);
+    // A reload to `b`: the series of `a` go at once, and what is left of its
+    // runs is refused, before and after the first run of `b`.
+    s.hold(k.clone(), def(&b));
+    assert_eq!((s.iter().count(), s.series_total()), (0, 0));
+    assert_eq!(late(&mut s, 3), Applied::Outdated);
+    assert_eq!(
+        s.apply(&k, &b.fingerprint, 4, counters(&b, &[("x", 5.0)])),
+        Applied::Replaced
+    );
+    assert_eq!(late(&mut s, 5), Applied::Outdated);
+    assert_eq!(
+        s.fail(&k, &a.fingerprint, RunFailure::Timeout),
+        Failed::Outdated
+    );
+    assert_eq!(view(&s), ["q/a cnpg_q_c l=x 5"]);
+    assert_eq!(got(&starts(&s)), [("x", 4)]);
+    assert_eq!(
+        s.fail(&k, &b.fingerprint, RunFailure::Timeout),
+        Failed::Stopped
+    );
+    assert_eq!(s.iter().count(), 0);
+    // Removed: results that arrive later are refused, capped ones too.
+    s.retain(&|_, _| false);
+    let mut capped = counters(&b, &[]);
+    capped.capped_series = Some(9);
+    assert_eq!(s.apply(&k, &b.fingerprint, 6, capped), Applied::Outdated);
+    assert_eq!(s.series_total(), 0);
+}
+
+#[test]
+fn holding_the_same_definition_again_keeps_everything() {
+    let mut o = One::new();
+    o.apply(100, &[("x", 5.0), ("y", 5.0)]);
+    let again = def(&built(COUNTER));
+    o.s.hold(key("q", "a"), Arc::clone(&again));
+    assert_eq!(got(&o.starts()), [("x", 100), ("y", 100)]);
+    assert_eq!(o.s.series_total(), 2);
+    // The new definition is the one that is held.
+    assert_eq!(Arc::strong_count(&again), 2);
+    assert_eq!(Arc::strong_count(&o.d), 1);
+    // Also while the entry is not exported.
+    o.s.fail(&key("q", "a"), &o.c.fingerprint, RunFailure::Error);
+    o.s.hold(key("q", "a"), Arc::clone(&o.d));
+    assert_eq!(o.s.series_total(), 2);
+    assert_eq!(o.s.iter().count(), 0);
+}
+
+#[test]
+fn a_held_definition_frees_the_place_of_a_duplicate() {
+    let a = built(COUNTER);
+    let b = built(&COUNTER.replace("query: q", "query: r"));
+    let mut s = Snapshot::new(100);
+    for db in ["a", "b"] {
+        s.hold_and_apply(key("q", db), def(&a), 1, counters(&a, &[("x", 1.0)]));
+    }
+    assert_eq!(view(&s), ["q/a cnpg_q_c l=x 1"]);
+    s.hold(key("q", "a"), def(&b));
+    assert_eq!(view(&s), ["q/b cnpg_q_c l=x 1"]);
+    assert_eq!(s.dropped_duplicates_total(), 0);
+}
+
+// --- duplicates by entry -----------------------------------------------------
+
+#[test]
+fn duplicates_are_counted_for_the_entry_that_loses() {
+    let c = built(COUNTER);
+    let d = def(&c);
+    let mut s = Snapshot::new(100);
+    let apply = |s: &mut Snapshot, db: &str, rows: &[(&str, f64)]| {
+        s.hold_and_apply(key("q", db), Arc::clone(&d), 1, counters(&c, rows));
+    };
+    apply(&mut s, "a", &[("m", 1.0), ("x", 1.0)]);
+    // Dropped in the middle, at the end, and all of them.
+    apply(&mut s, "b", &[("b", 2.0), ("m", 2.0), ("n", 2.0)]);
+    apply(&mut s, "c", &[("c", 3.0), ("x", 3.0)]);
+    apply(&mut s, "d", &[("m", 4.0), ("x", 4.0)]);
+    apply(&mut s, "e", &[]);
+    let by_entry = |s: &Snapshot| {
+        ["a", "b", "c", "d", "e", "zz"].map(|db| s.dropped_duplicates(&key("q", db)))
+    };
+    assert_eq!(by_entry(&s), [0, 1, 1, 2, 0, 0]);
+    assert_eq!(s.dropped_duplicates_total(), 4);
+    // The level now, not a sum: reading it changes nothing.
+    assert_eq!(by_entry(&s), [0, 1, 1, 2, 0, 0]);
+    // An entry that is not exported drops nothing, and the next one wins.
+    s.fail(&key("q", "a"), &d.fingerprint, RunFailure::Error);
+    assert_eq!(by_entry(&s), [0, 0, 0, 2, 0, 0]);
+    s.fail(&key("q", "d"), &d.fingerprint, RunFailure::Error);
+    assert_eq!(by_entry(&s), [0; 6]);
+    // More series than a word of the bitmap, all dropped.
+    let labels: Vec<String> = (0..200).map(|i| format!("{i:03}")).collect();
+    let many: Vec<(&str, f64)> = labels.iter().map(|l| (l.as_str(), 1.0)).collect();
+    let mut s = Snapshot::new(1000);
+    apply(&mut s, "a", &many);
+    apply(&mut s, "b", &many);
+    apply(&mut s, "c", &many[..70]);
+    assert_eq!(by_entry(&s), [0, 200, 70, 0, 0, 0]);
+}
+
+// --- self-metrics --------------------------------------------------------------
+
+fn self_def(names: &[(&str, Kind)], labels: &[&str]) -> Arc<QueryDef> {
+    let metrics = names
+        .iter()
+        .map(|(name, kind)| MetricDef {
+            name: (*name).to_owned(),
+            kind: *kind,
+            description: Arc::from(""),
+        })
+        .collect();
+    let labels = labels.iter().map(|l| (*l).to_owned()).collect();
+    Arc::new(QueryDef::self_metrics(metrics, labels))
+}
+
+fn self_result(rows: &[(u32, &[&str], f64)]) -> RunResult {
+    RunResult {
+        series: rows
+            .iter()
+            .map(|(metric, labels, v)| Series {
+                metric: *metric,
+                labels: Arc::new(LabelSet::new(*labels).unwrap()),
+                value: SampleValue::Number(*v),
+            })
+            .collect(),
+        dropped: Dropped::default(),
+        capped_series: None,
+    }
+}
+
+const RUNS: &str = "argus_self_query_runs_total";
+
+#[test]
+fn self_metrics_are_exported_like_the_others() {
+    let mut o = One::new();
+    o.apply(100, &[("x", 5.0)]);
+    let d = self_def(
+        &[(RUNS, Kind::Counter), ("argus_self_check", Kind::Gauge)],
+        &["query"],
+    );
+    assert_eq!(d.class, EntryClass::SelfMetrics);
+    assert_eq!(o.d.class, EntryClass::Query);
+    let k = key("argus_self", "");
+    let r = self_result(&[(0, &["q"], 3.0), (1, &["c"], 1.0)]);
+    assert_eq!(
+        o.s.hold_and_apply(k.clone(), Arc::clone(&d), 200, r),
+        Applied::Replaced
+    );
+    assert_eq!(
+        view(&o.s),
+        [
+            "argus_self/ argus_self_query_runs_total query=q 3",
+            "argus_self/ argus_self_check query=c 1",
+            "q/a cnpg_q_c l=x 5"
+        ]
+    );
+    // Start times as for queries.
+    let r = self_result(&[(0, &["q"], 1.0)]);
+    assert_eq!(o.s.apply(&k, &d.fingerprint, 300, r), Applied::Replaced);
+    assert_eq!(o.s.iter().next().unwrap().start_unix_nanos, Some(200));
+    // Their own total.
+    assert_eq!((o.s.series_total(), o.s.self_metrics_total()), (1, 1));
+    // A superuser drops the queries, not these.
+    o.s.retain(&|_, _| false);
+    assert_eq!((o.s.series_total(), o.s.self_metrics_total()), (0, 1));
+    assert_eq!(o.s.iter().count(), 1);
+}
+
+#[test]
+fn kinds_and_duplicates_hold_for_self_metrics() {
+    let gauges = self_def(&[("cnpg_q_c", Kind::Gauge)], &["l"]);
+    let counters_def = self_def(&[("cnpg_q_c", Kind::Counter)], &["l"]);
+    let mut o = One::new();
+    o.apply(100, &[("x", 5.0), ("y", 5.0)]);
+    let r = || self_result(&[(0, &["x"], 1.0)]);
+    o.s.hold_and_apply(key("z", ""), Arc::clone(&counters_def), 1, r());
+    assert_eq!(o.s.dropped_duplicates(&key("z", "")), 1);
+    o.s.hold_and_apply(key("a", ""), gauges, 1, r());
+    assert_eq!(o.s.dropped_duplicates(&key("q", "a")), 2);
+    assert_eq!(view(&o.s), ["a/ cnpg_q_c l=x 1"]);
+}
+
+#[test]
+fn self_metrics_are_never_rejected_and_take_their_reserve() {
+    let mut o = One::with_max(5);
+    let d = self_def(&[(RUNS, Kind::Counter)], &["query"]);
+    let k = key("argus_self", "");
+    let of = |n: usize| {
+        let names: Vec<String> = (0..n).map(|i| i.to_string()).collect();
+        let rows: Vec<[&str; 1]> = names.iter().map(|n| [n.as_str()]).collect();
+        let rows: Vec<(u32, &[&str], f64)> = rows.iter().map(|l| (0, &l[..], 1.0)).collect();
+        self_result(&rows)
+    };
+    assert_eq!(o.s.query_series_limit(), 5);
+    o.s.set_reserved(3);
+    assert_eq!(o.s.query_series_limit(), 2);
+    assert_eq!(
+        o.apply(1, &[("x", 1.0), ("y", 1.0), ("z", 1.0)]),
+        Applied::Capped
+    );
+    assert_eq!(o.apply(1, &[("x", 1.0), ("y", 1.0)]), Applied::Replaced);
+    // Within the reserve, nothing changes for the queries.
+    o.s.hold_and_apply(k.clone(), Arc::clone(&d), 1, of(3));
+    assert_eq!((o.s.query_series_limit(), o.s.self_metrics_total()), (2, 3));
+    assert_eq!(o.apply(2, &[("x", 1.0), ("y", 1.0)]), Applied::Replaced);
+    // Past the reserve and the whole limit: not rejected, and the queries
+    // have what is left.
+    assert_eq!(o.s.apply(&k, &d.fingerprint, 2, of(4)), Applied::Replaced);
+    assert_eq!(o.s.query_series_limit(), 1);
+    assert_eq!(o.apply(3, &[("x", 1.0), ("y", 1.0)]), Applied::Capped);
+    assert_eq!(o.s.apply(&k, &d.fingerprint, 3, of(9)), Applied::Replaced);
+    assert_eq!((o.s.query_series_limit(), o.s.self_metrics_total()), (0, 9));
+    assert_eq!(o.s.series_total(), 2);
+    // Fewer again.
+    assert_eq!(o.s.apply(&k, &d.fingerprint, 4, of(0)), Applied::Replaced);
+    assert_eq!((o.s.query_series_limit(), o.s.self_metrics_total()), (2, 0));
+    assert_eq!(o.apply(5, &[("x", 1.0), ("y", 1.0)]), Applied::Replaced);
+    // The limit and the reserve are set apart.
+    o.s.set_max_series_total(10);
+    assert_eq!(o.s.query_series_limit(), 7);
+    o.s.set_reserved(usize::MAX);
+    assert_eq!(o.s.query_series_limit(), 0);
+    o.s.set_reserved(0);
+    assert_eq!(o.s.query_series_limit(), 10);
+}
+
+#[test]
+fn an_entry_that_changes_its_class_changes_its_total() {
+    let mut o = One::new();
+    o.apply(1, &[("x", 1.0), ("y", 1.0)]);
+    let d = self_def(&[(RUNS, Kind::Counter)], &["query"]);
+    let k = key("q", "a");
+    o.s.hold_and_apply(
+        k.clone(),
+        Arc::clone(&d),
+        2,
+        self_result(&[(0, &["q"], 1.0)]),
+    );
+    assert_eq!((o.s.series_total(), o.s.self_metrics_total()), (0, 1));
+    o.apply(3, &[("x", 1.0), ("y", 1.0)]);
+    assert_eq!((o.s.series_total(), o.s.self_metrics_total()), (2, 0));
+}
+
+#[test]
+fn self_metrics_of_another_shape_have_another_fingerprint() {
+    let base = self_def(&[(RUNS, Kind::Counter)], &["query"]);
+    for other in [
+        self_def(&[(RUNS, Kind::Gauge)], &["query"]),
+        self_def(&[("argus_self_x", Kind::Counter)], &["query"]),
+        self_def(&[(RUNS, Kind::Counter)], &["database"]),
+        self_def(&[(RUNS, Kind::Counter)], &["query", "database"]),
+        self_def(&[(RUNS, Kind::Counter); 2], &["query"]),
+        self_def(&[], &[RUNS, "query"]),
+    ] {
+        assert_ne!(base.fingerprint, other.fingerprint);
+    }
+    let again = self_def(&[(RUNS, Kind::Counter)], &["query"]);
+    assert_eq!(base.fingerprint, again.fingerprint);
 }

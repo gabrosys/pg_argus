@@ -355,12 +355,9 @@ fn scenario(name: &str) {
         }
         let result = b.finish();
         let started = Instant::now();
-        let applied = snapshot.apply(
-            EntryKey::new(p.query, p.database.as_str()),
-            Arc::clone(def),
-            1_000,
-            result,
-        );
+        let key = EntryKey::new(p.query, p.database.as_str());
+        snapshot.hold(key.clone(), Arc::clone(def));
+        let applied = snapshot.apply(&key, &def.fingerprint, 1_000, result);
         assert_eq!(applied, Applied::Replaced);
         apply_time += started.elapsed();
     }

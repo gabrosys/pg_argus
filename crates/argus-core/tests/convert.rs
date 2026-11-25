@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 
-use argus_core::convert::{ResultPlan, RowError, SampleError, labels, number};
+use argus_core::convert::{LabelSet, ResultPlan, RowError, SampleError, labels, number};
 use argus_core::definition::{Compiled, Kind, Role};
 use argus_core::value::Value;
 use serde_json::Value as Json;
@@ -527,4 +527,22 @@ fn every_scalar_sample_matches_cnpg() {
     assert!(unseen.is_empty(), "exceptions not needed: {unseen:?}");
     eprintln!("compared {compared}, skipped {skipped}, predicate {no_run}, rows {rows}");
     assert_eq!((compared, skipped, no_run, rows), COUNTS);
+}
+
+#[test]
+fn a_label_set_is_made_of_strings() {
+    let set = LabelSet::new(["a", "", "è"]).unwrap();
+    assert_eq!(set.iter().collect::<Vec<_>>(), ["a", "", "è"]);
+    assert_eq!((set.len(), set.is_empty()), (3, false));
+    assert!(LabelSet::new(Vec::<String>::new()).unwrap().is_empty());
+    // As a row gives it, and told apart by where the values end.
+    let c = built(
+        "q:\n  query: q\n  metrics:\n  - l: {usage: LABEL}\n  - m: {usage: LABEL}\n  - g: {usage: GAUGE}\n",
+    );
+    let row = [Value::Text("ab"), Value::Text("c"), Value::Int(1)];
+    let of_row = labels(&c, &["l", "m", "g"], &row, 10).unwrap();
+    assert_eq!(of_row, LabelSet::new(["ab", "c"]).unwrap());
+    assert_ne!(of_row, LabelSet::new(["a", "bc"]).unwrap());
+    assert!(of_row > LabelSet::new(["a", "bc"]).unwrap());
+    assert!(of_row < LabelSet::new(["ab", "c", ""]).unwrap());
 }

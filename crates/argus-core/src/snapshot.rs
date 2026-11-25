@@ -3,7 +3,8 @@
 //!
 //! A [`Snapshot`] keeps one entry per (query, database): the samples of its
 //! last successful run, their start times, and their share of
-//! `pg_argus.max_series_total`. [`Snapshot::apply`] takes the result of a run,
+//! `pg_argus.max_series_total`. [`Snapshot::hold`] says what an entry
+//! is for, [`Snapshot::apply`] takes the result of a run,
 //! [`Snapshot::fail`] a run without one, and [`Snapshot::iter`] gives what is
 //! exported.
 //!
@@ -43,7 +44,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::convert::LabelSet;
 use crate::convert::histogram::HistogramValue;
-use crate::definition::{Compiled, Kind, MetricDef};
+use crate::definition::{Compiled, Kind, MetricDef, of_shape};
 use crate::result::{RunResult, SampleValue, Series};
 
 /// What identifies an entry. Entries are ordered by query, then by database.
@@ -66,15 +67,29 @@ impl EntryKey {
     }
 }
 
-/// What the export needs of a query. The entries of a query share it.
+/// What an entry holds, which decides how its series are limited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EntryClass {
+    /// The series of a query, within
+    /// [`Snapshot::query_series_limit`].
+    Query,
+    /// Self-metrics (design section 10.1), which are never rejected and use
+    /// the [reserve](Snapshot::set_reserved).
+    SelfMetrics,
+}
+
+/// What the export needs of a query, or of a set of self-metrics. The entries
+/// of a query share it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryDef {
-    /// [`Compiled::fingerprint`]
+    /// What identifies the definition: [`Compiled::fingerprint`] for a query.
     pub fingerprint: [u8; 32],
     /// [`Compiled::metrics`]
     pub metrics: Vec<MetricDef>,
-    /// [`Compiled::labels`]
+    /// [`Compiled::labels`]. No name is there twice.
     pub labels: Vec<String>,
+    /// What an entry with this definition holds.
+    pub class: EntryClass,
 }
 
 impl QueryDef {
@@ -85,6 +100,23 @@ impl QueryDef {
             fingerprint: c.fingerprint,
             metrics: c.metrics.clone(),
             labels: c.labels.clone(),
+            class: EntryClass::Query,
+        }
+    }
+
+    /// The definition of self-metrics, which no query has: every series has
+    /// a value for each of `labels`, no name twice. The names may begin with
+    /// `argus_self_`. The fingerprint is that of the arguments.
+    ///
+    /// An entry of self-metrics needs a key that no query has, for example
+    /// one with an empty database name.
+    #[must_use]
+    pub fn self_metrics(metrics: Vec<MetricDef>, labels: Vec<String>) -> Self {
+        Self {
+            fingerprint: of_shape(&metrics, &labels),
+            metrics,
+            labels,
+            class: EntryClass::SelfMetrics,
         }
     }
 
@@ -102,6 +134,20 @@ pub enum Applied {
     /// The result is capped: the outcome of the run is `capped`, and the
     /// entry is not exported.
     Capped,
+    /// The result is not of the definition that the entry was last told to
+    /// hold, or there is no such entry: it is discarded, and nothing changed
+    /// (design section 6.5).
+    Outdated,
+}
+
+/// What [`Snapshot::fail`] did with a failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failed {
+    /// The entry is not exported.
+    Stopped,
+    /// The run is not of the definition that the entry was last told to hold,
+    /// or there is no such entry: nothing changed.
+    Outdated,
 }
 
 /// Why a run gave no result. Each stops the export of its entry (design
@@ -280,6 +326,17 @@ struct Entry {
 }
 
 impl Entry {
+    /// An entry that has no result yet.
+    fn empty(def: Arc<QueryDef>) -> Self {
+        Self {
+            def,
+            series: Box::default(),
+            observed: 0,
+            exported: false,
+            place: AtomicU32::new(0),
+        }
+    }
+
     fn place(&self) -> usize {
         usize::try_from(self.place.load(Memory::Relaxed)).unwrap_or(usize::MAX)
     }
@@ -408,45 +465,116 @@ pub struct Position {
 
 /// The samples to export (design section 6.9). See the [module](self) for its
 /// memory.
+///
+/// Planning tells it what to hold: [`hold`](Self::hold) for each query and
+/// database of the plan, [`retain`](Self::retain) to remove the others, and
+/// the limits. A run then gives its result with the fingerprint of the
+/// definition that it ran, and a result of another definition than the one
+/// that the entry holds is refused. Fingerprints have no order, so it is
+/// planning that says which one is the current: a result is of an older
+/// definition exactly when its fingerprint is not the one last held. When a
+/// file goes back to an earlier version, the fingerprint is the earlier one
+/// again and so are the series, so a late result of that version counts.
 #[derive(Debug)]
 pub struct Snapshot {
     max_series_total: usize,
+    /// The room kept for self-metrics.
+    reserved: usize,
     entries: BTreeMap<EntryKey, Entry>,
-    /// The series of all entries.
-    total: usize,
+    totals: Totals,
     /// What is dropped, unset by every change of the exported series.
     view: OnceLock<View>,
 }
 
+/// The series of the entries of each class.
+#[derive(Debug, Clone, Copy, Default)]
+struct Totals {
+    queries: usize,
+    self_metrics: usize,
+}
+
+impl Totals {
+    /// Counts an entry that had `before` series and has `after`.
+    const fn change(&mut self, class: EntryClass, before: usize, after: usize) {
+        let total = match class {
+            EntryClass::Query => &mut self.queries,
+            EntryClass::SelfMetrics => &mut self.self_metrics,
+        };
+        *total = total.saturating_sub(before).saturating_add(after);
+    }
+}
+
 impl Snapshot {
     /// An empty snapshot that holds at most `max_series_total` series, and
-    /// never more than [`u32::MAX`].
+    /// never more than [`u32::MAX`], with nothing reserved.
     #[must_use]
     pub fn new(max_series_total: usize) -> Self {
         let mut snapshot = Self {
             max_series_total: 0,
+            reserved: 0,
             entries: BTreeMap::new(),
-            total: 0,
+            totals: Totals::default(),
             view: OnceLock::new(),
         };
         snapshot.set_max_series_total(max_series_total);
         snapshot
     }
 
-    /// Changes the limit of [`new`](Self::new), for planning that reserves
-    /// room for self-metrics. Nothing that is held is dropped: a limit below
-    /// [`series_total`](Self::series_total) makes the next calls of
-    /// [`apply`](Self::apply) capped until entries are replaced by smaller
-    /// results or removed.
+    /// Changes the limit of [`new`](Self::new), `pg_argus.max_series_total`.
+    /// Nothing that is held is dropped: a limit that is lower than what is
+    /// held makes the next calls of [`apply`](Self::apply) capped until
+    /// entries are replaced by smaller results or removed.
     pub fn set_max_series_total(&mut self, max_series_total: usize) {
         let most = usize::try_from(u32::MAX).unwrap_or(usize::MAX);
         self.max_series_total = max_series_total.min(most);
     }
 
+    /// Keeps room for `series` series of self-metrics (design section 6.9).
+    /// Planning sets it to what the jobs of the plan need. As with the limit,
+    /// nothing that is held is dropped.
+    pub const fn set_reserved(&mut self, series: usize) {
+        self.reserved = series;
+    }
+
+    /// The series that the queries may have now: the limit without the
+    /// reserve, or without the self-metrics that are held when those are
+    /// more. Zero means that a plan leaves no room for queries.
+    #[must_use]
+    pub fn query_series_limit(&self) -> usize {
+        self.max_series_total
+            .saturating_sub(self.reserved.max(self.totals.self_metrics))
+    }
+
+    /// Tells the entry of `key` to hold `def`, and makes the entry when there
+    /// is none. Planning calls it for every query and database, and for the
+    /// self-metrics, before their results come.
+    ///
+    /// With the definition that it holds already, the entry keeps everything.
+    /// With another one it starts fresh: its series, start times and share go
+    /// at once, and results of the earlier definition are refused from now on
+    /// (design section 6.5).
+    pub fn hold(&mut self, key: EntryKey, def: Arc<QueryDef>) {
+        let Some(entry) = self.entries.get_mut(&key) else {
+            self.entries.insert(key, Entry::empty(def));
+            return;
+        };
+        if entry.def == def {
+            entry.def = def;
+            return;
+        }
+        self.totals.change(entry.def.class, entry.series.len(), 0);
+        if entry.exported {
+            self.view.take();
+        }
+        *entry = Entry::empty(def);
+    }
+
     /// Takes the result of a run that ended, observed at
     /// `observed_unix_nanos` (the start of the run by the system clock).
+    /// `fingerprint` is that of the definition that ran. The result is
+    /// refused when the entry holds another one, see [`Applied::Outdated`].
     /// `result` is as [`RunBuilder::finish`] gives it, with indexes of
-    /// `def.metrics`. One that is not sorted is sorted first.
+    /// [`QueryDef::metrics`]. One that is not sorted is sorted first.
     ///
     /// The result replaces the entry, also when it has no series. Start times
     /// follow design section 6.4: a counter or histogram series starts at the
@@ -460,70 +588,62 @@ impl Snapshot {
     /// lower, and stays there when the clock returns.
     ///
     /// The result is capped when it says so, or when the series of all
-    /// entries would be more than the limit, where those that the entry holds
-    /// now do not count. This is decided before anything is allocated. The
-    /// entry then stops being exported and keeps its series, start times and
-    /// share until its next successful run. A capped run of an unknown entry
-    /// makes none.
-    ///
-    /// When the fingerprint of `def` is not that of the entry, the entry
-    /// starts fresh: its series and start times go, also when the result is
-    /// capped.
+    /// queries would be more than
+    /// [`query_series_limit`](Self::query_series_limit), where those that the
+    /// entry holds now do not count. This is decided before anything is
+    /// allocated. The entry then stops being exported and keeps its series,
+    /// start times and share until its next successful run. Self-metrics are
+    /// not held against the limit: what is beyond their reserve takes room
+    /// from the queries.
     ///
     /// [`RunBuilder::finish`]: crate::result::RunBuilder::finish
     pub fn apply(
         &mut self,
-        key: EntryKey,
-        def: Arc<QueryDef>,
+        key: &EntryKey,
+        fingerprint: &[u8; 32],
         observed_unix_nanos: u64,
         result: RunResult,
     ) -> Applied {
-        let held = self.entries.get(&key);
-        let share = held.map_or(0, |e| e.series.len());
-        let same_query = held.filter(|e| e.def.fingerprint == def.fingerprint);
-        let total = self
-            .total
-            .saturating_sub(share)
-            .saturating_add(result.series.len());
-        if result.capped_series.is_some() || total > self.max_series_total {
-            if same_query.is_some() {
-                self.stop(&key);
-            } else {
-                self.remove(&key);
-            }
+        let limit = self.query_series_limit();
+        let Some(entry) = self.entries.get_mut(key) else {
+            return Applied::Outdated;
+        };
+        if entry.def.fingerprint != *fingerprint {
+            return Applied::Outdated;
+        }
+        let (share, len) = (entry.series.len(), result.series.len());
+        let others = self.totals.queries.saturating_sub(share);
+        let over = entry.def.class == EntryClass::Query && others.saturating_add(len) > limit;
+        if result.capped_series.is_some() || over {
+            self.stop(key);
             return Applied::Capped;
         }
-        let len = result.series.len();
         let mut matched = 0_usize;
-        let series = merge(same_query, &def, observed_unix_nanos, result, &mut matched);
+        let series = merge(entry, observed_unix_nanos, result, &mut matched);
         // The same series as before: what is dropped is the same too.
-        let unchanged =
-            same_query.is_some_and(|e| e.exported && e.series.len() == len && matched == len);
-        let place = match same_query {
-            Some(e) if unchanged => e.place.load(Memory::Relaxed),
-            _ => {
-                self.view.take();
-                0
-            }
-        };
-        self.total = total;
-        self.entries.insert(
-            key,
-            Entry {
-                def,
-                series,
-                observed: observed_unix_nanos,
-                exported: true,
-                place: AtomicU32::new(place),
-            },
-        );
+        let unchanged = entry.exported && share == len && matched == len;
+        entry.series = series;
+        entry.observed = observed_unix_nanos;
+        entry.exported = true;
+        self.totals.change(entry.def.class, share, len);
+        if !unchanged {
+            self.view.take();
+        }
         Applied::Replaced
     }
 
-    /// Takes a run that gave no result. The entry stops being exported, and
-    /// keeps its series, start times and share of the total until its next
-    /// successful run. Without such an entry nothing happens.
-    pub fn fail(&mut self, key: &EntryKey, failure: RunFailure) {
+    /// Takes a run that gave no result. `fingerprint` is that of the
+    /// definition that ran, as for [`apply`](Self::apply). The entry stops
+    /// being exported, and keeps its series, start times and share of the
+    /// total until its next successful run.
+    pub fn fail(&mut self, key: &EntryKey, fingerprint: &[u8; 32], failure: RunFailure) -> Failed {
+        let held = self
+            .entries
+            .get(key)
+            .is_some_and(|e| e.def.fingerprint == *fingerprint);
+        if !held {
+            return Failed::Outdated;
+        }
         match failure {
             RunFailure::Error
             | RunFailure::Timeout
@@ -532,40 +652,66 @@ impl Snapshot {
             | RunFailure::SkippedNoSlot
             | RunFailure::SkippedSuperuser => self.stop(key),
         }
+        Failed::Stopped
     }
 
-    /// Removes the entries for which `keep` is false, with their start times
-    /// and shares. `keep` gets the key and the fingerprint of an entry, so
-    /// that a reload can drop the entries of a changed query.
+    /// Removes the entries of queries for which `keep` is false, with their
+    /// start times and shares. `keep` gets the key and the fingerprint of an
+    /// entry. Results that arrive later are refused. Self-metrics stay: their
+    /// entries are not planned, and a superuser role, which drops every query
+    /// (design section 6.9), is reported by them.
     pub fn retain(&mut self, keep: &dyn Fn(&EntryKey, &[u8; 32]) -> bool) {
         let mut exported = false;
-        let mut total = self.total;
+        let totals = &mut self.totals;
         self.entries.retain(|key, entry| {
-            let kept = keep(key, &entry.def.fingerprint);
+            let kept =
+                entry.def.class == EntryClass::SelfMetrics || keep(key, &entry.def.fingerprint);
             if !kept {
                 exported |= entry.exported;
-                total = total.saturating_sub(entry.series.len());
+                totals.change(entry.def.class, entry.series.len(), 0);
             }
             kept
         });
-        self.total = total;
         if exported {
             self.view.take();
         }
     }
 
-    /// The series that count against the limit: those of all entries, also of
-    /// the ones that are not exported, and also the duplicates.
+    /// The series that count against the limit: those of all queries, also of
+    /// the entries that are not exported, and also the duplicates.
     #[must_use]
     pub const fn series_total(&self) -> usize {
-        self.total
+        self.totals.queries
     }
 
-    /// How many series [`iter`](Self::iter) leaves out now, because an
-    /// earlier one has the same metric name and attributes, or has the metric
-    /// name with another instrument kind. It is not a sum over time.
+    /// The series of the self-metrics.
     #[must_use]
-    pub fn dropped_duplicates(&self) -> usize {
+    pub const fn self_metrics_total(&self) -> usize {
+        self.totals.self_metrics
+    }
+
+    /// How many series of an entry [`iter`](Self::iter) leaves out now,
+    /// because an earlier one has the same metric name and attributes, or has
+    /// the metric name with another instrument kind. Zero for an entry that
+    /// is not exported.
+    ///
+    /// It is the level now, not a sum over time: a caller that counts drops
+    /// adds it once per export (design section 10.1).
+    #[must_use]
+    pub fn dropped_duplicates(&self, key: &EntryKey) -> usize {
+        let view = self.view();
+        let Some(entry) = self.entries.get(key).filter(|e| e.exported) else {
+            return 0;
+        };
+        (entry.place()..)
+            .take(entry.series.len())
+            .filter(|series| view.is_dropped(*series))
+            .count()
+    }
+
+    /// [`dropped_duplicates`](Self::dropped_duplicates) of all entries.
+    #[must_use]
+    pub fn dropped_duplicates_total(&self) -> usize {
         self.view().count
     }
 
@@ -639,13 +785,6 @@ impl Snapshot {
             self.view.take();
         }
     }
-
-    fn remove(&mut self, key: &EntryKey) {
-        if let Some(entry) = self.entries.remove(key) {
-            self.total = self.total.saturating_sub(entry.series.len());
-            self.view.take();
-        }
-    }
 }
 
 fn exported<'a>(
@@ -658,18 +797,12 @@ const fn order(series: &Series) -> (u32, &Arc<LabelSet>) {
     (series.metric, &series.labels)
 }
 
-/// The series of `result`, with the start times of those that `old` has.
+/// The series of `result`, with the start times of those that `entry` has.
 /// Both are sorted the same way, so they are read side by side. `matched`
 /// gets the number of series that both have.
-fn merge(
-    old: Option<&Entry>,
-    def: &QueryDef,
-    observed: u64,
-    result: RunResult,
-    matched: &mut usize,
-) -> Box<[Stored]> {
-    let (held, previous) = old.map_or((&[][..], 0), |e| (&*e.series, e.observed));
-    let mut held = held.iter().peekable();
+fn merge(entry: &Entry, observed: u64, result: RunResult, matched: &mut usize) -> Box<[Stored]> {
+    let def = &entry.def;
+    let mut held = entry.series.iter().peekable();
     let mut series = result.series;
     // The order is what the merge and the positions rest on.
     if !series.is_sorted_by(|a, b| order(a) <= order(b)) {
@@ -692,7 +825,7 @@ fn merge(
                     def.metric(new.metric).map(|m| m.kind),
                     new.value,
                     observed,
-                    before.map(|o| (&o.sample, previous)),
+                    before.map(|o| (&o.sample, entry.observed)),
                 ),
                 labels: new.labels,
             }
@@ -718,7 +851,8 @@ struct Hashed {
 }
 
 impl Hashed {
-    /// The total of a snapshot is at most `u32::MAX`, so `series` fits.
+    /// `None` for a series past `u32::MAX`, which no process has the memory
+    /// for: it is not dropped.
     fn new(hash: u64, series: usize) -> Option<Self> {
         Some(Self {
             hash: u32::try_from(hash >> 32).ok()?,
@@ -864,7 +998,8 @@ impl<'a> Places<'a> {
         let mut len = 0_usize;
         let mut with_series = 0_usize;
         for (_, entry) in exported(entries.iter()) {
-            // The total of a snapshot is at most `u32::MAX`.
+            // Self-metrics alone can pass the limit of `u32::MAX`, which no
+            // process has the memory for.
             let place = u32::try_from(len).unwrap_or(u32::MAX);
             entry.place.store(place, Memory::Relaxed);
             len = len.saturating_add(entry.series.len());

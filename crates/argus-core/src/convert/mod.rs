@@ -66,7 +66,53 @@ pub struct LabelSet {
     ends: Box<[u32]>,
 }
 
+/// The values of a [`LabelSet`] are longer than 4 GiB together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LabelsTooLong;
+
+impl fmt::Display for LabelsTooLong {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("label values are too long together")
+    }
+}
+
+impl Error for LabelsTooLong {}
+
 impl LabelSet {
+    /// The set of these values, in this order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LabelsTooLong`] when the values have more than [`u32::MAX`]
+    /// bytes together, before the one that is too much is copied.
+    pub fn new<I>(values: I) -> Result<Self, LabelsTooLong>
+    where
+        I: IntoIterator<Item: AsRef<str>>,
+    {
+        Self::limited(values, u32::MAX)
+    }
+
+    fn limited<I>(values: I, max_bytes: u32) -> Result<Self, LabelsTooLong>
+    where
+        I: IntoIterator<Item: AsRef<str>>,
+    {
+        let mut text = String::new();
+        let mut ends = Vec::new();
+        for value in values {
+            let value = value.as_ref();
+            let end = u32::try_from(text.len().saturating_add(value.len()))
+                .ok()
+                .filter(|end| *end <= max_bytes)
+                .ok_or(LabelsTooLong)?;
+            text.push_str(value);
+            ends.push(end);
+        }
+        Ok(Self {
+            text: text.into_boxed_str(),
+            ends: ends.into_boxed_slice(),
+        })
+    }
+
     /// The number of labels.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -382,6 +428,19 @@ mod tests {
     )]
 
     use super::*;
+
+    #[test]
+    fn a_label_set_has_a_limit() {
+        for (values, fits) in [
+            (["ab", "cd", ""], true),
+            (["ab", "cde", ""], false),
+            (["abcde", "", ""], false),
+            (["", "", "abcd"], true),
+        ] {
+            assert_eq!(LabelSet::limited(values, 4).is_ok(), fits, "{values:?}");
+        }
+        assert!(LabelSet::limited([""], 0).is_ok());
+    }
 
     #[test]
     fn the_reservation_is_capped_at_the_limit() {
