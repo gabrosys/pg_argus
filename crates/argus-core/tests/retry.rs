@@ -30,8 +30,8 @@ use argus_core::http::client::{
 use argus_core::http::endpoint::{Endpoint, Headers, Signal};
 use argus_core::http::lookup::{AddressCache, HostName, Lookup, LookupError};
 use argus_core::http::retry::{
-    Action, Backoff, Failure, Leftover, Poster, Random, Reason, SendOutcome, Sender, State,
-    Xorshift, classify, parse_retry_after,
+    Action, Backoff, Class, Failure, Leftover, Poster, Random, Reason, Request, SendOutcome,
+    Sender, State, Watch, Xorshift, classify, parse_retry_after,
 };
 use argus_core::http::tls::TlsSettings;
 use argus_core::http::wait::{Interest, Interrupt, TestWait, Wait, Woken};
@@ -618,14 +618,76 @@ impl Fx {
     }
 
     fn send(&self, body: &[u8], items: u64, signal: Signal, deadline: Deadline) -> SendOutcome {
-        self.sender.send(
-            body,
-            items,
-            signal,
-            deadline,
-            &Headers::default(),
-            Interrupt::OnShutdown,
-        )
+        self.send_watched(body, items, signal, deadline, &mut ())
+    }
+
+    fn send_watched(
+        &self,
+        body: &[u8],
+        items: u64,
+        signal: Signal,
+        deadline: Deadline,
+        watch: &mut dyn Watch,
+    ) -> SendOutcome {
+        let request = request(body, items, signal, deadline, Interrupt::OnShutdown);
+        self.sender.send(&request, watch)
+    }
+
+    /// The time between the calls, for a poster that takes none.
+    fn pauses(&self) -> Vec<Duration> {
+        self.poster
+            .calls()
+            .windows(2)
+            .map(|w| w[1].at.saturating_since(w[0].at))
+            .collect()
+    }
+}
+
+static NO_HEADERS: std::sync::LazyLock<Headers> = std::sync::LazyLock::new(Headers::default);
+
+fn request(
+    body: &[u8],
+    items: u64,
+    signal: Signal,
+    deadline: Deadline,
+    mode: Interrupt,
+) -> Request<'_> {
+    Request {
+        body,
+        items,
+        signal,
+        deadline,
+        headers: &NO_HEADERS,
+        mode,
+    }
+}
+
+/// A caller that cancels at its `at`-th question, counted from 1, and keeps
+/// what it is told.
+#[derive(Default)]
+struct Caller {
+    cancel_at: Option<usize>,
+    asked: usize,
+    failures: Vec<(Class, Failure)>,
+}
+
+impl Caller {
+    fn cancelling(at: usize) -> Self {
+        Self {
+            cancel_at: Some(at),
+            ..Self::default()
+        }
+    }
+}
+
+impl Watch for Caller {
+    fn cancelled(&mut self) -> bool {
+        self.asked += 1;
+        self.cancel_at.is_some_and(|at| self.asked >= at)
+    }
+
+    fn attempt_failed(&mut self, class: Class, failure: &Failure) {
+        self.failures.push((class, failure.clone()));
     }
 }
 
@@ -803,16 +865,18 @@ fn the_backoff_applies_between_attempts() {
     );
     assert_eq!(o.accepted, 2);
     // Half of 1, 2, 4 and 8 seconds.
-    assert_eq!(f.wait.waits(), [ms(500), S, secs(2), secs(4)]);
+    assert_eq!(f.pauses(), [ms(500), S, secs(2), secs(4)]);
 }
 
 #[test]
-fn retry_after_replaces_the_backoff_of_its_wait_only() {
+fn the_wait_is_the_larger_of_retry_after_and_the_backoff_which_still_grows() {
     let f = fx(|_, n| match n {
         0 => status_ra(429, "3"),
         1 => status(503),
+        // 5 s ahead, where the backoff is 2 s.
         2 => status_ra(503, "Sun, 06 Nov 1994 08:49:42 GMT"),
-        3 => status(503),
+        3 => status_ra(503, "3"),
+        4 => status(503),
         _ => status(200),
     });
     let o = f.send(
@@ -822,8 +886,41 @@ fn retry_after_replaces_the_backoff_of_its_wait_only() {
         f.deadline(secs(1000)),
     );
     assert_eq!(o.accepted, 2);
-    // The wait of a Retry-After does not advance the backoff.
-    assert_eq!(f.wait.waits(), [secs(3), ms(500), secs(5), S]);
+    // The backoff alone would be 0.5, 1, 2, 4 and 8 s.
+    assert_eq!(f.pauses(), [secs(3), S, secs(5), secs(4), secs(8)]);
+}
+
+#[test]
+fn a_retry_after_of_zero_or_in_the_past_waits_the_backoff() {
+    for ra in [
+        "0",
+        "Sun, 06 Nov 1994 08:49:37 GMT",
+        "Sun, 06 Nov 1994 08:49:36 GMT",
+    ] {
+        let f = fx(move |_, n| {
+            if n < 8 {
+                status_ra(429, ra)
+            } else {
+                status(200)
+            }
+        });
+        let o = f.send(&logs_body(&ids(2)), 2, Signal::Logs, Deadline::None);
+        assert_eq!(o.accepted, 2);
+        assert_eq!(
+            f.pauses(),
+            [
+                ms(500),
+                S,
+                secs(2),
+                secs(4),
+                secs(8),
+                secs(16),
+                secs(30),
+                secs(30)
+            ],
+            "{ra}"
+        );
+    }
 }
 
 #[test]
@@ -837,7 +934,7 @@ fn a_retry_after_of_ten_years_waits_one_hour() {
     });
     let o = f.send(&logs_body(&ids(2)), 2, Signal::Logs, Deadline::None);
     assert_eq!(o.accepted, 2);
-    assert_eq!(f.wait.waits(), [secs(3600)]);
+    assert_eq!(f.pauses(), [secs(3600)]);
 }
 
 #[test]
@@ -936,11 +1033,11 @@ fn a_wait_that_would_pass_the_deadline_ends_the_export_at_once() {
 }
 
 #[test]
-fn a_wake_without_a_shutdown_goes_on_waiting() {
+fn a_wake_that_the_caller_does_not_end_the_send_for_goes_on_waiting() {
     let f = fx_with(
         |_, n| {
             if n == 0 {
-                status_ra(429, "10")
+                status_ra(429, "3")
             } else {
                 status(200)
             }
@@ -949,13 +1046,267 @@ fn a_wake_without_a_shutdown_goes_on_waiting() {
         &[Step::Wake, Step::Wake],
         secs(5),
     );
-    let o = f.send(&logs_body(&ids(2)), 2, Signal::Logs, Deadline::None);
+    let mut caller = Caller::default();
+    let o = f.send_watched(
+        &logs_body(&ids(2)),
+        2,
+        Signal::Logs,
+        Deadline::None,
+        &mut caller,
+    );
     assert_eq!(o.accepted, 2);
-    // The first wait is woken after 5 s, the second after 2.5 s more, and
-    // the third runs the 2.5 s that are left: the sender asks for what is
-    // left each time.
-    assert_eq!(f.wait.waits(), [secs(10), secs(5), ms(2500)]);
-    assert!(f.clock.now().saturating_since(f.start) >= secs(10));
+    // Each wait is of a second at most. The first two are woken after half
+    // of it, and the sender asks for what is left each time.
+    assert_eq!(f.wait.waits(), [S, S, S, S]);
+    assert_eq!(f.pauses(), [secs(3)]);
+    // Once after each post and after each wait.
+    assert_eq!(caller.asked, 2 + 4);
+}
+
+#[test]
+fn a_cancel_in_a_wait_without_a_deadline_ends_the_send_within_a_second() {
+    let f = fx(|_, _| status_ra(503, "3600"));
+    let body = logs_body(&ids(4));
+    // The question after the post, and then the one after each wait.
+    let mut caller = Caller::cancelling(4);
+    let o = f.send_watched(&body, 4, Signal::Logs, Deadline::None, &mut caller);
+    assert_eq!(o.state, State::Cancelled);
+    assert_eq!((o.accepted, o.rejected, o.dropped, o.unsent), (0, 0, 0, 4));
+    assert_eq!(o.leftover, Leftover::Whole);
+    assert_eq!(o.retries, 0);
+    assert_eq!(f.poster.calls().len(), 1, "nothing is sent after a cancel");
+    assert_eq!(f.wait.waits(), [S, S, S]);
+    assert_eq!(f.clock.now(), f.start.saturating_add(secs(3)));
+}
+
+#[test]
+fn a_cancel_seen_after_a_post_ends_the_send_without_a_wait() {
+    for code in [503, 413] {
+        let f = fx(move |_, _| status(code));
+        let mut caller = Caller::cancelling(1);
+        let o = f.send_watched(
+            &logs_body(&ids(4)),
+            4,
+            Signal::Logs,
+            Deadline::None,
+            &mut caller,
+        );
+        assert_eq!(o.state, State::Cancelled, "{code}");
+        // The body is not split: the next endpoint may take it whole.
+        assert_eq!(o.leftover, Leftover::Whole);
+        assert_eq!((o.rejected, o.unsent), (0, 4));
+        assert!(f.wait.waits().is_empty());
+        assert_eq!(f.poster.calls().len(), 1);
+    }
+}
+
+#[test]
+fn a_single_record_refused_as_a_cancel_arrives_is_kept() {
+    let f = fx(|_, _| status(400));
+    let mut caller = Caller::cancelling(1);
+    let body = logs_body(&ids(1));
+    let o = f.send_watched(&body, 1, Signal::Logs, Deadline::None, &mut caller);
+    assert_eq!(o.state, State::Cancelled);
+    assert_eq!((o.rejected, o.unsent), (0, 1));
+}
+
+#[test]
+fn a_cancel_after_the_last_answer_is_done() {
+    let f = fx(|_, _| status(200));
+    let mut caller = Caller::cancelling(1);
+    let body = logs_body(&ids(4));
+    let o = f.send_watched(&body, 4, Signal::Logs, Deadline::None, &mut caller);
+    assert_eq!(o.state, State::Done);
+    assert_eq!((o.accepted, o.unsent), (4, 0));
+    assert_eq!(o.leftover, Leftover::Nothing);
+}
+
+#[test]
+fn a_cancel_in_a_split_leaves_what_was_not_delivered() {
+    // Ten records are refused and halved; the cancel arrives with the answer
+    // to the first half, which was accepted.
+    let f = fx(|c, _| match ids_of(&c.body, Signal::Logs).unwrap().len() {
+        10 => status(413),
+        _ => status(200),
+    });
+    let mut caller = Caller::cancelling(2);
+    let o = f.send_watched(
+        &logs_body(&ids(10)),
+        10,
+        Signal::Logs,
+        Deadline::None,
+        &mut caller,
+    );
+    assert_eq!(o.state, State::Cancelled);
+    assert_eq!((o.accepted, o.unsent), (5, 5));
+    let Leftover::Parts(parts) = &o.leftover else {
+        panic!("{:?}", o.leftover)
+    };
+    let left: Vec<String> = parts
+        .iter()
+        .flat_map(|p| ids_of(&p.body, Signal::Logs).unwrap())
+        .collect();
+    assert_eq!(left, ids(10)[5..]);
+    assert_eq!(f.poster.calls().len(), 2);
+}
+
+#[test]
+fn a_block_and_a_shutdown_win_over_a_cancel() {
+    let f = fx(|_, _| status(401));
+    let mut caller = Caller::cancelling(1);
+    let body = logs_body(&ids(2));
+    let o = f.send_watched(&body, 2, Signal::Logs, Deadline::None, &mut caller);
+    assert!(matches!(o.state, State::Blocked { .. }));
+    assert_eq!((o.unsent, o.leftover), (2, Leftover::Whole));
+    let f = fx(|_, _| Err(PostError::Shutdown));
+    let mut caller = Caller::cancelling(1);
+    let o = f.send_watched(&body, 2, Signal::Logs, Deadline::None, &mut caller);
+    assert_eq!(o.state, State::Stopped);
+}
+
+#[test]
+fn every_failed_attempt_is_reported_as_it_happens() {
+    let f = fx(|_, n| match n {
+        0 => status(503),
+        1 => Err(PostError::Connect(cause())),
+        2 => status(400),
+        _ => status(200),
+    });
+    let mut caller = Caller::default();
+    let o = f.send_watched(
+        &logs_body(&ids(4)),
+        4,
+        Signal::Logs,
+        Deadline::None,
+        &mut caller,
+    );
+    assert_eq!(o.state, State::Done);
+    let got: Vec<Reason> = caller.failures.iter().map(|f| f.0.reason).collect();
+    assert_eq!(
+        got,
+        [Reason::Status(503), Reason::Connect, Reason::Status(400)]
+    );
+    assert_eq!(
+        caller.failures[1].1,
+        Failure::Error(PostError::Connect(cause()))
+    );
+    assert_eq!(o.last_failure, Some(Failure::Status(400)));
+}
+
+#[test]
+fn a_shutdown_is_no_failed_attempt_and_keeps_the_last_error() {
+    let f = fx(|_, n| {
+        if n == 0 {
+            status(503)
+        } else {
+            Err(PostError::Shutdown)
+        }
+    });
+    let mut caller = Caller::default();
+    let o = f.send_watched(
+        &logs_body(&ids(4)),
+        4,
+        Signal::Logs,
+        Deadline::None,
+        &mut caller,
+    );
+    assert_eq!(o.state, State::Stopped);
+    assert_eq!(caller.failures.len(), 1);
+    assert_eq!(o.last_failure, Some(Failure::Status(503)));
+}
+
+#[test]
+fn retries_count_the_attempts_that_were_repeated() {
+    // One attempt, and a deadline that no second one fits in.
+    let f = fx(|_, _| status_ra(503, "600"));
+    let o = f.send(
+        &metrics_body(&ids(3)),
+        3,
+        Signal::Metrics,
+        f.deadline(secs(10)),
+    );
+    assert_eq!((o.state, o.retries), (State::Expired, 0));
+    // A shutdown in the wait.
+    let f = fx_with(
+        |_, _| status(503),
+        Duration::ZERO,
+        &[Step::Shutdown],
+        secs(5),
+    );
+    let o = f.send(&logs_body(&ids(3)), 3, Signal::Logs, Deadline::None);
+    assert_eq!((o.state, o.retries), (State::Stopped, 0));
+    // A half is no repetition.
+    let f = fx(|_, n| if n == 0 { status(413) } else { status(200) });
+    let o = f.send(&logs_body(&ids(4)), 4, Signal::Logs, Deadline::None);
+    assert_eq!((o.state, o.retries), (State::Done, 0));
+}
+
+#[test]
+fn the_parts_left_carry_their_item_counts() {
+    let f = fx(|c, _| match ids_of(&c.body, Signal::Logs).unwrap().len() {
+        11 | 5 => status(400),
+        _ => status(401),
+    });
+    let o = f.send(&logs_body(&ids(11)), 11, Signal::Logs, Deadline::None);
+    let Leftover::Parts(parts) = &o.leftover else {
+        panic!("{:?}", o.leftover)
+    };
+    let counts: Vec<u64> = parts.iter().map(|p| p.items).collect();
+    assert_eq!(counts, [2, 3, 6]);
+    for p in parts {
+        let n = ids_of(&p.body, Signal::Logs).unwrap().len();
+        assert_eq!(n as u64, p.items);
+    }
+}
+
+#[test]
+fn the_outcome_keeps_the_message_and_the_status_of_a_success() {
+    let f = fx(|_, n| match n {
+        0 => status(413),
+        1 => Ok(Response {
+            status: 200,
+            retry_after: None,
+            rejected: 1,
+            message: Some("quota".to_owned()),
+        }),
+        _ => status(202),
+    });
+    let o = f.send(&logs_body(&ids(4)), 4, Signal::Logs, Deadline::None);
+    assert_eq!((o.accepted, o.rejected), (3, 1));
+    assert_eq!(o.message.as_deref(), Some("quota"));
+    assert_eq!(o.last_success, Some(202));
+    let f = fx(|_, _| status(401));
+    let o = f.send(&logs_body(&ids(4)), 4, Signal::Logs, Deadline::None);
+    assert_eq!((o.message, o.last_success), (None, None));
+}
+
+#[test]
+fn debug_prints_lengths_and_no_body() {
+    let f = fx(|c, _| match ids_of(&c.body, Signal::Logs).unwrap().len() {
+        4 => status(413),
+        _ => status(401),
+    });
+    let body = logs_body(&ids(4));
+    let o = f.send(&body, 4, Signal::Logs, Deadline::None);
+    let Leftover::Parts(parts) = &o.leftover else {
+        panic!("{:?}", o.leftover)
+    };
+    let len = parts[0].body.len();
+    for text in [
+        format!("{o:?}"),
+        format!("{:?}", o.leftover),
+        format!("{:?}", parts[0]),
+    ] {
+        assert!(text.contains(&len.to_string()), "{text}");
+        assert!(!text.contains("105, 100"), "the bytes of \"id\": {text}");
+    }
+    let text = format!(
+        "{:?} {:?}",
+        Prepared::identity(&body),
+        request(&body, 4, Signal::Logs, Deadline::None, Interrupt::Ignore)
+    );
+    assert!(text.contains(&body.len().to_string()), "{text}");
+    assert!(!text.contains("105, 100"), "{text}");
 }
 
 #[test]
@@ -1007,12 +1358,14 @@ fn a_shutdown_in_a_post_stops_and_sends_nothing_more() {
 fn the_mode_goes_to_the_post_and_to_the_waits() {
     let f = fx(|_, n| if n == 0 { status(503) } else { status(200) });
     let o = f.sender.send(
-        &logs_body(&ids(2)),
-        2,
-        Signal::Logs,
-        f.deadline(secs(30)),
-        &Headers::default(),
-        Interrupt::Ignore,
+        &request(
+            &logs_body(&ids(2)),
+            2,
+            Signal::Logs,
+            f.deadline(secs(30)),
+            Interrupt::Ignore,
+        ),
+        &mut (),
     );
     assert_eq!(o.accepted, 2);
     assert_eq!(f.poster.calls()[0].mode, Interrupt::Ignore);
@@ -1160,7 +1513,7 @@ fn a_split_stays_within_the_deadline() {
     };
     let left: usize = parts
         .iter()
-        .map(|p| ids_of(p, Signal::Metrics).unwrap().len())
+        .map(|p| ids_of(&p.body, Signal::Metrics).unwrap().len())
         .sum();
     assert_eq!(left as u64, o.unsent);
 }
@@ -1233,7 +1586,7 @@ fn logs_are_retried_without_a_deadline_with_a_backoff_that_stops_at_60_seconds()
     let o = f.send(&logs_body(&ids(3)), 3, Signal::Logs, Deadline::None);
     assert_eq!(o.state, State::Done);
     assert_eq!(o.accepted, 3);
-    let waits = f.wait.waits();
+    let waits = f.pauses();
     assert_eq!(waits.len(), 12);
     assert_eq!(
         waits[..7],
@@ -1272,10 +1625,10 @@ fn logs_that_are_half_delivered_report_the_rest_so_that_nothing_is_sent_twice() 
         panic!("{:?}", o.leftover)
     };
     assert_eq!(parts.len(), 1);
-    assert_eq!(ids_of(&parts[0], Signal::Logs).unwrap(), ids(10)[5..]);
+    assert_eq!(ids_of(&parts[0].body, Signal::Logs).unwrap(), ids(10)[5..]);
     // The caller sends what is left, as its own request.
     let g = fx(|_, _| status(200));
-    let o = g.send(&parts[0], 5, Signal::Logs, Deadline::None);
+    let o = g.send(&parts[0].body, parts[0].items, Signal::Logs, Deadline::None);
     assert_eq!(o.accepted, 5);
 }
 
@@ -1305,7 +1658,7 @@ fn the_rest_of_a_blocked_split_keeps_its_order() {
     };
     let all: Vec<String> = parts
         .iter()
-        .flat_map(|p| ids_of(p, Signal::Logs).unwrap())
+        .flat_map(|p| ids_of(&p.body, Signal::Logs).unwrap())
         .collect();
     assert_eq!(all, ids(4)[1..]);
 }
@@ -1320,12 +1673,14 @@ fn logs_with_a_deadline_stop_at_it_and_drop_nothing() {
         secs(2),
     );
     let o = f.sender.send(
-        &logs_body(&ids(5)),
-        5,
-        Signal::Logs,
-        f.deadline(secs(5)),
-        &Headers::default(),
-        Interrupt::Ignore,
+        &request(
+            &logs_body(&ids(5)),
+            5,
+            Signal::Logs,
+            f.deadline(secs(5)),
+            Interrupt::Ignore,
+        ),
+        &mut (),
     );
     assert_eq!(o.state, State::Expired);
     assert_eq!((o.rejected, o.dropped, o.unsent), (0, 0, 5));
@@ -1517,17 +1872,76 @@ fn end_to_end_a_429_with_retry_after_and_then_a_200() {
     let sender = real(&server.url(), Arc::new(TestWait::new().unwrap()), secs(5));
     let start = Instant::now();
     let o = sender.send(
-        &metrics_body(&ids(10)),
-        10,
-        Signal::Metrics,
-        Deadline::At(Mono::now().saturating_add(secs(20))),
-        &Headers::default(),
-        Interrupt::OnShutdown,
+        &request(
+            &metrics_body(&ids(10)),
+            10,
+            Signal::Metrics,
+            Deadline::At(Mono::now().saturating_add(secs(20))),
+            Interrupt::OnShutdown,
+        ),
+        &mut (),
     );
     assert_eq!(o.state, State::Done);
     assert_eq!((o.accepted, o.rejected), (9, 1));
     assert_eq!(server.hits.load(Ordering::SeqCst), 2);
     assert!(start.elapsed() < secs(2));
+}
+
+#[test]
+fn end_to_end_a_retry_after_of_zero_does_not_spin() {
+    let _l = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let server = Server::start(Arc::new(|s, _| reply(s, 429, "Retry-After: 0\r\n", b"")));
+    let sender = real(&server.url(), Arc::new(TestWait::new().unwrap()), secs(5));
+    let deadline = Deadline::At(Mono::now().saturating_add(secs(2)));
+    let body = metrics_body(&ids(3));
+    let o = sender.send(
+        &request(&body, 3, Signal::Metrics, deadline, Interrupt::OnShutdown),
+        &mut (),
+    );
+    assert_eq!(o.state, State::Expired);
+    // The waits are at least 0.5 and 1 s.
+    let hits = server.hits.load(Ordering::SeqCst);
+    assert!((1..=3).contains(&hits), "{hits}");
+}
+
+#[test]
+fn end_to_end_a_reload_ends_a_send_without_a_deadline_within_two_seconds() {
+    struct Reload(Arc<AtomicBool>);
+    impl Watch for Reload {
+        fn cancelled(&mut self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+    let _l = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let server = Server::start(Arc::new(|s, _| {
+        reply(s, 503, "Retry-After: 3600\r\n", b"");
+    }));
+    let sender = real(&server.url(), Arc::new(TestWait::new().unwrap()), secs(5));
+    let reload = Arc::new(AtomicBool::new(false));
+    let signal = {
+        let reload = reload.clone();
+        thread::spawn(move || {
+            thread::sleep(ms(300));
+            reload.store(true, Ordering::SeqCst);
+        })
+    };
+    let start = Instant::now();
+    let body = logs_body(&ids(3));
+    let o = sender.send(
+        &request(
+            &body,
+            3,
+            Signal::Logs,
+            Deadline::None,
+            Interrupt::OnShutdown,
+        ),
+        &mut Reload(reload),
+    );
+    signal.join().unwrap();
+    assert_eq!(o.state, State::Cancelled);
+    assert_eq!((o.unsent, o.leftover), (3, Leftover::Whole));
+    assert!(start.elapsed() < secs(2), "{:?}", start.elapsed());
+    assert_eq!(server.hits.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -1539,12 +1953,14 @@ fn end_to_end_a_400_on_a_batch_with_one_bad_record() {
     }));
     let sender = real(&server.url(), Arc::new(TestWait::new().unwrap()), secs(5));
     let o = sender.send(
-        &metrics_body(&ids(20)),
-        20,
-        Signal::Metrics,
-        Deadline::At(Mono::now().saturating_add(secs(20))),
-        &Headers::default(),
-        Interrupt::OnShutdown,
+        &request(
+            &metrics_body(&ids(20)),
+            20,
+            Signal::Metrics,
+            Deadline::At(Mono::now().saturating_add(secs(20))),
+            Interrupt::OnShutdown,
+        ),
+        &mut (),
     );
     assert_eq!(o.state, State::Done);
     assert_eq!((o.accepted, o.dropped, o.unsent), (19, 1, 0));
@@ -1557,12 +1973,14 @@ fn end_to_end_a_hang_ends_at_the_deadline() {
     let sender = real(&server.url(), Arc::new(TestWait::new().unwrap()), secs(5));
     let start = Instant::now();
     let o = sender.send(
-        &metrics_body(&ids(10)),
-        10,
-        Signal::Metrics,
-        Deadline::At(Mono::now().saturating_add(ms(400))),
-        &Headers::default(),
-        Interrupt::OnShutdown,
+        &request(
+            &metrics_body(&ids(10)),
+            10,
+            Signal::Metrics,
+            Deadline::At(Mono::now().saturating_add(ms(400))),
+            Interrupt::OnShutdown,
+        ),
+        &mut (),
     );
     let took = start.elapsed();
     assert_eq!(o.state, State::Expired);
@@ -1589,12 +2007,14 @@ fn end_to_end_a_shutdown_in_a_backoff_ends_it_within_20_ms() {
             })
         };
         let o = sender.send(
-            &logs_body(&ids(3)),
-            3,
-            Signal::Logs,
-            Deadline::None,
-            &Headers::default(),
-            Interrupt::OnShutdown,
+            &request(
+                &logs_body(&ids(3)),
+                3,
+                Signal::Logs,
+                Deadline::None,
+                Interrupt::OnShutdown,
+            ),
+            &mut (),
         );
         let returned = Instant::now();
         let at = stopper.join().unwrap();

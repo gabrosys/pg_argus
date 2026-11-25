@@ -28,7 +28,8 @@
 //!   retried, by the same sentence, which does not tell the two apart. The
 //!   condition is one of the configuration, and the exporter logs it with
 //!   its own [`Reason`]; nothing is lost, because the data stays queued until
-//!   an operator fixes it, and a reload picks the fix up.
+//!   an operator fixes it. A reload ends the send through [`Watch`], so the
+//!   caller picks a new endpoint up within a second and an attempt.
 //! - `Tls` is a configuration error in the sense of the last row: an
 //!   expired certificate or a wrong CA is repaired by an operator, and
 //!   section 13.5 has the logs resume without loss "within
@@ -43,9 +44,9 @@
 //!
 //! `Retry-After` is read in seconds or as an HTTP date in any of the three
 //! formats of RFC 9110, is cut to one hour, and is zero for a date in the
-//! past. Text that is neither is ignored. A wait taken from it replaces the
-//! backoff of that wait and does not advance the backoff. The backoff
-//! starts at 1 s, doubles up to 60 s and is multiplied by a factor from 0.5
+//! past. Text that is neither is ignored. The wait is the larger of it and the
+//! backoff, which advances either way, so a `Retry-After` of zero never
+//! causes a retry without a wait. The backoff starts at 1 s, doubles up to 60 s and is multiplied by a factor from 0.5
 //! (included) to 1 (excluded).
 //!
 //! The factor only spreads the retries of many servers, so it needs no
@@ -70,10 +71,16 @@
 //! [`SendOutcome`] counts the items accepted, rejected (by
 //! `partial_success`, and the single logs record that a server refused),
 //! dropped and not sent. When a request ends before all of it was
-//! dealt with (a block, the deadline, a shutdown), [`Leftover`] says what is
-//! left: the caller's own body when nothing was split off, else the bodies
+//! dealt with (a block, the deadline, a shutdown, a cancel), [`Leftover`] says
+//! what is left: the caller's own body when nothing was split off, else the bodies
 //! of the parts that were not delivered, in order. Parts that were delivered
 //! are not among them, so the caller never sends a record twice.
+//!
+//! A send of logs has no deadline and can take hours, so the caller passes a
+//! [`Watch`]: it is told of each failed attempt, to log when an outage starts
+//! (section 10.2), and asked after each post and at least once a second in a
+//! wait whether to end, so that a reload applies. A send that it ends is
+//! [`State::Cancelled`], with the same [`Leftover`].
 //!
 //! [`Client::post`]: super::client::Client::post
 //! [`halve_metrics`]: crate::otlp::split::halve_metrics
@@ -99,6 +106,8 @@ const BACKOFF_START: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
 /// The doublings after which the backoff is at its longest: 2^6 is above 60.
 const BACKOFF_STEPS: u32 = 6;
+/// The longest wait between two questions whether the send is cancelled.
+const CANCEL_CHECK: Duration = Duration::from_secs(1);
 /// The longest text that is read as a date; the longest of the three
 /// formats is 33 bytes.
 const MAX_DATE_TEXT: usize = 64;
@@ -111,8 +120,8 @@ pub enum Action {
     /// The server has the data. Items that `partial_success` lists count as
     /// rejected.
     Accepted,
-    /// Send again after a wait: the given one (from `Retry-After`), else the
-    /// backoff.
+    /// Send again after a wait: the larger of the given one (from
+    /// `Retry-After`) and the backoff.
     Retry(Option<Duration>),
     /// Halve the request and send each half.
     Split,
@@ -563,6 +572,10 @@ pub enum State {
     },
     /// A shutdown ended it.
     Stopped,
+    /// The caller ended it ([`Watch::cancelled`]), for example to apply a
+    /// reload. Nothing was dropped for it, and what was not delivered is in
+    /// [`SendOutcome::leftover`].
+    Cancelled,
 }
 
 /// What is left of a request that did not end in [`State::Done`].
@@ -577,8 +590,96 @@ pub enum Leftover {
     /// Bodies of the parts that were not delivered, in the order to send
     /// them. Parts that were delivered, rejected or dropped are not among
     /// them. The caller sends each as a request of its own.
-    Parts(Vec<Vec<u8>>),
+    Parts(Vec<LeftPart>),
 }
+
+/// A part of a request that was split and not delivered: an encoded request
+/// of its own.
+///
+/// `Debug` prints the length of the body, which can hold query results and
+/// server log text.
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LeftPart {
+    /// The encoded request.
+    pub body: Vec<u8>,
+    /// The data points or log records in it.
+    pub items: u64,
+}
+
+impl fmt::Debug for LeftPart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LeftPart")
+            .field("bytes", &self.body.len())
+            .field("items", &self.items)
+            .finish()
+    }
+}
+
+/// One request for [`Sender::send`].
+///
+/// `Debug` prints the length of the body.
+#[derive(Clone, Copy)]
+pub struct Request<'a> {
+    /// The encoded OTLP request.
+    pub body: &'a [u8],
+    /// The data points (metrics) or log records (logs) in `body`.
+    ///
+    /// The split of a count that is wrong is wrong in the same way; the
+    /// halving itself works on the bodies.
+    pub items: u64,
+    /// What `body` holds, which decides the column of the table.
+    pub signal: Signal,
+    /// When the request ends at the latest.
+    pub deadline: Deadline,
+    /// The configured headers.
+    pub headers: &'a Headers,
+    /// How every post and wait treats a pending shutdown.
+    /// [`Interrupt::Ignore`] is for the last send of the logs exporter after
+    /// SIGTERM, which a deadline bounds.
+    pub mode: Interrupt,
+}
+
+impl fmt::Debug for Request<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Request")
+            .field("bytes", &self.body.len())
+            .field("items", &self.items)
+            .field("signal", &self.signal)
+            .field("deadline", &self.deadline)
+            .field("headers", &self.headers)
+            .field("mode", &self.mode)
+            .finish()
+    }
+}
+
+/// The caller's side of a [`Sender::send`], which can take hours: without a
+/// deadline, logs are retried for as long as the endpoint is down.
+///
+/// Both methods run on the calling thread between the steps of the send, so
+/// they must not block. `()` never cancels and keeps nothing.
+pub trait Watch {
+    /// Whether the send has to end, for example because a reload changed the
+    /// endpoint or turned the export off.
+    ///
+    /// It is asked after each post and at least once a second in a wait. The
+    /// [`Wait`] has consumed the wake of a reload by then, so the answer comes
+    /// from the caller's own state. On `true` no further post is made and the
+    /// send ends in [`State::Cancelled`], unless it has ended otherwise.
+    fn cancelled(&mut self) -> bool {
+        false
+    }
+
+    /// An attempt failed: the server did not accept the data. Called for
+    /// each one, so that an outage can be logged when it starts (section
+    /// 10.2), and before [`cancelled`](Self::cancelled) is asked. An attempt
+    /// that a shutdown ended is none.
+    fn attempt_failed(&mut self, class: Class, failure: &Failure) {
+        let _ = (class, failure);
+    }
+}
+
+impl Watch for () {}
 
 /// What [`Sender::send`] did with one request. The counts are of data
 /// points for metrics and of log records for logs.
@@ -590,16 +691,24 @@ pub struct SendOutcome {
     /// Items the server listed in `partial_success`, and logs records that it
     /// still refused alone, or that were in a body that cannot be decoded.
     pub rejected: u64,
-    /// Items not sent: the deadline, a block or a shutdown came first.
+    /// Items not sent: the deadline, a block, a shutdown or a cancel came
+    /// first.
     pub unsent: u64,
     /// Metrics only: points given up. A single point that was refused, a
     /// body that cannot be decoded, and a request that got a status of the
     /// last row of the table (with the parts of the request that had not
     /// been sent yet).
     pub dropped: u64,
-    /// Attempts that were repeated.
+    /// Attempts that repeated an earlier one. The first post of a half is
+    /// none.
     pub retries: u32,
-    /// Why the last attempt that did not succeed failed, if one did.
+    /// The last `error_message` of a `partial_success`, as the client gave
+    /// it: one clean line of at most 256 bytes.
+    pub message: Option<String>,
+    /// The status of the last answer that accepted data.
+    pub last_success: Option<u16>,
+    /// Why the last attempt that did not succeed failed, if one did. An
+    /// attempt that a shutdown ended does not count.
     pub last_failure: Option<Failure>,
     /// What to send later.
     pub leftover: Leftover,
@@ -676,38 +785,33 @@ impl<P: Poster> Sender<P> {
         }
     }
 
-    /// Sends `body`, an encoded request of `items` data points (metrics) or
-    /// log records (logs), until it is dealt with or the `deadline`, a
-    /// shutdown or a block ends it.
+    /// Sends `request` until it is dealt with or its deadline, a shutdown, a
+    /// block or `watch` ends it.
     ///
     /// Every attempt takes the smaller of `otlp_timeout` and the time left
-    /// to `deadline`, and none starts when no time is left. A wait that
+    /// to the deadline, and none starts when no time is left. A wait that
     /// would reach the deadline is not made: no attempt could follow it, so
-    /// the request ends then, with its items counted as unsent.
-    ///
-    /// `mode` is passed to every post and wait: [`Interrupt::Ignore`] is for
-    /// the last send of the logs exporter after SIGTERM, which a `deadline`
-    /// bounds. Should a wait fail (it cannot, with no descriptor), the
-    /// request stops as on a shutdown instead of spinning.
-    ///
-    /// `items` is the caller's count, and the split of a count that is wrong
-    /// is wrong in the same way; the halving itself works on the bodies.
+    /// the request ends then, with its items counted as unsent. Should a
+    /// wait fail (it cannot, with no descriptor), the request stops as on a
+    /// shutdown instead of spinning.
     #[must_use]
-    pub fn send(
-        &self,
-        body: &[u8],
-        items: u64,
-        signal: Signal,
-        deadline: Deadline,
-        headers: &Headers,
-        mode: Interrupt,
-    ) -> SendOutcome {
+    pub fn send(&self, request: &Request<'_>, watch: &mut dyn Watch) -> SendOutcome {
+        let Request {
+            body,
+            items,
+            signal,
+            deadline,
+            headers,
+            mode,
+        } = *request;
         let mut out = SendOutcome {
             accepted: 0,
             rejected: 0,
             unsent: 0,
             dropped: 0,
             retries: 0,
+            message: None,
+            last_success: None,
             last_failure: None,
             leftover: Leftover::Nothing,
             state: State::Done,
@@ -720,6 +824,7 @@ impl<P: Poster> Sender<P> {
         let mut backoff = Backoff::new(|| self.random.unit());
         'parts: while let Some(part) = stack.pop() {
             let prepared = self.poster.prepare(&part.body);
+            let mut repeated = false;
             loop {
                 let left = deadline.remaining(self.clock.now());
                 if left.is_some_and(|l| l.is_zero()) {
@@ -729,40 +834,62 @@ impl<P: Poster> Sender<P> {
                     break 'parts;
                 }
                 let timeout = left.map_or(self.otlp_timeout, |l| l.min(self.otlp_timeout));
+                if repeated {
+                    out.retries = out.retries.saturating_add(1);
+                }
                 let result = self.poster.post(headers, &prepared, timeout, mode);
                 let class = classify(&result, signal, (self.unix)());
-                if class.action != Action::Accepted {
-                    out.last_failure = Some(match &result {
+                if !matches!(class.action, Action::Accepted | Action::Stop) {
+                    let failure = match &result {
                         Ok(r) => Failure::Status(r.status),
                         Err(e) => Failure::Error(e.clone()),
-                    });
+                    };
+                    watch.attempt_failed(class, &failure);
+                    out.last_failure = Some(failure);
                 }
+                let cancelled = watch.cancelled();
                 match class.action {
+                    // A body that was refused is not split either: what the
+                    // reload brings may take it whole.
+                    Action::Retry(_) | Action::Split if cancelled => {
+                        drop(prepared);
+                        stack.push(part);
+                        out.state = State::Cancelled;
+                        break 'parts;
+                    }
                     Action::Accepted => {
-                        let rejected = result.as_ref().map_or(0, |r| r.rejected).min(part.items);
+                        let mut rejected = 0;
+                        if let Ok(r) = result {
+                            rejected = r.rejected.min(part.items);
+                            out.last_success = Some(r.status);
+                            out.message = r.message.or(out.message);
+                        }
                         out.rejected = out.rejected.saturating_add(rejected);
                         out.accepted = out
                             .accepted
                             .saturating_add(part.items.saturating_sub(rejected));
                         backoff.reset();
+                        if cancelled && !stack.is_empty() {
+                            out.state = State::Cancelled;
+                            break 'parts;
+                        }
                         break;
                     }
                     Action::Retry(after) => {
-                        out.retries = out.retries.saturating_add(1);
-                        let delay = after.unwrap_or_else(|| backoff.next_delay());
+                        let delay = after.unwrap_or_default().max(backoff.next_delay());
                         let time_left = deadline.remaining(self.clock.now());
-                        if time_left.is_some_and(|l| delay >= l) {
+                        let end = if time_left.is_some_and(|l| delay >= l) {
+                            Some(State::Expired)
+                        } else {
+                            self.pause(delay, mode, watch)
+                        };
+                        if let Some(state) = end {
                             drop(prepared);
                             stack.push(part);
-                            out.state = State::Expired;
+                            out.state = state;
                             break 'parts;
                         }
-                        if self.pause(delay, mode) {
-                            drop(prepared);
-                            stack.push(part);
-                            out.state = State::Stopped;
-                            break 'parts;
-                        }
+                        repeated = true;
                     }
                     Action::Split => {
                         let halves = match signal {
@@ -823,7 +950,10 @@ impl<P: Poster> Sender<P> {
                 stack
                     .into_iter()
                     .rev()
-                    .map(|p| p.body.into_owned())
+                    .map(|p| LeftPart {
+                        items: p.items,
+                        body: p.body.into_owned(),
+                    })
                     .collect(),
             )
         } else {
@@ -832,20 +962,27 @@ impl<P: Poster> Sender<P> {
         out
     }
 
-    /// Waits `delay` through [`Wait`]; a wake that is no shutdown goes on
-    /// with what is left. `true` when the request has to stop.
-    fn pause(&self, delay: Duration, mode: Interrupt) -> bool {
+    /// Waits `delay` through [`Wait`], asking `watch` at least every
+    /// [`CANCEL_CHECK`]; a wake that is no shutdown goes on with what is left.
+    /// Gives how the request ends, when it has to.
+    fn pause(&self, delay: Duration, mode: Interrupt, watch: &mut dyn Watch) -> Option<State> {
         let end = self.clock.now().saturating_add(delay);
         loop {
             let left = end.saturating_since(self.clock.now());
             if left.is_zero() {
-                return false;
+                return None;
             }
-            match self.wait.wait(None, Interest::None, left, mode) {
-                Ok(Woken::TimedOut) => return false,
-                Ok(Woken::Shutdown) | Err(_) => return true,
-                // A wake for someone else, which the wait has consumed.
-                Ok(_) => {}
+            match self
+                .wait
+                .wait(None, Interest::None, left.min(CANCEL_CHECK), mode)
+            {
+                // The time has passed, or a wake for someone else, which the
+                // wait has consumed.
+                Ok(Woken::TimedOut | Woken::Ready) => {}
+                Ok(Woken::Shutdown) | Err(_) => return Some(State::Stopped),
+            }
+            if watch.cancelled() {
+                return Some(State::Cancelled);
             }
         }
     }

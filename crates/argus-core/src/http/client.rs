@@ -130,10 +130,22 @@ pub enum Encoding {
 
 /// A request body as it goes on the wire, made once by [`Client::prepare`]
 /// and sent as often as needed by [`Client::post`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` prints the length of the body, which can hold query results and
+/// server log text.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Prepared<'a> {
     bytes: Cow<'a, [u8]>,
     encoding: Encoding,
+}
+
+impl fmt::Debug for Prepared<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Prepared")
+            .field("bytes", &self.bytes.len())
+            .field("encoding", &self.encoding)
+            .finish()
+    }
 }
 
 impl<'a> Prepared<'a> {
@@ -231,9 +243,11 @@ impl fmt::Display for Cause {
     }
 }
 
-/// Why no response came back (section 9.3). The exporter retries every kind
-/// but `Shutdown` like a connection error, with a backoff
-/// ([`retry`](super::retry)).
+/// Why no response came back (section 9.3).
+///
+/// [`retry`](super::retry) decides what to do about it: `Shutdown` ends the
+/// request, `Tls` blocks the logs export and is retried for metrics, and every
+/// other kind is retried with a backoff, like a connection error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PostError {
