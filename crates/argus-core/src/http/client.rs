@@ -15,7 +15,7 @@
 //!   like, which ureq reads by default.
 //! - No redirect is followed, and a 3xx status is a response, not an error.
 //! - A 4xx or 5xx status is a response too: the caller decides (section 9.3).
-//! - `User-Agent: pg_argus/<version>` with the version of this crate, no
+//! - `User-Agent: pg_argus/<version>` with the version of the options, no
 //!   `Accept-Encoding`, and the response header is limited to 16 KiB.
 //! - One idle connection is kept, for the endpoint, for [`MAX_IDLE_AGE`]
 //!   (ureq's default of 15 s is shorter than an export interval, which would
@@ -92,7 +92,7 @@ use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceResponse;
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceResponse;
 use prost::Message;
 use ureq::config::{AutoHeaderValue, Config};
-use ureq::http::header::{CONTENT_TYPE, RETRY_AFTER};
+use ureq::http::header::{CONTENT_TYPE, HeaderValue, RETRY_AFTER};
 use ureq::unversioned::transport::Connector;
 use ureq::{Agent, Body, Error, Timeout};
 
@@ -197,6 +197,9 @@ pub struct ClientOptions {
     /// `pg_argus.otlp_timeout`, which the address cache needs for its
     /// shortened lookup of section 9.1.
     pub otlp_timeout: Duration,
+    /// The version in the `User-Agent`: that of the library that makes the
+    /// client, not of this crate.
+    pub version: &'static str,
 }
 
 /// Why a [`Client`] cannot be made.
@@ -205,12 +208,15 @@ pub struct ClientOptions {
 pub enum ClientError {
     /// The TLS settings cannot be used.
     Tls(TlsError),
+    /// The version has a character that a header value cannot hold.
+    Version,
 }
 
 impl fmt::Display for ClientError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Tls(e) => write!(f, "cannot set up TLS: {e}"),
+            Self::Version => f.write_str("version is not valid in a User-Agent header"),
         }
     }
 }
@@ -219,6 +225,7 @@ impl std::error::Error for ClientError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Tls(e) => Some(e),
+            Self::Version => None,
         }
     }
 }
@@ -346,12 +353,18 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// [`ClientError::Tls`] when the TLS settings cannot be used.
+    /// [`ClientError::Tls`] when the TLS settings cannot be used, and
+    /// [`ClientError::Version`] for a version that no header can hold.
     pub fn new(
         options: ClientOptions,
         wait: Arc<dyn Wait>,
         cache: Arc<AddressCache>,
     ) -> Result<Self, ClientError> {
+        let user_agent = format!("pg_argus/{}", options.version);
+        // ureq would panic on it when it makes a request.
+        if HeaderValue::from_str(&user_agent).is_err() {
+            return Err(ClientError::Version);
+        }
         cache.set_otlp_timeout(options.otlp_timeout);
         let sock = SocketConnector::new(Arc::new(wait.clone()));
         let mode = sock.interrupt_mode();
@@ -361,7 +374,7 @@ impl Client {
             .proxy(None)
             .max_redirects(0)
             .max_redirects_will_error(false)
-            .user_agent(concat!("pg_argus/", env!("CARGO_PKG_VERSION")))
+            .user_agent(user_agent)
             .accept_encoding(AutoHeaderValue::None)
             .max_idle_connections(1)
             .max_idle_connections_per_host(1)
@@ -581,8 +594,7 @@ fn shorten(message: &str) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
-/// The [`PostError`] of a lookup that failed for a reason other than a
-/// shutdown or a timeout.
+/// The [`PostError`] of a lookup that failed.
 fn lookup_error(error: &LookupError) -> PostError {
     match error {
         LookupError::Unavailable(why) => PostError::LookupUnavailable(Cause::new(why)),
@@ -620,8 +632,6 @@ fn classify(error: Error, last_lookup: Option<LookupError>) -> PostError {
     match error {
         Error::Timeout(t) => PostError::Timeout(Cause::new(phase(t))),
         Error::HostNotFound => match last_lookup {
-            Some(LookupError::Shutdown) => PostError::Shutdown,
-            Some(LookupError::Timeout) => PostError::Timeout(Cause::new(phase(Timeout::Resolve))),
             Some(e) => lookup_error(&e),
             None => PostError::Lookup(Cause::new("host name not found")),
         },
@@ -737,6 +747,12 @@ mod tests {
             (
                 "io would block",
                 io_kind(io::ErrorKind::WouldBlock),
+                None,
+                |e| matches!(e, PostError::Timeout(_)),
+            ),
+            (
+                "lookup timeout from a resolver",
+                Error::Other(Box::new(LookupError::Timeout)),
                 None,
                 |e| matches!(e, PostError::Timeout(_)),
             ),
@@ -926,6 +942,7 @@ mod tests {
             compression: Compression::None,
             tls: TlsSettings::default(),
             otlp_timeout: Duration::from_secs(1),
+            version: "0",
         };
         let client = Client::new(options, wait, cache).unwrap();
         let none = Headers::default();
@@ -968,6 +985,7 @@ mod tests {
             compression: Compression::None,
             tls: TlsSettings::default(),
             otlp_timeout: Duration::from_secs(1),
+            version: "0",
         };
         let client = Client::new(options, wait, cache).unwrap();
         assert_eq!(client.agent.config().max_idle_age(), MAX_IDLE_AGE);

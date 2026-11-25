@@ -608,21 +608,24 @@ mod tests {
         reason = "a test reports a failure by panicking"
     )]
 
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::sync::Arc;
     use std::time::Instant;
 
     use super::*;
     use crate::http::wait::TestWait;
 
-    /// An upper time limit, enforced only when `ARGUS_TEST_TIMING` is 1, as in
-    /// `tests/common`.
+    /// An upper time limit, enforced only when `ARGUS_TEST_TIMING` is 1 and
+    /// then multiplied by `ARGUS_TEST_TIME_FACTOR`, as in `tests/common`.
     fn within(limit: Duration) -> Duration {
-        if std::env::var_os("ARGUS_TEST_TIMING").is_some_and(|v| v == "1") {
-            limit
-        } else {
-            limit.saturating_add(Duration::from_secs(24 * 3600))
+        if std::env::var_os("ARGUS_TEST_TIMING").is_none_or(|v| v != "1") {
+            return limit.saturating_add(Duration::from_secs(24 * 3600));
         }
+        let factor = std::env::var("ARGUS_TEST_TIME_FACTOR")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|f| *f > 0);
+        limit.saturating_mul(factor.unwrap_or(1))
     }
 
     thread_local! {
@@ -630,10 +633,20 @@ mod tests {
         static STUCK: Cell<bool> = const { Cell::new(false) };
         /// How many looks there were.
         static LOOKS: Cell<u32> = const { Cell::new(0) };
+        /// The look that requests a shutdown, and of which wait.
+        static SHUTDOWN_AT: RefCell<Option<(u32, Arc<TestWait>)>> = const { RefCell::new(None) };
+        /// When that look was.
+        static SHUTDOWN: Cell<Option<Instant>> = const { Cell::new(None) };
     }
 
     fn stuck_reap(pid: Pid) -> Reap {
         LOOKS.set(LOOKS.get() + 1);
+        if let Some((_, wait)) =
+            SHUTDOWN_AT.with_borrow_mut(|s| s.take_if(|(at, _)| *at == LOOKS.get()))
+        {
+            SHUTDOWN.set(Some(Instant::now()));
+            wait.request_shutdown();
+        }
         if STUCK.get() {
             Reap::Running
         } else {
@@ -645,20 +658,60 @@ mod tests {
         Box::leak(Box::new(AtomicI32::new(0)))
     }
 
-    /// `yes` in place of `getent`: it takes any argument, never ends by itself
-    /// and is killed for its output at once.
-    fn stuck_getent(slot: &'static AtomicI32) -> (Arc<TestWait>, Getent<Arc<TestWait>>) {
-        let wait = Arc::new(TestWait::new().unwrap());
-        let options = Options {
+    fn stuck_options(slot: &'static AtomicI32) -> Options {
+        Options {
             executables: vec![PathBuf::from("/usr/bin/yes")],
             postmaster_is_init: false,
             env: Vec::new(),
             pid: slot,
-        };
+        }
+    }
+
+    /// `yes` in place of `getent`: it takes any argument, never ends by itself
+    /// and is killed for its output at once.
+    fn stuck_getent(slot: &'static AtomicI32) -> (Arc<Asked>, Getent<Arc<Asked>>) {
+        let asked = Arc::new(Asked {
+            wait: Arc::new(TestWait::new().unwrap()),
+            sum: Mutex::new(Duration::ZERO),
+        });
         (
-            Arc::clone(&wait),
-            Getent::with_reap(wait, options, stuck_reap),
+            Arc::clone(&asked),
+            Getent::with_reap(asked, stuck_options(slot), stuck_reap),
         )
+    }
+
+    /// A wait that adds up how long its waits without a descriptor, which are
+    /// those for the end of the child, were asked to take.
+    #[derive(Debug)]
+    struct Asked {
+        wait: Arc<TestWait>,
+        sum: Mutex<Duration>,
+    }
+
+    impl Asked {
+        /// The sum since the last call.
+        fn take(&self) -> Duration {
+            std::mem::take(&mut *self.sum.lock().unwrap())
+        }
+    }
+
+    impl Wait for Asked {
+        fn wait(
+            &self,
+            fd: Option<std::os::fd::BorrowedFd<'_>>,
+            interest: Interest,
+            timeout: Duration,
+            mode: Interrupt,
+        ) -> io::Result<Woken> {
+            if fd.is_none() {
+                *self.sum.lock().unwrap() += timeout;
+            }
+            self.wait.wait(fd, interest, timeout, mode)
+        }
+
+        fn shutdown_requested(&self) -> bool {
+            self.wait.shutdown_requested()
+        }
     }
 
     fn host() -> HostName {
@@ -674,8 +727,9 @@ mod tests {
 
     #[test]
     fn a_child_that_does_not_end_is_left_after_100_ms() {
+        assert_eq!(REAP_LIMIT, Duration::from_millis(100));
         let slot = slot();
-        let (_, g) = stuck_getent(slot);
+        let (asked, g) = stuck_getent(slot);
         let mut best = Duration::MAX;
         for _ in 0..5 {
             STUCK.set(true);
@@ -689,9 +743,15 @@ mod tests {
             assert!(took >= REAP_LIMIT, "{took:?}");
             assert!(took < within(Duration::from_secs(1)), "{took:?}");
             best = best.min(took);
-            // Its PID stays, and it refuses the next lookup at once.
+            // Each wait takes at least what it was asked to, so that those in
+            // the limit add up to it at most, on a machine of any speed.
+            let sum = asked.take();
+            assert!(sum > Duration::ZERO && sum <= REAP_LIMIT, "{sum:?}");
+            // Its PID stays, and it refuses the next lookup at once: after one
+            // look and no wait.
             let raw = slot.load(Ordering::SeqCst);
             assert!(raw > 1);
+            let looks = LOOKS.get();
             let t = Instant::now();
             assert_eq!(
                 g.lookup(&host(), Duration::from_secs(30)),
@@ -700,6 +760,7 @@ mod tests {
                 ))
             );
             assert!(t.elapsed() < within(Duration::from_millis(50)));
+            assert_eq!((LOOKS.get() - looks, asked.take()), (1, Duration::ZERO));
             assert_eq!(slot.load(Ordering::SeqCst), raw);
             clear(slot);
         }
@@ -729,30 +790,25 @@ mod tests {
         let slot = slot();
         let mut best = Duration::MAX;
         for _ in 0..5 {
-            let (wait, g) = stuck_getent(slot);
-            STUCK.set(true);
-            let h = thread::spawn(move || {
-                while slot.load(Ordering::SeqCst) == 0 {
-                    thread::sleep(Duration::from_millis(1));
-                }
-                thread::sleep(Duration::from_millis(30));
-                let at = Instant::now();
-                wait.request_shutdown();
-                at
+            let wait = Arc::new(TestWait::new().unwrap());
+            let asked = Arc::new(Asked {
+                wait: Arc::clone(&wait),
+                sum: Mutex::new(Duration::ZERO),
             });
+            let g = Getent::with_reap(Arc::clone(&asked), stuck_options(slot), stuck_reap);
+            STUCK.set(true);
+            // The first look is the one of the kill, after the last read.
             let looks = LOOKS.get();
+            SHUTDOWN_AT.set(Some((looks + 1, wait)));
             let r = g.lookup(&host(), Duration::from_secs(30));
-            let back = Instant::now();
-            let took = back.duration_since(h.join().unwrap());
-            // `Shutdown` when a slow machine still reads the flood by then.
-            assert!(
-                matches!(r, Err(LookupError::Failed(_) | LookupError::Shutdown)),
-                "{r:?}"
-            );
+            let took = SHUTDOWN.take().unwrap().elapsed();
+            assert!(matches!(r, Err(LookupError::Failed(_))), "{r:?}");
             assert!(took < within(Duration::from_secs(1)), "{took:?}");
             best = best.min(took);
             // 10 ms between two looks: the pending shutdown makes no spin.
             assert!(LOOKS.get() - looks < 20, "{}", LOOKS.get() - looks);
+            let sum = asked.take();
+            assert!(sum > Duration::ZERO && sum <= REAP_LIMIT, "{sum:?}");
             clear(slot);
         }
         println!("best of five: {best:?}");
@@ -762,14 +818,16 @@ mod tests {
     #[test]
     fn drop_leaves_a_child_that_does_not_end() {
         let slot = slot();
-        let (_, g) = stuck_getent(slot);
+        let (asked, g) = stuck_getent(slot);
         STUCK.set(true);
         assert!(g.lookup(&host(), Duration::from_secs(30)).is_err());
+        asked.take();
         let looks = LOOKS.get();
         let t = Instant::now();
         drop(g);
         assert!(t.elapsed() < within(Duration::from_millis(50)));
-        assert_eq!(LOOKS.get() - looks, 2);
+        // Two looks and no wait.
+        assert_eq!((LOOKS.get() - looks, asked.take()), (2, Duration::ZERO));
         assert!(slot.load(Ordering::SeqCst) > 1);
         // A new one with the same slot takes the child over.
         let (_, g) = stuck_getent(slot);
@@ -786,6 +844,7 @@ mod tests {
         let raw = slot.load(Ordering::SeqCst);
         let mut best = Duration::MAX;
         for _ in 0..5 {
+            let looks = LOOKS.get();
             let t = Instant::now();
             kill_and_reap_by(slot, REAP_LIMIT, stuck_reap);
             let took = t.elapsed();
@@ -793,6 +852,12 @@ mod tests {
             assert!(took >= REAP_LIMIT, "{took:?}");
             assert!(took < within(Duration::from_secs(1)), "{took:?}");
             best = best.min(took);
+            // Each sleep takes at least what it is asked to: one look for each
+            // step of the limit, the first, the one after what was left of it
+            // and the one at its end, on a machine of any speed.
+            let most = REAP_LIMIT.as_millis() / EXIT_STEP.as_millis() + 3;
+            let looks = LOOKS.get() - looks;
+            assert!(u128::from(looks) <= most, "{looks}");
         }
         println!("best of five: {best:?}");
         assert!(best < within(Duration::from_millis(120)), "{best:?}");

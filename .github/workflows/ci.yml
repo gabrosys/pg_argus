@@ -222,6 +222,9 @@ jobs:
       # produce, so a committed file that nothing generates fails here.
       - name: Generate the fixtures
         run: tools/cnpg-fixtures/generate.sh "$RUNNER_TEMP/cnpg-fixtures"
+      # gofmt, vet and the tests of the generator, with both servers.
+      - name: Test the generator
+        run: tools/cnpg-fixtures/test.sh all "$RUNNER_TEMP/cnpg-fixtures"
       # The seeds come from the fixtures and the tests.
       - name: Make the fuzz seeds
         run: python3 -I fuzz/make-seeds.py
@@ -235,11 +238,23 @@ jobs:
             exit 1
           fi
 
+  # "timing" enforces the upper time limits of the tests, which bound for
+  # example a shutdown; its wide factor absorbs the noise of a hosted runner. The
+  # arm64 entry runs on a push only, to spare the minutes of pull requests (a
+  # called workflow has the event of its caller).
   test:
-    runs-on: ubuntu-24.04
+    name: test (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include: >-
+          ${{ fromJSON(github.event_name == 'push'
+          && '[{"name":"amd64","os":"ubuntu-24.04","timing":"","factor":"5"},{"name":"timing","os":"ubuntu-24.04","timing":"1","factor":"10"},{"name":"arm64","os":"ubuntu-24.04-arm","timing":"","factor":"5"}]'
+          || '[{"name":"amd64","os":"ubuntu-24.04","timing":"","factor":"5"},{"name":"timing","os":"ubuntu-24.04","timing":"1","factor":"10"}]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -251,15 +266,16 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-          key: cargo-registry-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-registry-${{ runner.os }}-
+          key: cargo-registry-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-registry-${{ runner.os }}-${{ runner.arch }}-
       - name: Install the toolchain
         run: rustup toolchain install --profile minimal
-      # The time limits of the tests are written for a developer machine. They
-      # are multiplied by this factor on the slower hosted runners.
+      # The factor multiplies the timeouts and delays that the tests use. The
+      # upper time limits are enforced only when ARGUS_TEST_TIMING is 1.
       - name: Test
         env:
-          ARGUS_TEST_TIME_FACTOR: "5"
+          ARGUS_TEST_TIMING: ${{ matrix.timing }}
+          ARGUS_TEST_TIME_FACTOR: ${{ matrix.factor }}
         run: cargo test --workspace --locked --features test-support --no-fail-fast
 
   container:

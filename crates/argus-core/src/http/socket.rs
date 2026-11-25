@@ -486,7 +486,8 @@ pub enum Sent {
     Broken,
 }
 
-/// A transport under TLS: a send that can stop for what the peer sends.
+/// A transport under TLS: a send that can stop for what the peer sends, and a
+/// receive that does not wait.
 pub trait SendSome: Transport {
     /// Sends the first part of `data`, waiting until the peer takes some.
     ///
@@ -503,6 +504,24 @@ pub trait SendSome: Transport {
     /// Notes that the layer above discards the rest of its request: the
     /// request was cut short, and the connection is not for another one.
     fn discard_output(&mut self);
+
+    /// Takes at most `max` bytes of what has arrived into the input buffer,
+    /// without a wait. `max` is at least one and the input buffer is empty.
+    ///
+    /// # Errors
+    ///
+    /// The peer ended its side, or the connection is not open for another
+    /// request.
+    fn receive_now(&mut self, max: usize) -> Result<Received, Error>;
+}
+
+/// What [`SendSome::receive_now`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Received {
+    /// Bytes, now in the input buffer.
+    Some,
+    /// Nothing has arrived.
+    Nothing,
 }
 
 /// The start of a status line up to the first digit of an interim status.
@@ -807,6 +826,36 @@ impl<W: Wait> SendSome for SocketTransport<W> {
     fn discard_output(&mut self) {
         self.stopped = true;
         self.cut_short.set();
+    }
+
+    fn receive_now(&mut self, max: usize) -> Result<Received, Error> {
+        if self.closed || self.stopped || self.broken.is_some() {
+            return Err(Error::Io(io::ErrorKind::NotConnected.into()));
+        }
+        let buf = self.buffers.input_append_buf();
+        let n = buf.len().min(max);
+        let buf = buf.get_mut(..n).unwrap_or_default();
+        let received = loop {
+            match recv(&self.sock.0, &mut *buf, RecvFlags::DONTWAIT) {
+                Err(Errno::INTR) => {}
+                r => break r,
+            }
+        };
+        match received {
+            Ok((n, _)) if n > 0 => {
+                self.received = true;
+                self.buffers.input_appended(n);
+                Ok(Received::Some)
+            }
+            Err(Errno::AGAIN) => Ok(Received::Nothing),
+            other => {
+                self.close();
+                Err(match other {
+                    Err(e) => io_error(e),
+                    Ok(_) => Error::Io(not_an_end(io::ErrorKind::UnexpectedEof.into())),
+                })
+            }
+        }
     }
 }
 

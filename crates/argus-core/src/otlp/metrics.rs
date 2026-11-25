@@ -7,6 +7,7 @@
 //! each metric. The second allocates the body once, at its final size, and
 //! writes every point into the place of its metric. Besides the body, a call
 //! holds one record per metric of the request and one data point at a time.
+//! Between its requests an export keeps its winners, see [`Cursor`].
 
 use std::collections::HashMap;
 use std::mem;
@@ -18,6 +19,7 @@ use opentelemetry_proto::tonic::metrics::v1::{
 use prost::Message;
 
 use super::resource::Resource;
+use super::winners::Winners;
 use crate::definition::Kind;
 use crate::snapshot::{Exported, Labels, Position, SampleRef, Snapshot};
 
@@ -41,7 +43,8 @@ const DATA_POINTS: u8 = 0x0a;
 const CUMULATIVE: [u8; 2] = [0x10, 0x02];
 const MONOTONIC: [u8; 2] = [0x18, 0x01];
 
-/// The limits of a request (design section 9.2). A limit of 0 counts as 1.
+/// How requests are made: the limits of section 9.2, of which 0 counts as 1,
+/// and the scope of section 9.5.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Encoder {
     /// `pg_argus.otlp_max_points_per_request`.
@@ -49,6 +52,9 @@ pub struct Encoder {
     /// `pg_argus.otlp_max_request_bytes`: the size of the encoded request,
     /// uncompressed, with its resource and scope.
     pub max_bytes: usize,
+    /// The version of the instrumentation scope: that of the library that
+    /// makes the requests, not of this crate.
+    pub version: &'static str,
 }
 
 /// A request that [`Encoder::next_request`] built.
@@ -81,26 +87,39 @@ pub struct EncodedRequest {
 /// change between two requests. What comes next is decided by the identity of
 /// the last series that was taken, see [`Position`]. A series that is
 /// exported from the beginning to the end of the export is sent once,
-/// whatever happens to the others. One that is added is sent when the export
-/// has not passed its place; one that is removed is not. No place of the
-/// order comes twice, so the export ends.
+/// whatever happens to the others. One that is removed is not sent, and one
+/// that is added is sent when the export has not passed its place. No place
+/// of the order comes twice, so the export ends.
 ///
-/// There is one exception. Of several entries that have a series of the same
-/// name and attributes, or a name with several instrument kinds, the first
-/// wins (design section 6.3), and the winner can change during an export:
-/// when the first entry was already sent and stops being exported, the series
-/// of a later entry takes its place and is sent too. The same name and
-/// attributes are then in the export twice, with one timestamp and the values
-/// of both entries, or a name has points of both kinds. When an earlier entry
-/// appears behind the export, the later one is dropped before it is sent, and
-/// the name and attributes are missing from this export. The next export has
-/// one winner again. Freezing the winners for the time of an export would
-/// cost a bit per series and a copy of the entries that go away.
+/// Of several entries that have a series of the same name and attributes, or
+/// a name with several instrument kinds, the first wins (design section 6.3).
+/// The winners are those of the snapshot at the first request of the export,
+/// until the export ends, so no name and attributes come twice and no name
+/// has two kinds. A winner that stops being exported before it is sent is not
+/// replaced: its name and attributes are missing from this export, and the
+/// next one has the new winner. A series that is added and wins only over
+/// what is gone by then waits for the next export too.
+///
+/// For that, an export of more than one request keeps 12 bytes per series and
+/// per metric name. For each series that was added and sent it keeps 20 to 39
+/// bytes, and as much again for a metric name that was added with it (a table
+/// entry of 16 bytes and one control byte, in a table that is at most 7/8 full
+/// and doubles). There are at most [`Snapshot::query_series_limit`] of these
+/// entries, names included, and those of one request. A series above that
+/// waits for the next export.
 #[derive(Debug, Clone)]
 pub struct Cursor {
+    place: Place,
+    done: bool,
+    /// Unset until the first request, and for an export of one request.
+    winners: Option<Winners>,
+}
+
+/// The part of the order that an export has to visit.
+#[derive(Debug, Clone)]
+struct Place {
     start: Option<Position>,
     last: Option<Position>,
-    done: bool,
 }
 
 impl Cursor {
@@ -109,9 +128,12 @@ impl Cursor {
     #[must_use]
     pub const fn start_after(position: Option<Position>) -> Self {
         Self {
-            start: position,
-            last: None,
+            place: Place {
+                start: position,
+                last: None,
+            },
             done: false,
+            winners: None,
         }
     }
 
@@ -120,7 +142,8 @@ impl Cursor {
     /// Store it to start the next export after it when this one was cut short.
     #[must_use]
     pub fn position(&self) -> Option<Position> {
-        self.last.clone().or_else(|| self.start.clone())
+        let Place { start, last } = &self.place;
+        last.as_ref().or(start.as_ref()).cloned()
     }
 
     /// Whether every series was taken.
@@ -137,38 +160,86 @@ impl Cursor {
         if self.done {
             return 0;
         }
-        self.remaining(snapshot).count()
+        self.place
+            .remaining(self.winners_against(snapshot), snapshot)
+            .count()
+    }
+
+    /// Moves past `last` after a request, with what it `added`.
+    fn took(
+        &mut self,
+        last: Option<Exported<'_>>,
+        added: Vec<(u64, u32)>,
+        exhausted: bool,
+        snapshot: &Snapshot,
+    ) {
+        if let Some(last) = last {
+            self.place.last = Some(last.position());
+        }
+        self.done = exhausted;
+        if exhausted {
+            self.winners = None;
+        } else {
+            self.winners
+                .get_or_insert_with(|| Winners::new(snapshot))
+                .add(added);
+        }
+    }
+
+    /// The winners, when those of `snapshot` can be others.
+    fn winners_against(&self, snapshot: &Snapshot) -> Option<&Winners> {
+        self.winners.as_ref().filter(|w| !w.are_of(snapshot))
+    }
+}
+
+impl Place {
+    /// The series that the export still has to send, with those winners
+    /// instead of the ones of the snapshot.
+    fn remaining<'s: 'w, 'w>(
+        &self,
+        winners: Option<&'w Winners>,
+        snapshot: &'s Snapshot,
+    ) -> impl Iterator<Item = Exported<'s>> + use<'s, 'w> {
+        self.every(snapshot).filter_map(move |(item, dropped)| {
+            let send = winners.map_or(!dropped, |w| w.admit(&item, dropped));
+            send.then_some(item)
+        })
     }
 
     /// The series that the export still has to visit.
-    fn remaining<'a>(&self, snapshot: &'a Snapshot) -> Box<dyn Iterator<Item = Exported<'a>> + 'a> {
+    fn every<'a>(
+        &self,
+        snapshot: &'a Snapshot,
+    ) -> Box<dyn Iterator<Item = (Exported<'a>, bool)> + 'a> {
         match (&self.last, &self.start) {
-            (None, None) => Box::new(snapshot.iter()),
+            (None, None) => Box::new(snapshot.every(None)),
             (None, Some(start)) => Box::new(
                 snapshot
-                    .iter_after(start)
+                    .every(Some(start))
                     .chain(Self::before(snapshot, start.clone())),
             ),
-            (Some(last), None) => Box::new(snapshot.iter_after(last)),
+            (Some(last), None) => Box::new(snapshot.every(Some(last))),
             (Some(last), Some(start)) if last > start => Box::new(
                 snapshot
-                    .iter_after(last)
+                    .every(Some(last))
                     .chain(Self::before(snapshot, start.clone())),
             ),
             (Some(last), Some(start)) => {
                 let start = start.clone();
                 Box::new(
                     snapshot
-                        .iter_after(last)
-                        .take_while(move |e| !e.is_after(&start)),
+                        .every(Some(last))
+                        .take_while(move |(e, _)| !e.is_after(&start)),
                 )
             }
         }
     }
 
     /// The series up to `start`, from the beginning.
-    fn before(snapshot: &Snapshot, start: Position) -> impl Iterator<Item = Exported<'_>> {
-        snapshot.iter().take_while(move |e| !e.is_after(&start))
+    fn before(snapshot: &Snapshot, start: Position) -> impl Iterator<Item = (Exported<'_>, bool)> {
+        snapshot
+            .every(None)
+            .take_while(move |(e, _)| !e.is_after(&start))
     }
 }
 
@@ -339,12 +410,12 @@ struct Fixed {
 }
 
 impl Fixed {
-    fn new(resource: &Resource) -> Self {
+    fn new(resource: &Resource, version: &str) -> Self {
         Self {
             resource: field_len(resource.encoded().len()),
             scope: InstrumentationScope {
                 name: SCOPE_NAME.to_owned(),
-                version: env!("CARGO_PKG_VERSION").to_owned(),
+                version: version.to_owned(),
                 ..InstrumentationScope::default()
             }
             .encode_to_vec(),
@@ -454,14 +525,16 @@ impl Encoder {
         }
         let max_points = self.max_points.max(1);
         let max_bytes = self.max_bytes.max(1);
-        let fixed = Fixed::new(resource);
-        let before = cursor.clone();
+        let fixed = Fixed::new(resource, self.version);
+        let place = cursor.place.clone();
+        let winners = cursor.winners_against(snapshot);
         // First pass: which series, and how large.
         let mut plan = Plan::new();
         let (mut consumed, mut dropped) = (0_usize, 0_usize);
         let mut last = None;
         let mut exhausted = true;
-        for item in cursor.remaining(snapshot) {
+        let mut added = Vec::new();
+        for item in place.remaining(winners, snapshot) {
             if plan.points >= max_points {
                 exhausted = false;
                 break;
@@ -480,44 +553,43 @@ impl Encoder {
                     }
                 }
             }
+            added.extend(winners.into_iter().flat_map(|w| w.unknown(&item)));
             consumed = consumed.saturating_add(1);
             last = Some(item);
         }
-        if let Some(last) = last {
-            cursor.last = Some(last.position());
-        }
-        cursor.done = exhausted;
-        if plan.points == 0 {
-            return (dropped > 0).then(|| EncodedRequest {
-                body: Vec::new(),
-                points: 0,
-                dropped,
-            });
-        }
-        let body = write(
-            before.remaining(snapshot).take(consumed),
-            &Layout {
-                fixed: &fixed,
-                resource,
-                plan: &plan,
-                max_bytes,
-                export_unix_nanos,
-            },
-        );
-        Some(match body {
-            Some(body) => EncodedRequest {
+        let body = (plan.points > 0).then(|| {
+            write(
+                place.remaining(winners, snapshot).take(consumed),
+                &Layout {
+                    fixed: &fixed,
+                    resource,
+                    plan: &plan,
+                    max_bytes,
+                    export_unix_nanos,
+                },
+            )
+        });
+        let request = match body {
+            Some(Some(body)) => Some(EncodedRequest {
                 body,
                 points: plan.points,
                 dropped,
-            },
+            }),
             // The sizes of the first pass did not hold. Not reachable, as
             // both passes use the same sizes; nothing wrong is sent.
-            None => EncodedRequest {
+            Some(None) => Some(EncodedRequest {
                 body: Vec::new(),
                 points: 0,
                 dropped: dropped.saturating_add(plan.points),
-            },
-        })
+            }),
+            None => (dropped > 0).then(|| EncodedRequest {
+                body: Vec::new(),
+                points: 0,
+                dropped,
+            }),
+        };
+        cursor.took(last, added, exhausted, snapshot);
+        request
     }
 }
 

@@ -22,21 +22,12 @@ use std::time::{Duration, Instant};
 mod common;
 
 use argus_core::http::wait::{Interest, Interrupt, TestWait, Wait, Woken};
-use common::{scaled, within};
-use rustix::time::{ClockId, clock_gettime};
+use common::{scaled, thread_cpu, within};
 
 const SLACK: Duration = Duration::from_secs(1);
 
 fn tw() -> Arc<TestWait> {
     Arc::new(TestWait::new().unwrap())
-}
-
-fn thread_cpu() -> Duration {
-    let t = clock_gettime(ClockId::ThreadCPUTime);
-    Duration::new(
-        u64::try_from(t.tv_sec).unwrap(),
-        u32::try_from(t.tv_nsec).unwrap(),
-    )
 }
 
 #[test]
@@ -250,9 +241,17 @@ fn wake_storm_does_not_shorten_or_burn_cpu() {
     h.join().unwrap();
     assert_eq!(r, Woken::TimedOut);
     assert!(t.elapsed() >= Duration::from_millis(100));
+    // Each poll but the last ends by a wake, on a busy core too, where a
+    // spinning wait gets little processor time.
+    assert!(
+        (1..=w.wakes() + 1).contains(&w.polls()),
+        "{} polls, {} wakes",
+        w.polls(),
+        w.wakes()
+    );
     // 10 000 wakes are drained in a few batches; a spinning wait would use
-    // the whole 100 ms. The bound is far above any honest cost.
-    assert!(used < within(Duration::from_millis(90)), "cpu {used:?}");
+    // the whole 100 ms of a free core. The bound is far above any honest cost.
+    assert!(used < Duration::from_millis(90), "cpu {used:?}");
 }
 
 #[test]
@@ -441,8 +440,10 @@ fn ignore_runs_the_full_time_under_a_pending_shutdown() {
     let used = thread_cpu() - cpu;
     assert_eq!(r, Woken::TimedOut);
     assert!(t.elapsed() >= Duration::from_millis(100));
-    // No spin on the pending shutdown.
-    assert!(used < within(Duration::from_millis(90)), "cpu {used:?}");
+    // No spin on the pending shutdown: a poll that resets the latch, and one
+    // for the time.
+    assert_eq!((w.wakes(), w.polls()), (1, 2));
+    assert!(used < Duration::from_millis(20), "cpu {used:?}");
 }
 
 #[test]

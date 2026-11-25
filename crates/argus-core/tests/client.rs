@@ -32,15 +32,16 @@ use std::time::{Duration, Instant};
 
 mod common;
 
-use argus_core::clock::{Mono, TestClock};
+use argus_core::clock::{Deadline, Mono, TestClock};
 use argus_core::http::client::{
     Client, ClientError, ClientOptions, Compression, Encoding, PostError,
 };
 use argus_core::http::endpoint::{Endpoint, Headers, Signal};
 use argus_core::http::lookup::{AddressCache, HostName, Lookup, LookupError};
+use argus_core::http::retry::{Failure, Request, SendOutcome, Sender, State};
 use argus_core::http::tls::{TlsSettings, TlsVersion};
 use argus_core::http::wait::{Interest, Interrupt, TestWait, Wait, Woken};
-use common::{scaled, timing_enforced, within};
+use common::{scaled, within};
 use flate2::read::GzDecoder;
 use opentelemetry_proto::tonic::collector::logs::v1::{
     ExportLogsPartialSuccess, ExportLogsServiceResponse,
@@ -362,6 +363,7 @@ fn options(url: &str) -> ClientOptions {
         compression: Compression::Gzip,
         tls: TlsSettings::default(),
         otlp_timeout: 5 * SECOND,
+        version: "9.8.7-lib",
     }
 }
 
@@ -393,6 +395,20 @@ fn body_of(n: usize) -> Vec<u8> {
 // ---- requests ----
 
 #[test]
+fn a_version_that_no_header_can_hold_makes_no_client() {
+    let f = fx();
+    for version in ["1\r\nx: y", "1\n", "\0", "\u{7f}"] {
+        let o = ClientOptions {
+            version,
+            ..options("http://127.0.0.1:1/")
+        };
+        let e = Client::new(o, f.wait.clone(), f.cache.clone()).unwrap_err();
+        assert!(matches!(e, ClientError::Version), "{version:?}: {e:?}");
+        assert_eq!(e.to_string(), "version is not valid in a User-Agent header");
+    }
+}
+
+#[test]
 fn the_request_has_the_headers_of_the_client_and_the_configured_ones() {
     let _l = lock();
     let s = Server::start(empty_ok());
@@ -414,10 +430,7 @@ fn the_request_has_the_headers_of_the_client_and_the_configured_ones() {
     assert_eq!(req.header("content-encoding"), Some("gzip"));
     assert_eq!(req.header("authorization"), Some("Bearer abc"));
     assert_eq!(req.header("x-team"), Some("core"));
-    assert_eq!(
-        req.header("user-agent"),
-        Some(concat!("pg_argus/", env!("CARGO_PKG_VERSION")))
-    );
+    assert_eq!(req.header("user-agent"), Some("pg_argus/9.8.7-lib"));
     assert_eq!(
         req.header("content-length"),
         Some(&*req.body.len().to_string())
@@ -1230,32 +1243,53 @@ type Early = fn(&mut dyn ReadWrite, &TcpStream, &AtomicBool);
 trait ReadWrite: Read + Write {}
 impl<T: Read + Write> ReadWrite for T {}
 
+/// The value of a server's I/O, or `None` when the client closed or reset the
+/// connection: after a timeout or a shutdown, or at the end of the test. Any
+/// other error, a timeout of the server among them, is a failure.
+fn unless_gone<T>(r: io::Result<T>) -> Option<T> {
+    match r {
+        Ok(v) => Some(v),
+        Err(e) => match e.kind() {
+            io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::UnexpectedEof => None,
+            _ => panic!("the server failed: {e:?}"),
+        },
+    }
+}
+
 /// Reads `n` bytes at least, or to the end.
 fn read_some(s: &mut dyn ReadWrite, n: usize) -> usize {
     let mut buf = vec![0_u8; 16 * 1024];
     let mut got = 0;
     while got < n {
-        match s.read(&mut buf) {
-            Ok(k) if k > 0 => got += k,
+        match unless_gone(s.read(&mut buf)) {
+            Some(k) if k > 0 => got += k,
             _ => break,
         }
     }
     got
 }
 
+fn send(s: &mut dyn ReadWrite, bytes: &[u8]) {
+    unless_gone(s.write_all(bytes).and_then(|()| s.flush()));
+}
+
 fn answer(s: &mut dyn ReadWrite, status: u16) {
-    s.write_all(&reply(status, &[("Retry-After", "7")], b"no"))
-        .unwrap();
-    s.flush().unwrap();
+    send(s, &reply(status, &[("Retry-After", "7")], b"no"));
 }
 
 /// A server for one connection, plain or in TLS, that runs `f` on it. The
 /// receive buffer is small, so that a body that is not read stops the client.
-/// The connection ends with `f`.
+/// The connection ends with `f`. A panic of one of its threads fails the test
+/// when the server is dropped.
 struct EarlyServer {
     port: u16,
     stop: Arc<AtomicBool>,
     accepts: Arc<AtomicUsize>,
+    /// The connections on which `f` began: in TLS, after the handshake.
+    served: Arc<AtomicUsize>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -1275,33 +1309,48 @@ impl EarlyServer {
         l.set_nonblocking(true).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let accepts = Arc::new(AtomicUsize::new(0));
+        let served = Arc::new(AtomicUsize::new(0));
         let handle = {
-            let (stop, accepts) = (stop.clone(), accepts.clone());
+            let (stop, accepts, served) = (stop.clone(), accepts.clone(), served.clone());
             thread::spawn(move || {
                 let mut conns = Vec::new();
                 while !stop.load(Ordering::SeqCst) {
-                    let Ok((mut s, _)) = l.accept() else {
-                        thread::sleep(ms(2));
-                        continue;
+                    let mut s = match l.accept() {
+                        Ok((s, _)) => s,
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            thread::sleep(ms(2));
+                            continue;
+                        }
+                        Err(e) => panic!("accept: {e:?}"),
                     };
                     accepts.fetch_add(1, Ordering::SeqCst);
-                    let (tls, stop) = (tls.clone(), stop.clone());
+                    let (tls, stop, served) = (tls.clone(), stop.clone(), served.clone());
                     conns.push(thread::spawn(move || {
                         s.set_nonblocking(false).unwrap();
-                        s.set_read_timeout(Some(10 * SECOND)).unwrap();
+                        // Each write goes out at once. With Nagle's algorithm
+                        // a small answer waits while the session tickets are
+                        // not acknowledged, and a close with unread bytes
+                        // discards what waits: the answer never leaves.
+                        s.set_nodelay(true).unwrap();
+                        s.set_read_timeout(Some(scaled(10 * SECOND))).unwrap();
                         let raw = s.try_clone().unwrap();
                         let Some(cfg) = tls else {
+                            served.fetch_add(1, Ordering::SeqCst);
                             return f(&mut s, &raw, &stop);
                         };
                         let mut conn = ServerConnection::new(cfg).unwrap();
                         while conn.is_handshaking() {
-                            conn.complete_io(&mut s).unwrap();
+                            if unless_gone(conn.complete_io(&mut s)).is_none() {
+                                return;
+                            }
                         }
+                        served.fetch_add(1, Ordering::SeqCst);
                         f(&mut StreamOwned::new(conn, s), &raw, &stop);
                     }));
                 }
-                for c in conns {
-                    let _ = c.join();
+                let results: Vec<_> = conns.into_iter().map(JoinHandle::join).collect();
+                for r in results {
+                    r.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
                 }
             })
         };
@@ -1309,6 +1358,7 @@ impl EarlyServer {
             port,
             stop,
             accepts,
+            served,
             handle: Some(handle),
         }
     }
@@ -1318,16 +1368,23 @@ impl Drop for EarlyServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(h) = self.handle.take() {
-            let _ = h.join();
+            let result = h.join();
+            // A second panic would abort the test; this one is printed.
+            if let Err(panic) = result
+                && !thread::panicking()
+            {
+                std::panic::resume_unwind(panic);
+            }
         }
     }
 }
 
 /// Keeps the connection open, reading nothing, until the server is dropped.
 /// The end of the client cannot be waited for: its FIN is behind the bytes
-/// that are not read.
+/// that are not read. The limit is scaled with the timeouts of the client, so
+/// that it outlasts them.
 fn hold(stop: &AtomicBool) {
-    let until = Instant::now() + 20 * SECOND;
+    let until = Instant::now() + scaled(20 * SECOND);
     while !stop.load(Ordering::SeqCst) && Instant::now() < until {
         thread::sleep(ms(2));
     }
@@ -1358,15 +1415,6 @@ fn early(tls: bool, case: Early) -> EarlyClient {
     EarlyClient { f, client, server }
 }
 
-/// Whether the peer's reset reached this machine before its answer was read,
-/// as the kernel may do on a busy machine. The client then has only the reset
-/// to report. Not accepted where the time limits are enforced.
-fn reset_overtook(err: &PostError) -> bool {
-    !timing_enforced()
-        && matches!(err, PostError::Connect(_))
-        && err.to_string().contains("reset by peer")
-}
-
 /// Posts a body of `size` to a server that does `case`, plain and in TLS,
 /// and checks that its answer is `status`, with the header and the body.
 fn early_answer(sizes: &[usize], status: u16, case: Early) {
@@ -1376,10 +1424,8 @@ fn early_answer(sizes: &[usize], status: u16, case: Early) {
             for _ in 0..5 {
                 let e = early(tls, case);
                 let start = Instant::now();
-                let r = match post(&e.client, &body_of(*size), scaled(8 * SECOND)) {
-                    Err(err) if reset_overtook(&err) => continue,
-                    r => r.unwrap_or_else(|err| panic!("tls {tls}, {size} bytes: {err}")),
-                };
+                let r = post(&e.client, &body_of(*size), scaled(8 * SECOND))
+                    .unwrap_or_else(|err| panic!("tls {tls}, {size} bytes: {err}"));
                 assert_eq!(r.status, status, "tls {tls}, {size} bytes");
                 assert_eq!(r.retry_after.as_deref(), Some("7"));
                 let took = start.elapsed();
@@ -1390,6 +1436,20 @@ fn early_answer(sizes: &[usize], status: u16, case: Early) {
             }
         }
     }
+}
+
+/// A test that expects an error of the connection must not pass because the
+/// server failed.
+#[test]
+#[should_panic(expected = "the case failed")]
+fn a_panic_of_the_server_fails_the_test() {
+    let _l = lock();
+    let e = early(true, |s, _, _| {
+        read_some(s, 1);
+        panic!("the case failed");
+    });
+    let err = post(&e.client, &body_of(MIB), scaled(8 * SECOND)).unwrap_err();
+    assert!(matches!(err, PostError::Connect(_)), "{err:?}");
 }
 
 #[test]
@@ -1439,7 +1499,7 @@ fn an_answer_at_the_headers_and_a_slow_drain_is_accepted() {
             }
             hold(stop);
         });
-        let r = post(&e.client, &body_of(8 * MIB), 20 * SECOND)
+        let r = post(&e.client, &body_of(8 * MIB), scaled(20 * SECOND))
             .unwrap_or_else(|err| panic!("tls {tls}: {err}"));
         assert_eq!(r.status, 200, "tls {tls}");
     }
@@ -1505,9 +1565,9 @@ fn a_success_before_the_body_is_read_accepts_nothing() {
         ];
         for (i, case) in cases.into_iter().enumerate() {
             let e = early(tls, case);
-            let err = post(&e.client, &body_of(8 * MIB), 8 * SECOND).unwrap_err();
+            let err = post(&e.client, &body_of(8 * MIB), scaled(8 * SECOND)).unwrap_err();
             assert!(
-                matches!(err, PostError::Protocol(_)) || reset_overtook(&err),
+                matches!(err, PostError::Protocol(_)),
                 "tls {tls}, case {i}: {err:?}"
             );
         }
@@ -1523,11 +1583,106 @@ fn a_request_after_one_that_was_cut_short_is_judged_on_its_own() {
             answer(s, 200);
         });
         let err = post(&e.client, &body_of(8 * MIB), scaled(8 * SECOND)).unwrap_err();
-        if !reset_overtook(&err) {
-            assert!(matches!(err, PostError::Protocol(_)), "{err:?}");
-        }
+        assert!(matches!(err, PostError::Protocol(_)), "{err:?}");
         // A body that one read of the server holds.
-        assert_eq!(post(&e.client, b"x", 8 * SECOND).unwrap().status, 200);
+        assert_eq!(
+            post(&e.client, b"x", scaled(8 * SECOND)).unwrap().status,
+            200
+        );
+    }
+}
+
+/// Sends a body of 8 MiB, more than the socket buffers hold, as the exporter
+/// does, with retries.
+fn send_early(e: EarlyClient, signal: Signal) -> (SendOutcome, usize) {
+    let sender = Sender::new(e.client, e.f.wait.clone(), scaled(8 * SECOND));
+    let out = sender.send(
+        &Request {
+            body: &body_of(8 * MIB),
+            items: 3,
+            max_bytes: 16 * MIB,
+            signal,
+            deadline: Deadline::At(Mono::now().saturating_add(scaled(60 * SECOND))),
+            headers: &Headers::default(),
+            mode: Interrupt::OnShutdown,
+        },
+        &mut (),
+    );
+    (out, e.server.served.load(Ordering::SeqCst))
+}
+
+/// Reads the head and a body of 8 MiB.
+fn read_whole(s: &mut dyn ReadWrite) {
+    let mut got = Vec::new();
+    let mut buf = vec![0_u8; 64 * 1024];
+    let end = loop {
+        if let Some(i) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i + 4;
+        }
+        let n = s.read(&mut buf).unwrap();
+        assert!(n > 0);
+        got.extend_from_slice(&buf[..n]);
+    };
+    while got.len() < end + 8 * MIB {
+        let n = s.read(&mut buf).unwrap();
+        assert!(n > 0);
+        got.extend_from_slice(&buf[..n]);
+    }
+}
+
+#[test]
+fn a_success_before_the_whole_request_is_retried() {
+    static SEEN: AtomicUsize = AtomicUsize::new(0);
+    let _l = lock();
+    for tls in [false, true] {
+        for signal in [Signal::Metrics, Signal::Logs] {
+            SEEN.store(0, Ordering::SeqCst);
+            let e = early(tls, |s, _, _| {
+                if SEEN.fetch_add(1, Ordering::SeqCst) == 0 {
+                    read_some(s, 1);
+                } else {
+                    read_whole(s);
+                }
+                answer(s, 200);
+            });
+            let (out, served) = send_early(e, signal);
+            assert_eq!(out.state, State::Done, "tls {tls}");
+            assert_eq!((out.accepted, out.retries, served), (3, 1, 2), "tls {tls}");
+            // The answer was seen and not accepted; a reset would be retried
+            // as well.
+            assert!(
+                matches!(
+                    out.last_failure,
+                    Some(Failure::Error(PostError::Protocol(_)))
+                ),
+                "tls {tls}: {:?}",
+                out.last_failure
+            );
+        }
+    }
+}
+
+/// A server that closes with its answer still unsent: the client sees a
+/// reset, and the request is sent again whole.
+#[test]
+fn a_request_that_is_reset_without_an_answer_is_retried() {
+    static SEEN: AtomicUsize = AtomicUsize::new(0);
+    let _l = lock();
+    for tls in [false, true] {
+        for signal in [Signal::Metrics, Signal::Logs] {
+            SEEN.store(0, Ordering::SeqCst);
+            let e = early(tls, |s, _, _| {
+                if SEEN.fetch_add(1, Ordering::SeqCst) == 0 {
+                    read_some(s, 1);
+                } else {
+                    read_whole(s);
+                    answer(s, 200);
+                }
+            });
+            let (out, served) = send_early(e, signal);
+            assert_eq!(out.state, State::Done, "tls {tls}");
+            assert_eq!((out.accepted, out.retries, served), (3, 1, 2), "tls {tls}");
+        }
     }
 }
 
@@ -1536,13 +1691,12 @@ fn an_interim_answer_does_not_stop_the_body() {
     let _l = lock();
     for tls in [false, true] {
         let e = early(tls, |s, _, _| {
-            s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
-            s.flush().unwrap();
+            send(s, b"HTTP/1.1 100 Continue\r\n\r\n");
             thread::sleep(ms(200));
             assert!(read_some(s, 8 * MIB + 1) > 8 * MIB);
             answer(s, 200);
         });
-        let r = post(&e.client, &body_of(8 * MIB), 8 * SECOND).unwrap();
+        let r = post(&e.client, &body_of(8 * MIB), scaled(8 * SECOND)).unwrap();
         assert_eq!(r.status, 200, "tls {tls}");
     }
 }
@@ -1557,10 +1711,8 @@ fn a_connection_with_an_early_answer_is_not_reused() {
             hold(stop);
         });
         for n in 1..=3 {
-            match post(&e.client, &body_of(8 * MIB), scaled(8 * SECOND)) {
-                Err(err) if reset_overtook(&err) => {}
-                r => assert_eq!(r.unwrap().status, 413, "tls {tls}"),
-            }
+            let r = post(&e.client, &body_of(8 * MIB), scaled(8 * SECOND)).unwrap();
+            assert_eq!(r.status, 413, "tls {tls}");
             assert_eq!(e.server.accepts.load(Ordering::SeqCst), n, "tls {tls}");
         }
     }
@@ -1595,6 +1747,8 @@ fn a_reset_during_the_body_without_an_answer_is_a_connect_error() {
                     "tls {tls}, {size} bytes, case {i}: {err:?}"
                 );
                 assert!(start.elapsed() < within(4 * SECOND));
+                // The error is the one of the case, not of a handshake.
+                assert_eq!(e.server.served.load(Ordering::SeqCst), 1);
             }
         }
     }
@@ -1626,8 +1780,7 @@ fn an_answer_that_never_ends_after_an_early_stop_ends_with_the_timeout() {
     for tls in [false, true] {
         let e = early(tls, |s, _, stop| {
             read_some(s, 1);
-            s.write_all(b"HTTP/1.1 4").unwrap();
-            s.flush().unwrap();
+            send(s, b"HTTP/1.1 4");
             hold(stop);
         });
         let start = Instant::now();
@@ -1648,8 +1801,7 @@ fn a_shutdown_ends_a_body_and_an_early_answer_under_a_second() {
             },
             |s, _, stop| {
                 read_some(s, 1);
-                s.write_all(b"HTTP/1.1 4").unwrap();
-                s.flush().unwrap();
+                send(s, b"HTTP/1.1 4");
                 hold(stop);
             },
         ];
@@ -1692,7 +1844,7 @@ fn large_bodies_with_an_answer_at_the_end_arrive_whole() {
                 let whole = got[end..] == body_of(len)[..];
                 answer(s, if whole { 200 } else { 500 });
             });
-            let r = post(&e.client, &body_of(size), 8 * SECOND).unwrap();
+            let r = post(&e.client, &body_of(size), scaled(8 * SECOND)).unwrap();
             assert_eq!(r.status, 200, "tls {tls}, {size} bytes");
         }
     }
@@ -1705,21 +1857,19 @@ fn an_early_tls_alert_is_a_tls_error() {
         let case: Early = if close {
             |s, raw, _| {
                 read_some(s, 1);
-                let _ = (&mut &*raw).write_all(&[0x15, 3, 3, 0, 2, 2, 40]);
+                send(&mut &*raw, &[0x15, 3, 3, 0, 2, 2, 40]);
             }
         } else {
             |s, raw, stop| {
                 read_some(s, 1);
-                let _ = (&mut &*raw).write_all(&[0x15, 3, 3, 0, 2, 2, 40]);
+                send(&mut &*raw, &[0x15, 3, 3, 0, 2, 2, 40]);
                 hold(stop);
             }
         };
         let e = early(true, case);
         let start = Instant::now();
         let err = post(&e.client, &body_of(8 * MIB), scaled(8 * SECOND)).unwrap_err();
-        if !reset_overtook(&err) {
-            assert!(matches!(err, PostError::Tls(_)), "{err:?}");
-        }
+        assert!(matches!(err, PostError::Tls(_)), "{err:?}");
         assert!(start.elapsed() < within(4 * SECOND));
     }
 }

@@ -17,7 +17,6 @@ mod common;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::time::Instant;
 
 use argus_core::definition::Compiled;
 use argus_core::otlp::split::{Halves, halve_logs, halve_metrics};
@@ -39,6 +38,9 @@ use opentelemetry_proto::tonic::metrics::v1::{
 use prost::Message;
 
 const NOW: u64 = 5_000;
+
+/// A version that the core crate does not have.
+const VERSION: &str = "9.8.7-lib";
 
 const QUERY: &str = "q:\n  query: q\n  metrics:\n  - l: {usage: LABEL}\n  - m: {usage: LABEL}\n  - c: {usage: COUNTER, description: a counter}\n  - g: {usage: GAUGE}\n";
 const COUNTER_ONLY: &str =
@@ -66,6 +68,7 @@ fn encoder(max_points: usize, max_bytes: usize) -> Encoder {
     Encoder {
         max_points,
         max_bytes,
+        version: VERSION,
     }
 }
 
@@ -286,7 +289,7 @@ fn scope_and_resource_are_set_once() {
     assert_eq!(rm.scope_metrics.len(), 1);
     let scope = rm.scope_metrics[0].scope.as_ref().unwrap();
     assert_eq!(scope.name, "pg_argus");
-    assert_eq!(scope.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(scope.version, VERSION);
     let r = rm.resource.as_ref().unwrap();
     let got: Vec<(String, String)> = r
         .attributes
@@ -921,33 +924,416 @@ fn the_remaining_points_are_counted_without_encoding() {
     assert_eq!(cur.remaining_points(&s), 0);
 }
 
+// --- the winners of an export ------------------------------------------------
+
+/// The rest of the export, which has to be as long as it said.
+fn rest(e: &Encoder, s: &Snapshot, cur: &mut Cursor) -> Vec<String> {
+    let said = cur.remaining_points(s);
+    let ids = ids_of(&all(e, s, &resource(), cur));
+    assert_eq!(ids.len(), said);
+    ids
+}
+
+fn fail(s: &mut Snapshot, d: &QueryDef, db: &str) {
+    s.fail(&key("q", db), &d.fingerprint, RunFailure::Error);
+}
+
 #[test]
-fn a_winner_that_changes_during_the_export_is_sent_from_both_entries() {
-    let c = built(COUNTER_ONLY);
-    let d = Arc::new(QueryDef::new(&c));
+fn a_winner_that_stops_after_it_was_sent_is_not_replaced_in_the_export() {
+    let (mut s, c, d) = per_database(&[]);
     let e = encoder(1, 1 << 20);
-    let mut s = Snapshot::new(100);
     put(&mut s, &c, &d, "a", &["x"]);
     put(&mut s, &c, &d, "b", &["x", "y"]);
     let mut cur = Cursor::start_after(None);
     assert_eq!(one_point(&e, &s, &mut cur).unwrap(), "cnpg_q_c|l=x");
-    s.fail(&key("q", "a"), &d.fingerprint, RunFailure::Error);
-    let rest = ids_of(&all(&e, &s, &resource(), &mut cur));
-    assert_eq!(rest, ["cnpg_q_c|l=x", "cnpg_q_c|l=y"]);
-    // The next export has one winner.
-    let next = ids_of(&all(&e, &s, &resource(), &mut Cursor::start_after(None)));
+    fail(&mut s, &d, "a");
+    assert_eq!(rest(&e, &s, &mut cur), ["cnpg_q_c|l=y"]);
+    // The next export has the new winner.
+    let next = rest(&e, &s, &mut Cursor::start_after(None));
     assert_eq!(next, ["cnpg_q_c|l=x", "cnpg_q_c|l=y"]);
-    // The other way: the later entry is dropped before it is sent.
-    let mut cur = Cursor::start_after(Some(position("a")));
-    put(&mut s, &c, &d, "a", &["x"]);
-    let got = ids_of(&all(&e, &s, &resource(), &mut cur));
-    assert_eq!(got, ["cnpg_q_c|l=x", "cnpg_q_c|l=y"]);
-    let mut s = Snapshot::new(100);
-    put(&mut s, &c, &d, "b", &["w", "x"]);
+}
+
+#[test]
+fn a_winner_stays_one_when_an_earlier_entry_appears() {
+    let e = encoder(1, 1 << 20);
+    // Behind the export, and before the winner but ahead of the export.
+    for (early, start) in [("a", "b"), ("c", "b")] {
+        let (mut s, c, d) = per_database(&[]);
+        put(&mut s, &c, &d, start, &["w"]);
+        put(&mut s, &c, &d, "d", &["x"]);
+        let mut cur = Cursor::start_after(None);
+        assert_eq!(one_point(&e, &s, &mut cur).unwrap(), "cnpg_q_c|l=w");
+        put(&mut s, &c, &d, early, &["x"]);
+        let q = e.next_request(&s, &resource(), NOW, &mut cur).unwrap();
+        assert_eq!(point_ids(&decode(&q.body)), ["cnpg_q_c|l=x"], "{early}");
+        assert_eq!(cur.position(), {
+            let (other, ..) = per_database(&["d"]);
+            let mut p = other.iter().next().unwrap().position();
+            p.labels = s
+                .iter()
+                .find(|x| &*x.key.database == early)
+                .unwrap()
+                .position()
+                .labels;
+            Some(p)
+        });
+        assert!(rest(&e, &s, &mut cur).is_empty(), "{early}");
+    }
+}
+
+#[test]
+fn an_entry_that_is_added_does_not_repeat_what_was_sent() {
+    let (mut s, c, d) = per_database(&["a", "b"]);
+    let e = encoder(1, 1 << 20);
     let mut cur = Cursor::start_after(None);
-    assert_eq!(one_point(&e, &s, &mut cur).unwrap(), "cnpg_q_c|l=w");
-    put(&mut s, &c, &d, "a", &["x"]);
-    assert!(ids_of(&all(&e, &s, &resource(), &mut cur)).is_empty());
+    assert_eq!(one_point(&e, &s, &mut cur).unwrap(), "cnpg_q_c|l=a");
+    put(&mut s, &c, &d, "c", &["a", "n"]);
+    fail(&mut s, &d, "a");
+    assert_eq!(rest(&e, &s, &mut cur), ["cnpg_q_c|l=b", "cnpg_q_c|l=n"]);
+}
+
+#[test]
+fn two_entries_that_are_added_do_not_send_the_same_series() {
+    for max_points in [1, 2] {
+        let (mut s, c, d) = per_database(&["a", "b", "z"]);
+        let mut cur = Cursor::start_after(None);
+        let one = encoder(1, 1 << 20);
+        assert_eq!(one_point(&one, &s, &mut cur).unwrap(), "cnpg_q_c|l=a");
+        put(&mut s, &c, &d, "c", &["n"]);
+        put(&mut s, &c, &d, "e", &["n", "o"]);
+        let e = encoder(max_points, 1 << 20);
+        let mut got = Vec::new();
+        while !got.contains(&"cnpg_q_c|l=n".to_owned()) {
+            let q = e.next_request(&s, &resource(), NOW, &mut cur).unwrap();
+            got.extend(point_ids(&decode(&q.body)));
+        }
+        assert_eq!(got, ["cnpg_q_c|l=b", "cnpg_q_c|l=n"]);
+        // Its winner goes: that of "e" is not sent in its place.
+        fail(&mut s, &d, "c");
+        assert_eq!(rest(&one, &s, &mut cur), ["cnpg_q_c|l=o", "cnpg_q_c|l=z"]);
+    }
+}
+
+#[test]
+fn two_entries_that_are_added_do_not_send_the_same_series_in_one_request() {
+    let (mut s, c, d) = per_database(&["a", "z"]);
+    let mut cur = Cursor::start_after(None);
+    let one = encoder(1, 1 << 20);
+    assert_eq!(one_point(&one, &s, &mut cur).unwrap(), "cnpg_q_c|l=a");
+    put(&mut s, &c, &d, "c", &["n"]);
+    put(&mut s, &c, &d, "e", &["n"]);
+    let e = encoder(100, 1 << 20);
+    assert_eq!(rest(&e, &s, &mut cur), ["cnpg_q_c|l=n", "cnpg_q_c|l=z"]);
+}
+
+/// The definition `name`, of which each series has these labels and one value
+/// of `kind`.
+fn labelled(name: &str, labels: &[&str], kind: &str) -> (Compiled, Arc<QueryDef>) {
+    let labels: String = labels
+        .iter()
+        .map(|l| format!("  - {l}: {{usage: LABEL}}\n"))
+        .collect();
+    let c = built(&format!(
+        "{name}:\n  query: q\n  metrics:\n{labels}  - c: {{usage: {kind}}}\n"
+    ));
+    let d = Arc::new(QueryDef::new(&c));
+    (c, d)
+}
+
+/// One series in the entry of `db`, with the columns of `labelled`.
+fn put_one(s: &mut Snapshot, def: &(Compiled, Arc<QueryDef>), db: &str, labels: &[(&str, &str)]) {
+    let names: Vec<&str> = labels.iter().map(|l| l.0).chain(["c"]).collect();
+    let row = labels
+        .iter()
+        .map(|l| Value::Text(l.1))
+        .chain([Value::Float(1.0)])
+        .collect();
+    let r = run(&def.0, &names, &[row]);
+    s.hold_and_apply(key("q", db), Arc::clone(&def.1), 10, r);
+}
+
+#[test]
+fn every_name_keeps_its_kind_during_an_export() {
+    let o = labelled("o", &["l"], "COUNTER");
+    let counter = labelled("q", &["l"], "COUNTER");
+    let gauge = labelled("q", &["l"], "GAUGE");
+    let mut s = Snapshot::new(100);
+    put_one(&mut s, &o, "a", &[("l", "1")]);
+    put_one(&mut s, &counter, "b", &[("l", "x")]);
+    put_one(&mut s, &gauge, "c", &[("l", "y")]);
+    put_one(&mut s, &o, "z", &[("l", "2")]);
+    let e = encoder(1, 1 << 20);
+    let mut cur = Cursor::start_after(None);
+    assert_eq!(one_point(&e, &s, &mut cur).unwrap(), "cnpg_o_c|l=1");
+    assert_eq!(one_point(&e, &s, &mut cur).unwrap(), "cnpg_q_c|l=x");
+    // The kind of the second name is kept as well.
+    fail(&mut s, &counter.1, "b");
+    assert_eq!(rest(&e, &s, &mut cur), ["cnpg_o_c|l=2"]);
+}
+
+#[test]
+fn a_histogram_is_a_kind_of_its_own() {
+    let histogram =
+        built("q:\n  query: q\n  metrics:\n  - l: {usage: LABEL}\n  - c: {usage: HISTOGRAM}\n");
+    let hd = Arc::new(QueryDef::new(&histogram));
+    let o = labelled("o", &["l"], "COUNTER");
+    for kind in ["GAUGE", "COUNTER"] {
+        let rival = labelled("q", &["l"], kind);
+        let mut s = Snapshot::new(100);
+        put_one(&mut s, &o, "a", &[("l", "1")]);
+        let r = run(
+            &histogram,
+            &["l", "c", "c_bucket", "c_sum", "c_count"],
+            &[vec![
+                Value::Text("x"),
+                Value::Text("{1}"),
+                Value::Text("{2}"),
+                Value::Float(1.0),
+                Value::Int(2),
+            ]],
+        );
+        s.hold_and_apply(key("q", "b"), Arc::clone(&hd), 10, r);
+        put_one(&mut s, &rival, "c", &[("l", "y")]);
+        put_one(&mut s, &o, "z", &[("l", "2")]);
+        let e = encoder(1, 1 << 20);
+        let mut cur = Cursor::start_after(None);
+        assert_eq!(one_point(&e, &s, &mut cur).unwrap(), "cnpg_o_c|l=1");
+        assert_eq!(one_point(&e, &s, &mut cur).unwrap(), "cnpg_q_c|l=x");
+        fail(&mut s, &hd, "b");
+        assert_eq!(rest(&e, &s, &mut cur), ["cnpg_o_c|l=2"], "{kind}");
+    }
+}
+
+#[test]
+fn attributes_in_another_order_are_the_same_series() {
+    let ab = labelled("q", &["a", "b"], "COUNTER");
+    let ba = labelled("q", &["b", "a"], "COUNTER");
+    let o = labelled("o", &["l"], "COUNTER");
+    let mut s = Snapshot::new(100);
+    put_one(&mut s, &ab, "a", &[("a", "1"), ("b", "2")]);
+    put_one(&mut s, &ba, "b", &[("b", "2"), ("a", "1")]);
+    put_one(&mut s, &o, "z", &[("l", "x")]);
+    let e = encoder(1, 1 << 20);
+    let mut cur = Cursor::start_after(None);
+    assert_eq!(one_point(&e, &s, &mut cur).unwrap(), "cnpg_q_c|a=1,b=2");
+    fail(&mut s, &ab.1, "a");
+    assert_eq!(rest(&e, &s, &mut cur), ["cnpg_o_c|l=x"]);
+}
+
+/// The hashes of a name and of its series without labels must differ.
+#[test]
+fn a_series_without_labels_that_is_added_does_not_stand_for_its_name() {
+    let plain = labelled("q", &[], "COUNTER");
+    let with = labelled("q", &["l"], "COUNTER");
+    let o = labelled("o", &["l"], "COUNTER");
+    let mut s = Snapshot::new(100);
+    put_one(&mut s, &o, "a", &[("l", "1")]);
+    put_one(&mut s, &o, "z", &[("l", "2")]);
+    let e = encoder(1, 1 << 20);
+    let mut cur = Cursor::start_after(None);
+    assert_eq!(one_point(&e, &s, &mut cur).unwrap(), "cnpg_o_c|l=1");
+    put_one(&mut s, &plain, "b", &[]);
+    put_one(&mut s, &with, "c", &[("l", "x")]);
+    assert_eq!(
+        rest(&e, &s, &mut cur),
+        ["cnpg_q_c|", "cnpg_q_c|l=x", "cnpg_o_c|l=2"]
+    );
+}
+
+#[test]
+fn what_is_added_and_remembered_is_limited() {
+    let c = built(COUNTER_ONLY);
+    let d = Arc::new(QueryDef::new(&c));
+    let mut s = Snapshot::new(3);
+    put(&mut s, &c, &d, "a", &["a1", "a2"]);
+    put(&mut s, &c, &d, "z", &["z"]);
+    let e = encoder(1, 1 << 20);
+    let mut cur = Cursor::start_after(None);
+    assert_eq!(one_point(&e, &s, &mut cur).unwrap(), "cnpg_q_c|l=a1");
+    put(&mut s, &c, &d, "a", &["a2"]);
+    put(&mut s, &c, &d, "b", &["b0"]);
+    assert_eq!(one_point(&e, &s, &mut cur).unwrap(), "cnpg_q_c|l=a2");
+    for b in ["b0", "b1", "b2"] {
+        put(&mut s, &c, &d, "b", &[b]);
+        let sent = one_point(&e, &s, &mut cur).unwrap();
+        assert_eq!(sent, format!("cnpg_q_c|l={b}"));
+    }
+    // A fourth is more than the snapshot may hold.
+    put(&mut s, &c, &d, "b", &["b3"]);
+    assert_eq!(rest(&e, &s, &mut cur), ["cnpg_q_c|l=z"]);
+}
+
+#[test]
+fn a_name_keeps_its_kind_during_an_export() {
+    let gauge = built("q:\n  query: q\n  metrics:\n  - l: {usage: LABEL}\n  - c: {usage: GAUGE}\n");
+    let g = Arc::new(QueryDef::new(&gauge));
+    let e = encoder(1, 1 << 20);
+    // The counter was sent, then goes.
+    let (mut s, c, d) = per_database(&["a"]);
+    put(&mut s, &gauge, &g, "b", &["b"]);
+    let mut cur = Cursor::start_after(None);
+    put(&mut s, &c, &d, "a", &["a", "a2"]);
+    assert_eq!(one_point(&e, &s, &mut cur).unwrap(), "cnpg_q_c|l=a");
+    fail(&mut s, &d, "a");
+    assert!(rest(&e, &s, &mut cur).is_empty());
+    assert_eq!(
+        rest(&e, &s, &mut Cursor::start_after(None)),
+        ["cnpg_q_c|l=b"]
+    );
+    // A gauge of the name that is added, before and after the counter.
+    for db in ["0", "z"] {
+        let (mut s, c, d) = per_database(&["a"]);
+        put(&mut s, &c, &d, "b", &["b"]);
+        let mut cur = Cursor::start_after(None);
+        assert_eq!(one_point(&e, &s, &mut cur).unwrap(), "cnpg_q_c|l=a");
+        put(&mut s, &gauge, &g, db, &["g"]);
+        fail(&mut s, &d, "a");
+        assert_eq!(rest(&e, &s, &mut cur), ["cnpg_q_c|l=b"], "{db}");
+    }
+}
+
+#[test]
+fn a_name_that_is_added_keeps_its_kind_too() {
+    let of = |kind: &str| {
+        let c = built(&format!(
+            "q:\n  query: q\n  metrics:\n  - l: {{usage: LABEL}}\n  - c: {{usage: {kind}}}\n"
+        ));
+        let d = Arc::new(QueryDef::new(&c));
+        (c, d)
+    };
+    let ((counter, cd), (gauge, gd)) = (of("COUNTER"), of("GAUGE"));
+    let other =
+        built("other:\n  query: q\n  metrics:\n  - l: {usage: LABEL}\n  - c: {usage: COUNTER}\n");
+    let od = Arc::new(QueryDef::new(&other));
+    let mut s = Snapshot::new(100);
+    put(&mut s, &other, &od, "a", &["1", "2"]);
+    put(&mut s, &other, &od, "z", &["9"]);
+    let e = encoder(1, 1 << 20);
+    let mut cur = Cursor::start_after(None);
+    assert_eq!(one_point(&e, &s, &mut cur).unwrap(), "cnpg_other_c|l=1");
+    put(&mut s, &counter, &cd, "b", &["b"]);
+    put(&mut s, &gauge, &gd, "c", &["c"]);
+    assert_eq!(one_point(&e, &s, &mut cur).unwrap(), "cnpg_other_c|l=2");
+    assert_eq!(one_point(&e, &s, &mut cur).unwrap(), "cnpg_q_c|l=b");
+    fail(&mut s, &cd, "b");
+    assert_eq!(rest(&e, &s, &mut cur), ["cnpg_other_c|l=9"]);
+}
+
+#[test]
+fn a_definition_that_numbers_its_metrics_anew_repeats_nothing() {
+    let def = |columns: &str| {
+        let c = built(&format!(
+            "q:\n  query: q\n  metrics:\n  - l: {{usage: LABEL}}\n{columns}"
+        ));
+        let d = Arc::new(QueryDef::new(&c));
+        (c, d)
+    };
+    let (c1, d1) = def("  - c: {usage: COUNTER}\n  - g: {usage: GAUGE}\n");
+    let (c2, d2) = def("  - g: {usage: GAUGE}\n  - c: {usage: COUNTER}\n");
+    let mut s = Snapshot::new(100);
+    let apply = |s: &mut Snapshot, c: &Compiled, d: &Arc<QueryDef>, n: &[&str]| {
+        let r = run(
+            c,
+            n,
+            &[vec![Value::Text("x"), Value::Float(1.0), Value::Float(1.0)]],
+        );
+        s.hold_and_apply(key("q", "a"), Arc::clone(d), 10, r);
+    };
+    apply(&mut s, &c1, &d1, &["l", "c", "g"]);
+    let e = encoder(1, 1 << 20);
+    let mut cur = Cursor::start_after(None);
+    assert_eq!(one_point(&e, &s, &mut cur).unwrap(), "cnpg_q_c|l=x");
+    apply(&mut s, &c2, &d2, &["l", "g", "c"]);
+    assert!(!rest(&e, &s, &mut cur).contains(&"cnpg_q_c|l=x".to_owned()));
+}
+
+#[test]
+fn no_attributes_come_twice_in_an_export_whatever_changes() {
+    const DATABASES: [&str; 5] = ["a", "b", "c", "d", "e"];
+    let kinds = ["COUNTER", "GAUGE"].map(|kind| {
+        let c = built(&format!(
+            "q:\n  query: q\n  metrics:\n  - l: {{usage: LABEL}}\n  - c: {{usage: {kind}}}\n"
+        ));
+        let d = Arc::new(QueryDef::new(&c));
+        (c, d)
+    });
+    let mut rng = Lcg(11);
+    // Every database has the same labels, so nearly every series is repeated.
+    let change = |s: &mut Snapshot, rng: &mut Lcg, db: &str| {
+        let (c, d) = &kinds[usize::from(rng.below(6) == 0)];
+        match rng.below(5) {
+            0 => s.retain(&|k, _| &*k.database != db),
+            1 => fail(s, d, db),
+            _ => {
+                let labels: Vec<String> = (0..10)
+                    .filter(|_| rng.below(3) != 0)
+                    .map(|i| i.to_string())
+                    .collect();
+                let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+                put(s, c, d, db, &labels);
+            }
+        }
+    };
+    let (mut sent_all, mut kept_all, mut from) = (0, 0, None);
+    for round in 0..500 {
+        let mut s = Snapshot::new(10_000);
+        for db in DATABASES {
+            change(&mut s, &mut rng, db);
+        }
+        let winners = |s: &Snapshot| -> BTreeSet<(Position, bool)> {
+            s.iter()
+                .map(|x| {
+                    (
+                        x.position(),
+                        x.metric.kind == argus_core::definition::Kind::Gauge,
+                    )
+                })
+                .collect()
+        };
+        let mut kept = winners(&s);
+        let e = encoder(1 + rng.below(4), 1 << 20);
+        let mut cur = Cursor::start_after(from.take());
+        let mut sent: Vec<String> = Vec::new();
+        let mut kinds_sent = BTreeSet::new();
+        while let Some(q) = e.next_request(&s, &resource(), NOW, &mut cur) {
+            let request = decode(&q.body);
+            sent.extend(point_ids(&request));
+            for m in &request.resource_metrics[0].scope_metrics[0].metrics {
+                kinds_sent.insert(matches!(
+                    m.data,
+                    Some(opentelemetry_proto::tonic::metrics::v1::metric::Data::Sum(
+                        _
+                    ))
+                ));
+            }
+            for _ in 0..rng.below(3) {
+                let db = DATABASES[rng.below(5)];
+                change(&mut s, &mut rng, db);
+                let now = winners(&s);
+                kept.retain(|p| now.contains(p));
+            }
+        }
+        let once: BTreeSet<&String> = sent.iter().collect();
+        assert_eq!(once.len(), sent.len(), "round {round}: {sent:?}");
+        assert!(
+            kinds_sent.len() <= 1,
+            "round {round}: a name with two kinds"
+        );
+        assert!(cur.is_done());
+        // What won from the beginning to the end is sent.
+        for (p, _) in &kept {
+            let l = p.labels.iter().next().unwrap();
+            assert!(
+                once.contains(&format!("cnpg_q_c|l={l}")),
+                "round {round}: {l}"
+            );
+        }
+        kept_all += kept.len();
+        sent_all += sent.len();
+        from = cur.position();
+    }
+    assert!(kept_all > 500, "{kept_all}");
+    assert!(sent_all > 2000, "{sent_all}");
 }
 
 // --- the resource ----------------------------------------------------------
@@ -1110,9 +1496,9 @@ fn many_extra_attributes_take_linear_time() {
             ..ResourceInput::default()
         };
         let runs = (0..3).map(|_| {
-            let started = Instant::now();
+            let started = common::thread_cpu();
             let r = Resource::new(&input);
-            let took = started.elapsed();
+            let took = common::thread_cpu() - started;
             // Each key once, after the two of the table.
             assert_eq!(r.attributes().len(), n + 2);
             took
@@ -1120,10 +1506,7 @@ fn many_extra_attributes_take_linear_time() {
         runs.min().unwrap()
     };
     let (few, many) = (time(500), time(5000));
-    assert!(
-        !common::timing_enforced() || many < few * 25,
-        "500 attributes {few:?}, 5000 {many:?}"
-    );
+    assert!(many < few * 25, "500 attributes {few:?}, 5000 {many:?}");
 }
 
 #[test]

@@ -473,8 +473,12 @@ impl Exported<'_> {
     /// Whether the series comes after `position` in the order of the export.
     #[must_use]
     pub fn is_after(&self, position: &Position) -> bool {
+        self.place() > (&position.key, position.metric, &position.labels)
+    }
+
+    /// [`position`](Self::position), borrowed.
+    pub(crate) const fn place(&self) -> (&EntryKey, u32, &Arc<LabelSet>) {
         (self.key, self.metric_index, self.labels.values)
-            > (&position.key, position.metric, &position.labels)
     }
 }
 
@@ -523,7 +527,7 @@ pub struct Snapshot {
     entries: BTreeMap<EntryKey, Entry>,
     totals: Totals,
     /// What is dropped, unset by every change of the exported series.
-    view: OnceLock<View>,
+    view: OnceLock<Arc<View>>,
 }
 
 /// What an entry, or a result in its place, counts against the limits.
@@ -848,6 +852,16 @@ impl Snapshot {
         &'a self,
         after: Option<&Position>,
     ) -> impl Iterator<Item = Exported<'a>> + use<'a> {
+        self.every(after)
+            .filter_map(|(item, dropped)| (!dropped).then_some(item))
+    }
+
+    /// The series of the exported entries after `position`, and whether each
+    /// is left out.
+    pub(crate) fn every<'a>(
+        &'a self,
+        after: Option<&Position>,
+    ) -> impl Iterator<Item = (Exported<'a>, bool)> + use<'a> {
         let view = self.view();
         // The entry to begin with, and the series to skip in it.
         let (from, mut skip) = match after {
@@ -867,23 +881,29 @@ impl Snapshot {
                 .iter()
                 .zip(entry.place()..)
                 .skip(mem::take(&mut skip))
-                .filter(|(_, place)| !view.is_dropped(*place))
-                .filter_map(move |(stored, _)| {
+                .filter_map(move |(stored, place)| {
                     let (metric, labels) = entry.identity(stored)?;
-                    Some(Exported {
+                    let item = Exported {
                         key,
                         metric,
                         metric_index: stored.sample.metric(),
                         labels,
                         value: stored.sample.value(),
                         start_unix_nanos: stored.sample.start(),
-                    })
+                    };
+                    Some((item, view.is_dropped(place)))
                 })
         })
     }
 
-    fn view(&self) -> &View {
-        self.view.get_or_init(|| View::new(&self.entries))
+    fn view(&self) -> &Arc<View> {
+        self.view.get_or_init(|| Arc::new(View::new(&self.entries)))
+    }
+
+    /// What is left out now. It is the same one, by address, until the
+    /// exported series change.
+    pub(crate) fn view_now(&self) -> Arc<View> {
+        Arc::clone(self.view())
     }
 
     fn stop(&mut self, key: &EntryKey) {
@@ -965,7 +985,7 @@ fn merge(entry: &Entry, observed: u64, result: RunResult, matched: &mut usize) -
 /// Which of the exported series are left out. A series is its place among the
 /// series of all exported entries, in the order of the export.
 #[derive(Debug)]
-struct View {
+pub(crate) struct View {
     /// One bit per series.
     dropped: Box<[u64]>,
     count: usize,

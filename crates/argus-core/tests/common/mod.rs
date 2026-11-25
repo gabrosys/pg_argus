@@ -18,11 +18,24 @@ use argus_core::definition::{CompileOptions, Compiled, compile, parse_file};
 use argus_core::result::RunResult;
 use argus_core::snapshot::{Applied, EntryKey, QueryDef, Snapshot};
 use argus_core::value::Value;
+use argus_core::version::PgVersion;
+use rustix::time::{ClockId, clock_gettime};
 use serde_json::Value as Json;
 
+/// The processor time of this thread, which other processes do not add to.
+pub fn thread_cpu() -> Duration {
+    let t = clock_gettime(ClockId::ThreadCPUTime);
+    Duration::new(
+        u64::try_from(t.tv_sec).unwrap(),
+        u32::try_from(t.tv_nsec).unwrap(),
+    )
+}
+
 /// An upper limit on how long something may take. It is enforced only when
-/// `ARGUS_TEST_TIMING` is 1, on a machine that is not shared: elsewhere the
-/// limit is out of reach and the tests check behaviour only.
+/// `ARGUS_TEST_TIMING` is 1, as in the CI job "timing", and multiplied by the
+/// time factor once, so `limit` itself is not [`scaled`]. Otherwise it is out
+/// of reach, and the tests check behaviour only. It is for an assertion about
+/// a time that was measured, never for a wait: see [`scaled`].
 pub fn within(limit: Duration) -> Duration {
     if timing_enforced() {
         scaled(limit)
@@ -42,7 +55,8 @@ const NEVER: Duration = Duration::from_secs(24 * 3600);
 
 /// A timeout or delay of a test, multiplied by the integer in
 /// `ARGUS_TEST_TIME_FACTOR` (1 when it is unset or not a positive integer),
-/// so that slow machines reach the state a test waits for.
+/// so that slow machines reach the state a test waits for. It is a limit of
+/// its own in every mode, so that a wait ends.
 pub fn scaled(limit: Duration) -> Duration {
     let factor = std::env::var("ARGUS_TEST_TIME_FACTOR")
         .ok()
@@ -181,6 +195,26 @@ pub fn cnpg_labels(metric: &Json) -> Vec<(String, String)> {
         .collect();
     l.sort();
     l
+}
+
+/// Whether `runonserver` lets the query run on the server that the sample was
+/// recorded on. A sample with no server runs. CNPG asks an excluded query
+/// nothing, not even its predicate, so such a sample has no result set.
+pub fn server_allows(c: &Compiled, sample: &Json) -> bool {
+    let num = &sample["server_version_num"];
+    if num.is_null() {
+        return true;
+    }
+    let version = PgVersion::from_num(u32::try_from(num.as_u64().unwrap()).unwrap());
+    let range = c.run_on_server.as_ref().unwrap();
+    let allowed = range.check(&version);
+    if !allowed {
+        for key in ["columns", "rows", "metrics"] {
+            assert!(sample[key].as_array().unwrap().is_empty(), "{sample}");
+        }
+        assert!(sample["predicate"].is_null(), "{sample}");
+    }
+    allowed
 }
 
 /// Whether CNPG runs the query: there is no predicate, or its first row has a

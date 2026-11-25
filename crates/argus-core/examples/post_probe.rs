@@ -144,6 +144,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             compression: Compression::Gzip,
             tls,
             otlp_timeout,
+            version: "0",
         },
         wait,
         cache,

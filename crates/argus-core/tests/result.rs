@@ -11,7 +11,6 @@
 mod common;
 
 use std::ops::ControlFlow;
-use std::time::Instant;
 
 use argus_core::convert::histogram::MAX_BOUNDS;
 use argus_core::definition::Compiled;
@@ -452,19 +451,16 @@ fn the_columns_of_histograms_are_resolved_once() {
         let mut b = RunBuilder::new(&c, LIMITS);
         b.columns(&names).unwrap();
         let runs = (0..5).map(|_| {
-            let started = Instant::now();
+            let started = common::thread_cpu();
             for _ in 0..40 {
                 assert!(b.row(&row).is_continue());
             }
-            started.elapsed()
+            common::thread_cpu() - started
         });
         runs.min().unwrap()
     };
     let (few, many) = (time(10), time(100));
-    assert!(
-        !common::timing_enforced() || many < few * 20,
-        "10 histograms {few:?}, 100 {many:?}"
-    );
+    assert!(many < few * 20, "10 histograms {few:?}, 100 {many:?}");
 }
 
 #[test]

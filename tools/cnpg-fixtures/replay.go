@@ -34,6 +34,8 @@ type storedRecord struct {
 	Name      json.RawMessage `json:"name"`
 	Result    storedResult    `json:"result"`
 	Predicate *storedResult   `json:"predicate"`
+	// Raw, so that a file that has the key where it must not is seen.
+	ServerVersion json.RawMessage `json:"server_version_num"`
 }
 
 // recordedSamples replays the recorded files, as samples. The type files give
@@ -45,15 +47,16 @@ func recordedSamples(dir string, documents []document) ([]sample, error) {
 	for _, major := range recordedMajors {
 		types, err := readRecorded(dir, fmt.Sprintf("types-%d.json", major))
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("read the types: %w", err)
 		}
 		for _, r := range types {
 			name, err := stringOf(r.Name)
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("types-%d.json: the name of a type: %w", major, err)
 			}
-			if r.Result.Skipped != nil || r.Predicate != nil {
-				return nil, fmt.Errorf("types-%d.json: %s: the key skipped or a predicate where there is none", major, name)
+			if r.Result.Skipped != nil || r.Predicate != nil || r.ServerVersion != nil {
+				return nil, fmt.Errorf(
+					"types-%d.json: %s: the key skipped, a predicate or a server version where there is none", major, name)
 			}
 			if r.Result.Error != nil && string(r.Result.Error) != "null" {
 				return nil, fmt.Errorf("types-%d.json: %s: the query failed", major, name)
@@ -80,7 +83,7 @@ func recordedSamples(dir string, documents []document) ([]sample, error) {
 
 		defaults, err := defaultSamples(dir, major, documents)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("replay the default queries: %w", err)
 		}
 		samples = append(samples, defaults...)
 	}
@@ -90,16 +93,16 @@ func recordedSamples(dir string, documents []document) ([]sample, error) {
 // defaultSamples replays default-<major>.json.
 //
 // The marker "skipped" is checked first, for every record: it has to agree
-// with the predicate result, and a skipped result has nothing else in it.
-// A query that has no result because it failed gives no sample: its error
-// stays in the file. A skipped query is replayed with the predicate result and
-// no rows, as CNPG never runs it. Every query of the file has to be a default
-// query of CNPG and the reverse.
+// with runonserver and the predicate result, and a skipped result has nothing
+// else in it. A query that has no result because it failed gives no sample: its
+// error stays in the file. A skipped query is replayed with the server version
+// and the predicate result, if any, and no rows, as CNPG never runs it. Every
+// query of the file has to be a default query of CNPG and the reverse.
 func defaultSamples(dir string, major int, documents []document) ([]sample, error) {
 	file := fmt.Sprintf("default-%d.json", major)
 	records, err := readRecorded(dir, file)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read the result sets: %w", err)
 	}
 	var input []byte
 	for _, d := range documents {
@@ -109,30 +112,39 @@ func defaultSamples(dir string, major int, documents []document) ([]sample, erro
 	}
 	queries, err := metrics.ParseQueries(input)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%s: parse the queries of CNPG: %w", file, err)
 	}
 	sources, err := querySources(input)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%s: split the queries of CNPG: %w", file, err)
 	}
 	if len(records) != len(queries) {
 		return nil, fmt.Errorf("%s has %d queries, CNPG has %d", file, len(records), len(queries))
 	}
 
 	var samples []sample
+	server := 0
 	for _, r := range records {
 		key, err := stringOf(r.Name)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%s: the key of a query: %w", file, err)
 		}
 		q, ok := queries[key]
 		if !ok {
 			return nil, fmt.Errorf("%s: %q is not a default query", file, key)
 		}
-		if (q.PredicateQuery != "") != (r.Predicate != nil) {
-			return nil, fmt.Errorf("%s: %s: the predicate query does not match", file, key)
+		version, err := storedVersion(r, q, major)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %s: %w", file, key, err)
 		}
-		if err := checkSkipped(r); err != nil {
+		if version != 0 {
+			// One server gave the whole file.
+			if server != 0 && version != server {
+				return nil, fmt.Errorf("%s: %s: server_version_num is %d, another record has %d", file, key, version, server)
+			}
+			server = version
+		}
+		if err := checkSkipped(key, r, q, version); err != nil {
 			return nil, fmt.Errorf("%s: %s: %w", file, key, err)
 		}
 		skipped := r.Result.Skipped != nil && *r.Result.Skipped
@@ -159,17 +171,39 @@ func defaultSamples(dir string, major int, documents []document) ([]sample, erro
 			columns: set.columns,
 			rows:    set.rows,
 			// A skipped query has no result set: CNPG never asks for it.
-			predicate: predicate,
+			predicate:     predicate,
+			serverVersion: version,
 		}
 		samples = append(samples, s)
 	}
 	return samples, nil
 }
 
+// storedVersion is the server_version_num of a record, or 0: a query with
+// runonserver has one, of the major of the file, and no other query has.
+func storedVersion(r storedRecord, q metrics.UserQuery, major int) (int, error) {
+	if (q.RunOnServer != "") != (r.ServerVersion != nil) {
+		return 0, errors.New("server_version_num has to be there exactly for a query with runonserver")
+	}
+	if r.ServerVersion == nil {
+		return 0, nil
+	}
+	version, err := strconv.Atoi(string(r.ServerVersion))
+	if err != nil {
+		return 0, fmt.Errorf("server_version_num: %w", err)
+	}
+	if version/10000 != major {
+		return 0, fmt.Errorf("server_version_num is %d, expected major %d", version, major)
+	}
+	return version, nil
+}
+
 // checkSkipped requires that "skipped" is true exactly when CNPG would not run
-// the query: its predicate failed or does not allow it. A skipped result has no
-// column, OID, row or error, and no other result has the key.
-func checkSkipped(r storedRecord) error {
+// the query: its runonserver excludes the server, and then there is no
+// predicate result either, or its predicate failed or does not allow it. A
+// skipped result has no column, OID, row or error, and no other result has the
+// key.
+func checkSkipped(key string, r storedRecord, q metrics.UserQuery, version int) error {
 	skipped := r.Result.Skipped != nil && *r.Result.Skipped
 	if r.Predicate != nil && r.Predicate.Skipped != nil {
 		return errors.New("the predicate result has the key skipped")
@@ -177,22 +211,40 @@ func checkSkipped(r storedRecord) error {
 	if r.Result.Skipped != nil && !skipped {
 		return errors.New("skipped is false: the key is written only when true")
 	}
+	if skipped && (len(r.Result.Columns) != 0 || len(r.Result.OIDs) != 0 || len(r.Result.Rows) != 0 || failed(r.Result)) {
+		return errors.New("a skipped result has columns, OIDs, rows or an error")
+	}
+	if version != 0 {
+		runs, err := runsOnServer(key, q, version)
+		if err != nil {
+			return fmt.Errorf("server_version_num %d: %w", version, err)
+		}
+		if !runs {
+			if !skipped {
+				return errors.New("not skipped, but runonserver excludes the server")
+			}
+			if r.Predicate != nil {
+				return errors.New("a predicate result, but runonserver excludes the server")
+			}
+			return nil
+		}
+	}
+	if (q.PredicateQuery != "") != (r.Predicate != nil) {
+		return errors.New("the predicate query does not match")
+	}
 	if r.Predicate == nil {
 		if skipped {
-			return errors.New("skipped without a predicate query")
+			return errors.New("skipped, but neither runonserver nor a predicate excludes it")
 		}
 		return nil
 	}
 	p, err := r.Predicate.resultSet()
 	if err != nil {
-		return err
+		return fmt.Errorf("the predicate result: %w", err)
 	}
 	allowed := predicateAllows(failed(*r.Predicate), len(p.columns), p.rows)
 	if skipped == allowed {
 		return fmt.Errorf("skipped is %t, but the predicate result allows the query: %t", skipped, allowed)
-	}
-	if skipped && (len(r.Result.Columns) != 0 || len(r.Result.OIDs) != 0 || len(r.Result.Rows) != 0 || failed(r.Result)) {
-		return errors.New("a skipped result has columns, OIDs, rows or an error")
 	}
 	return nil
 }
@@ -202,7 +254,7 @@ func failed(r storedResult) bool { return r.Error != nil && string(r.Error) != "
 func readRecorded(dir, name string) ([]storedRecord, error) {
 	content, err := os.ReadFile(filepath.Join(dir, name))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%s: %w", name, err)
 	}
 	var records []storedRecord
 	decoder := json.NewDecoder(bytes.NewReader(content))
@@ -222,17 +274,17 @@ func readRecorded(dir, name string) ([]storedRecord, error) {
 
 func (r storedResult) resultSet() (resultSet, error) {
 	set := resultSet{}
-	for _, c := range r.Columns {
+	for i, c := range r.Columns {
 		name, err := stringOf(c)
 		if err != nil {
-			return set, err
+			return set, fmt.Errorf("column %d: %w", i, err)
 		}
 		set.columns = append(set.columns, name)
 	}
 	if len(r.OIDs) != len(set.columns) {
 		return set, errors.New("the columns and their OIDs differ in number")
 	}
-	for _, row := range r.Rows {
+	for n, row := range r.Rows {
 		if len(row) != len(set.columns) {
 			return set, errors.New("a row and the columns differ in number")
 		}
@@ -240,7 +292,7 @@ func (r storedResult) resultSet() (resultSet, error) {
 		for i, raw := range row {
 			v, err := untag(raw)
 			if err != nil {
-				return set, err
+				return set, fmt.Errorf("row %d, column %d: %w", n, i, err)
 			}
 			values[i] = v
 		}
@@ -276,23 +328,25 @@ func untag(raw json.RawMessage) (any, error) {
 	for kind, v := range typed {
 		switch kind {
 		case "int64":
-			return strconv.ParseInt(string(v), 10, 64)
+			n, err := strconv.ParseInt(string(v), 10, 64)
+			return n, wrap("int64", err)
 		case "float64":
 			var s string
 			if err := json.Unmarshal(v, &s); err != nil {
-				return nil, err
+				return nil, fmt.Errorf("float64: %w", err)
 			}
 			b, err := strconv.ParseUint(s, 16, 64)
-			return math.Float64frombits(b), err
+			return math.Float64frombits(b), wrap("float64", err)
 		case "bool":
 			var b bool
 			err := json.Unmarshal(v, &b)
-			return b, err
+			return b, wrap("bool", err)
 		case "string":
-			return stringOf(v)
+			s, err := stringOf(v)
+			return s, wrap("string", err)
 		case "bytes":
 			s, err := stringOf(v)
-			return []byte(s), err
+			return []byte(s), wrap("bytes", err)
 		case "time":
 			var t []int64
 			if err := json.Unmarshal(v, &t); err != nil || len(t) != 2 {

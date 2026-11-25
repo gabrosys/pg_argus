@@ -51,6 +51,8 @@ struct CountingWait {
     calls: AtomicUsize,
     /// The longest time that a wait was asked for, in microseconds.
     longest: AtomicU64,
+    /// The time that each wait was asked for.
+    asked: Mutex<Vec<Duration>>,
 }
 
 impl Wait for CountingWait {
@@ -64,6 +66,7 @@ impl Wait for CountingWait {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let micros = u64::try_from(timeout.as_micros()).unwrap_or(u64::MAX);
         self.longest.fetch_max(micros, Ordering::SeqCst);
+        self.asked.lock().unwrap().push(timeout);
         self.inner.wait(fd, interest, timeout, mode)
     }
 
@@ -97,6 +100,7 @@ fn rig() -> Rig {
         inner: TestWait::new().unwrap(),
         calls: AtomicUsize::new(0),
         longest: AtomicU64::new(0),
+        asked: Mutex::default(),
     });
     Rig {
         conn: SocketConnector::new(wait.clone()),
@@ -386,14 +390,22 @@ fn the_time_is_split_over_three_addresses() {
     let (_c1, bad1, _h1) = clogged();
     let (_c2, bad2, _h2) = clogged();
     let (_l, good) = local();
-    // The limit is scaled with the bounds, so that a full limit for each
-    // address (2 x limit) stays above the upper bound.
-    let limit = scaled(Duration::from_millis(700));
+    // The limit is scaled as `within` scales the bound, so that a full limit
+    // for each address (2 x limit) stays above it.
+    const LIMIT: Duration = Duration::from_millis(700);
+    let limit = scaled(LIMIT);
     let t = Instant::now();
     r.connect(&[bad1, bad2, good], limit).unwrap();
     let took = t.elapsed();
     assert!(took >= limit * 4 / 5, "{took:?}");
-    assert!(took < within(limit + limit * 4 / 7), "{took:?}");
+    assert!(took < within(LIMIT + LIMIT * 4 / 7), "{took:?}");
+    // What the waits were asked for shows the shares at any speed.
+    let asked = r.wait.asked.lock().unwrap().clone();
+    let [first, second, ..] = asked[..] else {
+        panic!("{asked:?}")
+    };
+    assert!(first <= limit * 4 / 7, "{asked:?}");
+    assert!(second <= limit * 2 / 7, "{asked:?}");
 }
 
 #[test]

@@ -1,16 +1,18 @@
 //! The text settings of the exporter (design section 9): headers, endpoint,
-//! resource attributes and `Retry-After`.
+//! resource attributes and `Retry-After`; and the halving of a refused body.
 //!
 //! The input is cut at NUL bytes into those four texts. Properties: an
 //! accepted endpoint holds no credentials, query or fragment and a port from
 //! 1 to 65535; a base endpoint ends in its signal path; no header has a
 //! reserved name or a control character; a `Retry-After` wait never exceeds
-//! one hour.
+//! one hour. The input is also halved, as metrics and as logs: the halves are
+//! valid, not empty, and no longer than what was halved.
 #![no_main]
 
 use argus_core::http::endpoint::{Endpoint, Headers, Signal};
 use argus_core::http::retry::parse_retry_after;
 use argus_core::otlp::parse_resource_attributes;
+use argus_core::otlp::split::{Halves, halve_logs, halve_metrics};
 use libfuzzer_sys::fuzz_target;
 
 // The list of `endpoint.rs`, which is private there.
@@ -32,6 +34,10 @@ const RESERVED: [&str; 14] = [
 ];
 
 fuzz_target!(|data: &[u8]| {
+    for halve in [halve_metrics, halve_logs] {
+        halves(halve, data);
+    }
+
     let mut parts = data.split(|b| *b == 0).map(String::from_utf8_lossy);
     let headers = parts.next().unwrap_or_default();
     let url = parts.next().unwrap_or_default();
@@ -71,6 +77,21 @@ fuzz_target!(|data: &[u8]| {
         assert!(d.as_secs() <= 3600);
     }
 });
+
+/// One step, and one more with each half.
+fn halves(halve: fn(&[u8]) -> Halves, body: &[u8]) {
+    let Halves::Two(first, second) = halve(body) else {
+        return;
+    };
+    for half in [&first, &second] {
+        assert!(!half.is_empty() && half.len() <= body.len());
+        match halve(half) {
+            Halves::Undecodable => panic!("a half is not valid"),
+            Halves::Single => {}
+            Halves::Two(a, b) => assert!(a.len() <= half.len() && b.len() <= half.len()),
+        }
+    }
+}
 
 fn endpoint(e: &Endpoint) {
     let uri = e.as_uri();

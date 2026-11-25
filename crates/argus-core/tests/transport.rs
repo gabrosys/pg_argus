@@ -22,8 +22,8 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::io;
-use std::net::IpAddr;
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, TcpListener};
 use std::os::fd::BorrowedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -37,8 +37,12 @@ use std::time::{Duration, Instant};
 
 mod common;
 
+use argus_core::clock::{Mono, TestClock};
+use argus_core::http::client::{Client, ClientOptions, Compression, PostError};
+use argus_core::http::endpoint::{Endpoint, Headers, Signal};
 use argus_core::http::getent::{Getent, Options, kill_and_reap};
-use argus_core::http::lookup::{HostName, Lookup, LookupError};
+use argus_core::http::lookup::{AddressCache, HostName, Lookup, LookupError};
+use argus_core::http::tls::TlsSettings;
 use argus_core::http::wait::{Interest, Interrupt, TestWait, Wait, Woken};
 use common::{scaled, within};
 use rustix::process::{
@@ -203,7 +207,7 @@ fn unavailable(r: Result<Vec<IpAddr>, LookupError>) -> String {
 fn until(what: &str, ok: impl Fn() -> bool) {
     let t = Instant::now();
     while !ok() {
-        assert!(t.elapsed() < within(LONG), "no {what}");
+        assert!(t.elapsed() < scaled(LONG), "no {what}");
         thread::sleep(Duration::from_millis(2));
     }
 }
@@ -838,6 +842,325 @@ fn environment_is_two_variables() {
         environment(&[("RES_OPTIONS", ""), ("RES_OPTIONS", "rotate")]),
         ["RES_OPTIONS="]
     );
+}
+
+/// `RES_OPTIONS` and `LOCALDOMAIN` of this process reach the child, and no
+/// other variable of it does.
+#[test]
+fn the_resolver_variables_of_this_process_reach_the_child() {
+    const NAME: &str = "the_resolver_variables_of_this_process_reach_the_child";
+    const FLAG: &str = "ARGUS_TEST_RESOLVER_VARIABLES";
+    if std::env::var_os(FLAG).is_none() {
+        // The other tests look at the children of this process.
+        let _b = bench("resolver-variables-parent");
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env(FLAG, "1")
+            .env("RES_OPTIONS", "timeout:3 rotate")
+            .env("LOCALDOMAIN", "a.example b.example")
+            .env("PGPASSWORD", "hunter2")
+            .env("HOSTALIASES", "/nonexistent")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains("1 passed"), "{out:?}");
+        return;
+    }
+    let b = bench("resolver-variables");
+    let script = b.script(&format!(
+        "tr '\\0' '\\n' < /proc/$$/environ > \"$cd_dir/env\"\n{ONE}"
+    ));
+    let options = Options {
+        executables: vec![script],
+        ..Options::new(false, b.slot)
+    };
+    let g = Getent::new(b.wait.clone(), options);
+    b.lookup(&g, LONG).unwrap();
+    let mut lines: Vec<String> = b.read("env").lines().map(str::to_owned).collect();
+    lines.sort();
+    assert_eq!(
+        lines,
+        [
+            "LOCALDOMAIN=a.example b.example",
+            "RES_OPTIONS=timeout:3 rotate"
+        ]
+    );
+}
+
+// ---- the lookup and the HTTP client together ----
+
+/// A server on 127.0.0.1 that answers each request with a 200. It ends with
+/// its connections.
+fn collector(connections: usize) -> (u16, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = thread::spawn(move || {
+        for _ in 0..connections {
+            let (mut s, _) = listener.accept().unwrap();
+            s.set_read_timeout(Some(LONG)).unwrap();
+            let mut data = Vec::new();
+            let mut buf = [0_u8; 4096];
+            loop {
+                let n = s.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                data.extend_from_slice(&buf[..n]);
+                if data.ends_with(b"the body") {
+                    data.clear();
+                    s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                        .unwrap();
+                }
+            }
+        }
+    });
+    (port, handle)
+}
+
+/// A wait that a lookup asked for.
+#[derive(Debug, Clone, Copy)]
+struct Asked {
+    /// For output of the child, not for its end.
+    output: bool,
+    timeout: Duration,
+}
+
+/// A [`TestWait`] that keeps what it was asked for.
+#[derive(Debug)]
+struct Recorded {
+    wait: Arc<TestWait>,
+    asked: Mutex<Vec<Asked>>,
+}
+
+impl Recorded {
+    fn new(wait: &Arc<TestWait>) -> Self {
+        Self {
+            wait: wait.clone(),
+            asked: Mutex::default(),
+        }
+    }
+
+    fn asked(&self) -> Vec<Asked> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+impl Wait for Recorded {
+    fn wait(
+        &self,
+        fd: Option<BorrowedFd<'_>>,
+        interest: Interest,
+        timeout: Duration,
+        mode: Interrupt,
+    ) -> io::Result<Woken> {
+        self.asked.lock().unwrap().push(Asked {
+            output: fd.is_some(),
+            timeout,
+        });
+        self.wait.wait(fd, interest, timeout, mode)
+    }
+
+    fn shutdown_requested(&self) -> bool {
+        self.wait.shutdown_requested()
+    }
+}
+
+/// The client of an exporter, on a lookup of this file.
+struct Exporter {
+    client: Client,
+    clock: Arc<TestClock>,
+    cache: Arc<AddressCache>,
+}
+
+impl Bench {
+    fn exporter(&self, getent: impl Lookup, url: &str, otlp_timeout: Duration) -> Exporter {
+        let clock = Arc::new(TestClock::new(Mono::from_nanos(1_000_000_000_000)));
+        let cache = Arc::new(AddressCache::new(
+            getent,
+            clock.clone(),
+            self.wait.clone(),
+            otlp_timeout,
+        ));
+        Exporter {
+            client: self.client(cache.clone(), url, otlp_timeout),
+            clock,
+            cache,
+        }
+    }
+
+    fn client(&self, cache: Arc<AddressCache>, url: &str, otlp_timeout: Duration) -> Client {
+        let options = ClientOptions {
+            endpoint: Endpoint::full(url).unwrap(),
+            signal: Signal::Metrics,
+            compression: Compression::None,
+            tls: TlsSettings::default(),
+            otlp_timeout,
+            version: "0",
+        };
+        Client::new(options, self.wait.clone(), cache).unwrap()
+    }
+
+    /// The lookups that a script which calls `echo >> "$cd_dir/runs"` made.
+    fn runs(&self) -> usize {
+        fs::read_to_string(self.file("runs")).map_or(0, |t| t.lines().count())
+    }
+}
+
+impl Exporter {
+    fn post(&self, timeout: Duration) -> Result<u16, PostError> {
+        let r = self.client.post(
+            &Headers::default(),
+            &self.client.prepare(b"the body"),
+            timeout,
+            Interrupt::OnShutdown,
+        );
+        r.map(|r| r.status)
+    }
+}
+
+const LOOPBACK: &str = "echo >> \"$cd_dir/runs\"\necho '127.0.0.1       STREAM x'";
+
+#[test]
+fn a_post_runs_the_lookup_and_connects_to_its_answer() {
+    let b = bench("post");
+    let (port, h) = collector(1);
+    let url = format!("http://collector.example:{port}/v1/metrics");
+    let e = b.exporter(b.getent(LOOPBACK), &url, LONG);
+    for _ in 0..3 {
+        assert_eq!(e.post(LONG), Ok(200));
+    }
+    assert_eq!(b.runs(), 1);
+    // The answer is good for a minute, its last instant included.
+    e.clock.advance(Duration::from_secs(60));
+    assert_eq!(e.post(LONG), Ok(200));
+    assert_eq!(b.runs(), 1);
+    // After it the name is looked up again; the connection is kept.
+    e.clock.advance(Duration::from_nanos(1));
+    assert_eq!(e.post(LONG), Ok(200));
+    assert_eq!(b.runs(), 2);
+    drop(e);
+    h.join().unwrap();
+}
+
+#[test]
+fn a_post_to_localhost_works_with_the_real_getent() {
+    let b = bench("post-real");
+    let (port, h) = collector(1);
+    let options = Options {
+        env: Vec::new(),
+        ..Options::new(false, b.slot)
+    };
+    let url = format!("http://localhost:{port}/v1/metrics");
+    let e = b.exporter(Getent::new(b.wait.clone(), options), &url, LONG);
+    assert_eq!(e.post(LONG), Ok(200));
+    drop(e);
+    h.join().unwrap();
+}
+
+#[test]
+fn a_post_whose_lookup_hangs_ends_at_its_timeout() {
+    let b = bench("post-hang");
+    let wait = Arc::new(Recorded::new(&b.wait));
+    let g = Getent::new(wait.clone(), b.options(b.script("exec sleep 60")));
+    let e = b.exporter(g, "http://collector.example:9/v1/metrics", LONG);
+    let timeout = scaled(Duration::from_millis(300));
+    let t = Instant::now();
+    let r = e.post(timeout);
+    assert!(matches!(r, Err(PostError::Timeout(_))), "{r:?}");
+    let took = t.elapsed();
+    assert!(
+        took >= timeout && took < timeout + within(SECOND),
+        "{took:?}"
+    );
+    // At any speed: no wait is asked to go beyond the timeout, and those for
+    // the output of the child, after each of which the time left is less, are
+    // the ones that use it up.
+    let asked = wait.asked();
+    assert!(asked.iter().any(|a| a.output), "{asked:?}");
+    assert!(asked.iter().all(|a| a.timeout <= timeout), "{asked:?}");
+    assert_eq!(children(), Vec::<i32>::new());
+}
+
+#[test]
+fn a_post_whose_lookup_fails_starts_no_other_for_10_s() {
+    let b = bench("post-fails");
+    let g = b.getent("echo >> \"$cd_dir/runs\"\nexit 2");
+    let e = b.exporter(g, "http://collector.example:9/v1/metrics", LONG);
+    for _ in 0..3 {
+        let r = e.post(LONG);
+        assert!(matches!(r, Err(PostError::Lookup(_))), "{r:?}");
+    }
+    assert_eq!(b.runs(), 1);
+    e.clock.advance(Duration::from_millis(10_001));
+    assert!(matches!(e.post(LONG), Err(PostError::Lookup(_))));
+    assert_eq!(b.runs(), 2);
+}
+
+#[test]
+fn a_post_whose_lookup_hangs_uses_the_previous_address_after_a_quarter() {
+    let b = bench("post-quarter");
+    let (port, h) = collector(2);
+    let g = b.getent(&format!(
+        "if [ -e \"$cd_dir/hang\" ]; then echo >> \"$cd_dir/runs\"; exec sleep 60; fi\n{LOOPBACK}"
+    ));
+    let url = format!("http://collector.example:{port}/v1/metrics");
+    let otlp_timeout = scaled(Duration::from_secs(4));
+    let e = b.exporter(g, &url, otlp_timeout);
+    assert_eq!(e.post(otlp_timeout), Ok(200));
+    fs::write(b.file("hang"), "").unwrap();
+    // Another client with the same cache has no connection to use again.
+    e.clock.advance(Duration::from_secs(61));
+    drop(e.client);
+    let client = b.client(e.cache.clone(), &url, otlp_timeout);
+    let e = Exporter { client, ..e };
+    let t = Instant::now();
+    assert_eq!(e.post(otlp_timeout), Ok(200));
+    let took = t.elapsed();
+    assert!(took >= otlp_timeout / 4, "{took:?}");
+    assert!(took < otlp_timeout / 4 + within(SECOND), "{took:?}");
+    assert_eq!(b.runs(), 2);
+    drop(e);
+    h.join().unwrap();
+}
+
+#[test]
+fn a_shutdown_ends_a_post_in_its_lookup() {
+    // In the wait for the output of the child, and in the one for its end.
+    for (name, script, output) in [
+        ("output", "exec sleep 60", true),
+        ("end", "exec >&-\nexec sleep 60", false),
+    ] {
+        let mut best = Duration::MAX;
+        for i in 0..5 {
+            let b = bench(&format!("post-shutdown-{name}-{i}"));
+            let recorded = Arc::new(Recorded::new(&b.wait));
+            let g = Getent::new(recorded.clone(), b.options(b.script(script)));
+            let e = b.exporter(g, "http://collector.example:9/v1/metrics", LONG);
+            let wait = b.wait.clone();
+            let h = thread::spawn(move || {
+                until("wait", || {
+                    recorded.asked().iter().any(|a| a.output == output)
+                });
+                let at = Instant::now();
+                wait.request_shutdown();
+                (at, recorded.asked().len(), recorded)
+            });
+            assert_eq!(e.post(LONG), Err(PostError::Shutdown), "{name}");
+            let back = Instant::now();
+            let (at, before, recorded) = h.join().unwrap();
+            let took = back.saturating_duration_since(at);
+            assert!(took < within(SECOND), "{name}: {took:?}");
+            best = best.min(took);
+            // At any speed: none of the waits from then on, the one that the
+            // shutdown ended aside, is asked for more than the reaping.
+            let asked = recorded.asked();
+            let later: Duration = asked[before..].iter().map(|a| a.timeout).sum();
+            assert!(later <= Duration::from_millis(110), "{name}: {asked:?}");
+            assert_eq!(children(), Vec::<i32>::new());
+        }
+        println!("best of five: {best:?} in the wait for the {name}");
+        assert!(best < within(PROMPT), "{name}: best {best:?}");
+    }
 }
 
 // ---- process-wide state, in a process of its own ----

@@ -25,7 +25,7 @@ use argus_core::result::{Limits, RunBuilder, RunResult, SampleValue};
 use argus_core::value::Value;
 use common::{
     Owned, Shape, bits, cnpg_labels, count_differs, from_cnpg, options, owned, query_runs, samples,
-    shape,
+    server_allows, shape,
 };
 use serde_json::Value as Json;
 
@@ -388,6 +388,8 @@ struct Counts {
     cnpg_errors: usize,
     /// pg_argus refuses the file, or disables the query.
     refused: usize,
+    /// `runonserver` excludes the server that the sample was recorded on.
+    server_not_run: usize,
     /// The predicate gave no row or false.
     predicate_not_run: usize,
     /// The result has another number of columns than the query defines.
@@ -404,6 +406,7 @@ const COUNTS: Counts = Counts {
     decode_errors: 6,
     cnpg_errors: 35,
     refused: 20,
+    server_not_run: 2,
     predicate_not_run: 19,
     column_mismatches: 8,
     compared: 526,
@@ -440,6 +443,10 @@ fn every_sample_matches_cnpg() {
             }
             continue;
         };
+        if !server_allows(&c, sample) {
+            counts.server_not_run += 1;
+            continue;
+        }
         if !query_runs(&sample["predicate"]) {
             counts.predicate_not_run += 1;
             continue;

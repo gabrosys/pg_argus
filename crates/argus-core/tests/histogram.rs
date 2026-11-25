@@ -26,7 +26,7 @@ mod common;
 
 use common::{
     Owned, Shape, Want, built, cnpg_labels, compiled, count_differs, from_cnpg, owned, samples,
-    shape, within,
+    server_allows, shape, within,
 };
 
 // --- array text ----------------------------------------------------------
@@ -894,7 +894,9 @@ fn every_histogram_sample_matches_cnpg() {
     let mut seen: BTreeMap<Why, usize> = BTreeMap::new();
     for sample in samples.as_array().unwrap() {
         let name = sample["name"].as_str().unwrap();
-        let Some(c) = compiled(sample).filter(|_| sample["predicate"].is_null()) else {
+        let Some(c) =
+            compiled(sample).filter(|c| sample["predicate"].is_null() && server_allows(c, sample))
+        else {
             skipped += 1;
             continue;
         };

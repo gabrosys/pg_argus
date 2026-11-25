@@ -18,7 +18,9 @@ use serde_json::Value as Json;
 
 mod common;
 
-use common::{Owned, bits, built, cnpg_labels, compiled, owned, query_runs, samples};
+use common::{
+    Owned, bits, built, cnpg_labels, compiled, owned, query_runs, samples, server_allows,
+};
 
 fn column<'a>(c: &'a Compiled, name: &str) -> &'a argus_core::definition::CompiledColumn {
     c.columns.iter().find(|m| &*m.name == name).unwrap()
@@ -473,10 +475,11 @@ fn explained(why: Why, got: &[Series], want: &[Series], drops: &Drops) -> bool {
     }
 }
 
-/// `(compared, skipped, predicate did not let the query run, rows)`.
+/// `(compared, skipped, predicate or runonserver did not let the query run,
+/// rows)`.
 /// Skipped: a refused file, an error of the run, a query that is disabled or
 /// has another number of columns than the result.
-const COUNTS: (usize, usize, usize, usize) = (526, 69, 19, 3774);
+const COUNTS: (usize, usize, usize, usize) = (526, 69, 21, 3774);
 
 #[test]
 fn every_scalar_sample_matches_cnpg() {
@@ -490,7 +493,7 @@ fn every_scalar_sample_matches_cnpg() {
             skipped += 1;
             continue;
         };
-        if !query_runs(&sample["predicate"]) {
+        if !server_allows(&c, sample) || !query_runs(&sample["predicate"]) {
             no_run += 1;
             continue;
         }
@@ -525,7 +528,7 @@ fn every_scalar_sample_matches_cnpg() {
         .map(|(n, _)| *n)
         .collect();
     assert!(unseen.is_empty(), "exceptions not needed: {unseen:?}");
-    eprintln!("compared {compared}, skipped {skipped}, predicate {no_run}, rows {rows}");
+    eprintln!("compared {compared}, skipped {skipped}, not run {no_run}, rows {rows}");
     assert_eq!((compared, skipped, no_run, rows), COUNTS);
 }
 
