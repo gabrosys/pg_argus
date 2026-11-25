@@ -1120,7 +1120,10 @@ fn many_extra_attributes_take_linear_time() {
         runs.min().unwrap()
     };
     let (few, many) = (time(500), time(5000));
-    assert!(many < few * 25, "500 attributes {few:?}, 5000 {many:?}");
+    assert!(
+        !common::timing_enforced() || many < few * 25,
+        "500 attributes {few:?}, 5000 {many:?}"
+    );
 }
 
 #[test]

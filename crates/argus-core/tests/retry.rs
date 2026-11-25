@@ -37,7 +37,7 @@ use argus_core::http::retry::{
 };
 use argus_core::http::tls::TlsSettings;
 use argus_core::http::wait::{Interest, Interrupt, TestWait, Wait, Woken};
-use common::within;
+use common::{scaled, within};
 use flate2::read::GzDecoder;
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::metrics::v1::{
@@ -1972,15 +1972,15 @@ fn end_to_end_a_400_on_a_batch_with_one_bad_record() {
 #[test]
 fn end_to_end_a_hang_ends_at_the_deadline() {
     let _l = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    let server = Server::start(Arc::new(|_, _| thread::sleep(within(secs(3)))));
+    let server = Server::start(Arc::new(|_, _| thread::sleep(scaled(secs(3)))));
     let sender = real(
         &server.url(),
         Arc::new(TestWait::new().unwrap()),
-        within(secs(5)),
+        scaled(secs(5)),
     );
     // The deadline, the server's delay and the send timeout are scaled with
     // the bounds: the send must end at the deadline, not at either of them.
-    let deadline = within(ms(400));
+    let deadline = scaled(ms(400));
     let start = Instant::now();
     let o = sender.send(
         &request(

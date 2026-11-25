@@ -38,7 +38,7 @@ use ureq::unversioned::transport::time::{Duration as UDuration, Instant as UInst
 use ureq::unversioned::transport::{ConnectionDetails, Connector, NextTimeout, Transport};
 use ureq::{Agent, Error, Timeout};
 
-use common::within;
+use common::{scaled, within};
 
 const SLACK: Duration = Duration::from_secs(1);
 
@@ -388,12 +388,12 @@ fn the_time_is_split_over_three_addresses() {
     let (_l, good) = local();
     // The limit is scaled with the bounds, so that a full limit for each
     // address (2 x limit) stays above the upper bound.
-    let limit = within(Duration::from_millis(700));
+    let limit = scaled(Duration::from_millis(700));
     let t = Instant::now();
     r.connect(&[bad1, bad2, good], limit).unwrap();
     let took = t.elapsed();
     assert!(took >= limit * 4 / 5, "{took:?}");
-    assert!(took < limit + limit * 4 / 7, "{took:?}");
+    assert!(took < within(limit + limit * 4 / 7), "{took:?}");
 }
 
 #[test]
@@ -961,7 +961,7 @@ fn a_send_that_the_peer_does_not_read_stops_for_what_it_sent() {
     let start = Instant::now();
     // The send timeout is scaled with the bound: the send must end well
     // before its timeout.
-    send_all(&mut c, &pattern(64 << 20), within(Duration::from_secs(5))).unwrap();
+    send_all(&mut c, &pattern(64 << 20), scaled(Duration::from_secs(5))).unwrap();
     assert!(start.elapsed() < within(Duration::from_secs(2)));
     assert!(!c.is_open());
     let got = recv_n(&mut c, 13, Duration::from_secs(5), Duration::ZERO).unwrap();
@@ -1219,7 +1219,7 @@ fn shutdown_ends_a_request_and_the_client_can_tell() {
         let (mut s, _) = l.accept().unwrap();
         read_request(&mut s).unwrap();
         // Longer than the bound on the shutdown below, which is scaled too.
-        thread::sleep(within(Duration::from_millis(500)));
+        thread::sleep(scaled(Duration::from_millis(500)));
     });
     let agent = r.agent(&[a]);
     let w = r.wait.clone();

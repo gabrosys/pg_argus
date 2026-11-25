@@ -39,7 +39,7 @@ use argus_core::http::tls::{
     RootErrorKind, TlsConnector, TlsError, TlsSettings, TlsVersion, tls_error,
 };
 use argus_core::http::wait::{Interrupt, TestWait};
-use common::within;
+use common::{scaled, within};
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384, PKCS_ED25519, PKCS_RSA_SHA256,
@@ -1487,14 +1487,14 @@ fn a_stalled_handshake_ends_with_a_timeout() {
     let (addr, h) = serve({
         let done = done.clone();
         move |stream| {
-            silent_until(&done, within(Duration::from_secs(2)));
+            silent_until(&done, scaled(Duration::from_secs(2)));
             drop(stream);
         }
     });
     let c = client_with(
         addr,
         &settings(&ca, &dir),
-        Some(within(Duration::from_millis(300))),
+        Some(scaled(Duration::from_millis(300))),
     )
     .unwrap();
     let start = Instant::now();
@@ -1517,12 +1517,12 @@ fn a_stalled_response_ends_with_a_timeout() {
     let (addr, h) = serve(move |stream| {
         let mut s = handshake(stream, &cfg).unwrap();
         let _ = read_request(&mut s);
-        silent_until(&done_in, within(Duration::from_secs(2)));
+        silent_until(&done_in, scaled(Duration::from_secs(2)));
     });
     let c = client_with(
         addr,
         &settings(&ca, &dir),
-        Some(within(Duration::from_millis(400))),
+        Some(scaled(Duration::from_millis(400))),
     )
     .unwrap();
     let start = Instant::now();

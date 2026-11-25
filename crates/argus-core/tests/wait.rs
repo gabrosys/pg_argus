@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 mod common;
 
 use argus_core::http::wait::{Interest, Interrupt, TestWait, Wait, Woken};
-use common::within;
+use common::{scaled, within};
 use rustix::time::{ClockId, clock_gettime};
 
 const SLACK: Duration = Duration::from_secs(1);
@@ -97,7 +97,7 @@ fn readable_descriptor_is_ready() {
             Interest::Read,
             // The timeout is scaled with the bound below, which it must
             // stay above.
-            within(Duration::from_secs(30)),
+            scaled(Duration::from_secs(30)),
             Interrupt::OnShutdown,
         )
         .unwrap();
@@ -290,7 +290,7 @@ fn shutdown_during_a_wait_returns_quickly() {
             None,
             Interest::None,
             // Scaled with the bound below, which it must stay above.
-            within(Duration::from_secs(30)),
+            scaled(Duration::from_secs(30)),
             Interrupt::OnShutdown,
         )
         .unwrap();

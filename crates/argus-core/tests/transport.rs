@@ -40,7 +40,7 @@ mod common;
 use argus_core::http::getent::{Getent, Options, kill_and_reap};
 use argus_core::http::lookup::{HostName, Lookup, LookupError};
 use argus_core::http::wait::{Interest, Interrupt, TestWait, Wait, Woken};
-use common::within;
+use common::{scaled, within};
 use rustix::process::{
     Pid, Resource, Rlimit, WaitOptions, getrlimit, setrlimit, test_kill_process, waitpid,
 };
@@ -577,7 +577,7 @@ fn postmaster_as_init_refuses_before_any_spawn() {
 fn a_second_lookup_at_the_same_time_is_refused() {
     let b = bench("second");
     // The script outlasts the bound below, which is scaled too.
-    let nap = within(Duration::from_millis(300)).as_secs_f64();
+    let nap = scaled(Duration::from_millis(300)).as_secs_f64();
     let g = Arc::new(b.getent(&format!(": > \"$cd_dir/ready\"\nsleep {nap}\n{ONE}")));
     let g2 = g.clone();
     let h = thread::spawn(move || g2.lookup(&host(), LONG));
@@ -979,7 +979,7 @@ fn core_limit_is_zero_in_the_child_and_unchanged_in_the_parent() {
 fn kill_and_reap_ends_a_child_that_ignores_sigterm() {
     // The limit is scaled with the bound on the time taken, which it must
     // stay below to tell a kill from a wait for the limit.
-    let limit = within(Duration::from_millis(100));
+    let limit = scaled(Duration::from_millis(100));
     let mut best = Duration::MAX;
     for i in 0..5 {
         let b = bench(&format!("kill-{i}"));
@@ -1029,7 +1029,7 @@ fn kill_and_reap_signals_no_group_and_not_init() {
         .unwrap();
     let pid = raw(&child);
     // The limit is scaled with the bound, which it must stay below.
-    let limit = within(SECOND);
+    let limit = scaled(SECOND);
     for value in [0, 1, -1, -pid, i32::MIN] {
         b.slot.store(value, Ordering::SeqCst);
         let t = Instant::now();

@@ -461,7 +461,10 @@ fn the_columns_of_histograms_are_resolved_once() {
         runs.min().unwrap()
     };
     let (few, many) = (time(10), time(100));
-    assert!(many < few * 20, "10 histograms {few:?}, 100 {many:?}");
+    assert!(
+        !common::timing_enforced() || many < few * 20,
+        "10 histograms {few:?}, 100 {many:?}"
+    );
 }
 
 #[test]

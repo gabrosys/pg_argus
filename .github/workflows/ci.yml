@@ -259,7 +259,7 @@ jobs:
       # are multiplied by this factor on the slower hosted runners.
       - name: Test
         env:
-          ARGUS_TEST_TIME_FACTOR: "10"
+          ARGUS_TEST_TIME_FACTOR: "5"
         run: cargo test --workspace --locked --features test-support --no-fail-fast
 
   container:

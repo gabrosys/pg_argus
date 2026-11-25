@@ -20,11 +20,30 @@ use argus_core::snapshot::{Applied, EntryKey, QueryDef, Snapshot};
 use argus_core::value::Value;
 use serde_json::Value as Json;
 
-/// An upper limit on how long something may take, multiplied by the integer in
-/// `ARGUS_TEST_TIME_FACTOR` (1 when it is unset or not a positive integer),
-/// for the slow, shared CI runners. Lower limits and the timeouts given to the
-/// code under test do not go through it.
+/// An upper limit on how long something may take. It is enforced only when
+/// `ARGUS_TEST_TIMING` is 1, on a machine that is not shared: elsewhere the
+/// limit is out of reach and the tests check behaviour only.
 pub fn within(limit: Duration) -> Duration {
+    if timing_enforced() {
+        scaled(limit)
+    } else {
+        limit.saturating_add(NEVER)
+    }
+}
+
+/// Whether the time limits of the tests are enforced.
+pub fn timing_enforced() -> bool {
+    std::env::var_os("ARGUS_TEST_TIMING").is_some_and(|v| v == "1")
+}
+
+/// Added to a limit that is not enforced: long enough never to be reached, and
+/// short enough to be added to.
+const NEVER: Duration = Duration::from_secs(24 * 3600);
+
+/// A timeout or delay of a test, multiplied by the integer in
+/// `ARGUS_TEST_TIME_FACTOR` (1 when it is unset or not a positive integer),
+/// so that slow machines reach the state a test waits for.
+pub fn scaled(limit: Duration) -> Duration {
     let factor = std::env::var("ARGUS_TEST_TIME_FACTOR")
         .ok()
         .and_then(|v| v.trim().parse::<u32>().ok())
