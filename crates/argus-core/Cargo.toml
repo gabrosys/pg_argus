@@ -38,3 +38,9 @@ rcgen = "=0.14.10"
 
 [lints]
 workspace = true
+
+# Not a test: `cargo bench --bench snapshot_memory` prints the memory and
+# encoding figures of design appendix B.7 and asserts S5.
+[[bench]]
+name = "snapshot_memory"
+harness = false
