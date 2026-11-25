@@ -1000,7 +1000,7 @@ fn lookup_failures_are_lookup_errors_and_timeouts_are_timeouts() {
     for (err, want) in [
         (LookupError::NotFound, "lookup"),
         (LookupError::Failed("x".into()), "lookup"),
-        (LookupError::Unavailable("no getent".into()), "lookup"),
+        (LookupError::Unavailable("no getent".into()), "unavailable"),
         (LookupError::Timeout, "timeout"),
         (LookupError::Shutdown, "shutdown"),
     ] {
@@ -1012,6 +1012,7 @@ fn lookup_failures_are_lookup_errors_and_timeouts_are_timeouts() {
         let e = post(&c, b"x", 5 * SECOND).unwrap_err();
         let got = match &e {
             PostError::Lookup(_) => "lookup",
+            PostError::LookupUnavailable(_) => "unavailable",
             PostError::Timeout(_) => "timeout",
             PostError::Shutdown => "shutdown",
             other => panic!("{err:?}: {other:?}"),

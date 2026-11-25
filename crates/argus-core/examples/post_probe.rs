@@ -84,7 +84,7 @@ fn kind(e: &PostError) -> &'static str {
         PostError::Timeout(_) => "timeout",
         PostError::Tls(_) => "tls",
         PostError::Shutdown => "shutdown",
-        PostError::Lookup(_) => "lookup",
+        PostError::Lookup(_) | PostError::LookupUnavailable(_) => "lookup",
         PostError::Protocol(_) => "protocol",
         _ => "other",
     }

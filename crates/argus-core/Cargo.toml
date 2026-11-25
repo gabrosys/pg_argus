@@ -43,6 +43,10 @@ required-features = ["test-support"]
 name = "client"
 required-features = ["test-support"]
 
+[[test]]
+name = "retry"
+required-features = ["test-support"]
+
 # The programs that tests/container.rs traces.
 [[example]]
 name = "lookup"

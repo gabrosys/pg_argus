@@ -64,6 +64,7 @@
 //! | `Timeout` of any phase, or an I/O error of kind `TimedOut` | `Timeout` |
 //! | a rustls failure, `Tls`, `TlsRequired`, an invalid server name | `Tls` |
 //! | `HostNotFound`, a lookup that failed | `Lookup` |
+//! | a lookup that cannot run here (no `getent`, postmaster PID 1) | `LookupUnavailable` |
 //! | `Io` (refused, reset, unreachable, closed), `ConnectionFailed`, other | `Connect` |
 //! | `Protocol`, `Http`, `LargeResponseHeader`, `BadUri`, and the rest | `Protocol` |
 //!
@@ -133,6 +134,18 @@ pub enum Encoding {
 pub struct Prepared<'a> {
     bytes: Cow<'a, [u8]>,
     encoding: Encoding,
+}
+
+impl<'a> Prepared<'a> {
+    /// `bytes` as they are, with no encoding. Useful to an implementation of
+    /// a poster that does not compress.
+    #[must_use]
+    pub const fn identity(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes: Cow::Borrowed(bytes),
+            encoding: Encoding::Identity,
+        }
+    }
 }
 
 impl Prepared<'_> {
@@ -218,8 +231,9 @@ impl fmt::Display for Cause {
     }
 }
 
-/// Why no response came back (section 9.3). Every kind but `Protocol` and
-/// `Tls` is retried, with a backoff, by the exporter.
+/// Why no response came back (section 9.3). The exporter retries every kind
+/// but `Shutdown` like a connection error, with a backoff
+/// ([`retry`](super::retry)).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PostError {
@@ -233,6 +247,11 @@ pub enum PostError {
     Shutdown,
     /// The host name has no address.
     Lookup(Cause),
+    /// No lookup can run on this host: there is no `getent`, or the
+    /// postmaster is PID 1 (section 9.1). It is a condition of the
+    /// configuration, and the exporter treats it as a connection error all
+    /// the same, but its log line names the cause.
+    LookupUnavailable(Cause),
     /// The request cannot be made, or the response is not HTTP/1.1.
     Protocol(Cause),
 }
@@ -245,6 +264,7 @@ impl fmt::Display for PostError {
             Self::Tls(c) => write!(f, "TLS failure: {c}"),
             Self::Shutdown => f.write_str("request interrupted by a shutdown"),
             Self::Lookup(c) => write!(f, "host name lookup failed: {c}"),
+            Self::LookupUnavailable(c) => write!(f, "host name lookup unavailable: {c}"),
             Self::Protocol(c) => write!(f, "invalid HTTP exchange: {c}"),
         }
     }
@@ -526,6 +546,17 @@ fn shorten(message: &str) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
+/// The [`PostError`] of a lookup that failed for a reason other than a
+/// shutdown or a timeout.
+fn lookup_error(error: &LookupError) -> PostError {
+    match error {
+        LookupError::Unavailable(why) => PostError::LookupUnavailable(Cause::new(why)),
+        LookupError::Shutdown => PostError::Shutdown,
+        LookupError::Timeout => PostError::Timeout(Cause::new(phase(Timeout::Resolve))),
+        other => PostError::Lookup(Cause::new(other)),
+    }
+}
+
 fn phase(timeout: Timeout) -> &'static str {
     match timeout {
         Timeout::Resolve => "resolving the host name",
@@ -556,7 +587,7 @@ fn classify(error: Error, last_lookup: Option<LookupError>) -> PostError {
         Error::HostNotFound => match last_lookup {
             Some(LookupError::Shutdown) => PostError::Shutdown,
             Some(LookupError::Timeout) => PostError::Timeout(Cause::new(phase(Timeout::Resolve))),
-            Some(e) => PostError::Lookup(Cause::new(e)),
+            Some(e) => lookup_error(&e),
             None => PostError::Lookup(Cause::new("host name not found")),
         },
         Error::Io(e) => match e.kind() {
@@ -569,7 +600,7 @@ fn classify(error: Error, last_lookup: Option<LookupError>) -> PostError {
         Error::Tls(why) => PostError::Tls(Cause::new(why)),
         Error::TlsRequired => PostError::Tls(Cause::new("the connection has no TLS")),
         Error::Other(e) => match e.downcast_ref::<LookupError>() {
-            Some(l) => PostError::Lookup(Cause::new(l)),
+            Some(l) => lookup_error(l),
             None => PostError::Connect(Cause::new(e)),
         },
         Error::Protocol(e) => PostError::Protocol(Cause::new(e)),
@@ -693,7 +724,13 @@ mod tests {
                 "lookup unavailable",
                 Error::HostNotFound,
                 Some(LookupError::Unavailable("x".into())),
-                |e| matches!(e, PostError::Lookup(_)),
+                |e| matches!(e, PostError::LookupUnavailable(_)),
+            ),
+            (
+                "lookup unavailable other",
+                Error::Other(Box::new(LookupError::Unavailable("x".into()))),
+                None,
+                |e| matches!(e, PostError::LookupUnavailable(_)),
             ),
             (
                 "lookup other",
