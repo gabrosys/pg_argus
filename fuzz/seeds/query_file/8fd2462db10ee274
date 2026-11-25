@@ -1,0 +1,4 @@
+1:
+  query: q
+  metrics:
+  - 2: {usage: GAUGE, name: 1.50}

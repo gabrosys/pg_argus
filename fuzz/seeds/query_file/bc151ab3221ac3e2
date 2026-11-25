@@ -1,0 +1,6 @@
+a:
+  metrics:
+  - c:
+      metric_mapping:
+        ? !!binary '*'
+        : 1

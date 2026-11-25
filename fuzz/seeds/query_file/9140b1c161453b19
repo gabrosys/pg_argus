@@ -1,0 +1,9 @@
+pg_postmaster:
+  query: |
+    SELECT EXTRACT(EPOCH FROM pg_postmaster_start_time) AS start_time
+    FROM pg_catalog.pg_postmaster_start_time()
+  metrics:
+    - start_time:
+        usage: "GAUGE"
+        description: "Time at which postgres started (based on epoch)"
+

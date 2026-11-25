@@ -1,0 +1,64 @@
+[package]
+name = "argus-fuzz"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.99.1"
+license = "Apache-2.0"
+# Nothing here is published or installed.
+publish = false
+description = "Fuzz targets for the core crate of pg_argus"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "=0.4.13"
+argus-core = { path = "../crates/argus-core" }
+
+# Own workspace: the root workspace excludes this directory, so the sanitizer
+# flags of cargo-fuzz never reach the normal build.
+[workspace]
+
+# A panic must unwind here too (design S1): a target that aborts hides the
+# input that caused it.
+[profile.dev]
+panic = "unwind"
+
+[profile.release]
+panic = "unwind"
+debug = 1
+
+[[bin]]
+name = "query_file"
+path = "fuzz_targets/query_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "semver"
+path = "fuzz_targets/semver.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pg_array"
+path = "fuzz_targets/pg_array.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "getent_output"
+path = "fuzz_targets/getent_output.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "headers"
+path = "fuzz_targets/headers.rs"
+test = false
+doc = false
+bench = false

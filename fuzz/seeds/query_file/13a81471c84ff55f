@@ -1,0 +1,44 @@
+pg_stat_archiver:
+  query: |
+    SELECT archived_count
+      , failed_count
+      , COALESCE(EXTRACT(EPOCH FROM (pg_catalog.now() OPERATOR(pg_catalog.-) last_archived_time)), -1) AS seconds_since_last_archival
+      , COALESCE(EXTRACT(EPOCH FROM (pg_catalog.now() OPERATOR(pg_catalog.-) last_failed_time)), -1) AS seconds_since_last_failure
+      , COALESCE(EXTRACT(EPOCH FROM last_archived_time), -1) AS last_archived_time
+      , COALESCE(EXTRACT(EPOCH FROM last_failed_time), -1) AS last_failed_time
+      , COALESCE(CAST(CAST('x' OPERATOR(pg_catalog.||) pg_catalog.right(pg_catalog.split_part(last_archived_wal, '.', 1), 16) AS pg_catalog.bit(64)) AS pg_catalog.int8), -1) AS last_archived_wal_start_lsn
+      , COALESCE(CAST(CAST('x' OPERATOR(pg_catalog.||) pg_catalog.right(pg_catalog.split_part(last_failed_wal, '.', 1), 16) AS pg_catalog.bit(64)) AS pg_catalog.int8), -1) AS last_failed_wal_start_lsn
+      , EXTRACT(EPOCH FROM stats_reset) AS stats_reset_time
+    FROM pg_catalog.pg_stat_archiver
+  predicate_query: |
+    SELECT NOT pg_catalog.pg_is_in_recovery()
+      OR pg_catalog.current_setting('archive_mode') OPERATOR(pg_catalog.=) 'always'
+  metrics:
+    - archived_count:
+        usage: "COUNTER"
+        description: "Number of WAL files that have been successfully archived"
+    - failed_count:
+        usage: "COUNTER"
+        description: "Number of failed attempts for archiving WAL files"
+    - seconds_since_last_archival:
+        usage: "GAUGE"
+        description: "Seconds since the last successful archival operation"
+    - seconds_since_last_failure:
+        usage: "GAUGE"
+        description: "Seconds since the last failed archival operation"
+    - last_archived_time:
+        usage: "GAUGE"
+        description: "Epoch of the last time WAL archiving succeeded"
+    - last_failed_time:
+        usage: "GAUGE"
+        description: "Epoch of the last time WAL archiving failed"
+    - last_archived_wal_start_lsn:
+        usage: "GAUGE"
+        description: "Archived WAL start LSN"
+    - last_failed_wal_start_lsn:
+        usage: "GAUGE"
+        description: "Last failed WAL LSN"
+    - stats_reset_time:
+        usage: "GAUGE"
+        description: "Time at which these statistics were last reset"
+

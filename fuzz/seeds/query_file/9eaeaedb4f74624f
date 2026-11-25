@@ -1,0 +1,5 @@
+q:
+  query: q
+  predicate_query: ""
+  metrics:
+  - v: {usage: GAUGE}

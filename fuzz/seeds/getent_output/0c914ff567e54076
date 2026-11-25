@@ -1,0 +1,4 @@
+93.184.216.34   STREAM example.com
+93.184.216.34   DGRAM
+93.184.216.34   RAW
+2606:2800::1  STREAM example.com

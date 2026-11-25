@@ -4,6 +4,14 @@
   "bump-minor-pre-major": true,
   "plugins": ["cargo-workspace"],
   "packages": {
-    "crates/argus-core": {}
+    "crates/argus-core": {
+      "extra-files": [
+        {
+          "type": "toml",
+          "path": "/fuzz/Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value=='argus-core')].version"
+        }
+      ]
+    }
   }
 }

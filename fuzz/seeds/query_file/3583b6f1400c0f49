@@ -1,0 +1,4 @@
+é:
+  query: q
+  metrics:
+  - v: {usage: GAUGE}

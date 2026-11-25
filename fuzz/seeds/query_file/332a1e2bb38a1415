@@ -1,0 +1,5 @@
+q:
+  query: q
+  metrics:
+  - m: {usage: MAPPEDMETRIC, metrics_mapping: {x: 1, z: 3}, metric_mapping: {x: 2}}
+  - n: {usage: LABEL}

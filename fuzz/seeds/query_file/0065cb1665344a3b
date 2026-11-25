@@ -1,0 +1,4 @@
+argus_self_x:
+  query: q
+  metrics:
+  - v: {usage: GAUGE}

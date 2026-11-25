@@ -1,0 +1,22 @@
+pg_database:
+  query: |
+    SELECT datname
+      , pg_catalog.pg_database_size(datname) AS size_bytes
+      , pg_catalog.age(datfrozenxid) AS xid_age
+      , pg_catalog.mxid_age(datminmxid) AS mxid_age
+    FROM pg_catalog.pg_database
+    WHERE datallowconn
+  metrics:
+    - datname:
+        usage: "LABEL"
+        description: "Name of the database"
+    - size_bytes:
+        usage: "GAUGE"
+        description: "Disk space used by the database"
+    - xid_age:
+        usage: "GAUGE"
+        description: "Number of transactions from the frozen XID to the current one"
+    - mxid_age:
+        usage: "GAUGE"
+        description: "Number of multiple transactions (Multixact) from the frozen XID to the current one"
+

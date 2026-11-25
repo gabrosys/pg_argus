@@ -1,0 +1,5 @@
+q:
+  query: q
+  primary: "true"
+  metrics:
+  - v: {usage: GAUGE}

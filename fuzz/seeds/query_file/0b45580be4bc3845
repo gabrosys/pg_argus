@@ -1,0 +1,5 @@
+q:
+  query: q
+  metrics:
+  - "v x": {usage: GAUGE}
+  - l: {usage: LABEL}

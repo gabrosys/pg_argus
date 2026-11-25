@@ -1,0 +1,4 @@
+q:
+  query: q
+  metrics:
+  - v: {usage: GAUGE, name: w}

@@ -1,0 +1,5 @@
+q:
+  query: q
+  metrics:
+  - a: {usage: HISTOGRAM}
+  - b: {usage: HISTOGRAM, name: c, description: d}

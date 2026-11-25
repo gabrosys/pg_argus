@@ -102,6 +102,13 @@ jobs:
           RUSTDOCFLAGS: -D warnings
       - name: Dependency policy
         run: cargo deny --locked check
+      # The fuzz crate is its own workspace, with its own manifest and lock.
+      - name: Format of the fuzz crate
+        run: cargo fmt --manifest-path fuzz/Cargo.toml --check
+      - name: Clippy of the fuzz crate
+        run: cargo clippy --manifest-path fuzz/Cargo.toml --bins --locked -- -D warnings
+      - name: Dependency policy of the fuzz crate
+        run: cargo deny --locked --manifest-path fuzz/Cargo.toml check
       - name: Panic strategy
         run: |
           tools/test-check-panic.sh
@@ -110,6 +117,70 @@ jobs:
         run: git ls-files -z '*.sh' | xargs -0 --no-run-if-empty shellcheck
       - name: Workflows
         run: actionlint
+
+  # Each target runs 60 s, from the seeds of fuzz/seeds. The sanitizer flags of
+  # cargo-fuzz need a nightly compiler: RUSTC_BOOTSTRAP lets the pinned
+  # toolchain take them.
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      CARGO_FUZZ_VERSION: 0.13.2
+      RUSTC_BOOTSTRAP: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Cache the cargo registry
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-fuzz-${{ runner.os }}-${{ hashFiles('fuzz/Cargo.lock') }}
+          restore-keys: cargo-registry-fuzz-${{ runner.os }}-
+      - name: Install the toolchain
+        run: rustup toolchain install --profile minimal
+      - name: Cache cargo-fuzz
+        id: cache-fuzz
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/cargo-fuzz
+          key: cargo-fuzz-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ env.CARGO_FUZZ_VERSION }}
+      - name: Install cargo-fuzz
+        if: steps.cache-fuzz.outputs.cache-hit != 'true'
+        run: cargo install --locked --version "$CARGO_FUZZ_VERSION" --root ~/.local/cargo-fuzz cargo-fuzz
+      - name: Put cargo-fuzz on PATH
+        run: echo "$HOME/.local/cargo-fuzz/bin" >> "$GITHUB_PATH"
+      - name: Build the targets
+        run: |
+          set -euo pipefail
+          cargo fuzz build
+          # The build must not change the lock file.
+          git diff --exit-code -- fuzz/Cargo.lock
+      # Inputs stop at 64 KiB, a process at 512 MiB, an input at 5 s.
+      - name: Run the targets
+        run: |
+          set -euo pipefail
+          for target in query_file semver pg_array getent_output headers; do
+            # libFuzzer writes new inputs to the first directory: a corpus
+            # outside git, so that fuzz/seeds stays as committed.
+            mkdir -p "fuzz/corpus/$target"
+            cargo fuzz run "$target" -- \
+              "fuzz/corpus/$target" "fuzz/seeds/$target" -max_total_time=60 -max_len=65536 \
+              -rss_limit_mb=512 -timeout=5
+          done
+      - name: Keep the inputs that failed
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
+          retention-days: 7
+          if-no-files-found: ignore
 
   generated:
     runs-on: ubuntu-24.04

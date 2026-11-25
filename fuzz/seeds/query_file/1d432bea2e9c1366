@@ -1,0 +1,17 @@
+some_query:
+  query: |
+    SELECT
+     pg_catalog.current_database() as datname,
+     pg_catalog.count(*) as rows
+    FROM some_table
+  metrics:
+    - datname:
+        usage: "LABEL"
+        description: "Name of current database"
+    - rows:
+        usage: "GAUGE"
+        description: "number of rows"
+  target_databases:
+    - albert
+    - bb
+    - freddie
