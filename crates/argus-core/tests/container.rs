@@ -15,18 +15,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Builds the example and gives its path.
-fn example() -> PathBuf {
+/// Builds the example `name` and gives its path.
+fn example(name: &str) -> PathBuf {
     let target = Path::new(env!("CARGO_TARGET_TMPDIR")).parent().unwrap();
     let status = Command::new(env!("CARGO"))
         .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .args(["build", "--locked", "--example", "lookup"])
+        .args(["build", "--locked", "--example", name])
         .args(["--features", "test-support", "--target-dir"])
         .arg(target)
         .status()
         .unwrap();
     assert!(status.success());
-    target.join("debug/examples/lookup")
+    target.join("debug/examples").join(name)
 }
 
 /// The duration and the addresses of each lookup that the example printed.
@@ -49,7 +49,7 @@ fn lookup_survives_a_dead_name_server_and_does_not_fork() {
     fs::create_dir_all(&out).unwrap();
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/container/lookup.sh");
     let status = Command::new(script)
-        .arg(example())
+        .arg(example("lookup"))
         .arg(&out)
         .status()
         .unwrap();
@@ -95,5 +95,78 @@ fn lookup_survives_a_dead_name_server_and_does_not_fork() {
     assert_eq!(clones.len() - refused, 2, "{trace}");
     let started = trace.matches("execve(\"/usr/bin/getent\"").count();
     assert_eq!(started, 2, "{trace}");
+    fs::remove_dir_all(&out).unwrap();
+}
+
+/// The lines of `trace` that start a thread or a process.
+fn clones(trace: &str) -> Vec<&str> {
+    // A call that another process interrupts in the output is printed as
+    // "clone(... <unfinished ...>" with its arguments, so every clone counts
+    // once here.
+    trace
+        .lines()
+        .filter(|l| {
+            [" clone(", " clone3(", " vfork(", " fork("]
+                .iter()
+                .any(|c| l.contains(c))
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "needs Docker"]
+fn client_starts_no_thread() {
+    let out = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("container-post-{}", std::process::id()));
+    fs::create_dir_all(&out).unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/container/post.sh");
+    let status = Command::new(script)
+        .arg(example("post_probe"))
+        .arg(&out)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let said = |case: &str| fs::read_to_string(out.join(format!("{case}.txt"))).unwrap();
+    // What the probe saw, so that the traces are of the paths they name.
+    assert!(
+        said("success").starts_with("ok 200\nok 200\n"),
+        "{}",
+        said("success")
+    );
+    assert!(
+        said("name").starts_with("ok 200\nok 200\n"),
+        "{}",
+        said("name")
+    );
+    for (case, kind) in [
+        ("refused", "err connect"),
+        ("tls", "err tls"),
+        ("hang", "err timeout"),
+        ("shutdown", "err shutdown"),
+    ] {
+        assert!(said(case).starts_with(kind), "{case}: {}", said(case));
+    }
+    assert!(said("control").starts_with("ok 200"), "{}", said("control"));
+
+    for case in ["success", "refused", "tls", "hang", "shutdown", "name"] {
+        let trace = fs::read_to_string(out.join(format!("{case}.strace"))).unwrap();
+        assert!(!trace.contains("CLONE_THREAD"), "{case}: {trace}");
+        // The only processes are the lookup's, started by posix_spawn.
+        let lines = clones(&trace);
+        let refused = lines.iter().filter(|l| l.contains("ENOSYS")).count();
+        for line in &lines {
+            assert!(line.contains("CLONE_VFORK"), "{case}: {line}");
+            assert!(line.contains("CLONE_VM"), "{case}: {line}");
+        }
+        let started = trace.matches("execve(\"/usr/bin/getent\"").count();
+        assert_eq!(lines.len() - refused, started, "{case}: {trace}");
+        assert_eq!(started, usize::from(case == "name"), "{case}: {trace}");
+    }
+
+    // The positive control: ureq's default resolver starts a thread, and the
+    // method sees it.
+    let control = fs::read_to_string(out.join("control.strace")).unwrap();
+    assert!(control.contains("CLONE_THREAD"), "{control}");
     fs::remove_dir_all(&out).unwrap();
 }

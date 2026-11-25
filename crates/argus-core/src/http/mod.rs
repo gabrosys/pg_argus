@@ -1,5 +1,6 @@
 //! HTTP transport support (design section 9.1).
 
+pub mod client;
 pub mod endpoint;
 pub mod getent;
 pub mod lookup;

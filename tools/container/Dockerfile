@@ -8,3 +8,4 @@ RUN apt-get update \
     && apt-get install --yes --no-install-recommends strace=6.13+ds-1 \
     && rm -rf /var/lib/apt/lists/*
 COPY dns.py /usr/local/lib/dns.py
+COPY server.py /usr/local/lib/server.py

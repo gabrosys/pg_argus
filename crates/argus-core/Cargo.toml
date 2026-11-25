@@ -39,9 +39,17 @@ required-features = ["test-support"]
 name = "tls"
 required-features = ["test-support"]
 
-# The program that tests/container.rs traces.
+[[test]]
+name = "client"
+required-features = ["test-support"]
+
+# The programs that tests/container.rs traces.
 [[example]]
 name = "lookup"
+required-features = ["test-support"]
+
+[[example]]
+name = "post_probe"
 required-features = ["test-support"]
 
 [dependencies]
