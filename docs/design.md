@@ -221,6 +221,7 @@ For the exporter, a GUC that is set wins over the matching standard `OTEL_*` env
 | `pg_argus.max_bytes_per_query` | `16MB` | Bytes of result data read per run, counted from the raw size of each value before it is detoasted or copied. More give outcome `capped`. |
 | `pg_argus.max_series_per_query` | `10000` | Series per (query, database). More give outcome `capped`. |
 | `pg_argus.max_series_total` | `50000` | Series held across all queries. A result that would exceed it is rejected and counted. |
+| `pg_argus.max_snapshot_bytes` | `64MB` | Bytes of series data held across all queries: label values, sample values and histograms, as the snapshot stores them. A result that would push the total over it is `capped` (section 6.9). Self-metrics are not counted. |
 | `pg_argus.max_databases` | `50` | Databases a single query may target after pattern expansion. |
 | `pg_argus.max_label_value_length` | `1024` | Bytes. Longer label values drop the row (`label_too_long`). |
 | `pg_argus.max_labels_per_series` | `32` | Queries with more label columns are disabled. |
@@ -414,7 +415,7 @@ The launcher keeps one snapshot entry per (query, database): the samples of the 
 | Run result | Effect on the entry |
 |---|---|
 | `ok` | Replaced atomically by the new samples. |
-| `ok`, but the new samples would push the total over `max_series_total` | Outcome becomes `capped`; the entry stops being exported. |
+| `ok`, but the new samples would push the total over `max_series_total` or `max_snapshot_bytes` | Outcome becomes `capped`; the entry stops being exported. A result no larger than what the entry holds never pushes a total over, so a limit lowered below what is held is reached as the entries shrink. |
 | `capped`, `error`, `timeout`, `denied` | The entry stops being exported. |
 | `skipped` because no worker slot was free in time, or because the role is a superuser | The entry stops being exported. |
 | `skipped` because the previous run is still going, or `run budget` | No change. |
