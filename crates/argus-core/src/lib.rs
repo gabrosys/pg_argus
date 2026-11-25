@@ -13,6 +13,7 @@ pub mod gotext;
 pub mod http;
 pub mod otlp;
 pub mod pattern;
+mod percent;
 pub mod result;
 pub mod snapshot;
 pub mod value;

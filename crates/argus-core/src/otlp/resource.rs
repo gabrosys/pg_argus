@@ -8,6 +8,8 @@ use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
 use opentelemetry_proto::tonic::resource::v1::Resource as ProtoResource;
 use prost::Message;
 
+use crate::percent::{self, PercentError};
+
 /// The attributes of the table of section 9.6. The extra attributes cannot
 /// take any of these keys, also when the table leaves one out.
 const TABLE_KEYS: [&str; 10] = [
@@ -225,34 +227,13 @@ pub fn parse_resource_attributes(
         if key.is_empty() {
             return Err(ResourceAttributeError::EmptyKey(n));
         }
-        out.push((key.to_owned(), percent_decode(value.trim(), n)?));
+        out.push((
+            key.to_owned(),
+            percent::decode(value.trim()).map_err(|e| match e {
+                PercentError::BadEscape => ResourceAttributeError::BadEscape(n),
+                PercentError::NotUtf8 => ResourceAttributeError::NotUtf8(n),
+            })?,
+        ));
     }
     Ok(out)
-}
-
-fn percent_decode(value: &str, element: usize) -> Result<String, ResourceAttributeError> {
-    let mut out = Vec::with_capacity(value.len());
-    let mut bytes = value.bytes();
-    while let Some(b) = bytes.next() {
-        if b != b'%' {
-            out.push(b);
-            continue;
-        }
-        let high = bytes.next().and_then(hex);
-        let low = bytes.next().and_then(hex);
-        let (Some(high), Some(low)) = (high, low) else {
-            return Err(ResourceAttributeError::BadEscape(element));
-        };
-        out.push(high.saturating_mul(16).saturating_add(low));
-    }
-    String::from_utf8(out).map_err(|_| ResourceAttributeError::NotUtf8(element))
-}
-
-const fn hex(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b.saturating_sub(b'0')),
-        b'a'..=b'f' => Some(b.saturating_sub(b'a').saturating_add(10)),
-        b'A'..=b'F' => Some(b.saturating_sub(b'A').saturating_add(10)),
-        _ => None,
-    }
 }
