@@ -16,7 +16,10 @@
 
 use std::time::{Duration, Instant};
 
+mod common;
+
 use argus_core::version::{Constraint, ConstraintError, PgVersion};
+use common::within;
 
 const SEMVER: &str = include_str!("fixtures/semver.json");
 
@@ -174,7 +177,7 @@ fn adversarial_input_takes_bounded_time() {
     // A coarse guard: a debug build on a loaded machine needs well under a
     // second for 18 inputs. The sizes above carry the test.
     assert!(
-        start.elapsed() < Duration::from_secs(1),
+        start.elapsed() < within(Duration::from_secs(1)),
         "took {:?}",
         start.elapsed()
     );

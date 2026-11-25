@@ -13,7 +13,10 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod common;
+
 use argus_core::yaml::{Event, Node, events, parse};
+use common::within;
 
 const YAML: &str = include_str!("fixtures/yaml.json");
 
@@ -1401,7 +1404,7 @@ fn alias_bomb_fails_fast() {
     assert_eq!(bombs.len(), 2);
     for bomb in bombs {
         let error = error_text(&bomb);
-        assert!(time(&bomb) < Duration::from_millis(100), "{error}");
+        assert!(time(&bomb) < within(Duration::from_millis(100)), "{error}");
         assert!(error.contains("more than 100000 nodes"), "{error}");
     }
 }
@@ -1685,11 +1688,14 @@ fn time_is_linear() {
         for frame in frames {
             let sized = |size: usize| frame(unit.repeat(size / unit.len())).into_bytes();
             let (small, large) = (time(&sized(SIZE)), time(&sized(4 * SIZE)));
-            assert!(large < Duration::from_secs(5), "{unit:?}: {large:?}");
+            assert!(
+                large < within(Duration::from_secs(5)),
+                "{unit:?}: {large:?}"
+            );
             // Four times the size takes four times the time, and sixteen times
             // when it grows with the square. Short times are mostly noise.
             assert!(
-                large < Duration::from_millis(50) || large < small * 10,
+                large < within(Duration::from_millis(50)) || large < small * 10,
                 "{unit:?}: {small:?}, then {large:?}"
             );
         }

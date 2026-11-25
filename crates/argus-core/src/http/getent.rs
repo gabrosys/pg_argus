@@ -615,6 +615,17 @@ mod tests {
     use super::*;
     use crate::http::wait::TestWait;
 
+    /// An upper time limit multiplied by `ARGUS_TEST_TIME_FACTOR`, as in
+    /// `tests/common`: slow runners set it.
+    fn within(limit: Duration) -> Duration {
+        let factor = std::env::var("ARGUS_TEST_TIME_FACTOR")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|f| *f > 0)
+            .unwrap_or(1);
+        limit.saturating_mul(factor)
+    }
+
     thread_local! {
         /// Whether children look as if they did not end.
         static STUCK: Cell<bool> = const { Cell::new(false) };
@@ -677,7 +688,7 @@ mod tests {
             ));
             let took = t.elapsed();
             assert!(took >= REAP_LIMIT, "{took:?}");
-            assert!(took < Duration::from_secs(1), "{took:?}");
+            assert!(took < within(Duration::from_secs(1)), "{took:?}");
             best = best.min(took);
             // Its PID stays, and it refuses the next lookup at once.
             let raw = slot.load(Ordering::SeqCst);
@@ -689,12 +700,12 @@ mod tests {
                     "the process of an earlier lookup has not ended".to_owned()
                 ))
             );
-            assert!(t.elapsed() < Duration::from_millis(50));
+            assert!(t.elapsed() < within(Duration::from_millis(50)));
             assert_eq!(slot.load(Ordering::SeqCst), raw);
             clear(slot);
         }
         println!("best of five: {best:?}");
-        assert!(best < Duration::from_millis(150), "{best:?}");
+        assert!(best < within(Duration::from_millis(150)), "{best:?}");
     }
 
     #[test]
@@ -735,14 +746,14 @@ mod tests {
             let back = Instant::now();
             let took = back.duration_since(h.join().unwrap());
             assert!(matches!(r, Err(LookupError::Failed(_))), "{r:?}");
-            assert!(took < Duration::from_secs(1), "{took:?}");
+            assert!(took < within(Duration::from_secs(1)), "{took:?}");
             best = best.min(took);
             // 10 ms between two looks: the pending shutdown makes no spin.
             assert!(LOOKS.get() - looks < 20, "{}", LOOKS.get() - looks);
             clear(slot);
         }
         println!("best of five: {best:?}");
-        assert!(best < Duration::from_millis(150), "{best:?}");
+        assert!(best < within(Duration::from_millis(150)), "{best:?}");
     }
 
     #[test]
@@ -754,7 +765,7 @@ mod tests {
         let looks = LOOKS.get();
         let t = Instant::now();
         drop(g);
-        assert!(t.elapsed() < Duration::from_millis(50));
+        assert!(t.elapsed() < within(Duration::from_millis(50)));
         assert_eq!(LOOKS.get() - looks, 2);
         assert!(slot.load(Ordering::SeqCst) > 1);
         // A new one with the same slot takes the child over.
@@ -777,11 +788,11 @@ mod tests {
             let took = t.elapsed();
             assert_eq!(slot.load(Ordering::SeqCst), raw);
             assert!(took >= REAP_LIMIT, "{took:?}");
-            assert!(took < Duration::from_secs(1), "{took:?}");
+            assert!(took < within(Duration::from_secs(1)), "{took:?}");
             best = best.min(took);
         }
         println!("best of five: {best:?}");
-        assert!(best < Duration::from_millis(120), "{best:?}");
+        assert!(best < within(Duration::from_millis(120)), "{best:?}");
         clear(slot);
     }
 

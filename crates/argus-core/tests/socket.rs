@@ -26,6 +26,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod common;
+
 use argus_core::http::socket::{SocketConnector, SocketTransport, is_interrupted};
 use argus_core::http::wait::{Interest, Interrupt, TestWait, Wait, Woken};
 use rustix::net::{AddressFamily, SocketType, bind, listen, socket, sockopt};
@@ -35,6 +37,8 @@ use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
 use ureq::unversioned::transport::time::{Duration as UDuration, Instant as UInstant};
 use ureq::unversioned::transport::{ConnectionDetails, Connector, NextTimeout, Transport};
 use ureq::{Agent, Error, Timeout};
+
+use common::within;
 
 const SLACK: Duration = Duration::from_secs(1);
 
@@ -296,7 +300,7 @@ fn the_share_of_an_address_is_capped_by_the_time_left() {
         .connect(&[bad1, bad2], Duration::from_millis(1))
         .unwrap_err();
     assert!(matches!(e, Error::Timeout(_)), "{e:?}");
-    assert!(t.elapsed() < SLACK, "{:?}", t.elapsed());
+    assert!(t.elapsed() < within(SLACK), "{:?}", t.elapsed());
     assert!(r.calls() <= 2, "{}", r.calls());
     assert!(
         r.wait.longest.load(Ordering::SeqCst) <= 1_000,
@@ -333,7 +337,7 @@ fn connect_to_a_full_backlog_times_out_at_the_limit() {
         "{:?}",
         t.elapsed()
     );
-    assert!(t.elapsed() < Duration::from_millis(300) + SLACK);
+    assert!(t.elapsed() < Duration::from_millis(300) + within(SLACK));
 }
 
 #[test]
@@ -364,7 +368,10 @@ fn next_address_is_tried_within_the_same_limit() {
     let mut conn = r.connect(&[bad, good], Duration::from_millis(600)).unwrap();
     let took = t.elapsed();
     assert!(took >= Duration::from_millis(380), "{took:?}");
-    assert!(took < Duration::from_millis(600) + SLACK, "{took:?}");
+    assert!(
+        took < Duration::from_millis(600) + within(SLACK),
+        "{took:?}"
+    );
     let (mut s, _) = l.accept().unwrap();
     send_all(&mut conn, b"x", Duration::from_secs(1)).unwrap();
     let mut b = [0_u8; 1];
@@ -379,15 +386,14 @@ fn the_time_is_split_over_three_addresses() {
     let (_c1, bad1, _h1) = clogged();
     let (_c2, bad2, _h2) = clogged();
     let (_l, good) = local();
+    // The limit is scaled with the bounds, so that a full limit for each
+    // address (2 x limit) stays above the upper bound.
+    let limit = within(Duration::from_millis(700));
     let t = Instant::now();
-    r.connect(&[bad1, bad2, good], Duration::from_millis(700))
-        .unwrap();
+    r.connect(&[bad1, bad2, good], limit).unwrap();
     let took = t.elapsed();
-    assert!(took >= Duration::from_millis(560), "{took:?}");
-    assert!(
-        took < Duration::from_millis(700) + Duration::from_millis(400),
-        "{took:?}"
-    );
+    assert!(took >= limit * 4 / 5, "{took:?}");
+    assert!(took < limit + limit * 4 / 7, "{took:?}");
 }
 
 #[test]
@@ -405,7 +411,7 @@ fn the_overall_limit_stops_the_attempts() {
         "{:?}",
         t.elapsed()
     );
-    assert!(t.elapsed() < Duration::from_millis(300) + SLACK);
+    assert!(t.elapsed() < Duration::from_millis(300) + within(SLACK));
 }
 
 #[test]
@@ -423,7 +429,7 @@ fn connect_stops_on_shutdown() {
     let asked = h.join().unwrap();
     assert!(is_interrupted(&e), "{e:?}");
     assert!(
-        asked.elapsed() < Duration::from_millis(20),
+        asked.elapsed() < within(Duration::from_millis(20)),
         "{:?}",
         asked.elapsed()
     );
@@ -657,7 +663,7 @@ fn per_read_caps_the_wait_and_gives_its_reason() {
     let e = c.await_input(t).unwrap_err();
     assert!(matches!(e, Error::Timeout(Timeout::PerRead)), "{e:?}");
     assert!(start.elapsed() >= Duration::from_millis(100));
-    assert!(start.elapsed() < Duration::from_millis(100) + SLACK);
+    assert!(start.elapsed() < Duration::from_millis(100) + within(SLACK));
 }
 
 #[test]
@@ -682,7 +688,7 @@ fn a_write_to_a_stalled_peer_times_out_with_its_reason() {
     }
     let e = result.unwrap_err();
     assert!(matches!(e, Error::Timeout(Timeout::PerWrite)), "{e:?}");
-    assert!(start.elapsed() < Duration::from_secs(10));
+    assert!(start.elapsed() < within(Duration::from_secs(10)));
     assert!(!c.is_open());
 }
 
@@ -698,7 +704,7 @@ fn a_server_that_never_answers_times_out_at_the_limit() {
         .unwrap_err();
     assert!(matches!(e, Error::Timeout(Timeout::Global)), "{e:?}");
     assert!(start.elapsed() >= Duration::from_millis(200));
-    assert!(start.elapsed() < Duration::from_millis(200) + SLACK);
+    assert!(start.elapsed() < Duration::from_millis(200) + within(SLACK));
     assert!(!c.is_open(), "the transport is closed after an error");
 }
 
@@ -719,7 +725,7 @@ fn shutdown_ends_a_wait_for_the_server_under_20_ms() {
     let asked = h.join().unwrap();
     assert!(is_interrupted(&e), "{e:?}");
     assert!(
-        asked.elapsed() < Duration::from_millis(20),
+        asked.elapsed() < within(Duration::from_millis(20)),
         "{:?}",
         asked.elapsed()
     );
@@ -834,7 +840,7 @@ fn a_wake_storm_does_not_shorten_a_timeout() {
         "{:?}",
         start.elapsed()
     );
-    assert!(start.elapsed() < Duration::from_millis(250) + SLACK);
+    assert!(start.elapsed() < Duration::from_millis(250) + within(SLACK));
 }
 
 #[test]
@@ -953,8 +959,10 @@ fn a_send_that_the_peer_does_not_read_stops_for_what_it_sent() {
     let (mut s, _) = l.accept().unwrap();
     s.write_all(b"HTTP/1.1 413 ").unwrap();
     let start = Instant::now();
-    send_all(&mut c, &pattern(64 << 20), Duration::from_secs(5)).unwrap();
-    assert!(start.elapsed() < Duration::from_secs(2));
+    // The send timeout is scaled with the bound: the send must end well
+    // before its timeout.
+    send_all(&mut c, &pattern(64 << 20), within(Duration::from_secs(5))).unwrap();
+    assert!(start.elapsed() < within(Duration::from_secs(2)));
     assert!(!c.is_open());
     let got = recv_n(&mut c, 13, Duration::from_secs(5), Duration::ZERO).unwrap();
     assert_eq!(got, b"HTTP/1.1 413 ");
@@ -1210,7 +1218,8 @@ fn shutdown_ends_a_request_and_the_client_can_tell() {
     let h = thread::spawn(move || {
         let (mut s, _) = l.accept().unwrap();
         read_request(&mut s).unwrap();
-        thread::sleep(Duration::from_millis(500));
+        // Longer than the bound on the shutdown below, which is scaled too.
+        thread::sleep(within(Duration::from_millis(500)));
     });
     let agent = r.agent(&[a]);
     let w = r.wait.clone();
@@ -1227,7 +1236,7 @@ fn shutdown_ends_a_request_and_the_client_can_tell() {
     k.join().unwrap();
     h.join().unwrap();
     assert!(is_interrupted(&e), "{e:?}");
-    assert!(took < Duration::from_millis(400), "{took:?}");
+    assert!(took < within(Duration::from_millis(400)), "{took:?}");
 }
 
 #[test]

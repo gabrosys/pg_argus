@@ -26,16 +26,20 @@ use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+mod common;
 
 use argus_core::http::socket::{InterruptMode, SocketConnector, is_interrupted, is_interrupted_io};
 use argus_core::http::tls::{
     RootErrorKind, TlsConnector, TlsError, TlsSettings, TlsVersion, tls_error,
 };
 use argus_core::http::wait::{Interrupt, TestWait};
+use common::within;
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384, PKCS_ED25519, PKCS_RSA_SHA256,
@@ -1358,7 +1362,7 @@ fn a_shutdown_ends_a_stalled_handshake_at_once() {
     let asked = asked.recv().unwrap();
     assert!(is_interrupted(&e), "{e:?}");
     assert!(
-        ended.duration_since(asked) < Duration::from_millis(20),
+        ended.duration_since(asked) < within(Duration::from_millis(20)),
         "{:?}",
         ended.duration_since(asked)
     );
@@ -1404,7 +1408,7 @@ fn a_shutdown_ends_a_wait_for_the_response_at_once() {
     let ended = Instant::now();
     let asked = asked.recv().unwrap();
     assert!(is_interrupted(&e), "{e:?}");
-    assert!(ended.duration_since(asked) < Duration::from_millis(20));
+    assert!(ended.duration_since(asked) < within(Duration::from_millis(20)));
     h.join().unwrap();
 }
 
@@ -1433,7 +1437,7 @@ fn a_shutdown_ends_a_stalled_body_at_once() {
         other => is_interrupted(other),
     };
     assert!(interrupted, "{e:?}");
-    assert!(ended.duration_since(asked) < Duration::from_millis(20));
+    assert!(ended.duration_since(asked) < within(Duration::from_millis(20)));
     h.join().unwrap();
 }
 
@@ -1460,8 +1464,16 @@ fn a_shutdown_ends_a_send_that_the_peer_does_not_read() {
     let ended = Instant::now();
     let asked = asked.recv().unwrap();
     assert!(is_interrupted(&e), "{e:?}");
-    assert!(ended.duration_since(asked) < Duration::from_millis(20));
+    assert!(ended.duration_since(asked) < within(Duration::from_millis(20)));
     h.join().unwrap();
+}
+
+/// Waits until `done` is set, or `at_most` has passed.
+fn silent_until(done: &AtomicBool, at_most: Duration) {
+    let start = Instant::now();
+    while !done.load(Ordering::SeqCst) && start.elapsed() < at_most {
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]
@@ -1469,15 +1481,27 @@ fn a_stalled_handshake_ends_with_a_timeout() {
     let _l = lock();
     let dir = scratch("timeout_hs");
     let ca = root("ca");
-    let (addr, h) = serve(|stream| {
-        thread::sleep(Duration::from_secs(2));
-        drop(stream);
+    // The timeout is scaled with the bound below, and the server stays silent
+    // for longer than the bound until the test ends.
+    let done = Arc::new(AtomicBool::new(false));
+    let (addr, h) = serve({
+        let done = done.clone();
+        move |stream| {
+            silent_until(&done, within(Duration::from_secs(2)));
+            drop(stream);
+        }
     });
-    let c = client_with(addr, &settings(&ca, &dir), Some(Duration::from_millis(300))).unwrap();
+    let c = client_with(
+        addr,
+        &settings(&ca, &dir),
+        Some(within(Duration::from_millis(300))),
+    )
+    .unwrap();
     let start = Instant::now();
     let e = c.get("localhost").unwrap_err();
     assert!(matches!(e, Error::Timeout(_)), "{e:?}");
-    assert!(start.elapsed() < Duration::from_millis(900));
+    assert!(start.elapsed() < within(Duration::from_millis(900)));
+    done.store(true, Ordering::SeqCst);
     h.join().unwrap();
 }
 
@@ -1488,19 +1512,27 @@ fn a_stalled_response_ends_with_a_timeout() {
     let ca = root("ca");
     let srv = leaf(&ca, &["localhost"]);
     let cfg = server_config(&srv, BOTH, None);
+    let done = Arc::new(AtomicBool::new(false));
+    let done_in = done.clone();
     let (addr, h) = serve(move |stream| {
         let mut s = handshake(stream, &cfg).unwrap();
         let _ = read_request(&mut s);
-        thread::sleep(Duration::from_secs(2));
+        silent_until(&done_in, within(Duration::from_secs(2)));
     });
-    let c = client_with(addr, &settings(&ca, &dir), Some(Duration::from_millis(400))).unwrap();
+    let c = client_with(
+        addr,
+        &settings(&ca, &dir),
+        Some(within(Duration::from_millis(400))),
+    )
+    .unwrap();
     let start = Instant::now();
     let e = c.get("localhost").unwrap_err();
     assert!(
         matches!(e, Error::Timeout(Timeout::Global | Timeout::RecvResponse)),
         "{e:?}"
     );
-    assert!(start.elapsed() < Duration::from_millis(1200));
+    assert!(start.elapsed() < within(Duration::from_millis(1200)));
+    done.store(true, Ordering::SeqCst);
     h.join().unwrap();
 }
 

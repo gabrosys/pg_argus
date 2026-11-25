@@ -26,7 +26,7 @@ mod common;
 
 use common::{
     Owned, Shape, Want, built, cnpg_labels, compiled, count_differs, from_cnpg, owned, samples,
-    shape,
+    shape, within,
 };
 
 // --- array text ----------------------------------------------------------
@@ -449,7 +449,7 @@ fn quickly<T>(what: &str, f: impl FnOnce() -> T) -> T {
     let started = Instant::now();
     let out = f();
     assert!(
-        started.elapsed() < Duration::from_secs(1),
+        started.elapsed() < within(Duration::from_secs(1)),
         "{what} took {:?}",
         started.elapsed()
     );

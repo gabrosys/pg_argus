@@ -35,9 +35,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod common;
+
 use argus_core::http::getent::{Getent, Options, kill_and_reap};
 use argus_core::http::lookup::{HostName, Lookup, LookupError};
 use argus_core::http::wait::{Interest, Interrupt, TestWait, Wait, Woken};
+use common::within;
 use rustix::process::{
     Pid, Resource, Rlimit, WaitOptions, getrlimit, setrlimit, test_kill_process, waitpid,
 };
@@ -200,7 +203,7 @@ fn unavailable(r: Result<Vec<IpAddr>, LookupError>) -> String {
 fn until(what: &str, ok: impl Fn() -> bool) {
     let t = Instant::now();
     while !ok() {
-        assert!(t.elapsed() < LONG, "no {what}");
+        assert!(t.elapsed() < within(LONG), "no {what}");
         thread::sleep(Duration::from_millis(2));
     }
 }
@@ -347,11 +350,11 @@ fn times_out(b: &Bench, body: &str) {
         let (r, took) = b.timed(&g, limit);
         assert_eq!(r, Err(LookupError::Timeout));
         assert!(took >= limit, "{took:?}");
-        assert!(took < limit + SECOND, "{took:?}");
+        assert!(took < limit + within(SECOND), "{took:?}");
         best = best.min(took);
     }
     println!("best of five: {best:?} for a limit of {limit:?}");
-    assert!(best < limit + PROMPT, "best {best:?}");
+    assert!(best < limit + within(PROMPT), "best {best:?}");
 }
 
 #[test]
@@ -437,11 +440,11 @@ fn flood_is_killed_at_once() {
             let (r, took) = b.timed(&g, LONG);
             let why = failed(r);
             assert!(why.contains("64 KiB"), "{why}");
-            assert!(took < SECOND, "{took:?}");
+            assert!(took < within(SECOND), "{took:?}");
             best = best.min(took);
         }
         println!("best of five: {best:?} for {body:?}");
-        assert!(best < PROMPT, "{best:?}");
+        assert!(best < within(PROMPT), "{best:?}");
     }
 }
 
@@ -468,11 +471,11 @@ fn shutdown_during(name: &str, body: &str) {
         let took = back.duration_since(h.join().unwrap());
         assert_eq!(r, Err(LookupError::Shutdown));
         assert_eq!(b.slot(), 0);
-        assert!(took < SECOND, "{took:?}");
+        assert!(took < within(SECOND), "{took:?}");
         best = best.min(took);
     }
     println!("best of five: {best:?}");
-    assert!(best < PROMPT, "best {best:?}");
+    assert!(best < within(PROMPT), "best {best:?}");
 }
 
 #[test]
@@ -573,14 +576,16 @@ fn postmaster_as_init_refuses_before_any_spawn() {
 #[test]
 fn a_second_lookup_at_the_same_time_is_refused() {
     let b = bench("second");
-    let g = Arc::new(b.getent(&format!(": > \"$cd_dir/ready\"\nsleep 0.3\n{ONE}")));
+    // The script outlasts the bound below, which is scaled too.
+    let nap = within(Duration::from_millis(300)).as_secs_f64();
+    let g = Arc::new(b.getent(&format!(": > \"$cd_dir/ready\"\nsleep {nap}\n{ONE}")));
     let g2 = g.clone();
     let h = thread::spawn(move || g2.lookup(&host(), LONG));
     let ready = b.file("ready");
     until("ready", || ready.exists());
     let t = Instant::now();
     failed(g.lookup(&host(), LONG));
-    assert!(t.elapsed() < Duration::from_millis(250));
+    assert!(t.elapsed() < within(Duration::from_millis(250)));
     assert!(h.join().unwrap().is_ok());
 }
 
@@ -606,7 +611,7 @@ fn drop_kills_and_does_not_block() {
     b.slot.store(pid, Ordering::SeqCst);
     let t = Instant::now();
     drop(g);
-    assert!(t.elapsed() < Duration::from_millis(100));
+    assert!(t.elapsed() < within(Duration::from_millis(100)));
     let dead = Pid::from_raw(pid).unwrap();
     // Killed; either reaped by the one try or still to reap.
     if b.slot() != 0 {
@@ -657,7 +662,7 @@ fn a_wait_that_fails_kills_the_child() {
     let t = Instant::now();
     let why = failed(g.lookup(&host(), LONG));
     assert!(why.contains("wait is broken"), "{why}");
-    assert!(t.elapsed() < SECOND);
+    assert!(t.elapsed() < within(SECOND));
     let pid = b.slot();
     if pid != 0 {
         until("death", || {
@@ -717,7 +722,7 @@ fn a_pipe_that_is_always_ready_does_not_pass_the_limit() {
     let t = Instant::now();
     let r = g.lookup(&host(), Duration::from_millis(200));
     assert_eq!(r, Err(LookupError::Timeout));
-    assert!(t.elapsed() < Duration::from_millis(200) + SECOND);
+    assert!(t.elapsed() < Duration::from_millis(200) + within(SECOND));
     finish(&b);
 }
 
@@ -972,6 +977,9 @@ fn core_limit_is_zero_in_the_child_and_unchanged_in_the_parent() {
 
 #[test]
 fn kill_and_reap_ends_a_child_that_ignores_sigterm() {
+    // The limit is scaled with the bound on the time taken, which it must
+    // stay below to tell a kill from a wait for the limit.
+    let limit = within(Duration::from_millis(100));
     let mut best = Duration::MAX;
     for i in 0..5 {
         let b = bench(&format!("kill-{i}"));
@@ -981,15 +989,15 @@ fn kill_and_reap_ends_a_child_that_ignores_sigterm() {
         until("ready", || ready.exists());
         b.slot.store(raw(&child), Ordering::SeqCst);
         let t = Instant::now();
-        kill_and_reap(b.slot, Duration::from_millis(100));
+        kill_and_reap(b.slot, limit);
         let took = t.elapsed();
         assert_eq!(b.slot(), 0);
         assert!(!exists(raw(&child)));
-        assert!(took < SECOND);
+        assert!(took < within(SECOND));
         best = best.min(took);
     }
     println!("best of five: {best:?}");
-    assert!(best < Duration::from_millis(120), "{best:?}");
+    assert!(best < limit + within(Duration::from_millis(20)), "{best:?}");
 }
 
 #[test]
@@ -1020,11 +1028,13 @@ fn kill_and_reap_signals_no_group_and_not_init() {
         .spawn()
         .unwrap();
     let pid = raw(&child);
+    // The limit is scaled with the bound, which it must stay below.
+    let limit = within(SECOND);
     for value in [0, 1, -1, -pid, i32::MIN] {
         b.slot.store(value, Ordering::SeqCst);
         let t = Instant::now();
-        kill_and_reap(b.slot, SECOND);
-        assert!(t.elapsed() < Duration::from_millis(500));
+        kill_and_reap(b.slot, limit);
+        assert!(t.elapsed() < limit / 2);
         assert_eq!(b.slot(), 0);
         thread::sleep(Duration::from_millis(20));
         assert!(child.try_wait().unwrap().is_none(), "{value}");

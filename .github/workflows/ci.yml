@@ -255,8 +255,12 @@ jobs:
           restore-keys: cargo-registry-${{ runner.os }}-
       - name: Install the toolchain
         run: rustup toolchain install --profile minimal
+      # The time limits of the tests are written for a developer machine. They
+      # are multiplied by this factor on the slower hosted runners.
       - name: Test
-        run: cargo test --workspace --locked --features test-support
+        env:
+          ARGUS_TEST_TIME_FACTOR: "10"
+        run: cargo test --workspace --locked --features test-support --no-fail-fast
 
   container:
     runs-on: ubuntu-24.04

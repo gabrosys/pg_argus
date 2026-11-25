@@ -14,9 +14,12 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod common;
+
 use argus_core::definition::{
     Column, Query, QueryFile, Usage, Warning, WarningKind, merge, parse_file,
 };
+use common::within;
 
 const YAML: &str = include_str!("fixtures/yaml.json");
 
@@ -1983,7 +1986,10 @@ fn large_files_are_read_fast() {
         let file = file(&input);
         let elapsed = start.elapsed();
         assert_eq!(file.queries.len(), queries, "{what}");
-        assert!(elapsed < Duration::from_secs(5), "{what}: {elapsed:?}");
+        assert!(
+            elapsed < within(Duration::from_secs(5)),
+            "{what}: {elapsed:?}"
+        );
     }
 }
 

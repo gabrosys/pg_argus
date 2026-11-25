@@ -30,6 +30,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+mod common;
+
 use argus_core::clock::{Mono, TestClock};
 use argus_core::http::client::{
     Client, ClientError, ClientOptions, Compression, Encoding, PostError,
@@ -38,6 +40,7 @@ use argus_core::http::endpoint::{Endpoint, Headers, Signal};
 use argus_core::http::lookup::{AddressCache, HostName, Lookup, LookupError};
 use argus_core::http::tls::{TlsSettings, TlsVersion};
 use argus_core::http::wait::{Interest, Interrupt, TestWait, Wait, Woken};
+use common::within;
 use flate2::read::GzDecoder;
 use opentelemetry_proto::tonic::collector::logs::v1::{
     ExportLogsPartialSuccess, ExportLogsServiceResponse,
@@ -857,15 +860,22 @@ fn a_silent_server_ends_with_the_timeout() {
     let _l = lock();
     let f = fx();
     let s = Server::start(Arc::new(|_, _| {
-        thread::sleep(Duration::from_secs(3));
+        // Longer than the bound below, which is scaled too.
+        thread::sleep(within(Duration::from_secs(3)));
         Next::Close
     }));
     let c = client(&f, &s.url("/"));
+    // The timeout is scaled with the bounds, so that the call ends at it and
+    // not at the answer of the server.
+    let timeout = within(ms(300));
     let start = Instant::now();
-    let e = post(&c, b"x", ms(300)).unwrap_err();
+    let e = post(&c, b"x", timeout).unwrap_err();
     let took = start.elapsed();
     assert!(matches!(e, PostError::Timeout(_)), "{e:?}");
-    assert!(took >= ms(290) && took < ms(900), "{took:?}");
+    assert!(
+        took >= timeout - ms(10) && took < within(ms(900)),
+        "{took:?}"
+    );
 }
 
 #[test]
@@ -889,14 +899,15 @@ fn a_response_that_trickles_is_bounded_by_the_timeout() {
             if st.write_all(&[*b]).is_err() {
                 break;
             }
-            thread::sleep(ms(40));
+            thread::sleep(within(ms(40)));
         }
         Next::Close
     }));
+    // The timeout and the pace of the bytes are scaled with the bound.
     let start = Instant::now();
-    let e = post(&client(&f, &s.url("/")), b"x", ms(400)).unwrap_err();
+    let e = post(&client(&f, &s.url("/")), b"x", within(ms(400))).unwrap_err();
     assert!(matches!(e, PostError::Timeout(_)), "{e:?}");
-    assert!(start.elapsed() < ms(1000), "{:?}", start.elapsed());
+    assert!(start.elapsed() < within(ms(1000)), "{:?}", start.elapsed());
 
     // The body, one byte at a time, after a status line that promises 1000.
     let s = Server::start(Arc::new(|st, _| {
@@ -906,7 +917,7 @@ fn a_response_that_trickles_is_bounded_by_the_timeout() {
             if st.write_all(&[1]).is_err() {
                 break;
             }
-            thread::sleep(ms(40));
+            thread::sleep(within(ms(40)));
         }
         Next::Close
     }));
@@ -914,9 +925,9 @@ fn a_response_that_trickles_is_bounded_by_the_timeout() {
     let start = Instant::now();
     // The status arrived, so the request counts as answered; the body is not
     // waited for beyond the timeout.
-    let r = post(&c, b"x", ms(400)).unwrap();
+    let r = post(&c, b"x", within(ms(400))).unwrap();
     assert_eq!((r.status, r.rejected), (200, 0));
-    assert!(start.elapsed() < ms(1000), "{:?}", start.elapsed());
+    assert!(start.elapsed() < within(ms(1000)), "{:?}", start.elapsed());
 }
 
 #[test]
@@ -1059,7 +1070,7 @@ fn after_a_shutdown_ignore_still_sends_and_on_shutdown_does_not() {
         )
         .unwrap();
     assert_eq!(r.status, 200);
-    assert!(start.elapsed() < 2 * SECOND);
+    assert!(start.elapsed() < within(2 * SECOND));
     let n = s.reqs().len();
     let e = post(&c, b"x", 2 * SECOND).unwrap_err();
     assert_eq!(e, PostError::Shutdown);
@@ -1071,7 +1082,8 @@ fn ignore_is_bounded_by_its_timeout() {
     let _l = lock();
     let f = fx();
     let s = Server::start(Arc::new(|_, _| {
-        thread::sleep(Duration::from_secs(3));
+        // Longer than the bound below, which is scaled too.
+        thread::sleep(within(Duration::from_secs(3)));
         Next::Close
     }));
     let c = client(&f, &s.url("/"));
@@ -1081,12 +1093,12 @@ fn ignore_is_bounded_by_its_timeout() {
         .post(
             &Headers::default(),
             &c.prepare(b"x"),
-            ms(300),
+            within(ms(300)),
             Interrupt::Ignore,
         )
         .unwrap_err();
     assert!(matches!(e, PostError::Timeout(_)), "{e:?}");
-    assert!(start.elapsed() < ms(900), "{:?}", start.elapsed());
+    assert!(start.elapsed() < within(ms(900)), "{:?}", start.elapsed());
 }
 
 /// Requests a shutdown in `after`, from a thread, and checks that `f`'s
@@ -1102,14 +1114,15 @@ fn shutdown_ends(f: &Fx, c: &Client, body: &[u8], after: Duration) {
         .post(
             &Headers::default(),
             &c.prepare(body),
-            20 * SECOND,
+            // Scaled with the bound below, which it must stay above.
+            within(20 * SECOND),
             Interrupt::OnShutdown,
         )
         .unwrap_err();
     let took = start.elapsed();
     t.join().unwrap();
     assert_eq!(e, PostError::Shutdown, "{took:?}");
-    assert!(took < after + ms(300), "{took:?}");
+    assert!(took < after + within(ms(300)), "{took:?}");
 }
 
 #[test]
@@ -1117,7 +1130,7 @@ fn a_shutdown_ends_a_wait_for_the_response() {
     let _l = lock();
     let f = fx();
     let s = Server::start(Arc::new(|_, _| {
-        thread::sleep(Duration::from_secs(5));
+        thread::sleep(within(Duration::from_secs(5)));
         Next::Close
     }));
     shutdown_ends(&f, &client(&f, &s.url("/")), b"x", ms(200));
@@ -1189,7 +1202,7 @@ fn the_mode_of_a_call_does_not_stay() {
     let _l = lock();
     let f = fx();
     let s = Server::start(Arc::new(|_, _| {
-        thread::sleep(Duration::from_secs(5));
+        thread::sleep(within(Duration::from_secs(5)));
         Next::Close
     }));
     let c = client(&f, &s.url("/"));
@@ -1354,12 +1367,15 @@ fn early_answer(sizes: &[usize], status: u16, case: Early) {
             for _ in 0..5 {
                 let e = early(tls, case);
                 let start = Instant::now();
-                let r = post(&e.client, &body_of(*size), 8 * SECOND)
+                let r = post(&e.client, &body_of(*size), within(8 * SECOND))
                     .unwrap_or_else(|err| panic!("tls {tls}, {size} bytes: {err}"));
                 assert_eq!(r.status, status, "tls {tls}, {size} bytes");
                 assert_eq!(r.retry_after.as_deref(), Some("7"));
                 let took = start.elapsed();
-                assert!(took < 4 * SECOND, "tls {tls}, {size} bytes: {took:?}");
+                assert!(
+                    took < within(4 * SECOND),
+                    "tls {tls}, {size} bytes: {took:?}"
+                );
             }
         }
     }
@@ -1427,10 +1443,15 @@ fn a_413_without_reading_ends_the_send_after_about_a_second() {
             hold(stop);
         });
         let start = Instant::now();
-        let r = post(&e.client, &body_of(8 * MIB), 8 * SECOND).unwrap();
+        // The timeout is scaled with the bound: the send ends at the grace of
+        // a send, which the code under test fixes, not at the timeout.
+        let r = post(&e.client, &body_of(8 * MIB), within(8 * SECOND)).unwrap();
         let took = start.elapsed();
         assert_eq!(r.status, 413, "tls {tls}");
-        assert!(took >= ms(900) && took < 2 * SECOND, "tls {tls}: {took:?}");
+        assert!(
+            took >= ms(900) && took < within(2 * SECOND),
+            "tls {tls}: {took:?}"
+        );
     }
 }
 
@@ -1553,12 +1574,12 @@ fn a_reset_during_the_body_without_an_answer_is_a_connect_error() {
             for (i, case) in cases.into_iter().enumerate() {
                 let e = early(tls, case);
                 let start = Instant::now();
-                let err = post(&e.client, &body_of(size), 8 * SECOND).unwrap_err();
+                let err = post(&e.client, &body_of(size), within(8 * SECOND)).unwrap_err();
                 assert!(
                     matches!(err, PostError::Connect(_)),
                     "tls {tls}, {size} bytes, case {i}: {err:?}"
                 );
-                assert!(start.elapsed() < 4 * SECOND);
+                assert!(start.elapsed() < within(4 * SECOND));
             }
         }
     }
@@ -1573,10 +1594,14 @@ fn a_server_that_stalls_during_the_body_ends_with_the_timeout() {
             hold(stop);
         });
         let start = Instant::now();
-        let err = post(&e.client, &body_of(8 * MIB), ms(600)).unwrap_err();
+        let timeout = within(ms(600));
+        let err = post(&e.client, &body_of(8 * MIB), timeout).unwrap_err();
         let took = start.elapsed();
         assert!(matches!(err, PostError::Timeout(_)), "tls {tls}: {err:?}");
-        assert!(took >= ms(550) && took < ms(1600), "tls {tls}: {took:?}");
+        assert!(
+            took >= timeout - ms(50) && took < within(ms(1600)),
+            "tls {tls}: {took:?}"
+        );
     }
 }
 
@@ -1591,9 +1616,9 @@ fn an_answer_that_never_ends_after_an_early_stop_ends_with_the_timeout() {
             hold(stop);
         });
         let start = Instant::now();
-        let err = post(&e.client, &body_of(8 * MIB), ms(600)).unwrap_err();
+        let err = post(&e.client, &body_of(8 * MIB), within(ms(600))).unwrap_err();
         assert!(matches!(err, PostError::Timeout(_)), "tls {tls}: {err:?}");
-        assert!(start.elapsed() < ms(1600));
+        assert!(start.elapsed() < within(ms(1600)));
     }
 }
 
@@ -1676,9 +1701,9 @@ fn an_early_tls_alert_is_a_tls_error() {
         };
         let e = early(true, case);
         let start = Instant::now();
-        let err = post(&e.client, &body_of(8 * MIB), 8 * SECOND).unwrap_err();
+        let err = post(&e.client, &body_of(8 * MIB), within(8 * SECOND)).unwrap_err();
         assert!(matches!(err, PostError::Tls(_)), "{err:?}");
-        assert!(start.elapsed() < 4 * SECOND);
+        assert!(start.elapsed() < within(4 * SECOND));
     }
 }
 

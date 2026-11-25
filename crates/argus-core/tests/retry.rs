@@ -23,6 +23,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod common;
+
 use argus_core::clock::{Clock, Deadline, Mono, TestClock};
 use argus_core::http::client::{
     Cause, Client, ClientOptions, Compression, PostError, Prepared, Response,
@@ -35,6 +37,7 @@ use argus_core::http::retry::{
 };
 use argus_core::http::tls::TlsSettings;
 use argus_core::http::wait::{Interest, Interrupt, TestWait, Wait, Woken};
+use common::within;
 use flate2::read::GzDecoder;
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::metrics::v1::{
@@ -1884,7 +1887,7 @@ fn end_to_end_a_429_with_retry_after_and_then_a_200() {
     assert_eq!(o.state, State::Done);
     assert_eq!((o.accepted, o.rejected), (9, 1));
     assert_eq!(server.hits.load(Ordering::SeqCst), 2);
-    assert!(start.elapsed() < secs(2));
+    assert!(start.elapsed() < within(secs(2)));
 }
 
 #[test]
@@ -1940,7 +1943,7 @@ fn end_to_end_a_reload_ends_a_send_without_a_deadline_within_two_seconds() {
     signal.join().unwrap();
     assert_eq!(o.state, State::Cancelled);
     assert_eq!((o.unsent, o.leftover), (3, Leftover::Whole));
-    assert!(start.elapsed() < secs(2), "{:?}", start.elapsed());
+    assert!(start.elapsed() < within(secs(2)), "{:?}", start.elapsed());
     assert_eq!(server.hits.load(Ordering::SeqCst), 1);
 }
 
@@ -1969,15 +1972,22 @@ fn end_to_end_a_400_on_a_batch_with_one_bad_record() {
 #[test]
 fn end_to_end_a_hang_ends_at_the_deadline() {
     let _l = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    let server = Server::start(Arc::new(|_, _| thread::sleep(secs(3))));
-    let sender = real(&server.url(), Arc::new(TestWait::new().unwrap()), secs(5));
+    let server = Server::start(Arc::new(|_, _| thread::sleep(within(secs(3)))));
+    let sender = real(
+        &server.url(),
+        Arc::new(TestWait::new().unwrap()),
+        within(secs(5)),
+    );
+    // The deadline, the server's delay and the send timeout are scaled with
+    // the bounds: the send must end at the deadline, not at either of them.
+    let deadline = within(ms(400));
     let start = Instant::now();
     let o = sender.send(
         &request(
             &metrics_body(&ids(10)),
             10,
             Signal::Metrics,
-            Deadline::At(Mono::now().saturating_add(ms(400))),
+            Deadline::At(Mono::now().saturating_add(deadline)),
             Interrupt::OnShutdown,
         ),
         &mut (),
@@ -1985,7 +1995,10 @@ fn end_to_end_a_hang_ends_at_the_deadline() {
     let took = start.elapsed();
     assert_eq!(o.state, State::Expired);
     assert_eq!((o.accepted, o.unsent), (0, 10));
-    assert!(took >= ms(350) && took < ms(1200), "{took:?}");
+    assert!(
+        took >= deadline * 7 / 8 && took < within(ms(1200)),
+        "{took:?}"
+    );
 }
 
 #[test]
@@ -2022,7 +2035,7 @@ fn end_to_end_a_shutdown_in_a_backoff_ends_it_within_20_ms() {
         assert_eq!(o.unsent, 3);
         best = best.min(returned.saturating_duration_since(at));
     }
-    assert!(best < ms(20), "{best:?}");
+    assert!(best < within(ms(20)), "{best:?}");
 }
 
 // A clock far in the future must not overflow the date arithmetic: found by

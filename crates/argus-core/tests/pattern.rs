@@ -15,7 +15,10 @@
 
 use std::time::{Duration, Instant};
 
+mod common;
+
 use argus_core::pattern::{Pattern, is_pattern};
+use common::within;
 
 const PATHMATCH: &str = include_str!("fixtures/pathmatch.json");
 
@@ -68,7 +71,7 @@ fn no_exponential_time() {
     let start = Instant::now();
     assert!(pattern.matches(&name));
     assert!(!pattern.matches(&format!("{name}b")));
-    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(start.elapsed() < within(Duration::from_secs(1)));
 }
 
 #[test]

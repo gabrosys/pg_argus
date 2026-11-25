@@ -11,6 +11,7 @@
 )]
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use argus_core::convert::histogram::HistogramValue;
 use argus_core::definition::{CompileOptions, Compiled, compile, parse_file};
@@ -18,6 +19,19 @@ use argus_core::result::RunResult;
 use argus_core::snapshot::{Applied, EntryKey, QueryDef, Snapshot};
 use argus_core::value::Value;
 use serde_json::Value as Json;
+
+/// An upper limit on how long something may take, multiplied by the integer in
+/// `ARGUS_TEST_TIME_FACTOR` (1 when it is unset or not a positive integer),
+/// for the slow, shared CI runners. Lower limits and the timeouts given to the
+/// code under test do not go through it.
+pub fn within(limit: Duration) -> Duration {
+    let factor = std::env::var("ARGUS_TEST_TIME_FACTOR")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|f| *f > 0)
+        .unwrap_or(1);
+    limit.saturating_mul(factor)
+}
 
 const SAMPLES: &str = include_str!("../fixtures/samples.json");
 

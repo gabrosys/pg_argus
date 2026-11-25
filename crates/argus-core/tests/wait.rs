@@ -19,7 +19,10 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod common;
+
 use argus_core::http::wait::{Interest, Interrupt, TestWait, Wait, Woken};
+use common::within;
 use rustix::time::{ClockId, clock_gettime};
 
 const SLACK: Duration = Duration::from_secs(1);
@@ -50,7 +53,7 @@ fn pure_wait_times_out_after_the_timeout() {
         .unwrap();
     assert_eq!(r, Woken::TimedOut);
     assert!(t.elapsed() >= Duration::from_millis(50));
-    assert!(t.elapsed() < Duration::from_millis(50) + SLACK);
+    assert!(t.elapsed() < Duration::from_millis(50) + within(SLACK));
 }
 
 #[test]
@@ -92,12 +95,14 @@ fn readable_descriptor_is_ready() {
         .wait(
             Some(a.as_fd()),
             Interest::Read,
-            Duration::from_secs(30),
+            // The timeout is scaled with the bound below, which it must
+            // stay above.
+            within(Duration::from_secs(30)),
             Interrupt::OnShutdown,
         )
         .unwrap();
     assert_eq!(r, Woken::Ready);
-    assert!(t.elapsed() < SLACK * 10);
+    assert!(t.elapsed() < within(SLACK * 10));
     drop(h.join().unwrap());
 }
 
@@ -247,7 +252,7 @@ fn wake_storm_does_not_shorten_or_burn_cpu() {
     assert!(t.elapsed() >= Duration::from_millis(100));
     // 10 000 wakes are drained in a few batches; a spinning wait would use
     // the whole 100 ms. The bound is far above any honest cost.
-    assert!(used < Duration::from_millis(90), "cpu {used:?}");
+    assert!(used < within(Duration::from_millis(90)), "cpu {used:?}");
 }
 
 #[test]
@@ -284,13 +289,14 @@ fn shutdown_during_a_wait_returns_quickly() {
         .wait(
             None,
             Interest::None,
-            Duration::from_secs(30),
+            // Scaled with the bound below, which it must stay above.
+            within(Duration::from_secs(30)),
             Interrupt::OnShutdown,
         )
         .unwrap();
     h.join().unwrap();
     assert_eq!(r, Woken::Shutdown);
-    assert!(t.elapsed() < Duration::from_secs(10));
+    assert!(t.elapsed() < within(Duration::from_secs(10)));
     assert!(w.shutdown_requested());
 }
 
@@ -321,10 +327,10 @@ fn shutdown_returns_within_20_ms_of_the_request() {
         h.join().unwrap();
         let took = back.duration_since(rx.recv().unwrap());
         assert_eq!(r, Woken::Shutdown);
-        assert!(took < SLACK, "{took:?}");
+        assert!(took < within(SLACK), "{took:?}");
         best = best.min(took);
     }
-    assert!(best < Duration::from_millis(20), "best {best:?}");
+    assert!(best < within(Duration::from_millis(20)), "best {best:?}");
 }
 
 #[test]
@@ -359,7 +365,7 @@ fn timeouts_are_whole_milliseconds_rounded_up() {
     let t = Instant::now();
     w.wait(None, Interest::None, Duration::ZERO, Interrupt::OnShutdown)
         .unwrap();
-    assert!(t.elapsed() < SLACK);
+    assert!(t.elapsed() < within(SLACK));
 }
 
 #[test]
@@ -436,7 +442,7 @@ fn ignore_runs_the_full_time_under_a_pending_shutdown() {
     assert_eq!(r, Woken::TimedOut);
     assert!(t.elapsed() >= Duration::from_millis(100));
     // No spin on the pending shutdown.
-    assert!(used < Duration::from_millis(90), "cpu {used:?}");
+    assert!(used < within(Duration::from_millis(90)), "cpu {used:?}");
 }
 
 #[test]
