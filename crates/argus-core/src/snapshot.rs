@@ -422,13 +422,24 @@ impl Snapshot {
     /// never more than [`u32::MAX`].
     #[must_use]
     pub fn new(max_series_total: usize) -> Self {
-        let most = usize::try_from(u32::MAX).unwrap_or(usize::MAX);
-        Self {
-            max_series_total: max_series_total.min(most),
+        let mut snapshot = Self {
+            max_series_total: 0,
             entries: BTreeMap::new(),
             total: 0,
             view: OnceLock::new(),
-        }
+        };
+        snapshot.set_max_series_total(max_series_total);
+        snapshot
+    }
+
+    /// Changes the limit of [`new`](Self::new), for planning that reserves
+    /// room for self-metrics. Nothing that is held is dropped: a limit below
+    /// [`series_total`](Self::series_total) makes the next calls of
+    /// [`apply`](Self::apply) capped until entries are replaced by smaller
+    /// results or removed.
+    pub fn set_max_series_total(&mut self, max_series_total: usize) {
+        let most = usize::try_from(u32::MAX).unwrap_or(usize::MAX);
+        self.max_series_total = max_series_total.min(most);
     }
 
     /// Takes the result of a run that ended, observed at

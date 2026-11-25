@@ -1101,3 +1101,40 @@ impl MetricValue {
         }
     }
 }
+
+// --- the limit changes -------------------------------------------------------
+
+#[test]
+fn a_lower_series_limit_drops_nothing_held_and_caps_later_runs() {
+    let mut o = One::new();
+    o.apply(1, &[("x", 1.0), ("y", 2.0), ("z", 3.0)]);
+    o.s.set_max_series_total(2);
+    assert_eq!(o.s.series_total(), 3);
+    assert_eq!(view(&o.s).len(), 3);
+    // Another entry would take the total past the new limit.
+    let r = counters(&o.c, &[("w", 1.0)]);
+    assert_eq!(
+        o.s.apply(key("q", "b"), Arc::clone(&o.d), 2, r),
+        Applied::Capped
+    );
+    assert_eq!(o.s.series_total(), 3);
+    assert_eq!(view(&o.s).len(), 3);
+    // The entry itself, with its three series again: capped, and stopped.
+    assert_eq!(
+        o.apply(3, &[("x", 1.0), ("y", 2.0), ("z", 3.0)]),
+        Applied::Capped
+    );
+    assert!(view(&o.s).is_empty());
+    // With two series it fits.
+    assert_eq!(o.apply(4, &[("x", 1.0), ("y", 2.0)]), Applied::Replaced);
+    assert_eq!(o.s.series_total(), 2);
+    // A higher limit lets more in.
+    o.s.set_max_series_total(10);
+    assert_eq!(
+        o.apply(5, &[("x", 1.0), ("y", 2.0), ("z", 3.0)]),
+        Applied::Replaced
+    );
+    // As for a new snapshot, the limit never passes what the index can hold.
+    o.s.set_max_series_total(usize::MAX);
+    assert_eq!(o.apply(6, &[("x", 1.0)]), Applied::Replaced);
+}

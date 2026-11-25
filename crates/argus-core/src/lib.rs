@@ -11,6 +11,7 @@ pub mod convert;
 pub mod definition;
 pub mod gotext;
 pub mod http;
+pub mod otlp;
 pub mod pattern;
 pub mod result;
 pub mod snapshot;
