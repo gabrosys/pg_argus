@@ -17,6 +17,7 @@ const GO_NAN: u64 = 0x7ff8_0000_0000_0001;
 
 /// Why a row is dropped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RowError {
     /// A label value cannot be converted, or the result repeats a label
     /// column.
@@ -41,6 +42,7 @@ impl Error for RowError {}
 
 /// Why a sample is dropped; the other samples of the row stay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SampleError {
     /// The value cannot be converted to a number.
     Conversion,
@@ -55,7 +57,7 @@ impl fmt::Display for SampleError {
 impl Error for SampleError {}
 
 /// Label values packed in one allocation, in YAML order.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LabelSet {
     text: Box<str>,
     /// The end of each value in `text`.
@@ -92,91 +94,167 @@ impl LabelSet {
     }
 }
 
+/// What a result column holds for a label name.
+enum Found {
+    /// No column has the name, or the query defines the name as something
+    /// other than a label.
+    Missing,
+    /// One column.
+    One(usize),
+    /// The result repeats the column.
+    Repeated,
+}
+
+/// What is fixed for every row of a result: which column holds each label,
+/// and which compiled column each result column is. Built once per result
+/// from the names of its columns.
+#[derive(Debug, Clone)]
+pub struct ResultPlan<'c> {
+    /// The compiled column of each result column, by name.
+    resolved: Box<[Option<&'c CompiledColumn>]>,
+    /// The result column of each label in [`Compiled::labels`], or why no row
+    /// of this result has labels.
+    label_columns: Result<Box<[usize]>, RowError>,
+    /// The fewest values that a row needs to hold every label.
+    min_row_len: usize,
+}
+
+impl<'c> ResultPlan<'c> {
+    /// Plans a result with the column names `columns` of the query `c`.
+    ///
+    /// Each label takes the value of the column with its name, whatever its
+    /// position; CNPG pairs them by position (design section 6.3). A label
+    /// name whose column the query redefined with another usage counts as
+    /// missing. A repeated label column is reported before a missing one.
+    #[must_use]
+    pub fn new(c: &'c Compiled, columns: &[&str]) -> Self {
+        let resolved = columns.iter().map(|name| c.column(name)).collect();
+        let mut missing = false;
+        let mut found = Vec::with_capacity(c.labels.len());
+        let mut verdict = None;
+        for name in &c.labels {
+            // A name that a later definition took over is no label column:
+            // CNPG collects no value for it and exports nothing.
+            if !c.column(name).is_some_and(|m| m.role == Role::Label) {
+                missing = true;
+                continue;
+            }
+            match find(columns, name) {
+                Found::Repeated => {
+                    verdict = Some(RowError::Label);
+                    break;
+                }
+                Found::Missing => missing = true,
+                Found::One(i) => found.push(i),
+            }
+        }
+        let verdict = match verdict {
+            Some(e) => Some(e),
+            None if missing => Some(RowError::MissingLabel),
+            None => None,
+        };
+        let min_row_len = found.iter().max().map_or(0, |last| last.saturating_add(1));
+        Self {
+            resolved,
+            label_columns: verdict.map_or_else(|| Ok(found.into_boxed_slice()), Err),
+            min_row_len,
+        }
+    }
+
+    /// The compiled column that result column `index` is, or `None` when the
+    /// query does not define its name or `index` is out of range. Use it to
+    /// pick [`number`] or the histogram for a value.
+    #[must_use]
+    pub fn column(&self, index: usize) -> Option<&'c CompiledColumn> {
+        self.resolved.get(index).copied().flatten()
+    }
+
+    /// The values of the label columns of a row, in the order of
+    /// [`Compiled::labels`]. `row` has one value per column of the result.
+    /// `max_len` is `pg_argus.max_label_value_length`, in bytes (section
+    /// 4.3).
+    ///
+    /// Values convert as CNPG's `DBToString`: integers and Unix seconds in
+    /// decimal, floats in Go's `%v` form, booleans as `true` or `false`,
+    /// NULL as the empty string, text and bytes as they are.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the row is dropped. The result decides first, as the plan
+    /// found it: a repeated label column, then a missing one (also a row
+    /// shorter than the result). Then the values in label order: one that
+    /// cannot be converted, or that is too long.
+    pub fn labels(&self, row: &[Value<'_>], max_len: usize) -> Result<LabelSet, RowError> {
+        let columns = self.label_columns.as_ref().map_err(|e| *e)?;
+        if row.len() < self.min_row_len {
+            return Err(RowError::MissingLabel);
+        }
+        let mut text = String::with_capacity(capacity_hint(columns, row, max_len));
+        let mut ends = Vec::with_capacity(columns.len());
+        for i in columns.iter() {
+            let value = row.get(*i).ok_or(RowError::MissingLabel)?;
+            push_label(&mut text, value, max_len)?;
+            ends.push(u32::try_from(text.len()).map_err(|_| RowError::LabelTooLong)?);
+        }
+        Ok(LabelSet {
+            text: text.into_boxed_str(),
+            ends: ends.into_boxed_slice(),
+        })
+    }
+}
+
 /// The values of the label columns of a row, in the order of
-/// [`Compiled::labels`].
+/// [`Compiled::labels`]. For many rows of a result, build a [`ResultPlan`]
+/// once; this plans for this row alone.
 ///
 /// `columns` are the names of the result and `row` its values, one per
-/// column. Each label takes the value of the column with its name, whatever
-/// its position; CNPG pairs them by position (design section 6.3). `max_len`
-/// is `pg_argus.max_label_value_length`, in bytes (section 4.3).
-///
-/// Values convert as CNPG's `DBToString`: integers and Unix seconds in
-/// decimal, floats in Go's `%v` form, booleans as `true` or `false`, NULL as
-/// the empty string, text and bytes as they are.
+/// column. See [`ResultPlan::labels`] for the rules.
 ///
 /// # Errors
 ///
-/// Returns why the row is dropped. A label name whose column the query
-/// redefined with another usage counts as missing. A repeated label column
-/// is reported before a missing one, and both before a value that cannot be converted
-/// or is too long; those come in label order.
+/// Returns why the row is dropped, as [`ResultPlan::labels`].
 pub fn labels(
     c: &Compiled,
     columns: &[&str],
     row: &[Value<'_>],
     max_len: usize,
 ) -> Result<LabelSet, RowError> {
-    // The first pass finds the columns, so that the errors of the result
-    // outrank those of the values. It stores nothing.
-    let mut missing = false;
-    let mut size = 0_usize;
-    for name in &c.labels {
-        // A name that a later definition took over is no label column: CNPG
-        // collects no value for it and exports nothing.
-        if !is_label(c, name) {
-            missing = true;
-            continue;
-        }
-        match find(columns, name).map(|i| i.and_then(|i| row.get(i))) {
-            None => return Err(RowError::Label),
-            Some(None) => missing = true,
-            Some(Some(v)) => size = size.saturating_add(size_hint(v)),
-        }
-    }
-    if missing {
-        return Err(RowError::MissingLabel);
-    }
-    let mut text = String::with_capacity(size);
-    let mut ends = Vec::with_capacity(c.labels.len());
-    for name in &c.labels {
-        let value = find(columns, name)
-            .flatten()
-            .and_then(|i| row.get(i))
-            .ok_or(RowError::MissingLabel)?;
-        push_label(&mut text, value, max_len)?;
-        ends.push(u32::try_from(text.len()).map_err(|_| RowError::LabelTooLong)?);
-    }
-    Ok(LabelSet {
-        text: text.into_boxed_str(),
-        ends: ends.into_boxed_slice(),
-    })
+    ResultPlan::new(c, columns).labels(row, max_len)
 }
 
-/// Whether the column `name` of the query is a label.
-fn is_label(c: &Compiled, name: &str) -> bool {
-    c.column(name).is_some_and(|m| m.role == Role::Label)
-}
-
-/// The index of the column `name`: `Some(None)` when there is none, `None`
-/// when the result repeats it.
-#[allow(clippy::option_option, reason = "three outcomes, private")]
-fn find(columns: &[&str], name: &str) -> Option<Option<usize>> {
-    let mut found = None;
+/// Where the column `name` is in the result.
+fn find(columns: &[&str], name: &str) -> Found {
+    let mut found = Found::Missing;
     for (i, column) in columns.iter().enumerate() {
-        if *column == name && found.replace(i).is_some() {
-            return None;
+        if *column == name {
+            if matches!(found, Found::One(_)) {
+                return Found::Repeated;
+            }
+            found = Found::One(i);
         }
     }
-    Some(found)
+    found
 }
 
-/// Bytes that the text of a value takes, about.
-fn size_hint(v: &Value<'_>) -> usize {
-    match v {
-        Value::Text(t) => t.len(),
-        Value::Bytes(b) => b.len(),
-        _ => 20,
-    }
+/// Bytes to reserve for the labels of a row: the text of each value, but no
+/// more than `max_len`, since a longer one is refused. A number takes less
+/// than its upper bound here, so a row of numbers shrinks once at the end.
+fn capacity_hint(columns: &[usize], row: &[Value<'_>], max_len: usize) -> usize {
+    columns
+        .iter()
+        .filter_map(|i| row.get(*i))
+        .map(|v| {
+            match v {
+                Value::Text(t) => t.len(),
+                Value::Bytes(b) => b.len(),
+                Value::Null => 0,
+                Value::Bool(_) => 5,
+                Value::Int(_) | Value::UnixSeconds(_) => 20,
+                Value::Float(_) => 24,
+            }
+            .min(max_len)
+        })
+        .fold(0, usize::saturating_add)
 }
 
 /// Appends the label text of `v` to `out`.
@@ -279,5 +357,26 @@ fn go_nan(f: f64) -> f64 {
         f64::from_bits(GO_NAN)
     } else {
         f
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(
+        clippy::arithmetic_side_effects,
+        reason = "a test reports a failure by panicking"
+    )]
+
+    use super::*;
+
+    #[test]
+    fn the_reservation_is_capped_at_the_limit() {
+        let big = "x".repeat(16 << 20);
+        let row = [Value::Text(&big), Value::Int(1), Value::Null];
+        assert_eq!(capacity_hint(&[0], &row, 1024), 1024);
+        assert_eq!(capacity_hint(&[0, 1, 2], &row, 1024), 1024 + 20);
+        assert_eq!(capacity_hint(&[1], &row, 4), 4);
+        assert_eq!(capacity_hint(&[9], &row, 4), 0);
+        assert_eq!(capacity_hint(&[0], &row, usize::MAX), big.len());
     }
 }

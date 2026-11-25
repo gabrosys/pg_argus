@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 
-use argus_core::convert::{RowError, SampleError, labels, number};
+use argus_core::convert::{ResultPlan, RowError, SampleError, labels, number};
 use argus_core::definition::{CompileOptions, Compiled, Kind, Role, compile, parse_file};
 use argus_core::value::Value;
 use serde_json::Value as Json;
@@ -163,6 +163,92 @@ fn a_label_name_taken_over_by_a_value_column_is_missing() {
         label_values(&c, &["a", "v"], &[Value::Int(1), Value::Int(1)]).unwrap_err(),
         RowError::MissingLabel
     );
+}
+
+#[test]
+fn shadowed_and_repeated_columns() {
+    // `a` is taken over by a gauge and `b` is repeated: the repeat is
+    // reported, whatever the order of the labels.
+    let c = built(
+        "q:\n  query: q\n  metrics:\n  - a: {usage: LABEL}\n  - b: {usage: LABEL}\n  - a: {usage: GAUGE}\n",
+    );
+    let row = [Value::Int(1), Value::Text("x"), Value::Text("y")];
+    assert_eq!(
+        label_values(&c, &["a", "b", "b"], &row).unwrap_err(),
+        RowError::Label
+    );
+    // `a` is both shadowed and repeated: the shadow makes it missing.
+    assert_eq!(
+        label_values(&c, &["a", "a", "b"], &row).unwrap_err(),
+        RowError::MissingLabel
+    );
+}
+
+#[test]
+fn nul_in_a_label_is_kept() {
+    let c = built("q:\n  query: q\n  metrics:\n  - l: {usage: LABEL}\n  - v: {usage: GAUGE}\n");
+    let row = [Value::Text("a\0b"), Value::Int(1)];
+    assert_eq!(label_values(&c, &["l", "v"], &row).unwrap(), ["a\0b"]);
+    let row = [Value::Bytes(b"\0"), Value::Int(1)];
+    assert_eq!(label_values(&c, &["l", "v"], &row).unwrap(), ["\0"]);
+}
+
+#[test]
+fn a_huge_value_is_refused() {
+    let c = built("q:\n  query: q\n  metrics:\n  - l: {usage: LABEL}\n  - v: {usage: GAUGE}\n");
+    let big = "x".repeat(16 << 20);
+    let plan = ResultPlan::new(&c, &["l", "v"]);
+    assert_eq!(
+        plan.labels(&[Value::Text(&big), Value::Int(1)], 1024)
+            .unwrap_err(),
+        RowError::LabelTooLong
+    );
+}
+
+#[test]
+fn a_plan_serves_many_rows_and_resolves_columns() {
+    let c = built(TWO_LABELS);
+    let plan = ResultPlan::new(&c, &["b", "z", "a", "v", "v"]);
+    fn row<'a>(b: &'a str, a: &'a str) -> [Value<'a>; 5] {
+        [
+            Value::Text(b),
+            Value::Null,
+            Value::Text(a),
+            Value::Int(1),
+            Value::Int(2),
+        ]
+    }
+    for i in 0..3 {
+        let (b, a) = (format!("b{i}"), format!("a{i}"));
+        let got = plan.labels(&row(&b, &a), 1024).unwrap();
+        assert_eq!(got.iter().collect::<Vec<_>>(), [a.as_str(), b.as_str()]);
+    }
+    assert_eq!(plan.column(0).unwrap().role, Role::Label);
+    assert!(plan.column(1).is_none());
+    assert_eq!(plan.column(3).unwrap().name.as_ref(), "v");
+    assert_eq!(plan.column(4).unwrap().name.as_ref(), "v");
+    assert!(plan.column(5).is_none());
+    // The verdict on the result is the same for every row.
+    let bad = ResultPlan::new(&c, &["a", "v"]);
+    assert_eq!(
+        bad.labels(&[Value::Null, Value::Null], 1024).unwrap_err(),
+        RowError::MissingLabel
+    );
+    // A row shorter than the result.
+    assert_eq!(
+        plan.labels(&[Value::Text("x")], 1024).unwrap_err(),
+        RowError::MissingLabel
+    );
+}
+
+#[test]
+fn a_label_set_hashes() {
+    let c = built(TWO_LABELS);
+    let row = [Value::Text("B"), Value::Text("A"), Value::Int(1)];
+    let one = labels(&c, &["b", "a", "v"], &row, 1024).unwrap();
+    let two = labels(&c, &["b", "a", "v"], &row, 1024).unwrap();
+    let set: std::collections::HashSet<_> = [one, two].into_iter().collect();
+    assert_eq!(set.len(), 1);
 }
 
 #[test]
@@ -374,12 +460,13 @@ fn replay(c: &Compiled, sample: &Json, drops: &mut Drops) -> Vec<Series> {
         .iter()
         .map(|n| n.as_str().unwrap())
         .collect();
+    let plan = ResultPlan::new(c, &names);
     let mut out = Vec::new();
     for row in sample["rows"].as_array().unwrap() {
         let cells: Vec<Owned> = row.as_array().unwrap().iter().map(owned).collect();
         let values: Vec<Value<'_>> = cells.iter().map(Owned::as_value).collect();
         // CNPG has no limit; the limit has its own tests.
-        let set = match labels(c, &names, &values, usize::MAX) {
+        let set = match plan.labels(&values, usize::MAX) {
             Ok(set) => set,
             Err(e) => {
                 drops.rows.push(e);
@@ -394,10 +481,8 @@ fn replay(c: &Compiled, sample: &Json, drops: &mut Drops) -> Vec<Series> {
             .collect();
         assert_eq!(pairs.len(), c.labels.len());
         pairs.sort();
-        for (name, value) in names.iter().zip(&values) {
-            let Some(m) = c.columns.iter().find(|m| &*m.name == *name) else {
-                continue;
-            };
+        for (i, value) in values.iter().enumerate() {
+            let Some(m) = plan.column(i) else { continue };
             let Role::Value(n) = m.role else { continue };
             let def = &c.metrics[n as usize];
             let kind = match def.kind {
@@ -464,15 +549,70 @@ fn unpaired(series: &[Series]) -> Vec<Unpaired> {
 fn explained(why: Why, got: &[Series], want: &[Series], drops: &Drops) -> bool {
     match why {
         Why::Swapped => unpaired(got) == unpaired(want),
-        Why::RepeatedColumn => got.is_empty() && drops.rows == [RowError::Label],
-        Why::MetricsMappingKey => want.is_empty() && got.len() == 1,
+        Why::RepeatedColumn => {
+            let pairs = |a: &str, b: &str| {
+                vec![
+                    ("a".to_owned(), a.to_owned()),
+                    ("b".to_owned(), b.to_owned()),
+                ]
+            };
+            let one = (
+                "cnpg_q_v".to_owned(),
+                "gauge",
+                pairs("x", "y"),
+                1.0_f64.to_bits(),
+            );
+            got.is_empty() && drops.rows == [RowError::Label] && want == [one]
+        }
+        Why::MetricsMappingKey => {
+            let one = (
+                "cnpg_q_m".to_owned(),
+                "gauge",
+                Vec::new(),
+                1.0_f64.to_bits(),
+            );
+            want.is_empty() && got == [one]
+        }
+    }
+}
+
+/// `(compared, skipped, predicate did not let the query run, rows)`.
+/// Skipped: a refused file, an error of the run, a query that is disabled or
+/// has another number of columns than the result.
+const COUNTS: (usize, usize, usize, usize) = (526, 69, 19, 3774);
+
+/// Whether CNPG runs the query: there is no predicate, or its first row has a
+/// true value (`sql.NullBool`, which converts as `driver.Bool`). A predicate
+/// that fails is an error of the run, and the sample is skipped before.
+fn query_runs(predicate: &Json) -> bool {
+    if predicate.is_null() {
+        return true;
+    }
+    let rows = predicate["rows"].as_array().unwrap();
+    if predicate["columns"].as_array().unwrap().len() != 1 {
+        return false;
+    }
+    let Some(first) = rows.first() else {
+        return false;
+    };
+    match owned(&first[0]) {
+        Owned::Bool(b) => b,
+        Owned::Int(i) => i == 1,
+        Owned::Text(t) => argus_core::gotext::parse_bool(&t) == Some(true),
+        Owned::Bytes(b) => {
+            std::str::from_utf8(&b)
+                .ok()
+                .and_then(argus_core::gotext::parse_bool)
+                == Some(true)
+        }
+        _ => false,
     }
 }
 
 #[test]
 fn every_scalar_sample_matches_cnpg() {
     let samples: Json = serde_json::from_str(SAMPLES).unwrap();
-    let (mut compared, mut skipped, mut rows) = (0, 0, 0);
+    let (mut compared, mut skipped, mut no_run, mut rows) = (0, 0, 0, 0);
     let mut problems = Vec::new();
     let mut seen_exceptions = BTreeMap::new();
     for sample in samples.as_array().unwrap() {
@@ -485,8 +625,8 @@ fn every_scalar_sample_matches_cnpg() {
             skipped += 1;
             continue;
         };
-        if !sample["predicate"].is_null() {
-            skipped += 1;
+        if !query_runs(&sample["predicate"]) {
+            no_run += 1;
             continue;
         }
         let Ok(file) = parse_file(yaml.as_bytes()) else {
@@ -532,5 +672,6 @@ fn every_scalar_sample_matches_cnpg() {
         .map(|(n, _)| *n)
         .collect();
     assert!(unseen.is_empty(), "exceptions not needed: {unseen:?}");
-    eprintln!("compared {compared}, skipped {skipped}, rows {rows}");
+    eprintln!("compared {compared}, skipped {skipped}, predicate {no_run}, rows {rows}");
+    assert_eq!((compared, skipped, no_run, rows), COUNTS);
 }

@@ -4,6 +4,7 @@
 /// type for. Anything else (numeric, arrays, infinite dates, uuid) arrives
 /// as [`Value::Text`].
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub enum Value<'a> {
     /// SQL `NULL`.
     Null,
