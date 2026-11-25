@@ -10,7 +10,9 @@
 //! - `metrics_mapping`, which CNPG does not know, is read when there is no
 //!   `metric_mapping` (6.2). One that cannot be read is ignored with a
 //!   warning, as CNPG accepts the file.
-//! - Only the first error of a file is reported.
+//! - Only one error of a file is reported: of the keys that a mapping has, the
+//!   first in the file, with a key that a mapping repeats before the values of
+//!   that mapping.
 //!
 //! What the texts mean is not checked here: whether the SQL is valid, whether
 //! `runonserver` is a range, or whether a name can be sent to PostgreSQL. A
@@ -27,11 +29,15 @@ use std::sync::Arc;
 pub use compile::{
     CompileOptions, Compiled, CompiledColumn, Disabled, Kind, MetricDef, Role, compile,
 };
-pub use error::{DefinitionError, Warning};
+pub use error::{DefinitionError, Warning, WarningKind};
 
 use crate::yaml;
 
 /// The queries of one file.
+///
+/// `==` compares the numbers of a mapping as `f64` does, so a query with a
+/// `.nan` in `metric_mapping` is not equal to itself. Two queries are
+/// compared by the fingerprint of their [`Compiled`] form.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct QueryFile {
     /// The queries by key.
@@ -44,6 +50,10 @@ pub struct QueryFile {
 /// A query. An empty text is the same as an absent one.
 ///
 /// The texts are shared: a file can use one many times with aliases.
+///
+/// A `.nan` in a mapping of a column makes a query unequal to itself under
+/// `==`, as `f64` is. The fingerprint of the compiled query is the comparison
+/// to use.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Query {
     /// `name`: replaces the key in metric names.
@@ -73,7 +83,8 @@ pub struct Column {
     /// `description`.
     pub description: Arc<str>,
     /// `metric_mapping` or `metrics_mapping`: the numbers that the texts of a
-    /// [`Usage::MappedMetric`] column stand for.
+    /// [`Usage::MappedMetric`] column stand for. A `.nan` is not equal to
+    /// itself, so neither is the column.
     pub mapping: BTreeMap<Arc<str>, f64>,
     /// `name`: replaces the column name in the metric name.
     pub rename: Arc<str>,

@@ -14,7 +14,9 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use argus_core::definition::{Column, Query, QueryFile, Usage, merge, parse_file};
+use argus_core::definition::{
+    Column, Query, QueryFile, Usage, Warning, WarningKind, merge, parse_file,
+};
 
 const YAML: &str = include_str!("fixtures/yaml.json");
 
@@ -818,6 +820,74 @@ fn accepted_files_are_wrong_in_cache_seconds_only() {
     assert_eq!(accepted, CACHE_SECONDS.len());
 }
 
+/// `input` without the lines of `cache_seconds`.
+fn without_cache_seconds(input: &[u8]) -> Vec<u8> {
+    let lines: Vec<&[u8]> = input
+        .split(|&b| b == b'\n')
+        .filter(|line| !line.trim_ascii_start().starts_with(b"cache_seconds"))
+        .collect();
+    lines.join(&b'\n')
+}
+
+/// The files that CNPG refuses and pg_argus accepts read as the same files
+/// without their `cache_seconds` lines. The stripped text is itself a fixture
+/// where CNPG's recorded result is the reference; where it is not, the
+/// reference is pg_argus's own reading of the stripped text. The file that
+/// CNPG refuses for its aliases has no such line: its queries all have to
+/// equal the one that the aliases stand for.
+#[test]
+fn accepted_files_read_as_without_cache_seconds() {
+    let documents = documents();
+    let (mut recorded, mut own) = (0, 0);
+    for &(name, queries) in CACHE_SECONDS {
+        let d = documents.iter().find(|d| d.name == name).expect(name);
+        let ours = parse_file(&d.input).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(ours.queries.len(), queries, "{name}");
+        // These two have the key in a flow mapping, not on a line of its own.
+        let stripped = match name {
+            "edge/cache_seconds_bad_merge" => b"x: &x {}\na:\n  <<: *x\n".to_vec(),
+            "edge/cache_seconds_bad_two" => b"a: {}\nb: {}\n".to_vec(),
+            _ => without_cache_seconds(&d.input),
+        };
+        let reference = match documents.iter().find(|s| s.input == stripped) {
+            Some(Document {
+                result: Ok(value), ..
+            }) => {
+                recorded += 1;
+                let go = go_queries(value);
+                let mut theirs = ours.queries.clone();
+                sort_columns(&mut theirs, value);
+                assert_eq!(describe(&go), describe(&theirs), "{name}");
+                continue;
+            }
+            _ => {
+                own += 1;
+                parse_file(&stripped).unwrap_or_else(|e| panic!("{name}: {e}"))
+            }
+        };
+        assert_eq!(
+            describe(&reference.queries),
+            describe(&ours.queries),
+            "{name}"
+        );
+    }
+    // The ones without a fixture: `edge/cache_seconds_bad_merge`,
+    // `edge/cache_seconds_bad_two` and `edge/cache_seconds_bad_only`.
+    assert_eq!(
+        (recorded, own),
+        (191, 3),
+        "references of the stripped texts"
+    );
+    let d = documents
+        .iter()
+        .find(|d| d.name == "edge/alias_ratio_above_99")
+        .unwrap();
+    let ours = parse_file(&d.input).unwrap();
+    assert_eq!(ours.queries.len(), 241);
+    let aliased = &ours.queries["x"];
+    assert!(ours.queries.values().all(|q| q == aliased));
+}
+
 /// A warning for each column without a usage, and for each `metrics_mapping`
 /// that cannot be read.
 #[test]
@@ -1192,8 +1262,8 @@ fn text_is_taken_as_written() {
         assert_eq!(name(text), expected, "{text}");
     }
     for (text, message) in [
-        ("[]", "expected text, found a list"),
-        ("{}", "expected text, found a mapping"),
+        ("[]", "expected text for \"name\", found a list"),
+        ("{}", "expected text for \"name\", found a mapping"),
         ("!!int x", "\"x\" is not valid for the tag \"!!int\""),
         ("!!bool yes", "\"yes\" is not valid for the tag \"!!bool\""),
         ("!!null x", "\"x\" is not valid for the tag \"!!null\""),
@@ -1328,16 +1398,13 @@ fn both_keys_of_the_mapping_are_read() {
 #[test]
 fn a_metrics_mapping_that_cannot_be_read_is_ignored() {
     for (body, message) in [
-        ("foo", "line 3: expected a mapping, found \"foo\""),
-        ("{x: 1, y: z}", "line 3: expected a number, found \"z\""),
         (
-            "{x: 1, x: 1}",
-            "line 3: mapping key \"x\" is already on line 3",
+            "foo",
+            "expected a mapping for \"metrics_mapping\", found \"foo\"",
         ),
-        (
-            "{x: !!int y}",
-            "line 3: \"y\" is not valid for the tag \"!!int\"",
-        ),
+        ("{x: 1, y: z}", "expected a number for \"y\", found \"z\""),
+        ("{x: 1, x: 1}", "mapping key \"x\" is already on line 3"),
+        ("{x: !!int y}", "\"y\" is not valid for the tag \"!!int\""),
     ] {
         let input =
             format!("a:\n  metrics:\n  - c: {{usage: MAPPEDMETRIC, metrics_mapping: {body}}}\n");
@@ -1708,26 +1775,58 @@ fn names_that_postgresql_cannot_hold_are_accepted() {
     // Messages have none of these characters.
     assert_eq!(
         error_text("a: {primary: \"x\\0\\x01\\n\"}"),
-        "line 1: expected a boolean, found \"x\\u{0}\\u{1}\\n\""
+        "line 1: expected a boolean for \"primary\", found \"x\\u{0}\\u{1}\\n\""
     );
 }
 
 #[test]
 fn error_messages_follow_the_style_guide() {
     for (input, line, message) in [
-        ("a: {\n primary: 1}", 2, "expected a boolean, found \"1\""),
-        ("a: {\n primary: []}", 2, "expected a boolean, found a list"),
+        (
+            "a: {\n primary: 1}",
+            2,
+            "expected a boolean for \"primary\", found \"1\"",
+        ),
+        (
+            "a: {\n primary: []}",
+            2,
+            "expected a boolean for \"primary\", found a list",
+        ),
         (
             "a: {\n primary: !foo yes}",
             2,
-            "expected a boolean, found \"yes\" with the tag \"!foo\"",
+            "expected a boolean for \"primary\", found \"yes\" with the tag \"!foo\"",
         ),
-        ("a:\n  1", 2, "expected a mapping, found \"1\""),
-        ("a: {metrics: {}}", 1, "expected a list, found a mapping"),
+        ("a:\n  1", 2, "expected a mapping for \"a\", found \"1\""),
+        (
+            "a: {metrics: {}}",
+            1,
+            "expected a list for \"metrics\", found a mapping",
+        ),
         (
             "a: {name: &x {}}\nb: {name: *x}",
             1,
-            "expected text, found a mapping",
+            "expected text for \"name\", found a mapping",
+        ),
+        (
+            "a: {target_databases: [[]]}",
+            1,
+            "expected text for \"target_databases\", found a list",
+        ),
+        (
+            "a: {metrics: [x]}",
+            1,
+            "expected a mapping for \"metrics\", found \"x\"",
+        ),
+        (
+            "a: {metrics: [c: 1]}",
+            1,
+            "expected a mapping for \"c\", found \"1\"",
+        ),
+        (
+            "a: {metrics: [c: {metric_mapping: {x: y}}]}",
+            1,
+            "expected a number for \"x\", found \"y\"",
         ),
         ("a: [", 1, "bracket is not closed"),
     ] {
@@ -1757,7 +1856,7 @@ fn error_messages_follow_the_style_guide() {
     assert_eq!(
         error_text(&format!("a: {{primary: {long}}}")),
         format!(
-            "line 1: expected a boolean, found \"{}...\"",
+            "line 1: expected a boolean for \"primary\", found \"{}...\"",
             "é".repeat(40)
         )
     );
@@ -1882,4 +1981,60 @@ fn every_input_is_read_or_refused() {
         }
     }
     assert!(read > 1000, "{read}");
+}
+
+/// The error is the first of the file, as Go decodes the keys in file order.
+#[test]
+fn the_first_error_is_the_first_in_the_file() {
+    for (input, line) in [
+        ("q1:\n  metrics: 'a: b'\n  primary: >\n    N\n", 2),
+        ("q1:\n  primary: x\n  metrics: 'a: b'\n", 2),
+        ("q1:\n  name: []\n  query: []\n", 2),
+        ("q1:\n  query: []\n  name: []\n", 2),
+        (
+            "q1:\n  metrics:\n  - c:\n      name: []\n      usage: []\n  primary: maybe\n",
+            4,
+        ),
+        (
+            "q1:\n  metrics:\n  - c:\n      usage: []\n      name: []\n  primary: maybe\n",
+            4,
+        ),
+    ] {
+        let e = parse_file(input.as_bytes()).unwrap_err();
+        assert_eq!(e.line(), Some(line), "{input:?}: {e}");
+    }
+}
+
+#[test]
+fn a_warning_has_a_kind() {
+    let kinds = |input: &str| -> Vec<WarningKind> {
+        file(input).warnings.iter().map(Warning::kind).collect()
+    };
+    assert_eq!(
+        kinds("a: {metrics: [{c: , d: {usage: FOO}, e: {usage: \"\"}}]}"),
+        [
+            WarningKind::MissingUsage,
+            WarningKind::UnknownUsage,
+            WarningKind::MissingUsage
+        ]
+    );
+    assert_eq!(
+        kinds("a: {metrics: [c: {usage: GAUGE, metrics_mapping: x}]}"),
+        [WarningKind::IgnoredMapping]
+    );
+    assert!(kinds("a: {metrics: [c: {usage: GAUGE}]}").is_empty());
+}
+
+/// A mapping with `.nan` is not equal to itself, as `f64` is not: two files
+/// are compared by the fingerprint of their compiled queries.
+#[test]
+fn a_nan_in_a_mapping_makes_a_query_unequal_to_itself() {
+    let q = query(
+        "a: {metrics: [c: {usage: MAPPEDMETRIC, metric_mapping: {x: .nan}}]}",
+        "a",
+    );
+    assert_ne!(q, q.clone());
+    assert_eq!(describe(&BTreeMap::from([("a".to_owned(), q.clone())])), {
+        describe(&BTreeMap::from([("a".to_owned(), q)]))
+    });
 }

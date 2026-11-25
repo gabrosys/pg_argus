@@ -22,9 +22,10 @@ enum Kind {
 /// Why a definition is refused. The texts are ready to be shown.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Reason {
-    /// The value is of another type.
+    /// The value is of another type. `key` is the key that has it, in quotes.
     Expected {
         what: &'static str,
+        key: Option<String>,
         found: String,
     },
     /// The text is not of the type that the tag states.
@@ -41,11 +42,26 @@ pub(super) enum Reason {
     Merge,
 }
 
-impl DefinitionError {
+/// A refusal of the decoder, before it is the error of a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Failure {
+    pub(super) line: u32,
+    pub(super) reason: Reason,
+}
+
+impl Failure {
     pub(super) fn at(line: u32, reason: Reason) -> Self {
+        Self { line, reason }
+    }
+}
+
+impl From<Failure> for DefinitionError {
+    fn from(Failure { line, reason }: Failure) -> Self {
         Self(Kind::Definition { line, reason })
     }
+}
 
+impl DefinitionError {
     /// The line of the file that the error refers to, counted from 1. A file
     /// that is not text at all has none.
     #[must_use]
@@ -75,7 +91,16 @@ impl fmt::Display for DefinitionError {
 impl fmt::Display for Reason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Expected { what, found } => write!(f, "expected {what}, found {found}"),
+            Self::Expected {
+                what,
+                key: Some(key),
+                found,
+            } => write!(f, "expected {what} for {key}, found {found}"),
+            Self::Expected {
+                what,
+                key: None,
+                found,
+            } => write!(f, "expected {what}, found {found}"),
             Self::Tag { text, tag } => write!(f, "{text} is not valid for the tag {tag}"),
             Self::Base64 => f.write_str("!!binary text is not valid base64"),
             Self::Repeated { key, first } => {
@@ -122,7 +147,19 @@ pub(super) enum Problem {
     NoUsage,
     UnknownUsage(Arc<str>),
     /// `metrics_mapping` cannot be read.
-    Mapping(DefinitionError),
+    Mapping(Reason),
+}
+
+/// What a [`Warning`] is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum WarningKind {
+    /// The column has no usage, or an empty one.
+    MissingUsage,
+    /// The usage is none of those that pg_argus knows.
+    UnknownUsage,
+    /// `metrics_mapping` cannot be read as a map of numbers and is ignored.
+    IgnoredMapping,
 }
 
 impl Warning {
@@ -143,6 +180,16 @@ impl Warning {
     pub fn line(&self) -> u32 {
         self.line
     }
+
+    /// What the warning is about.
+    #[must_use]
+    pub fn kind(&self) -> WarningKind {
+        match self.problem {
+            Problem::NoUsage => WarningKind::MissingUsage,
+            Problem::UnknownUsage(_) => WarningKind::UnknownUsage,
+            Problem::Mapping(_) => WarningKind::IgnoredMapping,
+        }
+    }
 }
 
 impl fmt::Display for Warning {
@@ -161,7 +208,7 @@ impl fmt::Display for Warning {
                 "usage {} is unknown, column is not mapped",
                 quoted(usage)
             ),
-            Problem::Mapping(e) => write!(f, "metrics_mapping is ignored: {e}"),
+            Problem::Mapping(reason) => write!(f, "metrics_mapping is ignored: {reason}"),
         }
     }
 }
