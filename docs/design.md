@@ -1238,7 +1238,8 @@ pg_argus reads YAML 1.2 with `granit-parser` 2.2.0 and CNPG reads it with `go.ya
 | A `%TAG` directive longer than 1024 bytes | Accepted | Refused |
 | A block scalar header or flow collection on its own line at its key's indentation | Accepted | Refused |
 | A multi-line implicit key with `:` on the next line, or `:x` after an alias or comment, in a flow collection | Accepted | Refused |
-| A line of blanks and a tab around a block scalar, indented less than it | Refused | Accepted |
+| A line of blanks and a tab around a block scalar, indented less than it, also when a comment follows | Refused | Accepted |
+| A block scalar at the root with a tab before its header or text | Mostly read | Refused |
 | A first line that starts with a tab, before a scalar at the root | Refused | Read, then refused as it is not a mapping |
 | A block scalar at the root whose text holds `---` or `...` lines | Part of the text | Document marks |
 | A `\|+` scalar that ends the file on a line of blanks | One line feed more | One line feed fewer |
