@@ -1,0 +1,505 @@
+//! A launcher and a collector for the server tests of the job runner and
+//! the deadlines, without the segment of a run.
+//!
+//! `collect()` puts a request in shared memory and starts the test launcher.
+//! The launcher registers a collector as the real one does and ends it with
+//! `TerminateBackgroundWorker` at a deadline on `CLOCK_MONOTONIC`. The
+//! collector connects, marks itself connected in the request, and runs the
+//! jobs of its script with the job runner. Both write `pg_argus test: run N
+//! ...` lines at LOG level, which the test servers keep.
+//!
+//! Script: one job per line, fields separated by tabs: name, query timeout
+//! in ms, lock timeout in ms, 1 if it reads the settings views, flags,
+//! predicate (empty for none), query. Flags, separated by commas: `keep=N`
+//! rows written in the line (3), `spin=US` of busy work per row without an
+//! interrupt check, `cap=N` rows, `mark` a line at the first row, `fail6` an
+//! ERROR before the commit of the job.
+
+use std::ffi::{CStr, CString, c_long, c_void};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+
+use argus_core::clock::Mono;
+use argus_core::collector::{Deadlines, Phase};
+use pgrx::bgworkers::{BackgroundWorkerBuilder, BgWorkerStartTime};
+use pgrx::lwlock::PgLwLock;
+use pgrx::prelude::*;
+use pgrx::{PGRXSharedMemory, pg_shmem_init};
+
+use crate::collector;
+use crate::job::{Flow, INTERRUPT_CHECKS, JobSpec, Outcome, RowSink};
+
+const NAME_BYTES: usize = 64;
+const SCRIPT_BYTES: usize = 16 * 1024;
+
+/// The request of the current run.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Request {
+    run: u32,
+    database: [u8; NAME_BYTES],
+    role: [u8; NAME_BYTES],
+    connect_ms: u32,
+    run_ms: u32,
+    hold_ms: u32,
+    script_len: u32,
+    script: [u8; SCRIPT_BYTES],
+    /// `Mono` of the connection in nanoseconds, 0 before it.
+    connected: u64,
+    /// PID of the launcher, whose latch the collector sets.
+    launcher: i32,
+}
+
+impl Request {
+    const EMPTY: Request = Request {
+        run: 0,
+        database: [0; NAME_BYTES],
+        role: [0; NAME_BYTES],
+        connect_ms: 0,
+        run_ms: 0,
+        hold_ms: 0,
+        script_len: 0,
+        script: [0; SCRIPT_BYTES],
+        connected: 0,
+        launcher: 0,
+    };
+
+    fn script(&self) -> &[u8] {
+        let len = usize::try_from(self.script_len).unwrap_or(0);
+        self.script.get(..len).unwrap_or_default()
+    }
+}
+
+// SAFETY: plain integers and byte arrays, no pointer: valid in every
+// process at any address.
+unsafe impl PGRXSharedMemory for Request {}
+
+// SAFETY: the name is used by no other shared memory of the library.
+static REQUEST: PgLwLock<Request> = unsafe { PgLwLock::new(c"pg_argus_test_collector") };
+
+/// The job of the current job's commit to fail.
+static FAIL_AT_COMMIT: AtomicBool = AtomicBool::new(false);
+
+/// Requests the shared memory. Called from `_PG_init`.
+pub(crate) fn register() {
+    pg_shmem_init!(REQUEST = Request::EMPTY);
+}
+
+fn fixed(text: &str) -> [u8; NAME_BYTES] {
+    let mut field = [0; NAME_BYTES];
+    if text.len() >= NAME_BYTES || text.contains('\0') {
+        error!("name too long or with a NUL: {text}");
+    }
+    for (slot, byte) in field.iter_mut().zip(text.bytes()) {
+        *slot = byte;
+    }
+    field
+}
+
+fn name(field: &[u8; NAME_BYTES]) -> CString {
+    let len = field
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(NAME_BYTES);
+    CString::new(field.get(..len).unwrap_or_default()).unwrap_or_default()
+}
+
+/// Starts a run: puts the request in shared memory and starts the test
+/// launcher. Returns the number of the run. A test creates it with
+/// `CREATE FUNCTION collect(text, text, text, int, int, int) RETURNS int
+/// LANGUAGE c STRICT AS 'pg_argus', 'pg_argus_test_collect_wrapper'`.
+#[pg_extern(sql = false)]
+fn pg_argus_test_collect(
+    database: &str,
+    role: &str,
+    script: &str,
+    connect_ms: i32,
+    run_ms: i32,
+    hold_ms: i32,
+) -> i32 {
+    let mut request = Request::EMPTY;
+    request.database = fixed(database);
+    request.role = fixed(role);
+    let millis = |value: i32| u32::try_from(value).unwrap_or(0);
+    request.connect_ms = millis(connect_ms);
+    request.run_ms = millis(run_ms);
+    request.hold_ms = millis(hold_ms);
+    let Some(target) = request.script.get_mut(..script.len()) else {
+        error!("script longer than {SCRIPT_BYTES} bytes");
+    };
+    target.copy_from_slice(script.as_bytes());
+    request.script_len = u32::try_from(script.len()).unwrap_or(0);
+    let run = {
+        let mut shared = REQUEST.exclusive();
+        request.run = shared.run.wrapping_add(1);
+        *shared = request;
+        request.run
+    };
+    let started = BackgroundWorkerBuilder::new("pg_argus test launcher")
+        .set_library("pg_argus")
+        .set_function("pg_argus_test_collector_launcher_main")
+        .enable_spi_access()
+        .set_start_time(BgWorkerStartTime::ConsistentState)
+        .set_restart_time(None)
+        .load_dynamic();
+    if started.is_err() {
+        error!("could not start the test launcher");
+    }
+    i32::try_from(run).unwrap_or(i32::MAX)
+}
+
+fn duration_ms(ms: u32) -> Duration {
+    Duration::from_millis(u64::from(ms))
+}
+
+fn millis(duration: Duration) -> u128 {
+    duration.as_millis()
+}
+
+/// The test launcher: registers one collector and ends it at a deadline.
+#[unsafe(no_mangle)]
+#[pg_guard]
+pub extern "C-unwind" fn pg_argus_test_collector_launcher_main(_arg: pg_sys::Datum) {
+    collector::prepare_signals();
+    // SAFETY: once, in a worker with the database connection flag; no
+    // database, as the launcher.
+    unsafe {
+        pg_sys::BackgroundWorkerInitializeConnection(std::ptr::null(), std::ptr::null(), 0);
+    }
+    let (run, deadlines) = {
+        let mut shared = REQUEST.exclusive();
+        // SAFETY: a plain read, written at the start of the process.
+        shared.launcher = unsafe { pg_sys::MyProcPid };
+        let deadlines = Deadlines {
+            connect: duration_ms(shared.connect_ms),
+            run: duration_ms(shared.run_ms),
+        };
+        (shared.run, deadlines)
+    };
+    let mut worker = collector::worker(c"pg_argus_test_collector_main", pg_sys::Datum::from(0));
+    let mut handle: *mut pg_sys::BackgroundWorkerHandle = std::ptr::null_mut();
+    // SAFETY: `worker` is complete; the handle is allocated in the current
+    // context, TopMemoryContext, which lasts as long as the process.
+    let registered = unsafe {
+        let caller = pg_sys::MemoryContextSwitchTo(pg_sys::TopMemoryContext);
+        let registered = pg_sys::RegisterDynamicBackgroundWorker(&mut worker, &mut handle);
+        pg_sys::MemoryContextSwitchTo(caller);
+        registered
+    };
+    if !registered {
+        log!("pg_argus test: run {run} no worker slot");
+        log!("pg_argus test: run {run} launcher done");
+        return;
+    }
+    let mut started: Option<Mono> = None;
+    let mut terminated: Option<Mono> = None;
+    loop {
+        let mut pid: pg_sys::pid_t = 0;
+        // SAFETY: `handle` came from the registration above.
+        let status = unsafe { pg_sys::GetBackgroundWorkerPid(handle, &mut pid) };
+        let now = Mono::now();
+        if status == pg_sys::BgwHandleStatus::BGWH_STARTED && started.is_none() {
+            started = Some(now);
+        }
+        if status == pg_sys::BgwHandleStatus::BGWH_STOPPED
+            || status == pg_sys::BgwHandleStatus::BGWH_POSTMASTER_DIED
+        {
+            match terminated {
+                Some(at) => log!(
+                    "pg_argus test: run {run} collector stopped {} ms after the deadline",
+                    millis(now.saturating_since(at))
+                ),
+                None => log!("pg_argus test: run {run} collector stopped"),
+            }
+            break;
+        }
+        let raw = REQUEST.share().connected;
+        let connected = (raw != 0).then(|| Mono::from_nanos(raw));
+        let next = deadlines.next(started, connected);
+        if terminated.is_none()
+            && let Some((phase, at)) = next
+            && now >= at
+        {
+            let (what, from) = match phase {
+                Phase::Connect => ("connect", started),
+                Phase::Run => ("run", connected),
+            };
+            let since = from.map_or(Duration::ZERO, |from| now.saturating_since(from));
+            log!(
+                "pg_argus test: run {run} deadline {what} passed {} ms after the {}",
+                millis(since),
+                if phase == Phase::Connect {
+                    "start"
+                } else {
+                    "connection"
+                }
+            );
+            // SAFETY: `handle` came from the registration; the call only
+            // marks the slot, and does nothing once the worker has ended.
+            unsafe { pg_sys::TerminateBackgroundWorker(handle) };
+            terminated = Some(now);
+        }
+        let wait = match (terminated, next) {
+            (None, Some((_, at))) => at.saturating_since(now),
+            _ => Duration::from_secs(1),
+        };
+        let timeout = c_long::try_from(millis(wait).clamp(1, 1_000)).unwrap_or(1_000);
+        // SAFETY: MyLatch is the latch of this process; the postmaster sets
+        // it when the collector starts or ends, the collector when it
+        // connects.
+        unsafe {
+            pg_sys::WaitLatch(
+                pg_sys::MyLatch,
+                (pg_sys::WL_LATCH_SET | pg_sys::WL_TIMEOUT | pg_sys::WL_EXIT_ON_PM_DEATH)
+                    .cast_signed(),
+                timeout,
+                pg_sys::PG_WAIT_EXTENSION,
+            );
+            pg_sys::ResetLatch(pg_sys::MyLatch);
+        }
+        pgrx::check_for_interrupts();
+    }
+    log!("pg_argus test: run {run} launcher done");
+}
+
+/// One job of the script.
+struct TestJob {
+    name: CString,
+    query: CString,
+    predicate: Option<CString>,
+    query_timeout: Duration,
+    lock_timeout: Duration,
+    reads_settings: bool,
+    flags: String,
+}
+
+impl TestJob {
+    fn parse(line: &str) -> Option<TestJob> {
+        let mut fields = line.splitn(7, '\t');
+        let name = CString::new(fields.next()?).ok()?;
+        let query_ms: u32 = fields.next()?.parse().ok()?;
+        let lock_ms: u32 = fields.next()?.parse().ok()?;
+        let reads_settings = fields.next()? == "1";
+        let flags = fields.next()?.to_owned();
+        let predicate = fields.next()?;
+        let predicate = if predicate.is_empty() {
+            None
+        } else {
+            Some(CString::new(predicate).ok()?)
+        };
+        Some(TestJob {
+            name,
+            query: CString::new(fields.next()?).ok()?,
+            predicate,
+            query_timeout: duration_ms(query_ms),
+            lock_timeout: duration_ms(lock_ms),
+            reads_settings,
+            flags,
+        })
+    }
+
+    fn spec(&self) -> JobSpec<'_> {
+        JobSpec {
+            name: &self.name,
+            predicate: self.predicate.as_deref(),
+            query: &self.query,
+            query_timeout: self.query_timeout,
+            lock_timeout: self.lock_timeout,
+            reads_settings: self.reads_settings,
+        }
+    }
+
+    fn flag(&self, name: &str) -> Option<&str> {
+        self.flags.split(',').find_map(|flag| {
+            let (key, value) = flag.split_once('=').unwrap_or((flag, ""));
+            (key == name).then_some(value)
+        })
+    }
+}
+
+/// Keeps a few rows as text, the peak of the memory, and the time.
+struct TestSink {
+    run: u32,
+    name: String,
+    keep: u64,
+    spin: Duration,
+    cap: Option<u64>,
+    mark: bool,
+    rows: u64,
+    peak: usize,
+    values: Vec<String>,
+    started: Instant,
+    checks_before: u64,
+}
+
+impl TestSink {
+    fn new(run: u32, job: &TestJob) -> TestSink {
+        let number = |flag: &str| job.flag(flag).and_then(|value| value.parse::<u64>().ok());
+        FAIL_AT_COMMIT.store(job.flag("fail6").is_some(), Relaxed);
+        TestSink {
+            run,
+            name: job.name.to_string_lossy().into_owned(),
+            keep: number("keep").unwrap_or(3),
+            spin: Duration::from_micros(number("spin").unwrap_or(0)),
+            cap: number("cap"),
+            mark: job.flag("mark").is_some(),
+            rows: 0,
+            peak: 0,
+            values: Vec::new(),
+            started: Instant::now(),
+            checks_before: INTERRUPT_CHECKS.load(Relaxed),
+        }
+    }
+}
+
+fn memory() -> usize {
+    // SAFETY: TopMemoryContext exists in every process.
+    unsafe { pg_sys::MemoryContextMemAllocated(pg_sys::TopMemoryContext, true) }
+}
+
+impl RowSink for TestSink {
+    fn row(&mut self, values: &[Option<&[u8]>]) -> Flow {
+        self.rows = self.rows.saturating_add(1);
+        if self.rows == 1 && self.mark {
+            log!(
+                "pg_argus test: run {} job {}: first row",
+                self.run,
+                self.name
+            );
+        }
+        if self.rows % 100 == 1 {
+            self.peak = self.peak.max(memory());
+        }
+        if self.rows <= self.keep {
+            let row: Vec<String> = values
+                .iter()
+                .map(|value| {
+                    value.map_or_else(
+                        || "NULL".to_owned(),
+                        |text| String::from_utf8_lossy(text).into_owned(),
+                    )
+                })
+                .collect();
+            self.values.push(row.join("|"));
+        }
+        let start = Instant::now();
+        while start.elapsed() < self.spin {
+            std::hint::spin_loop();
+        }
+        if self.cap == Some(self.rows) {
+            Flow::Cap
+        } else {
+            Flow::Continue
+        }
+    }
+}
+
+fn sqlstate(code: i32) -> String {
+    // SAFETY: unpack_sql_state writes into a static buffer and returns it;
+    // it is copied before any other call.
+    unsafe { CStr::from_ptr(pg_sys::unpack_sql_state(code)) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn report(sink: &TestSink, outcome: Option<Outcome>) {
+    let Some(outcome) = outcome else {
+        log!("pg_argus test: run {} job {}: exit", sink.run, sink.name);
+        return;
+    };
+    let kind = match outcome {
+        Outcome::Ok { .. } => "ok".to_owned(),
+        Outcome::Capped => "capped".to_owned(),
+        Outcome::Denied => "denied".to_owned(),
+        Outcome::Error { sqlstate: code } => format!("error {}", sqlstate(code)),
+        Outcome::Timeout { sqlstate: code } => format!("timeout {}", sqlstate(code)),
+    };
+    let rows = match outcome {
+        Outcome::Ok { rows } => rows,
+        _ => sink.rows,
+    };
+    log!(
+        "pg_argus test: run {} job {}: {kind} rows={rows} ms={} peak={} checks={} values={}",
+        sink.run,
+        sink.name,
+        millis(sink.started.elapsed()),
+        sink.peak,
+        INTERRUPT_CHECKS
+            .load(Relaxed)
+            .wrapping_sub(sink.checks_before),
+        sink.values.join(";")
+    );
+}
+
+/// Raises an ERROR before the commit of a job with `fail6`.
+#[pg_guard]
+unsafe extern "C-unwind" fn fail_at_commit(event: pg_sys::XactEvent::Type, _arg: *mut c_void) {
+    if event == pg_sys::XactEvent::XACT_EVENT_PRE_COMMIT && FAIL_AT_COMMIT.swap(false, Relaxed) {
+        error!("pg_argus test: commit fails");
+    }
+}
+
+/// Waits `ms` before the connection, checking interrupts, as a collector
+/// that hangs before it is connected.
+fn hold(ms: u32) {
+    let start = Instant::now();
+    while start.elapsed() < duration_ms(ms) {
+        // SAFETY: MyLatch is the latch of this process.
+        unsafe {
+            pg_sys::WaitLatch(
+                pg_sys::MyLatch,
+                (pg_sys::WL_LATCH_SET | pg_sys::WL_TIMEOUT | pg_sys::WL_EXIT_ON_PM_DEATH)
+                    .cast_signed(),
+                100,
+                pg_sys::PG_WAIT_EXTENSION,
+            );
+            pg_sys::ResetLatch(pg_sys::MyLatch);
+        }
+        pgrx::check_for_interrupts();
+    }
+}
+
+/// The test collector.
+#[unsafe(no_mangle)]
+#[pg_guard]
+pub extern "C-unwind" fn pg_argus_test_collector_main(_arg: pg_sys::Datum) {
+    collector::prepare_signals();
+    let request = *REQUEST.share();
+    let run = request.run;
+    // SAFETY: a plain read, written at the start of the process.
+    log!("pg_argus test: run {run} collector pid {}", unsafe {
+        pg_sys::MyProcPid
+    });
+    hold(request.hold_ms);
+    collector::connect(&name(&request.database), &name(&request.role));
+    REQUEST.exclusive().connected = Mono::now().as_nanos();
+    // SAFETY: BackendPidGetProc returns null or the PGPROC of a live
+    // process, whose latch is in shared memory.
+    unsafe {
+        let launcher = pg_sys::BackendPidGetProc(request.launcher);
+        if !launcher.is_null() {
+            pg_sys::SetLatch(&raw mut (*launcher).procLatch);
+        }
+    }
+    log!("pg_argus test: run {run} connected");
+    if collector::session_is_superuser() {
+        log!("pg_argus test: run {run} superuser session role, no job runs");
+        return;
+    }
+    let script = String::from_utf8_lossy(request.script()).into_owned();
+    let Some(jobs) = script
+        .lines()
+        .map(TestJob::parse)
+        .collect::<Option<Vec<TestJob>>>()
+    else {
+        error!("invalid script");
+    };
+    // SAFETY: a guarded function of the right signature, registered once
+    // per process.
+    unsafe { pg_sys::RegisterXactCallback(Some(fail_at_commit), std::ptr::null_mut()) };
+    collector::run_jobs(
+        jobs.iter().map(|job| (job.spec(), TestSink::new(run, job))),
+        |_, sink, outcome| report(sink, outcome),
+    );
+    log!("pg_argus test: run {run} done");
+}

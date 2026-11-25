@@ -27,7 +27,7 @@ pg19 = ["pgrx/pg19"]
 test-hooks = []
 
 [dependencies]
-# The hand-off slot and the monotonic clock.
+# The hand-off slot, the monotonic clock and the collector deadlines.
 argus-core = { path = "../argus-core" }
 pgrx = { version = "=0.20.1", default-features = false, features = ["cshim"] }
 

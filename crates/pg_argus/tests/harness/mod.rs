@@ -58,6 +58,9 @@ pub struct Options {
     pub fsync: bool,
     /// Limit of the fast stop of `Drop`.
     pub stop_limit: Duration,
+    /// Variables added to the environment of the server, such as
+    /// `LD_PRELOAD`.
+    pub env: Vec<(String, String)>,
 }
 
 impl Default for Options {
@@ -69,6 +72,7 @@ impl Default for Options {
             package: false,
             fsync: false,
             stop_limit: Duration::from_secs(30),
+            env: Vec::new(),
         }
     }
 }
@@ -174,6 +178,7 @@ impl Server {
             .args(["-c", include_str!("supervisor.sh"), "supervisor.sh"])
             .args([bin, &base])
             .arg(opts.stop_limit.as_secs().max(1).to_string())
+            .envs(opts.env.iter().map(|(name, value)| (name, value)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .process_group(0)
@@ -430,6 +435,11 @@ impl Server {
             .collect();
         known.sort_by_key(|handle| controlled_segments(*handle).is_none());
         known.into_iter().map(segment_path).collect()
+    }
+
+    /// Directory of the programs of the server.
+    pub fn bin(&self) -> &Path {
+        &self.bin
     }
 
     /// The data directory.

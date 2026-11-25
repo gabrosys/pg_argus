@@ -1,0 +1,870 @@
+//! The jobs of a collector (design section 6.8) and its deadlines (3.3).
+//!
+//! A test worker of the hooks plays the launcher: `collect()` hands it a
+//! database, a role, the jobs and the deadlines. It registers a collector
+//! test worker, which connects, runs the jobs with the job runner of the
+//! library, and writes one line per job to the server log; the launcher ends
+//! it with `TerminateBackgroundWorker` at a deadline. Every case runs on a
+//! primary and on its standby.
+#![cfg(feature = "test-hooks")]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    reason = "a test reports a failure by panicking"
+)]
+
+mod harness;
+
+use std::fs;
+use std::os::unix::fs::FileExt as _;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+use harness::{Options, Server, kill, runs_in, wait_log, wait_until};
+
+const SIGTERM: i32 = 15;
+
+/// One job of a run.
+#[derive(Clone)]
+struct Job {
+    name: &'static str,
+    query: String,
+    query_ms: u32,
+    lock_ms: u32,
+    settings: bool,
+    flags: &'static str,
+    predicate: Option<&'static str>,
+}
+
+fn job(name: &'static str, query: &str) -> Job {
+    Job {
+        name,
+        query: query.to_owned(),
+        query_ms: 10_000,
+        lock_ms: 1_000,
+        settings: false,
+        flags: "",
+        predicate: None,
+    }
+}
+
+impl Job {
+    fn timeouts(self, query_ms: u32, lock_ms: u32) -> Job {
+        Job {
+            query_ms,
+            lock_ms,
+            ..self
+        }
+    }
+
+    fn settings(self) -> Job {
+        Job {
+            settings: true,
+            ..self
+        }
+    }
+
+    /// Flags of the test sink: `keep=N` rows in the line (3), `spin=US` of
+    /// busy work per row, `cap=N` rows, `mark` a line at the first row,
+    /// `fail6` an error at commit.
+    fn flags(self, flags: &'static str) -> Job {
+        Job { flags, ..self }
+    }
+
+    fn predicate(self, predicate: &'static str) -> Job {
+        Job {
+            predicate: Some(predicate),
+            ..self
+        }
+    }
+}
+
+/// What `collect()` gets.
+struct Request<'a> {
+    db: &'a str,
+    role: &'a str,
+    jobs: Vec<Job>,
+    connect_ms: u32,
+    run_ms: u32,
+    /// Time the collector waits, checking interrupts, before it connects.
+    hold_ms: u32,
+}
+
+impl Request<'_> {
+    fn jobs(jobs: Vec<Job>) -> Request<'static> {
+        Request {
+            db: "postgres",
+            role: "argus",
+            jobs,
+            connect_ms: 60_000,
+            run_ms: 120_000,
+            hold_ms: 0,
+        }
+    }
+}
+
+fn script(jobs: &[Job]) -> String {
+    jobs.iter()
+        .map(|job| {
+            assert!(!job.query.contains(['\t', '\n']), "{}", job.query);
+            format!(
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                job.name,
+                job.query_ms,
+                job.lock_ms,
+                u8::from(job.settings),
+                job.flags,
+                job.predicate.unwrap_or(""),
+                job.query
+            )
+        })
+        .collect()
+}
+
+/// Starts a run and returns its number.
+fn collect(server: &Server, request: &Request<'_>) -> u32 {
+    let run = server.psql(&format!(
+        "SELECT collect('{}', '{}', $jobs${}$jobs$, {}, {}, {})",
+        request.db,
+        request.role,
+        script(&request.jobs),
+        request.connect_ms,
+        request.run_ms,
+        request.hold_ms
+    ));
+    run.unwrap().parse().unwrap()
+}
+
+/// The log of a run that has ended.
+struct Run {
+    lines: Vec<String>,
+    /// The exit line of its collector.
+    exit: Option<String>,
+}
+
+fn prefix(run: u32) -> String {
+    format!("pg_argus test: run {run} ")
+}
+
+/// Waits for the end of `run`, as the launcher saw it.
+fn finished(server: &Server, run: u32) -> Run {
+    wait_log(server, &format!("{}launcher done", prefix(run)));
+    let log = server.log();
+    let lines: Vec<String> = log
+        .lines()
+        .filter(|line| line.contains(&prefix(run)))
+        .map(str::to_owned)
+        .collect();
+    let pid = lines
+        .iter()
+        .find_map(|line| line.split_once("collector pid "))
+        .map(|(_, pid)| pid.trim().to_owned());
+    let exit = pid.and_then(|pid| {
+        let pattern = format!("background worker \"pg_argus collector\" (PID {pid}) exited");
+        log.lines()
+            .find(|line| line.contains(&pattern))
+            .map(str::to_owned)
+    });
+    Run { lines, exit }
+}
+
+impl Run {
+    fn has(&self, text: &str) -> bool {
+        self.lines.iter().any(|line| line.contains(text))
+    }
+
+    /// The outcome line of job `name`, after `job NAME: `.
+    fn job(&self, name: &str) -> Outcome {
+        let marker = format!("job {name}: ");
+        let line = self
+            .lines
+            .iter()
+            .filter(|line| !line.ends_with(": first row"))
+            .find_map(|line| line.split_once(&marker))
+            .map(|(_, rest)| rest.to_owned())
+            .unwrap_or_else(|| panic!("no outcome of job {name}:\n{}", self.lines.join("\n")));
+        Outcome::parse(&line)
+    }
+
+    fn ran(&self, name: &str) -> bool {
+        self.has(&format!("job {name}: "))
+    }
+
+    /// Exit code of the collector, from the postmaster's line. Code 0 is
+    /// logged below the level of the test servers, so no line is 0.
+    fn exit_code(&self) -> u32 {
+        self.exit.as_ref().map_or(0, |line| {
+            line.rsplit_once("exit code ")
+                .map(|(_, code)| code.trim().parse().unwrap())
+                .unwrap()
+        })
+    }
+
+    fn assert_ran(&self, name: &str, kind: &str) -> Outcome {
+        let outcome = self.job(name);
+        assert_eq!(outcome.kind, kind, "job {name}:\n{}", self.lines.join("\n"));
+        outcome
+    }
+}
+
+#[derive(Debug)]
+struct Outcome {
+    /// `ok`, `capped`, `denied`, `error SQLSTATE` or `timeout SQLSTATE`.
+    kind: String,
+    rows: u64,
+    ms: u64,
+    peak: u64,
+    checks: u64,
+    values: String,
+}
+
+impl Outcome {
+    /// `KIND rows=N ms=N peak=N checks=N values=TEXT`
+    fn parse(line: &str) -> Outcome {
+        let (head, values) = line.split_once(" values=").expect("values");
+        let mut words = head.split(' ');
+        let mut kind = vec![];
+        let field = |name: &str, words: &mut dyn Iterator<Item = &str>| -> u64 {
+            let word = words.next().expect(name);
+            word.strip_prefix(&format!("{name}="))
+                .unwrap_or_else(|| panic!("{name} in {line}"))
+                .parse()
+                .unwrap()
+        };
+        let mut rest = vec![];
+        for word in words.by_ref() {
+            if word.starts_with("rows=") {
+                rest.push(word);
+                break;
+            }
+            kind.push(word);
+        }
+        let mut words = rest.into_iter().chain(words);
+        Outcome {
+            kind: kind.join(" "),
+            rows: field("rows", &mut words),
+            ms: field("ms", &mut words),
+            peak: field("peak", &mut words),
+            checks: field("checks", &mut words),
+            values: values.to_owned(),
+        }
+    }
+}
+
+const SETUP: &str = r"
+SET transaction_timeout = 0;
+-- The sessions of the tests, not the collector, which runs as argus.
+ALTER ROLE postgres SET transaction_timeout = 0;
+CREATE ROLE argus NOLOGIN;
+CREATE ROLE other NOLOGIN;
+GRANT other TO argus;
+CREATE TABLE public.t (a int);
+GRANT SELECT, INSERT ON public.t TO argus;
+CREATE SEQUENCE public.s;
+GRANT USAGE ON SEQUENCE public.s TO argus;
+CREATE FUNCTION public.become() RETURNS text LANGUAGE plpgsql
+    AS $$BEGIN SET ROLE other; RETURN current_user; END$$;
+CREATE DATABASE hang;
+CREATE FUNCTION collect(text, text, text, int, int, int) RETURNS int
+    LANGUAGE c STRICT AS 'pg_argus', 'pg_argus_test_collect_wrapper';
+";
+
+/// Lines of every test server. No autovacuum, whose transactions would
+/// count in the WAL check.
+const CONF: [&str; 1] = ["autovacuum = off"];
+
+/// A primary with the objects of the tests, and its standby.
+fn servers(options: &Options) -> (Server, Server) {
+    let primary = Server::start(options);
+    primary.psql(SETUP).unwrap();
+    let standby = primary.standby(options);
+    wait_until("the standby has the role", || {
+        standby
+            .psql("SELECT count(*) FROM pg_roles WHERE rolname = 'argus'")
+            .as_deref()
+            == Ok("1")
+    });
+    (primary, standby)
+}
+
+fn options(lines: &[&str]) -> Options {
+    let all: Vec<&str> = CONF.iter().chain(lines).copied().collect();
+    Options::conf(&all)
+}
+
+fn in_recovery(server: &Server) -> bool {
+    server.psql("SELECT pg_is_in_recovery()").as_deref() == Ok("t")
+}
+
+fn lsn(server: &Server) -> String {
+    server.psql("SELECT pg_current_wal_insert_lsn()").unwrap()
+}
+
+/// The transaction records of the primary's WAL between `from` and `to`.
+fn transaction_records(server: &Server, from: &str, to: &str) -> String {
+    let output = Command::new(server.bin().join("pg_waldump"))
+        .arg("-p")
+        .arg(server.data().join("pg_wal"))
+        .args(["-s", from, "-e", to, "-r", "Transaction"])
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// The jobs that read, refuse a write, and leave nothing to the next job.
+fn read_only_jobs() -> Vec<Job> {
+    let own_advisory_locks =
+        "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()";
+    vec![
+        job("show", "SHOW server_version_num"),
+        job(
+            "plain",
+            "SELECT count(*) > 0, pg_current_xact_id_if_assigned() IS NULL FROM pg_class",
+        ),
+        job(
+            "sleep",
+            "SELECT pg_sleep(0.2), pg_current_xact_id_if_assigned() IS NULL",
+        ),
+        job(
+            "settings",
+            "SELECT count(*) > 0, pg_current_xact_id_if_assigned() IS NULL FROM pg_settings",
+        )
+        .settings(),
+        job("insert", "INSERT INTO public.t VALUES (1)"),
+        job("after_insert", "SELECT 'next'"),
+        job(
+            "cte_insert",
+            "WITH w AS (INSERT INTO public.t VALUES (1) RETURNING a) SELECT a FROM w",
+        ),
+        job("nextval", "SELECT nextval('public.s')"),
+        job("after_nextval", "SELECT 'next'"),
+        job("set", "SET work_mem = '77MB'"),
+        job("after_set", "SELECT current_setting('work_mem')"),
+        job("set_config", "SELECT set_config('work_mem', '99MB', false)"),
+        job("after_set_config", "SELECT current_setting('work_mem')"),
+        job("lock", "SELECT pg_advisory_lock(42)"),
+        job("after_lock", own_advisory_locks),
+        job("lock_abort", "SELECT pg_advisory_lock(43), 1 / 0"),
+        job("after_lock_abort", own_advisory_locks),
+        job("set_role", "SELECT set_config('role', 'other', false)"),
+        job("set_role_in_function", "SELECT public.become()"),
+        job(
+            "session_authorization",
+            "SELECT set_config('session_authorization', 'other', false)",
+        ),
+        job("after_set_role", "SELECT current_user, session_user"),
+        job(
+            "read_write",
+            "SELECT set_config('transaction_read_only', 'off', false)",
+        ),
+        job("search_path", "SELECT current_setting('search_path')"),
+        job(
+            "job_settings",
+            "SELECT current_setting('jit'), current_setting('max_parallel_workers_per_gather'), \
+             current_setting('lock_timeout'), current_setting('transaction_timeout')",
+        )
+        .timeouts(3_000, 700),
+        job(
+            "settings_view",
+            "SELECT current_setting('lock_timeout'), current_setting('transaction_timeout')",
+        )
+        .settings(),
+        job("last", "SELECT 'last'"),
+    ]
+}
+
+/// Step 1 of the plan: the cases of 6.8 that run and refuse.
+#[test]
+fn jobs_read_and_refuse_on_a_primary_and_a_standby() {
+    let (primary, standby) = servers(&options(&[]));
+    // Without the restricted context, the role can take the other role.
+    assert_eq!(
+        primary
+            .psql("SET ROLE argus; SET ROLE other; SELECT current_user")
+            .as_deref(),
+        Ok("SET\nSET\nother")
+    );
+    for server in [&primary, &standby] {
+        let standby = in_recovery(server);
+        let from = lsn(&primary);
+        let run = finished(server, collect(server, &Request::jobs(read_only_jobs())));
+        primary.psql("CHECKPOINT").unwrap();
+        let to = lsn(&primary);
+        let context = run.lines.join("\n");
+
+        let version = server.psql("SHOW server_version_num").unwrap();
+        assert_eq!(run.assert_ran("show", "ok").values, version, "{context}");
+        assert_eq!(run.assert_ran("plain", "ok").values, "t|t");
+        assert_eq!(run.assert_ran("sleep", "ok").values, "|t");
+        assert_eq!(run.assert_ran("settings", "ok").values, "t|t");
+        // A plain write cannot be opened as a cursor; the others fail in the
+        // read-only transaction.
+        run.assert_ran("insert", "error 42P11");
+        run.assert_ran("cte_insert", "error 25006");
+        run.assert_ran("nextval", "error 25006");
+        run.assert_ran("set", "error 42P11");
+        assert_eq!(run.assert_ran("after_set", "ok").values, "4MB");
+        assert_eq!(run.assert_ran("set_config", "ok").values, "99MB");
+        assert_eq!(run.assert_ran("after_set_config", "ok").values, "4MB");
+        run.assert_ran("lock", "ok");
+        assert_eq!(run.assert_ran("after_lock", "ok").values, "0");
+        run.assert_ran("lock_abort", "error 22012");
+        assert_eq!(run.assert_ran("after_lock_abort", "ok").values, "0");
+        run.assert_ran("set_role", "denied");
+        run.assert_ran("set_role_in_function", "denied");
+        run.assert_ran("session_authorization", "denied");
+        assert_eq!(run.assert_ran("after_set_role", "ok").values, "argus|argus");
+        run.assert_ran("read_write", "error 25001");
+        assert_eq!(
+            run.assert_ran("search_path", "ok").values,
+            "pg_catalog, public, pg_temp"
+        );
+        // Step 2, with the transaction timeout at twice the query timeout.
+        assert_eq!(
+            run.assert_ran("job_settings", "ok").values,
+            "off|0|700ms|6s"
+        );
+        // A query of the settings views sees the server's values.
+        assert_eq!(run.assert_ran("settings_view", "ok").values, "0|0");
+        for name in ["after_insert", "after_nextval", "last"] {
+            run.assert_ran(name, "ok");
+        }
+        assert!(run.has("done"), "{context}");
+        assert_eq!(run.exit_code(), 0, "{context}");
+        if !standby {
+            assert_eq!(transaction_records(&primary, &from, &to), "", "{context}");
+        }
+        server.assert_no_crash_restart();
+    }
+
+    // Control of the WAL check: a query that assigns an ID writes a commit
+    // record. On the standby it fails.
+    let from = lsn(&primary);
+    let control = vec![job("xid", "SELECT txid_current()")];
+    let run = finished(&primary, collect(&primary, &Request::jobs(control.clone())));
+    run.assert_ran("xid", "ok");
+    primary.psql("CHECKPOINT").unwrap();
+    let records = transaction_records(&primary, &from, &lsn(&primary));
+    assert_eq!(records.matches("COMMIT").count(), 1, "{records}");
+    let run = finished(&standby, collect(&standby, &Request::jobs(control)));
+    run.assert_ran("xid", "error 25006");
+}
+
+/// Holds an AccessExclusiveLock on `public.t` on the primary for `seconds`,
+/// in a thread, until the lock is seen on `seen_on`.
+fn hold_table_lock<'s>(
+    scope: &'s std::thread::Scope<'s, '_>,
+    primary: &'s Server,
+    seen_on: &Server,
+    seconds: u32,
+) {
+    scope.spawn(move || {
+        primary
+            .psql(&format!(
+                "SET transaction_timeout = 0; BEGIN; LOCK TABLE public.t IN ACCESS EXCLUSIVE MODE;
+                 SELECT pg_sleep({seconds}); COMMIT;"
+            ))
+            .unwrap();
+    });
+    let held = |server: &Server| {
+        server
+            .psql(
+                "SELECT count(*) FROM pg_locks WHERE relation = 'public.t'::regclass
+                   AND mode = 'AccessExclusiveLock' AND granted",
+            )
+            .as_deref()
+            == Ok("1")
+    };
+    wait_until("the lock is held", || held(primary));
+    // The lock's WAL record reaches a standby once it is flushed, which a
+    // switch does.
+    primary.psql("SELECT pg_switch_wal()").unwrap();
+    wait_until("the lock is seen", || held(seen_on));
+}
+
+/// Step 1: the statement timer, the lock timeout, the server's transaction
+/// timeout, and the next job after each.
+#[test]
+fn timeouts_end_a_job_and_the_next_one_runs() {
+    let (primary, standby) = servers(&options(&["transaction_timeout = '1s'"]));
+    for server in [&primary, &standby] {
+        let run = std::thread::scope(|scope| {
+            hold_table_lock(scope, &primary, server, 8);
+            let jobs = vec![
+                job("statement", "SELECT pg_sleep(30)").timeouts(500, 1_000),
+                job("after_statement", "SELECT 'next'"),
+                job("lock", "SELECT count(*) FROM public.t").timeouts(10_000, 300),
+                job("after_lock", "SELECT 'next'"),
+                // Longer than the server's transaction timeout: the job's
+                // own one, 2 x 5 s, applies.
+                job("long", "SELECT pg_sleep(2)").timeouts(5_000, 1_000),
+                job("after_long", "SELECT 'next'"),
+                // Control: a query of the settings views keeps the server's
+                // transaction timeout, which ends the collector.
+                job(
+                    "settings_long",
+                    "SELECT pg_sleep(2) FROM pg_settings LIMIT 1",
+                )
+                .settings(),
+                job("never", "SELECT 'never'"),
+            ];
+            finished(server, collect(server, &Request::jobs(jobs)))
+        });
+        let context = run.lines.join("\n");
+        let statement = run.assert_ran("statement", "timeout 57014");
+        assert!((450..5_000).contains(&statement.ms), "{context}");
+        let lock = run.assert_ran("lock", "timeout 55P03");
+        assert!((250..5_000).contains(&lock.ms), "{context}");
+        run.assert_ran("long", "ok");
+        for name in ["after_statement", "after_lock", "after_long"] {
+            run.assert_ran(name, "ok");
+        }
+        assert!(!run.ran("settings_long") && !run.ran("never"), "{context}");
+        assert_eq!(run.exit_code(), 1, "{context}");
+        assert!(
+            server
+                .log()
+                .contains("FATAL:  terminating connection due to transaction timeout"),
+            "{context}"
+        );
+        server.assert_no_crash_restart();
+    }
+}
+
+/// Steps 2 and 3: conversion to text, the cap, the predicate, the memory of
+/// a million rows, and the interrupt checks of a large row.
+#[test]
+fn rows_are_converted_in_bounded_memory() {
+    let (primary, standby) = servers(&options(&[]));
+    let wide: Vec<String> = (0..20).map(|_| "repeat('x', 10000)".to_owned()).collect();
+    for server in [&primary, &standby] {
+        let jobs = vec![
+            job(
+                "types",
+                "SELECT 1::int, 'a b'::text, NULL::text, 1.5::numeric, true, '{1,2}'::int[], \
+                 '2024-01-02'::date",
+            ),
+            job(
+                "million",
+                "SELECT g, repeat('x', 100) FROM generate_series(1, 1000000) g",
+            )
+            .timeouts(120_000, 1_000)
+            .flags("keep=1"),
+            job("cap", "SELECT g FROM generate_series(1, 5000) g").flags("cap=1500"),
+            job("wide", &format!("SELECT {}", wide.join(", "))).flags("keep=0"),
+            job("one", "SELECT 'x'").flags("keep=0"),
+            job("predicate_true", "SELECT 'ran'").predicate("SELECT true"),
+            job("predicate_false", "SELECT 1 / 0").predicate("SELECT false"),
+            job("predicate_null", "SELECT 1 / 0").predicate("SELECT NULL::bool"),
+            job("predicate_error", "SELECT 'not run'").predicate("SELECT 1 / 0"),
+            job("predicate_type", "SELECT 'not run'").predicate("SELECT 1"),
+            job("last", "SELECT 'last'"),
+        ];
+        let run = finished(server, collect(server, &Request::jobs(jobs)));
+        let context = run.lines.join("\n");
+        assert_eq!(
+            run.assert_ran("types", "ok").values,
+            "1|a b|NULL|1.5|t|{1,2}|2024-01-02"
+        );
+        let million = run.assert_ran("million", "ok");
+        assert_eq!(million.rows, 1_000_000);
+        assert_eq!(million.values, format!("1|{}", "x".repeat(100)));
+        assert!(million.peak > 0 && million.peak < 8 << 20, "{context}");
+        // Per row and per batch at least.
+        assert!(million.checks >= 1_000_000, "{context}");
+        let cap = run.assert_ran("cap", "capped");
+        assert_eq!(cap.rows, 1_500);
+        // One row of 200 000 bytes has the checks of a small row, and one
+        // more per 64 KiB.
+        let one = run.assert_ran("one", "ok");
+        let wide = run.assert_ran("wide", "ok");
+        assert_eq!((one.rows, wide.rows), (1, 1));
+        assert_eq!(wide.checks, one.checks + 200_000 / 65_536, "{context}");
+        assert_eq!(run.assert_ran("predicate_true", "ok").values, "ran");
+        let skipped = run.assert_ran("predicate_false", "ok");
+        assert_eq!(skipped.rows, 0);
+        assert_eq!(run.assert_ran("predicate_null", "ok").rows, 0);
+        run.assert_ran("predicate_error", "error 22012");
+        run.assert_ran("predicate_type", "error 42804");
+        run.assert_ran("last", "ok");
+        assert_eq!(run.exit_code(), 0, "{context}");
+        server.assert_no_crash_restart();
+    }
+}
+
+/// Step 3: SIGTERM while the row loop runs Rust code that checks nothing
+/// itself ends the collector at the loop's own check.
+#[test]
+fn sigterm_in_the_row_loop_ends_the_collector() {
+    let (primary, standby) = servers(&options(&[]));
+    for server in [&primary, &standby] {
+        let jobs = vec![
+            // 20 ms of work per row, 20 s for the batch.
+            job("spin", "SELECT g FROM generate_series(1, 1000) g")
+                .timeouts(600_000, 1_000)
+                .flags("spin=20000,mark"),
+            job("never", "SELECT 'never'"),
+        ];
+        let run = collect(server, &Request::jobs(jobs));
+        wait_log(server, &format!("{}job spin: first row", prefix(run)));
+        let pid = server
+            .worker_pid("pg_argus collector")
+            .expect("the collector");
+        let sent = Instant::now();
+        kill(pid, SIGTERM);
+        wait_until("the collector ends", || !runs_in(pid, &server.data()));
+        let took = sent.elapsed();
+        let run = finished(server, run);
+        let context = run.lines.join("\n");
+        assert!(took < Duration::from_millis(500), "{took:?}\n{context}");
+        assert!(!run.ran("never"), "{context}");
+        assert_eq!(run.exit_code(), 1, "{context}");
+        server.assert_no_crash_restart();
+    }
+}
+
+/// The deadline and its time from the launcher's line.
+fn deadline(run: &Run) -> (String, u64) {
+    let line = run
+        .lines
+        .iter()
+        .find_map(|line| line.split_once(" deadline "))
+        .map(|(_, rest)| rest.to_owned())
+        .unwrap_or_else(|| panic!("no deadline:\n{}", run.lines.join("\n")));
+    // "connect passed 1503 ms after the start"
+    let words: Vec<&str> = line.split(' ').collect();
+    (words[0].to_owned(), words[2].parse().unwrap())
+}
+
+fn assert_ended_at(run: &Run, phase: &str, limit_ms: u64) {
+    let context = run.lines.join("\n");
+    let (found, ms) = deadline(run);
+    assert_eq!(found, phase, "{context}");
+    assert!(
+        (limit_ms..limit_ms + 1_000).contains(&ms),
+        "{ms} ms\n{context}"
+    );
+    assert!(run.has("collector stopped"), "{context}");
+    assert_eq!(run.exit_code(), 1, "{context}");
+}
+
+fn sleeping_job() -> Vec<Job> {
+    vec![job("sleep", "SELECT pg_sleep(60)").timeouts(600_000, 1_000)]
+}
+
+/// Step 4: a collector that hangs in its connection or in a job is ended at
+/// the deadline.
+#[test]
+fn the_deadlines_end_the_collector() {
+    let (primary, standby) = servers(&options(&[]));
+
+    // The database lock that InitPostgres waits for. A standby replays no
+    // lock on a database object (lock.c logs relation locks only), so it
+    // waits before the connection there.
+    let run = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            primary
+                .psql("BEGIN; ALTER DATABASE hang RENAME TO hang2; SELECT pg_sleep(6); ROLLBACK;")
+                .unwrap();
+        });
+        wait_until("the database is locked", || {
+            primary
+                .psql(
+                    "SELECT count(*) FROM pg_locks l JOIN pg_database d ON l.objid = d.oid
+                      WHERE l.locktype = 'object' AND d.datname = 'hang'
+                        AND l.mode = 'AccessExclusiveLock'",
+                )
+                .as_deref()
+                == Ok("1")
+        });
+        let request = Request {
+            db: "hang",
+            connect_ms: 1_500,
+            ..Request::jobs(vec![job("never", "SELECT 'never'")])
+        };
+        finished(&primary, collect(&primary, &request))
+    });
+    assert_ended_at(&run, "connect", 1_500);
+    assert!(!run.ran("never"));
+    // Control: without the lock the collector connects. The default connect
+    // deadline: a first connection can take longer than 1.5 s on a loaded
+    // machine.
+    let request = Request {
+        db: "hang",
+        ..Request::jobs(vec![job("after", "SELECT current_database()")])
+    };
+    let run = finished(&primary, collect(&primary, &request));
+    assert_eq!(run.assert_ran("after", "ok").values, "hang");
+
+    for server in [&primary, &standby] {
+        let held = Request {
+            connect_ms: 1_500,
+            hold_ms: 60_000,
+            ..Request::jobs(vec![job("never", "SELECT 'never'")])
+        };
+        let run = finished(server, collect(server, &held));
+        assert_ended_at(&run, "connect", 1_500);
+        assert!(!run.ran("never"));
+
+        let sleeping = Request {
+            run_ms: 1_500,
+            ..Request::jobs(sleeping_job())
+        };
+        let run = finished(server, collect(server, &sleeping));
+        assert_ended_at(&run, "run", 1_500);
+        assert!(!run.ran("sleep"));
+        server.assert_no_crash_restart();
+    }
+}
+
+/// The LD_PRELOAD library that shifts the wall clock, built once per test
+/// process.
+fn clock_shim() -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let shim = dir.join(format!("clockshim-{}.so", std::process::id()));
+    if !shim.exists() {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/clockshim.c");
+        let status = Command::new("cc")
+            .args(["-shared", "-fPIC", "-O2", "-Wall", "-Werror", "-o"])
+            .arg(&shim)
+            .arg(source)
+            .status()
+            .unwrap();
+        assert!(status.success(), "cc");
+    }
+    shim
+}
+
+/// A file of 8 bytes, the shift of the wall clock in seconds.
+fn clock_file() -> PathBuf {
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "clock-{}-{}",
+        std::process::id(),
+        COUNT.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::write(&path, 0_i64.to_ne_bytes()).unwrap();
+    path
+}
+
+/// Sets the shift in place: a truncated file would make the mapping fault.
+fn shift_clock(file: &Path, seconds: i64) {
+    let file = fs::OpenOptions::new().write(true).open(file).unwrap();
+    file.write_all_at(&seconds.to_ne_bytes(), 0).unwrap();
+}
+
+/// Step 4: a wall clock set back an hour postpones PostgreSQL's statement
+/// timer and moves neither deadline.
+#[test]
+fn a_wall_clock_set_back_moves_no_deadline() {
+    let shim = clock_shim();
+    let primary_clock = clock_file();
+    let standby_clock = clock_file();
+    let with_clock = |file: &Path| Options {
+        env: vec![
+            ("LD_PRELOAD".to_owned(), shim.display().to_string()),
+            (
+                "PG_ARGUS_TEST_CLOCK_FILE".to_owned(),
+                file.display().to_string(),
+            ),
+        ],
+        ..options(&[])
+    };
+    let primary = Server::start(&with_clock(&primary_clock));
+    primary.psql(SETUP).unwrap();
+    let standby = primary.standby(&with_clock(&standby_clock));
+    wait_until("the standby has the role", || {
+        standby
+            .psql("SELECT count(*) FROM pg_roles WHERE rolname = 'argus'")
+            .as_deref()
+            == Ok("1")
+    });
+
+    for (server, clock) in [(&primary, &primary_clock), (&standby, &standby_clock)] {
+        let timed = |run_ms| Request {
+            run_ms,
+            ..Request::jobs(vec![
+                job("sleep", "SELECT pg_sleep(60)").timeouts(5_000, 1_000),
+            ])
+        };
+        // Control: with the shim but no shift, the statement timer fires.
+        let run = finished(server, collect(server, &timed(12_000)));
+        let sleep_job = run.assert_ran("sleep", "timeout 57014");
+        assert!((4_900..7_000).contains(&sleep_job.ms), "{sleep_job:?}");
+
+        // The shift must come before the timer would fire, 5 s after the
+        // start of the job; the test sees the connection late on a loaded
+        // machine, so it shifts at once and checks that it was in time.
+        let run = collect(server, &timed(8_000));
+        let asked = Instant::now();
+        wait_log(server, &format!("{}connected", prefix(run)));
+        shift_clock(clock, -3_600);
+        assert!(
+            asked.elapsed() < Duration::from_secs(4),
+            "the shift came {:?} after the start of the run",
+            asked.elapsed()
+        );
+        let run = finished(server, run);
+        assert!(!run.ran("sleep"), "{}", run.lines.join("\n"));
+        assert_ended_at(&run, "run", 8_000);
+
+        let held = Request {
+            connect_ms: 3_000,
+            hold_ms: 60_000,
+            ..Request::jobs(vec![job("never", "SELECT 'never'")])
+        };
+        let run = finished(server, collect(server, &held));
+        assert_ended_at(&run, "connect", 3_000);
+        shift_clock(clock, 0);
+        server.assert_no_crash_restart();
+    }
+}
+
+/// Step 5: a superuser session role runs nothing.
+#[test]
+fn a_superuser_session_role_runs_nothing() {
+    let (primary, standby) = servers(&options(&[]));
+    for server in [&primary, &standby] {
+        let request = Request {
+            role: "postgres",
+            ..Request::jobs(vec![job("never", "SELECT 'never'")])
+        };
+        let run = finished(server, collect(server, &request));
+        let context = run.lines.join("\n");
+        assert!(run.has("superuser session role, no job runs"), "{context}");
+        assert!(!run.ran("never"), "{context}");
+        assert_eq!(run.exit_code(), 0, "{context}");
+        server.assert_no_crash_restart();
+    }
+}
+
+/// An error in step 6 ends the collector with exit code 1.
+#[test]
+fn an_error_at_commit_ends_the_collector() {
+    let (primary, standby) = servers(&options(&[]));
+    for server in [&primary, &standby] {
+        let jobs = vec![
+            job("first", "SELECT 'first'"),
+            job("commit", "SELECT 'fails at commit'").flags("fail6"),
+            job("never", "SELECT 'never'"),
+        ];
+        let run = finished(server, collect(server, &Request::jobs(jobs)));
+        let context = run.lines.join("\n");
+        run.assert_ran("first", "ok");
+        assert!(run.has("job commit: exit"), "{context}");
+        assert!(!run.ran("never"), "{context}");
+        assert_eq!(run.exit_code(), 1, "{context}");
+        server.assert_no_crash_restart();
+    }
+}

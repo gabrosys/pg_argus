@@ -15,6 +15,8 @@ use pgrx::bgworkers::{BackgroundWorkerBuilder, BgWorkerStartTime};
 use pgrx::guc::{GucContext, GucFlags, GucRegistry, GucSetting};
 use pgrx::prelude::*;
 
+mod collector;
+
 /// PID of the process whose allocations all fail, 0 for none.
 static FAILING_PID: AtomicI32 = AtomicI32::new(0);
 
@@ -51,8 +53,9 @@ unsafe extern "C-unwind" fn assign_alloc_in_hook(newval: bool, _extra: *mut c_vo
     }
 }
 
-/// Defines the settings of the tests.
+/// Defines the settings of the tests, and requests their shared memory.
 pub(crate) fn register_gucs() {
+    collector::register();
     // SAFETY: called from _PG_init. Both hooks have the signature of
     // GucBoolAssignHook and do not raise; the second one ends the postmaster
     // when its allocation fails, which is its purpose.

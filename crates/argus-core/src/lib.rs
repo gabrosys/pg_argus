@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod clock;
+pub mod collector;
 pub mod convert;
 pub mod definition;
 pub mod gotext;
