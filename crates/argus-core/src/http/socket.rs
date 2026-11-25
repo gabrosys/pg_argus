@@ -213,7 +213,7 @@ fn is_addr_specific(e: &io::Error) -> bool {
     )
 }
 
-fn elapsed(start: UInstant, now: UInstant) -> Duration {
+pub(super) fn elapsed(start: UInstant, now: UInstant) -> Duration {
     match (start, now) {
         (UInstant::Exact(a), UInstant::Exact(b)) => b.saturating_duration_since(a),
         _ => Duration::ZERO,
