@@ -226,6 +226,13 @@ const EXCEPTIONS: &[(&str, Why, usize)] = &[
     ("usage/mapped_metrics_mapping", Why::MetricsMappingKey, 1),
 ];
 
+/// Every sample that CNPG exports metrics of and pg_argus refuses, with the
+/// section of the design that states it.
+const REFUSED: &[(&str, &str)] = &[
+    // `!!binary` text that is not UTF-8.
+    ("name/description_invalid_utf8", "5"),
+];
+
 /// A series with the label values compared as a sorted set.
 type Unpaired = (String, &'static str, Vec<String>, Vec<String>, Val);
 
@@ -410,6 +417,7 @@ fn every_sample_matches_cnpg() {
     let mut counts = Counts::default();
     let mut problems = Vec::new();
     let mut observed: Vec<(String, Why, usize)> = Vec::new();
+    let mut refused: Vec<&str> = Vec::new();
     for sample in samples.as_array().unwrap() {
         let name = sample["name"].as_str().unwrap();
         let yaml = sample["yaml"].as_str().unwrap();
@@ -427,6 +435,9 @@ fn every_sample_matches_cnpg() {
         });
         let Some(c) = compiled else {
             counts.refused += 1;
+            if !sample["metrics"].as_array().unwrap().is_empty() {
+                refused.push(name);
+            }
             continue;
         };
         if !query_runs(&sample["predicate"]) {
@@ -474,6 +485,8 @@ fn every_sample_matches_cnpg() {
         problems.join("\n")
     );
     eprintln!("{counts:?}");
+    let listed: Vec<&str> = REFUSED.iter().map(|(name, _)| *name).collect();
+    assert_eq!(refused, listed, "refused, with metrics in CNPG");
     let listed: Vec<(String, Why, usize)> = EXCEPTIONS
         .iter()
         .map(|(n, w, k)| ((*n).to_owned(), *w, *k))

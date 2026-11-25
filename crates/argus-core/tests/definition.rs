@@ -1576,6 +1576,25 @@ fn unknown_keys_are_ignored() {
     }
 }
 
+/// The order of errors that the documentation of the module states.
+#[test]
+fn the_keys_of_a_mapping_are_read_before_its_values() {
+    for (input, line) in [
+        // A bad value of an earlier key, and then a key that is repeated, is
+        // not text, or is in a mapping that is merged.
+        ("a:\n  query: [x]\n  name: n\n  name: n\n", 4),
+        ("a:\n  query: [x]\n  ? [k]\n  : v\n", 3),
+        ("a:\n  query: [x]\n  <<:\n    ? [k]\n    : v\n", 4),
+        ("a:\n  query: [x]\n  <<:\n    name: n\n    name: n\n", 5),
+        // Of values, the first; what is below a value is part of it.
+        ("a:\n  query: [x]\n  name: [y]\n", 2),
+        ("a:\n  query: [x]\nb:\n  name: n\n  name: n\n", 2),
+    ] {
+        let e = parse_file(input.as_bytes()).unwrap_err();
+        assert_eq!(e.line(), Some(line), "{input:?}: {e}");
+    }
+}
+
 #[test]
 fn repeated_keys_are_compared_as_go_does() {
     for (input, message) in [

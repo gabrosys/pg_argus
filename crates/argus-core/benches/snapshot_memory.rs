@@ -2,7 +2,9 @@
 //!
 //! `cargo bench --bench snapshot_memory` builds two shapes of 50 000 series
 //! through the public API (compile, `RunBuilder`, `Snapshot::apply`,
-//! `Encoder`), and the first shape again at 500 000 series. Each scenario runs
+//! `Encoder`), and the first shape again at 500 000 series. A scenario runs
+//! every query twice, the second time with other values, and S5 holds for the
+//! highest resident growth of the two rounds and their exports. Each one runs
 //! in a child process of its own, so that the resident figures of one do not
 //! carry the heap of another. With `--bench` and a scenario name only that
 //! scenario runs: `mix`, `own-labels`, `mix-500k`.
@@ -126,6 +128,9 @@ fn resident() -> usize {
 
 const FILE_KEYS: [&str; 4] = ["mix", "own-labels", "mix-500k", "all"];
 
+/// The label names of [`Kind::Own`], 10 bytes each as in real queries.
+const OWN_LABELS: [&str; 4] = ["tablespace", "schemaname", "clientaddr", "backend_id"];
+
 /// S5: the private memory of the launcher at 50 000 series.
 const S5_BYTES: usize = 96 * 1024 * 1024;
 
@@ -176,7 +181,7 @@ impl Kind {
                 y.push_str("  - h: {usage: HISTOGRAM}\n");
             }
             Self::Own => {
-                for n in ["a", "b", "c", "d"] {
+                for n in OWN_LABELS {
                     label(&mut y, n);
                 }
                 y.push_str("  - v: {usage: COUNTER}\n");
@@ -196,7 +201,11 @@ impl Kind {
             }
             Self::Backend => s(&["datname", "usename", "state", "application_name", "n"]),
             Self::Histogram => s(&["datname", "bucket_of", "h", "h_bucket", "h_sum", "h_count"]),
-            Self::Own => s(&["a", "b", "c", "d", "v"]),
+            Self::Own => {
+                let mut c = s(&OWN_LABELS);
+                c.push("v".to_owned());
+                c
+            }
         }
     }
 }
@@ -207,13 +216,14 @@ enum Cell {
     Float(f64),
 }
 
-/// The cells of row `i`, in the order of [`Kind::columns`].
-fn row(kind: Kind, part: usize, i: usize) -> Vec<Cell> {
+/// The cells of row `i`, in the order of [`Kind::columns`]. `add` is added to
+/// the values, so that a later run has the same series with other values.
+fn row(kind: Kind, part: usize, i: usize, add: i64) -> Vec<Cell> {
     let t = |s: String| Cell::Text(s);
     match kind {
         Kind::Table => {
             let mut r = vec![t("public".to_owned()), t(format!("table_{part}_{i:07}"))];
-            r.extend((0..20).map(|k| Cell::Int((i * 31 + k) as i64)));
+            r.extend((0..20).map(|k| Cell::Int(add + (i * 31 + k) as i64)));
             r
         }
         Kind::Backend => vec![
@@ -221,7 +231,7 @@ fn row(kind: Kind, part: usize, i: usize) -> Vec<Cell> {
             t(format!("user{}", i % 250)),
             t(["active", "idle", "idle in transaction"][i % 3].to_owned()),
             t(format!("app_{i:06}")),
-            Cell::Int(i as i64),
+            Cell::Int(add + i as i64),
         ],
         Kind::Histogram => {
             let bounds: Vec<String> = (0..15)
@@ -236,14 +246,14 @@ fn row(kind: Kind, part: usize, i: usize) -> Vec<Cell> {
                 t(format!("{{{}}}", bounds.join(","))),
                 t(format!("{{{}}}", counts.join(","))),
                 Cell::Float(i as f64 * 0.25),
-                Cell::Int(100 + i as i64),
+                Cell::Int(add + 100 + i as i64),
             ]
         }
         // 32 bytes each: "x" + 31 characters that differ per row and label.
         Kind::Own => ["a", "b", "c", "d"]
             .iter()
             .map(|n| t(format!("{n}{i:031}")))
-            .chain([Cell::Int(i as i64)])
+            .chain([Cell::Int(add + i as i64)])
             .collect(),
     }
 }
@@ -315,16 +325,9 @@ fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
 
-fn scenario(name: &str) {
-    let series = if name == "mix-500k" { 500_000 } else { 50_000 };
-    let (parts, text) = shape(name, series);
-    println!("== {name}: {series} series");
-    println!("shape: {text}");
-
-    let live0 = live();
-    let resident0 = resident();
-    let calls0 = CALLS.load(Ordering::Relaxed);
-    let mut snapshot = Snapshot::new(10 * series);
+/// Runs every query of the shape once and applies the results. Gives the
+/// time that `apply` takes.
+fn run_all(snapshot: &mut Snapshot, parts: &[Part], series: usize, at: u64, add: i64) -> Duration {
     let mut apply_time = Duration::ZERO;
     let mut defs: Vec<(&str, Arc<QueryDef>, Compiled)> = Vec::new();
     for (n, p) in parts.iter().enumerate() {
@@ -342,7 +345,7 @@ fn scenario(name: &str) {
         let mut b = RunBuilder::new(c, limits);
         b.columns(&names).unwrap();
         for i in 0..p.rows {
-            let cells = row(p.kind, n, i);
+            let cells = row(p.kind, n, i, add);
             let values: Vec<Value<'_>> = cells
                 .iter()
                 .map(|c| match c {
@@ -357,25 +360,55 @@ fn scenario(name: &str) {
         let started = Instant::now();
         let key = EntryKey::new(p.query, p.database.as_str());
         snapshot.hold(key.clone(), Arc::clone(def));
-        let applied = snapshot.apply(&key, &def.fingerprint, 1_000, result);
+        let applied = snapshot.apply(&key, &def.fingerprint, at, result);
         assert_eq!(applied, Applied::Replaced);
         apply_time += started.elapsed();
     }
-    drop(defs);
+    apply_time
+}
+
+/// The highest resident growth that a scenario saw.
+struct Resident {
+    start: usize,
+    highest: usize,
+}
+
+impl Resident {
+    /// Prints the growth at this point.
+    fn note(&mut self, when: &str, series: usize) {
+        let growth = resident().saturating_sub(self.start);
+        self.highest = self.highest.max(growth);
+        println!(
+            "resident growth {when}: {growth} B total ({:.1} MiB), {:.0} B per series",
+            mib(growth),
+            growth as f64 / series as f64
+        );
+    }
+}
+
+fn scenario(name: &str) {
+    let series = if name == "mix-500k" { 500_000 } else { 50_000 };
+    let (parts, text) = shape(name, series);
+    println!("== {name}: {series} series");
+    println!("shape: {text}");
+
+    let live0 = live();
+    let mut memory = Resident {
+        start: resident(),
+        highest: 0,
+    };
+    let calls0 = CALLS.load(Ordering::Relaxed);
+    let mut snapshot = Snapshot::new(10 * series);
+    let apply_time = run_all(&mut snapshot, &parts, series, 1_000, 0);
     let held = snapshot.series_total();
     assert_eq!(held, series, "the shape gave another number of series");
     let allocated = live() - live0;
-    let resident_growth = resident().saturating_sub(resident0);
     let calls = CALLS.load(Ordering::Relaxed) - calls0;
     println!(
         "allocated: {allocated} B total, {:.0} B per series ({calls} allocator calls)",
         allocated as f64 / series as f64
     );
-    println!(
-        "resident growth: {resident_growth} B total ({:.1} MiB), {:.0} B per series",
-        mib(resident_growth),
-        resident_growth as f64 / series as f64
-    );
+    memory.note("after the first round", series);
     println!("Snapshot::apply, all entries: {:.1} ms", ms(apply_time));
 
     // The first reader after a change computes what is dropped as duplicates;
@@ -397,6 +430,8 @@ fn scenario(name: &str) {
         iter_extra,
         ms(second_time)
     );
+
+    memory.note("after the first iteration", series);
 
     let encoder = Encoder {
         max_points: 2_000,
@@ -445,14 +480,50 @@ fn scenario(name: &str) {
         "extra memory during export: {encode_extra} B encoding (one request at a time), \
          {iter_extra} B first iter"
     );
+    memory.note("after the encoding", series);
+
+    // The same series with other values: each result is merged into its
+    // entry, and the series it replaces are released.
+    let before = live();
+    reset_peak();
+    let apply_time = run_all(&mut snapshot, &parts, series, 2_000, 1);
+    assert_eq!(snapshot.series_total(), series);
+    let extra = peak().saturating_sub(before);
+    let left = live().abs_diff(before);
+    println!(
+        "second round: Snapshot::apply, all entries {:.1} ms; peak +{extra} B (one result at a \
+         time, with its rows); {left} B differ after the release",
+        ms(apply_time)
+    );
+    // The counters go on, and the kept bookkeeping fits the new series.
+    assert!(
+        snapshot
+            .iter()
+            .filter_map(|e| e.start_unix_nanos)
+            .all(|start| start == 1_000)
+    );
+    assert_eq!(snapshot.iter().count(), series);
+    // No series is held twice.
+    assert!(left < allocated / 100, "{left} B are not released");
+    memory.note("after the second round", series);
+    let mut cursor = Cursor::start_after(None);
+    while encoder
+        .next_request(&snapshot, &resource, 3_000_000_000, &mut cursor)
+        .is_some()
+    {}
+    memory.note("after its encoding", series);
     drop(snapshot);
 
+    let resident_growth = memory.highest;
     if name != "mix-500k" {
         assert!(
             resident_growth < S5_BYTES,
             "S5: resident growth {resident_growth} B is not below 96 MiB"
         );
-        println!("S5: resident growth below 96 MiB: ok");
+        println!(
+            "S5: highest resident growth {:.1} MiB, below 96 MiB: ok",
+            mib(resident_growth)
+        );
     } else {
         println!("S5 does not apply at 500 000 series (tier L); not asserted");
     }

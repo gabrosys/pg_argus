@@ -17,6 +17,7 @@ mod common;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Instant;
 
 use argus_core::definition::Compiled;
 use argus_core::otlp::split::{Halves, halve_logs, halve_metrics};
@@ -1096,6 +1097,30 @@ fn extra_attributes_are_added_and_cannot_override_the_table() {
     assert_eq!(get(&r, "env"), Some("prod"));
     let n = names(&r);
     assert_eq!(&n[n.len() - 2..], ["team", "env"]);
+}
+
+#[test]
+fn many_extra_attributes_take_linear_time() {
+    let time = |n: usize| {
+        let extra_guc: Vec<(String, String)> =
+            (0..n).map(|i| pair(&format!("key{i}"), "v")).collect();
+        let input = ResourceInput {
+            extra_env: extra_guc.clone(),
+            extra_guc,
+            ..ResourceInput::default()
+        };
+        let runs = (0..3).map(|_| {
+            let started = Instant::now();
+            let r = Resource::new(&input);
+            let took = started.elapsed();
+            // Each key once, after the two of the table.
+            assert_eq!(r.attributes().len(), n + 2);
+            took
+        });
+        runs.min().unwrap()
+    };
+    let (few, many) = (time(500), time(5000));
+    assert!(many < few * 25, "500 attributes {few:?}, 5000 {many:?}");
 }
 
 #[test]

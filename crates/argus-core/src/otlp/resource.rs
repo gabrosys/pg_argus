@@ -1,5 +1,6 @@
 //! Resource attributes (design sections 4.6 and 9.6).
 
+use std::collections::HashSet;
 use std::error::Error;
 use std::fmt;
 
@@ -114,10 +115,9 @@ impl Resource {
         }
         push("host.name", input.host_name.clone());
         push("db.system.name", "postgresql".to_owned());
+        let mut taken: HashSet<&str> = TABLE_KEYS.into_iter().collect();
         for (key, value) in input.extra_guc.iter().chain(&input.extra_env) {
-            let taken = TABLE_KEYS.contains(&key.as_str())
-                || attributes.iter().any(|(have, _)| have == key);
-            if !key.is_empty() && !taken {
+            if !key.is_empty() && taken.insert(key) {
                 attributes.push((key.clone(), value.clone()));
             }
         }

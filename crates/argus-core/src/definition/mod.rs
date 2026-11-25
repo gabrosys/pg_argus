@@ -11,8 +11,9 @@
 //!   `metric_mapping` (6.2). One that cannot be read is ignored with a
 //!   warning, as CNPG accepts the file.
 //! - Only one error of a file is reported: of the keys that a mapping has, the
-//!   first in the file, with a key that a mapping repeats before the values of
-//!   that mapping.
+//!   first in the file, with a key that a mapping repeats, or that is not
+//!   text, before the values of that mapping. The keys of the mappings that it
+//!   merges come before its values too.
 //!
 //! What the texts mean is not checked here: whether the SQL is valid, whether
 //! `runonserver` is a range, or whether a name can be sent to PostgreSQL. A
