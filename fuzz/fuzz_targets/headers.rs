@@ -13,7 +13,8 @@ use argus_core::http::retry::parse_retry_after;
 use argus_core::otlp::parse_resource_attributes;
 use libfuzzer_sys::fuzz_target;
 
-const RESERVED: [&str; 7] = [
+// The list of `endpoint.rs`, which is private there.
+const RESERVED: [&str; 14] = [
     "content-type",
     "content-encoding",
     "content-length",
@@ -21,6 +22,13 @@ const RESERVED: [&str; 7] = [
     "transfer-encoding",
     "connection",
     "user-agent",
+    "expect",
+    "accept-encoding",
+    "te",
+    "trailer",
+    "upgrade",
+    "keep-alive",
+    "proxy-connection",
 ];
 
 fuzz_target!(|data: &[u8]| {
