@@ -146,10 +146,31 @@ impl Bench {
     }
 
     fn run(&self, body: &str, limit: Duration) -> Result<Vec<IpAddr>, LookupError> {
-        let r = self.getent(body).lookup(&host(), limit);
+        self.lookup(&self.getent(body), limit)
+    }
+
+    fn lookup(
+        &self,
+        g: &Getent<Arc<TestWait>>,
+        limit: Duration,
+    ) -> Result<Vec<IpAddr>, LookupError> {
+        self.timed(g, limit).0
+    }
+
+    /// A lookup and how long it took. A test that measures makes its `Getent`
+    /// first and does not count it: writing the script can take seconds on a
+    /// busy disk.
+    fn timed(
+        &self,
+        g: &Getent<Arc<TestWait>>,
+        limit: Duration,
+    ) -> (Result<Vec<IpAddr>, LookupError>, Duration) {
+        let t = Instant::now();
+        let r = g.lookup(&host(), limit);
+        let took = t.elapsed();
         assert_eq!(self.slot(), 0);
         assert_eq!(children(), Vec::<i32>::new());
-        r
+        (r, took)
     }
 }
 
@@ -175,11 +196,11 @@ fn unavailable(r: Result<Vec<IpAddr>, LookupError>) -> String {
     }
 }
 
-/// Waits until `ok`, at most 5 s.
+/// Waits until `ok`, at most [`LONG`]: what it waits for can need the disk.
 fn until(what: &str, ok: impl Fn() -> bool) {
     let t = Instant::now();
     while !ok() {
-        assert!(t.elapsed() < SECOND * 5, "no {what}");
+        assert!(t.elapsed() < LONG, "no {what}");
         thread::sleep(Duration::from_millis(2));
     }
 }
@@ -321,10 +342,10 @@ fn full_answer_then_silence_times_out() {
 fn times_out(b: &Bench, body: &str) {
     let limit = Duration::from_millis(200);
     let mut best = Duration::MAX;
+    let g = b.getent(body);
     for _ in 0..5 {
-        let t = Instant::now();
-        assert_eq!(b.run(body, limit), Err(LookupError::Timeout));
-        let took = t.elapsed();
+        let (r, took) = b.timed(&g, limit);
+        assert_eq!(r, Err(LookupError::Timeout));
         assert!(took >= limit, "{took:?}");
         assert!(took < limit + SECOND, "{took:?}");
         best = best.min(took);
@@ -357,10 +378,10 @@ fn closed_output_does_not_mean_exit() {
 #[test]
 fn child_that_exits_some_time_after_closing_its_output_succeeds() {
     let b = bench("closed-exit");
-    let t = Instant::now();
-    let r = b.run(&format!("{ONE}\nexec 1>&-\nsleep 0.15"), LONG);
+    let g = b.getent(&format!("{ONE}\nexec 1>&-\nsleep 0.15"));
+    let (r, took) = b.timed(&g, LONG);
     assert_eq!(r.unwrap(), ips(&["192.0.2.1"]));
-    assert!(t.elapsed() >= Duration::from_millis(150));
+    assert!(took >= Duration::from_millis(150), "{took:?}");
 }
 
 #[test]
@@ -411,12 +432,13 @@ fn flood_is_killed_at_once() {
         "exec cat /dev/zero",
     ] {
         let mut best = Duration::MAX;
+        let g = b.getent(body);
         for _ in 0..5 {
-            let t = Instant::now();
-            let why = failed(b.run(body, LONG));
+            let (r, took) = b.timed(&g, LONG);
+            let why = failed(r);
             assert!(why.contains("64 KiB"), "{why}");
-            assert!(t.elapsed() < SECOND);
-            best = best.min(t.elapsed());
+            assert!(took < SECOND, "{took:?}");
+            best = best.min(took);
         }
         println!("best of five: {best:?} for {body:?}");
         assert!(best < PROMPT, "{best:?}");
@@ -431,6 +453,7 @@ fn shutdown_during(name: &str, body: &str) {
     let mut best = Duration::MAX;
     for i in 0..5 {
         let b = bench(&format!("{name}-{i}"));
+        let g = b.getent(body);
         let wait = b.wait.clone();
         let ready = b.file("ready");
         let h = thread::spawn(move || {
@@ -440,7 +463,7 @@ fn shutdown_during(name: &str, body: &str) {
             wait.request_shutdown();
             at
         });
-        let r = b.getent(body).lookup(&host(), LONG);
+        let r = g.lookup(&host(), LONG);
         let back = Instant::now();
         let took = back.duration_since(h.join().unwrap());
         assert_eq!(r, Err(LookupError::Shutdown));
@@ -480,6 +503,7 @@ fn no_lookup_starts_after_a_shutdown() {
 #[test]
 fn wakes_without_a_shutdown_do_not_end_the_lookup() {
     let b = bench("wakes");
+    let g = b.getent(&format!("sleep 0.15\n{ONE}\nexec 1>&-\nsleep 0.15"));
     let wait = b.wait.clone();
     let h = thread::spawn(move || {
         for _ in 0..30 {
@@ -487,7 +511,7 @@ fn wakes_without_a_shutdown_do_not_end_the_lookup() {
             thread::sleep(Duration::from_millis(10));
         }
     });
-    let r = b.run(&format!("sleep 0.15\n{ONE}\nexec 1>&-\nsleep 0.15"), LONG);
+    let r = b.lookup(&g, LONG);
     h.join().unwrap();
     assert_eq!(r.unwrap(), ips(&["192.0.2.1"]));
     assert!(b.wait.wakes() > 0);
@@ -498,16 +522,13 @@ fn wakes_without_a_shutdown_do_not_end_the_lookup() {
 #[test]
 fn slot_holds_the_child_while_it_runs() {
     let b = bench("slot");
+    let g = b.getent(&format!("echo $$ > \"$cd_dir/pid\"\nsleep 0.1\n{ONE}"));
     let slot = b.slot;
     let me = thread::spawn(move || {
         until("pid", || slot.load(Ordering::SeqCst) != 0);
         slot.load(Ordering::SeqCst)
     });
-    b.run(
-        &format!("echo $$ > \"$cd_dir/pid\"\nsleep 0.1\n{ONE}"),
-        LONG,
-    )
-    .unwrap();
+    b.lookup(&g, LONG).unwrap();
     let pid = b.read("pid").trim().parse::<i32>().unwrap();
     assert_eq!(me.join().unwrap(), pid);
 }
@@ -928,6 +949,7 @@ fn core_limit_is_zero_in_the_child_and_unchanged_in_the_parent() {
         failed(g.lookup(&host(), LONG));
         assert_eq!(core_soft(), soft);
         // While the child runs, a kill at the limit, and after it.
+        let g = b.getent("exec sleep 60");
         let seen = thread::scope(|s| {
             let slot = b.slot;
             let h = s.spawn(move || {
@@ -936,7 +958,7 @@ fn core_limit_is_zero_in_the_child_and_unchanged_in_the_parent() {
                 core_soft()
             });
             assert_eq!(
-                b.run("exec sleep 60", Duration::from_millis(300)),
+                b.lookup(&g, Duration::from_millis(300)),
                 Err(LookupError::Timeout)
             );
             h.join().unwrap()

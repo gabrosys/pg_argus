@@ -47,8 +47,9 @@ use rustls::{
     ProtocolVersion, RootCertStore, ServerConfig, ServerConnection, StreamOwned,
     SupportedProtocolVersion,
 };
-use ureq::config::Config;
+use ureq::config::{Config, ConfigBuilder};
 use ureq::http::Uri;
+use ureq::typestate::AgentScope;
 use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
 use ureq::unversioned::transport::{Connector, NextTimeout};
 use ureq::{Agent, Error, Timeout};
@@ -334,15 +335,24 @@ fn client_with(
     settings: &TlsSettings,
     timeout: Option<Duration>,
 ) -> Result<Client, TlsError> {
+    let config = Config::builder().timeout_global(timeout);
+    client_of(addr, settings, config)
+}
+
+/// A client with what `config` sets, and what every client here has.
+fn client_of(
+    addr: SocketAddr,
+    settings: &TlsSettings,
+    config: ConfigBuilder<AgentScope>,
+) -> Result<Client, TlsError> {
     let wait = Arc::new(TestWait::new().unwrap());
     let sock = SocketConnector::new(wait.clone());
     let mode = sock.interrupt_mode();
     let tls = TlsConnector::new(settings)?;
-    let config = Config::builder()
+    let config = config
         .http_status_as_error(false)
         .proxy(None)
         .max_redirects(0)
-        .timeout_global(timeout)
         .build();
     Ok(Client {
         agent: Agent::with_parts(config, sock.chain(tls), Fixed(addr)),
@@ -1130,6 +1140,16 @@ fn second_request_gets_its_own_answer(
     dir: &str,
     first: fn(&mut Tls),
 ) {
+    second_request_of(Config::builder(), versions, dir, first);
+}
+
+/// [`second_request_gets_its_own_answer`] for a client with this `config`.
+fn second_request_of(
+    config: ConfigBuilder<AgentScope>,
+    versions: &[&'static SupportedProtocolVersion],
+    dir: &str,
+    first: fn(&mut Tls),
+) {
     let dir = scratch(dir);
     let ca = root("ca");
     let srv = leaf(&ca, &["localhost"]);
@@ -1144,7 +1164,7 @@ fn second_request_gets_its_own_answer(
         }
         until_closed(&mut s);
     });
-    let c = client(addr, &settings(&ca, &dir));
+    let c = client_of(addr, &settings(&ca, &dir), config).unwrap();
     assert_eq!(c.get("localhost").unwrap(), "first");
     // The server's thread of the first connection may still be writing.
     thread::sleep(Duration::from_millis(100));
@@ -1177,6 +1197,47 @@ fn ten_thousand_filler_bytes_after_an_answer_end_the_connection() {
             let mut data = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst".to_vec();
             data.extend_from_slice(&[b'x'; 10_000]);
             s.write_all(&data).unwrap();
+            s.flush().unwrap();
+        });
+    }
+}
+
+/// The stale answer is in records of its own that came with the first one,
+/// and is longer than what rustls reads at a time: some of it is in the input
+/// of the transport below, and nowhere else. The two tests above have all of
+/// it in the input of the TLS transport, which ureq looks at itself.
+#[test]
+fn a_stale_answer_in_the_input_of_the_socket_is_not_the_next_one() {
+    let _l = lock();
+    for (name, v) in [("below13", ONLY_13), ("below12", ONLY_12)] {
+        second_request_gets_its_own_answer(v, name, |s| {
+            // Both records are sent by the one flush.
+            let mut w = s.conn.writer();
+            w.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst")
+                .unwrap();
+            let pad = "x".repeat(6000);
+            w.write_all(
+                format!("HTTP/1.1 200 OK\r\nX-Pad: {pad}\r\nContent-Length: 5\r\n\r\nSTALE")
+                    .as_bytes(),
+            )
+            .unwrap();
+            s.flush().unwrap();
+        });
+    }
+}
+
+const FIRST: &str = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst";
+
+/// The first answer fills the input buffer of the TLS transport to the byte,
+/// so that the stale one of the same record stays in rustls, decrypted.
+#[test]
+fn a_stale_answer_that_rustls_has_decrypted_is_not_the_next_one() {
+    let _l = lock();
+    for (name, v) in [("plain13", ONLY_13), ("plain12", ONLY_12)] {
+        let config = Config::builder().input_buffer_size(FIRST.len());
+        second_request_of(config, v, name, |s| {
+            s.write_all(format!("{FIRST}{}", FIRST.replace("first", "STALE")).as_bytes())
+                .unwrap();
             s.flush().unwrap();
         });
     }
