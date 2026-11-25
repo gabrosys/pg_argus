@@ -150,7 +150,6 @@ fn errors_without_a_response_are_retried_except_a_shutdown() {
     let errors = [
         (PostError::Connect(cause()), Reason::Connect),
         (PostError::Timeout(cause()), Reason::Timeout),
-        (PostError::Tls(cause()), Reason::Tls),
         (PostError::Lookup(cause()), Reason::Lookup),
         (
             PostError::LookupUnavailable(cause()),
@@ -167,6 +166,54 @@ fn errors_without_a_response_are_retried_except_a_shutdown() {
         let c = classify(&Err(PostError::Shutdown), signal, 0);
         assert_eq!((c.action, c.reason), (Action::Stop, Reason::Shutdown));
     }
+}
+
+#[test]
+fn a_tls_error_blocks_logs_and_is_retried_for_metrics() {
+    let e = Err(PostError::Tls(cause()));
+    let c = classify(&e, Signal::Logs, 0);
+    assert_eq!((c.action, c.reason), (Action::Block, Reason::Tls));
+    let c = classify(&e, Signal::Metrics, 0);
+    assert_eq!((c.action, c.reason), (Action::Retry(None), Reason::Tls));
+}
+
+#[test]
+fn logs_blocked_by_a_tls_error_drop_nothing_and_keep_the_cause() {
+    let e = PostError::Tls(cause());
+    let e2 = e.clone();
+    let f = fx(move |_, _| Err(e2.clone()));
+    let body = logs_body(&ids(5));
+    let o = f.send(&body, 5, Signal::Logs, Deadline::None);
+    assert_eq!(
+        o.state,
+        State::Blocked {
+            reason: Reason::Tls
+        }
+    );
+    assert_eq!((o.accepted, o.rejected, o.dropped, o.unsent), (0, 0, 0, 5));
+    assert_eq!(o.leftover, Leftover::Whole);
+    assert_eq!(o.last_failure, Some(Failure::Error(e)));
+    assert_eq!(f.poster.calls().len(), 1);
+    assert!(f.wait.waits().is_empty());
+}
+
+#[test]
+fn metrics_retry_a_tls_error_until_the_deadline() {
+    let f = fx_with(
+        |_, _| Err(PostError::Tls(cause())),
+        Duration::ZERO,
+        &[],
+        secs(5),
+    );
+    let o = f.send(
+        &metrics_body(&ids(3)),
+        3,
+        Signal::Metrics,
+        f.deadline(secs(10)),
+    );
+    assert_eq!(o.state, State::Expired);
+    assert_eq!(o.unsent, 3);
+    assert!(f.poster.calls().len() > 1);
 }
 
 #[test]
@@ -1153,7 +1200,12 @@ fn logs_in_the_last_row_are_blocked_and_nothing_is_dropped() {
         let f = fx(move |_, _| status(code));
         let body = logs_body(&ids(5));
         let o = f.send(&body, 5, Signal::Logs, Deadline::None);
-        assert_eq!(o.state, State::Blocked { status: code });
+        assert_eq!(
+            o.state,
+            State::Blocked {
+                reason: Reason::Status(code)
+            }
+        );
         assert_eq!((o.accepted, o.rejected, o.dropped, o.unsent), (0, 0, 0, 5));
         assert_eq!(o.leftover, Leftover::Whole);
         assert_eq!(f.poster.calls().len(), 1);
@@ -1209,7 +1261,12 @@ fn logs_that_are_half_delivered_report_the_rest_so_that_nothing_is_sent_twice() 
         }
     });
     let o = f.send(&logs_body(&ids(10)), 10, Signal::Logs, Deadline::None);
-    assert_eq!(o.state, State::Blocked { status: 401 });
+    assert_eq!(
+        o.state,
+        State::Blocked {
+            reason: Reason::Status(401)
+        }
+    );
     assert_eq!((o.accepted, o.rejected, o.dropped, o.unsent), (5, 0, 0, 5));
     let Leftover::Parts(parts) = &o.leftover else {
         panic!("{:?}", o.leftover)
@@ -1236,7 +1293,12 @@ fn the_rest_of_a_blocked_split_keeps_its_order() {
         }
     });
     let o = f.send(&logs_body(&ids(4)), 4, Signal::Logs, Deadline::None);
-    assert_eq!(o.state, State::Blocked { status: 401 });
+    assert_eq!(
+        o.state,
+        State::Blocked {
+            reason: Reason::Status(401)
+        }
+    );
     assert_eq!((o.accepted, o.unsent), (1, 3));
     let Leftover::Parts(parts) = &o.leftover else {
         panic!("{:?}", o.leftover)
@@ -1272,21 +1334,17 @@ fn logs_with_a_deadline_stop_at_it_and_drop_nothing() {
 }
 
 #[test]
-fn errors_that_come_from_the_configuration_are_retried_with_their_reason() {
-    for (e, reason) in [
-        (
-            PostError::LookupUnavailable(cause()),
-            Reason::LookupUnavailable,
-        ),
-        (PostError::Tls(cause()), Reason::Tls),
-    ] {
-        let e2 = e.clone();
-        let f = fx(move |_, n| if n < 2 { Err(e2.clone()) } else { status(200) });
-        let o = f.send(&logs_body(&ids(2)), 2, Signal::Logs, Deadline::None);
-        assert_eq!(o.state, State::Done);
-        assert_eq!(o.last_failure, Some(Failure::Error(e.clone())));
-        assert_eq!(classify(&Err(e), Signal::Logs, 0).reason, reason);
-    }
+fn an_unavailable_lookup_is_retried_with_its_reason() {
+    let e = PostError::LookupUnavailable(cause());
+    let e2 = e.clone();
+    let f = fx(move |_, n| if n < 2 { Err(e2.clone()) } else { status(200) });
+    let o = f.send(&logs_body(&ids(2)), 2, Signal::Logs, Deadline::None);
+    assert_eq!(o.state, State::Done);
+    assert_eq!(o.last_failure, Some(Failure::Error(e.clone())));
+    assert_eq!(
+        classify(&Err(e), Signal::Logs, 0).reason,
+        Reason::LookupUnavailable
+    );
 }
 
 // ---- a real client ----

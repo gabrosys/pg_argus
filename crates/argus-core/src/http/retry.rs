@@ -16,6 +16,7 @@
 //! | connection error, timeout | [`Action::Retry`] | same |
 //! | 400, 413 | [`Action::Split`] | same |
 //! | any other status | [`Action::Drop`] | [`Action::Block`] |
+//! | TLS failure | [`Action::Retry`] | [`Action::Block`] |
 //! | shutdown | [`Action::Stop`] | same |
 //!
 //! The failures of [`PostError`] that have no row of their own are decided
@@ -28,15 +29,12 @@
 //!   condition is one of the configuration, and the exporter logs it with
 //!   its own [`Reason`]; nothing is lost, because the data stays queued until
 //!   an operator fixes it, and a reload picks the fix up.
-//! - `Tls` is a connection error too: the handshake or the certificate
-//!   failed before anything was sent, and the "every other status" row speaks
-//!   of statuses, which no TLS failure has. A certificate that expired and is
-//!   renewed later lets the logs through again with no loss, as the test of
-//!   section 13.5 asks. A retried request is sent again after at most 60 s
-//!   (the cap of the backoff), which is the default of
-//!   `pg_argus.otlp_blocked_retry`; with a lower setting recovery takes up to
-//!   60 s, and a reload does not cut the wait, as it does for a blocked
-//!   export.
+//! - `Tls` is a configuration error in the sense of the last row: an
+//!   expired certificate or a wrong CA is repaired by an operator, and
+//!   section 13.5 has the logs resume without loss "within
+//!   `pg_argus.otlp_blocked_retry`", the bound of a blocked export, which
+//!   is also left right after a reload. So for logs it blocks, and nothing is
+//!   dropped. Metrics retry it as a connection error until the deadline.
 //! - `Protocol` (the answer is not HTTP/1.1, or the request cannot be made)
 //!   is retried as a connection error: a proxy or a server that is being
 //!   replaced answers this way for a while.
@@ -195,7 +193,13 @@ pub fn classify(result: &Result<Response, PostError>, signal: Signal, now_unix: 
         }
         Err(PostError::Connect(_)) => retry(Reason::Connect),
         Err(PostError::Timeout(_)) => retry(Reason::Timeout),
-        Err(PostError::Tls(_)) => retry(Reason::Tls),
+        Err(PostError::Tls(_)) => Class {
+            action: match signal {
+                Signal::Metrics => Action::Retry(None),
+                Signal::Logs => Action::Block,
+            },
+            reason: Reason::Tls,
+        },
         Err(PostError::Lookup(_)) => retry(Reason::Lookup),
         Err(PostError::LookupUnavailable(_)) => retry(Reason::LookupUnavailable),
         Err(PostError::Shutdown) => Class {
@@ -545,11 +549,12 @@ pub enum State {
     /// [`SendOutcome::unsent`]. Metrics only, but the last send of the logs
     /// exporter has a deadline too, and nothing is dropped then either.
     Expired,
-    /// Logs only: the server answered with a status that the operator has to
-    /// fix (the last row of the table). Nothing was dropped.
+    /// Logs only: a status of the last row of the table, or a TLS failure,
+    /// which the operator has to fix. Nothing was dropped.
     Blocked {
-        /// The status of the response.
-        status: u16,
+        /// [`Reason::Status`] or [`Reason::Tls`]; the cause of a TLS failure
+        /// is in [`SendOutcome::last_failure`].
+        reason: Reason,
     },
     /// A shutdown ended it.
     Stopped,
@@ -792,7 +797,7 @@ impl<P: Poster> Sender<P> {
                         drop(prepared);
                         stack.push(part);
                         out.state = State::Blocked {
-                            status: result.as_ref().map_or(0, |r| r.status),
+                            reason: class.reason,
                         };
                         break 'parts;
                     }
