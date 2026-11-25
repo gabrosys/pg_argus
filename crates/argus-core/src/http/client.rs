@@ -606,7 +606,7 @@ fn lookup_error(error: &LookupError) -> PostError {
 
 fn phase(timeout: Timeout) -> &'static str {
     match timeout {
-        Timeout::Resolve => "resolving the host name",
+        Timeout::Resolve => "waiting for the host name lookup",
         Timeout::Connect => "connecting",
         Timeout::SendRequest => "sending the request",
         Timeout::SendBody => "sending the body",
@@ -630,7 +630,10 @@ fn classify(error: Error, last_lookup: Option<LookupError>) -> PostError {
         return PostError::Tls(Cause::new(tls));
     }
     match error {
-        Error::Timeout(t) => PostError::Timeout(Cause::new(phase(t))),
+        Error::Timeout(t) => match last_lookup {
+            Some(e @ LookupError::Timeout) => lookup_error(&e),
+            _ => PostError::Timeout(Cause::new(phase(t))),
+        },
         Error::HostNotFound => match last_lookup {
             Some(e) => lookup_error(&e),
             None => PostError::Lookup(Cause::new("host name not found")),
@@ -761,6 +764,12 @@ mod tests {
                 Error::HostNotFound,
                 Some(LookupError::Timeout),
                 |e| matches!(e, PostError::Timeout(_)),
+            ),
+            (
+                "lookup timeout under the limit of the request",
+                Error::Timeout(Timeout::Global),
+                Some(LookupError::Timeout),
+                |e| matches!(e, PostError::Timeout(c) if c.as_str().contains("name lookup")),
             ),
             ("host not found", Error::HostNotFound, None, |e| {
                 matches!(e, PostError::Lookup(_))

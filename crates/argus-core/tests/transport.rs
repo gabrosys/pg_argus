@@ -284,6 +284,10 @@ fn exit_2_is_not_found_also_with_output() {
         b.run(&format!("{ONE}\nexit 2"), LONG),
         Err(LookupError::NotFound)
     );
+    // glibc's getent exits with 2 for EAI_AGAIN too.
+    let text = b.run("exit 2", LONG).unwrap_err().to_string();
+    assert!(text.contains("not found"), "{text}");
+    assert!(text.contains("no answer from the name server"), "{text}");
 }
 
 #[test]

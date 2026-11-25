@@ -300,7 +300,8 @@ impl Drop for CoreLimit {
 /// runs, which storage that does not answer can delay (design S3).
 ///
 /// - Exit status 0 with at least one address succeeds. Status 2 is
-///   [`LookupError::NotFound`]. Any other end, output above 64 KiB and output
+///   [`LookupError::NotFound`]; glibc's `getent` exits with it also when the
+///   name server does not answer before its own limit. Any other end, output above 64 KiB and output
 ///   without an address are [`LookupError::Failed`].
 /// - At the limit the child is killed and the result is
 ///   [`LookupError::Timeout`], whatever it wrote before.

@@ -334,6 +334,17 @@ impl Lookup for Failing {
     }
 }
 
+/// A lookup that times out and counts.
+#[derive(Debug)]
+struct TimesOut(Arc<AtomicUsize>);
+
+impl Lookup for TimesOut {
+    fn lookup(&self, _: &HostName, _: Duration) -> Result<Vec<IpAddr>, LookupError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Err(LookupError::Timeout)
+    }
+}
+
 struct Fx {
     wait: Arc<TestWait>,
     cache: Arc<AddressCache>,
@@ -1043,6 +1054,39 @@ fn lookup_failures_are_lookup_errors_and_timeouts_are_timeouts() {
         };
         assert_eq!(got, want, "{err:?}: {e:?}");
     }
+}
+
+#[test]
+fn a_lookup_that_times_out_is_named_in_the_message_also_when_remembered() {
+    let _l = lock();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (wait, cache) = fx_with(TimesOut(calls.clone()), Arc::new(TestWait::new().unwrap()));
+    let c = Client::new(options(&name_url(4318, "http")), wait, cache).unwrap();
+    // The clock of the cache does not move, so the second failure is the
+    // first one, remembered.
+    for what in ["first", "remembered"] {
+        let e = post(&c, b"x", 5 * SECOND).unwrap_err();
+        assert!(matches!(e, PostError::Timeout(_)), "{what}: {e:?}");
+        let text = e.to_string();
+        assert!(text.contains("name lookup"), "{what}: {text}");
+        assert!(!text.contains("exchanging data"), "{what}: {text}");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_timeout_after_a_lookup_that_succeeded_does_not_name_the_lookup() {
+    let _l = lock();
+    let s = Server::start(Arc::new(|_, _| {
+        thread::sleep(scaled(Duration::from_secs(1)));
+        Next::Close
+    }));
+    let f = fx();
+    let c = client(&f, &name_url(s.addr.port(), "http"));
+    let e = post(&c, b"x", scaled(ms(300))).unwrap_err();
+    assert!(matches!(e, PostError::Timeout(_)), "{e:?}");
+    assert!(!e.to_string().contains("lookup"), "{e}");
+    assert_eq!(f.lookups.calls.load(Ordering::SeqCst), 1);
 }
 
 #[test]

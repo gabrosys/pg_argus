@@ -13,12 +13,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use ureq::Error;
 use ureq::config::Config;
 use ureq::http::Uri;
 use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
 use ureq::unversioned::transport::NextTimeout;
 use ureq::unversioned::transport::time::Duration as UreqDuration;
+use ureq::{Error, Timeout};
 
 use super::wait::Wait;
 use crate::clock::{Clock, Mono};
@@ -122,7 +122,8 @@ pub enum LookupError {
     Shutdown,
     /// The limit passed before the lookup ended.
     Timeout,
-    /// The name has no address, or the answer was empty.
+    /// The name has no address, the answer was empty, or the name server did
+    /// not answer: `getent` exits with status 2 for the last one too.
     NotFound,
     /// No lookup can run here: there is no `getent`, or the postmaster is
     /// PID 1. The text says which.
@@ -137,7 +138,7 @@ impl fmt::Display for LookupError {
         match self {
             Self::Shutdown => f.write_str("host name lookup interrupted by shutdown"),
             Self::Timeout => f.write_str("host name lookup timed out"),
-            Self::NotFound => f.write_str("host name not found"),
+            Self::NotFound => f.write_str("host name not found, or no answer from the name server"),
             Self::Unavailable(why) => write!(f, "host name lookup unavailable: {why}"),
             Self::Failed(why) => write!(f, "host name lookup failed: {why}"),
         }
@@ -436,7 +437,8 @@ impl AddressCache {
             self.addresses(&name, limit).map_err(|e| {
                 *lock(&self.last_error) = Some(e.clone());
                 match e {
-                    LookupError::Timeout => Error::Timeout(timeout.reason),
+                    // The lookup ran out of time, whichever limit it had.
+                    LookupError::Timeout => Error::Timeout(Timeout::Resolve),
                     LookupError::Shutdown => Error::Other(Box::new(e)),
                     LookupError::NotFound
                     | LookupError::Unavailable(_)

@@ -439,7 +439,7 @@ fn resolver_maps_errors() {
     f.script.push(Err(LookupError::Timeout));
     assert!(matches!(
         resolve(&f, "http://c.example/", secs(5)),
-        Err(ureq::Error::Timeout(ureq::Timeout::PerCall))
+        Err(ureq::Error::Timeout(ureq::Timeout::Resolve))
     ));
     f.script.push(Err(LookupError::Shutdown));
     match resolve(&f, "http://d.example/", secs(5)) {
@@ -452,6 +452,13 @@ fn resolver_maps_errors() {
         other => panic!("{other:?}"),
     }
     assert_eq!(f.cache.last_error(), Some(LookupError::Shutdown));
+}
+
+#[test]
+fn not_found_names_both_causes_of_getent_status_2() {
+    let text = LookupError::NotFound.to_string();
+    assert!(text.contains("not found"), "{text}");
+    assert!(text.contains("no answer from the name server"), "{text}");
 }
 
 #[test]
@@ -596,18 +603,27 @@ fn every_failure_kind_falls_back_to_previous_addresses() {
 }
 
 #[test]
-fn timeout_uses_the_reason_of_the_attempt() {
+fn timeout_names_the_lookup_whatever_limited_the_attempt() {
     let f = fixture();
     f.script.push(Err(LookupError::Timeout));
     let uri: Uri = "http://a.example/".parse().unwrap();
-    let t = NextTimeout {
-        reason: ureq::Timeout::Resolve,
-        ..next(secs(5))
-    };
-    assert!(matches!(
-        f.cache.resolve(&uri, &Config::default(), t),
-        Err(ureq::Error::Timeout(ureq::Timeout::Resolve))
-    ));
+    // The first one is the lookup, the others are the failure remembered.
+    for reason in [
+        ureq::Timeout::Resolve,
+        ureq::Timeout::Global,
+        ureq::Timeout::PerCall,
+    ] {
+        let t = NextTimeout {
+            reason,
+            ..next(secs(5))
+        };
+        assert!(matches!(
+            f.cache.resolve(&uri, &Config::default(), t),
+            Err(ureq::Error::Timeout(ureq::Timeout::Resolve))
+        ));
+        assert_eq!(f.cache.last_error(), Some(LookupError::Timeout));
+    }
+    assert_eq!(f.script.calls().len(), 1);
 }
 
 #[test]

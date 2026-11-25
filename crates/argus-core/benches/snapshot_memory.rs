@@ -48,6 +48,7 @@ use argus_core::otlp::{Cursor, Encoder, Resource, ResourceInput};
 use argus_core::result::{Limits, RunBuilder, RunResult};
 use argus_core::snapshot::{Applied, EntryKey, QueryDef, RunFailure, Snapshot};
 use argus_core::value::Value;
+use rustix::param::page_size;
 
 /// The system allocator, counting what is live, its peak and the calls.
 struct Counting;
@@ -126,12 +127,11 @@ fn peak() -> usize {
     PEAK.load(Ordering::Relaxed)
 }
 
-/// Resident bytes of this process. The page size is 4 KiB on the machine of
-/// the recorded run, which the output states.
+/// Resident bytes of this process, which the kernel counts in pages.
 fn resident() -> usize {
     let statm = std::fs::read_to_string("/proc/self/statm").unwrap();
     let pages: usize = statm.split_whitespace().nth(1).unwrap().parse().unwrap();
-    pages * 4096
+    pages * page_size()
 }
 
 const SCENARIOS: [&str; 5] = ["mix", "own-labels", "mix-500k", "bytes", "wide-histograms"];
@@ -398,6 +398,16 @@ struct Resident {
 }
 
 impl Resident {
+    /// Starts at the resident memory now and prints the page size, which the
+    /// figures are multiples of.
+    fn start() -> Self {
+        println!("page size: {} B", page_size());
+        Self {
+            start: resident(),
+            highest: 0,
+        }
+    }
+
     /// Prints the growth at this point.
     fn note(&mut self, when: &str, series: usize) {
         let growth = resident().saturating_sub(self.start);
@@ -417,10 +427,7 @@ fn scenario(name: &str) {
     println!("shape: {text}");
 
     let live0 = live();
-    let mut memory = Resident {
-        start: resident(),
-        highest: 0,
-    };
+    let mut memory = Resident::start();
     let calls0 = CALLS.load(Ordering::Relaxed);
     let mut snapshot = Snapshot::new(10 * series);
     if name == "mix-500k" {
@@ -780,10 +787,7 @@ fn wide_histograms() {
         snapshot.hold(key.clone(), Arc::clone(&def));
     }
     let empty = live();
-    let mut memory = Resident {
-        start: resident(),
-        highest: 0,
-    };
+    let mut memory = Resident::start();
     reset_peak();
     let mut largest_result = 0;
     // The second round has all entries again, and the third one smaller
