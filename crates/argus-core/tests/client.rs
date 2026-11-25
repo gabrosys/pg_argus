@@ -1393,6 +1393,48 @@ fn an_answer_without_reading_is_the_answer() {
 }
 
 #[test]
+fn an_answer_at_the_headers_and_a_slow_drain_is_accepted() {
+    let _l = lock();
+    for tls in [false, true] {
+        let e = early(tls, |s, _, stop| {
+            // The 200 comes at the headers; the body is read in two reads of
+            // 256 KiB per 200 ms, so that the client waits for room for
+            // seconds, each time less than the grace of a send.
+            answer(s, 200);
+            let mut got = 0;
+            while got < 8 * MIB {
+                let n = read_some(s, 256 * 1024) + read_some(s, 256 * 1024);
+                if n == 0 {
+                    break;
+                }
+                got += n;
+                thread::sleep(ms(200));
+            }
+            hold(stop);
+        });
+        let r = post(&e.client, &body_of(8 * MIB), 20 * SECOND)
+            .unwrap_or_else(|err| panic!("tls {tls}: {err}"));
+        assert_eq!(r.status, 200, "tls {tls}");
+    }
+}
+
+#[test]
+fn a_413_without_reading_ends_the_send_after_about_a_second() {
+    let _l = lock();
+    for tls in [false, true] {
+        let e = early(tls, |s, _, stop| {
+            answer(s, 413);
+            hold(stop);
+        });
+        let start = Instant::now();
+        let r = post(&e.client, &body_of(8 * MIB), 8 * SECOND).unwrap();
+        let took = start.elapsed();
+        assert_eq!(r.status, 413, "tls {tls}");
+        assert!(took >= ms(900) && took < 2 * SECOND, "tls {tls}: {took:?}");
+    }
+}
+
+#[test]
 fn a_401_before_the_body_is_read_is_the_answer() {
     early_answer(&[MIB, 8 * MIB], 401, |s, _, stop| {
         read_some(s, 1);

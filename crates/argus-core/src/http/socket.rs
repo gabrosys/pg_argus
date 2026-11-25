@@ -34,6 +34,11 @@
 //! closed for it, but it is never open for another request. After `EPIPE` or
 //! `ECONNRESET` with no answer, that read gives the error of the send.
 //!
+//! A full buffer alone does not cut a request: a server may answer at the
+//! headers and still read the body. With an answer pending, a send waits for
+//! room for up to one second in all (any bytes sent start it again) before
+//! it stops for the answer. A closed side of the peer stops it at once.
+//!
 //! An interim answer (1xx) ends no send: a server that asks for the body gets
 //! it. Under TLS the bytes can also be a session ticket, which only the layer
 //! above can tell, so it sends through [`SendSome`] and decides itself.
@@ -620,7 +625,16 @@ enum SendStep {
     Broken(Errno),
 }
 
+/// How long a send waits for room, with an answer pending and no progress,
+/// before the request is cut short for it.
+const GRACE: Duration = Duration::from_secs(1);
+
 /// One send of the start of `data`, with the waits for room before it.
+///
+/// With an answer pending (`watch`), a full buffer does not cut the request
+/// at once: a server may answer at the headers and still read the body, so
+/// the send waits for room up to [`GRACE`] in all. The call ends at the first
+/// bytes sent, so that any progress starts the grace again.
 fn send_step<W: Wait>(
     fd: &OwnedFd,
     wait: &W,
@@ -635,6 +649,8 @@ fn send_step<W: Wait>(
     } else {
         Interest::Write
     };
+    // The end of the grace, once an answer is seen.
+    let mut grace: Option<Mono> = None;
     loop {
         if mode == Interrupt::OnShutdown && wait.shutdown_requested() {
             return Err(interrupted());
@@ -644,6 +660,17 @@ fn send_step<W: Wait>(
             Ok(n) => return Ok(SendStep::Bytes(n)),
             Err(Errno::INTR) => {}
             Err(Errno::AGAIN) => {
+                if let Some(end) = grace {
+                    // Only room matters now: the answer is known.
+                    match wait_for(wait, fd, Interest::Write, end.min(deadline), mode)? {
+                        Step::Ready => {}
+                        Step::TimedOut if Mono::now() >= deadline => {
+                            return Err(Error::Timeout(reason));
+                        }
+                        Step::TimedOut => return Ok(SendStep::Input),
+                    }
+                    continue;
+                }
                 match wait_for(wait, fd, interest, deadline, mode)? {
                     Step::Ready => {}
                     Step::TimedOut => return Err(Error::Timeout(reason)),
@@ -651,7 +678,9 @@ fn send_step<W: Wait>(
                 // The wait does not say which of the two it found.
                 if watch {
                     match peek(fd, &mut [0_u8; 1]) {
-                        Ok(_) => return Ok(SendStep::Input),
+                        // The peer closed its side: nothing more to wait for.
+                        Ok(0) => return Ok(SendStep::Input),
+                        Ok(_) => grace = Some(Mono::now().saturating_add(GRACE)),
                         Err(Errno::AGAIN) => {}
                         Err(e @ (Errno::PIPE | Errno::CONNRESET)) => {
                             return Ok(SendStep::Broken(e));
