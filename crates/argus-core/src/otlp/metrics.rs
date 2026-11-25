@@ -78,14 +78,24 @@ pub struct EncodedRequest {
 /// and stops at the position it started after, which it includes.
 ///
 /// The cursor holds no reference to the snapshot, and the snapshot may
-/// change between two requests. What comes next is decided by the position of
-/// the last series that was taken, see [`Position`]: an entry that was added
-/// is sent in this export when it is after that position, or, in the part
-/// after the wrap, when it is before the starting position; an entry that
-/// was removed is not; a series that stays where it is, in an entry that
-/// stays, is sent once. A series never comes twice for a position that only
-/// grows, so the export ends. A series that moves to another index of its
-/// entry may be missed, or sent twice, in that export.
+/// change between two requests. What comes next is decided by the identity of
+/// the last series that was taken, see [`Position`]. A series that is
+/// exported from the beginning to the end of the export is sent once,
+/// whatever happens to the others. One that is added is sent when the export
+/// has not passed its place; one that is removed is not. No place of the
+/// order comes twice, so the export ends.
+///
+/// There is one exception. Of several entries that have a series of the same
+/// name and attributes, or a name with several instrument kinds, the first
+/// wins (design section 6.3), and the winner can change during an export:
+/// when the first entry was already sent and stops being exported, the series
+/// of a later entry takes its place and is sent too. The same name and
+/// attributes are then in the export twice, with one timestamp and the values
+/// of both entries, or a name has points of both kinds. When an earlier entry
+/// appears behind the export, the later one is dropped before it is sent, and
+/// the name and attributes are missing from this export. The next export has
+/// one winner again. Freezing the winners for the time of an export would
+/// cost a bit per series and a copy of the entries that go away.
 #[derive(Debug, Clone)]
 pub struct Cursor {
     start: Option<Position>,
@@ -117,6 +127,17 @@ impl Cursor {
     #[must_use]
     pub const fn is_done(&self) -> bool {
         self.done
+    }
+
+    /// The points that the export still has to send, which are unsent when it
+    /// stops here (design sections 9.3 and 10.1). Nothing is encoded, so
+    /// points that [`EncodedRequest::dropped`] would count are among them.
+    #[must_use]
+    pub fn remaining_points(&self, snapshot: &Snapshot) -> usize {
+        if self.done {
+            return 0;
+        }
+        self.remaining(snapshot).count()
     }
 
     /// The series that the export still has to visit.
@@ -460,10 +481,10 @@ impl Encoder {
                 }
             }
             consumed = consumed.saturating_add(1);
-            last = Some(item.position());
+            last = Some(item);
         }
-        if last.is_some() {
-            cursor.last = last;
+        if let Some(last) = last {
+            cursor.last = Some(last.position());
         }
         cursor.done = exhausted;
         if plan.points == 0 {

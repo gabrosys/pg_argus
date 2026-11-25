@@ -834,50 +834,66 @@ fn a_position_outlives_its_entry_and_its_series() {
     let c = built(COUNTER);
     let d = def(&c);
     let mut s = Snapshot::new(100);
-    let rows = |n: usize, tag: &str| -> RunResult {
-        let names: Vec<String> = (0..n).map(|i| format!("{tag}{i}")).collect();
-        let rows: Vec<(&str, f64)> = names.iter().map(|l| (l.as_str(), 1.0)).collect();
+    let rows = |labels: &[&str]| -> RunResult {
+        let rows: Vec<(&str, f64)> = labels.iter().map(|l| (*l, 1.0)).collect();
         counters(&c, &rows)
     };
-    for db in ["a", "b", "c"] {
-        s.apply(key("q", db), Arc::clone(&d), 1, rows(3, db));
+    /// The place of the label `l` in the database `db`.
+    fn place(c: &Compiled, db: &str, l: &str) -> Position {
+        let mut s = Snapshot::new(1);
+        s.apply(key("q", db), def(c), 1, counters(c, &[(l, 1.0)]));
+        s.iter().next().unwrap().position()
     }
-    let p = Position {
-        key: key("q", "b"),
-        series: 1,
-    };
+    s.apply(key("q", "a"), Arc::clone(&d), 1, rows(&["a0"]));
+    s.apply(key("q", "b"), Arc::clone(&d), 1, rows(&["b0", "b1", "b2"]));
+    s.apply(key("q", "c"), Arc::clone(&d), 1, rows(&["c0"]));
+    let p = place(&c, "b", "b1");
+    assert_eq!(
+        after(&s, &p),
+        ["q/b cnpg_q_c l=b2 1", "q/c cnpg_q_c l=c0 1"]
+    );
+    // Series before the position come and go.
+    s.apply(key("q", "b"), Arc::clone(&d), 2, rows(&["b2"]));
     assert_eq!(after(&s, &p)[0], "q/b cnpg_q_c l=b2 1");
-    // Fewer series than the position: on to the next entry.
-    s.apply(key("q", "b"), Arc::clone(&d), 2, rows(1, "b"));
-    assert_eq!(after(&s, &p)[0], "q/c cnpg_q_c l=c0 1");
-    // More series: the index counts.
-    s.apply(key("q", "b"), Arc::clone(&d), 3, rows(5, "b"));
+    s.apply(
+        key("q", "b"),
+        Arc::clone(&d),
+        3,
+        rows(&["b", "b0", "b00", "b1", "b2"]),
+    );
     assert_eq!(after(&s, &p)[0], "q/b cnpg_q_c l=b2 1");
-    assert_eq!(after(&s, &p).len(), 6);
+    // So do the series of the position and those after it.
+    s.apply(key("q", "b"), Arc::clone(&d), 4, rows(&["b0", "b10", "b2"]));
+    assert_eq!(after(&s, &p)[0], "q/b cnpg_q_c l=b10 1");
+    s.apply(key("q", "b"), Arc::clone(&d), 5, rows(&["b0", "b1"]));
+    assert_eq!(after(&s, &p), ["q/c cnpg_q_c l=c0 1"]);
     // Not exported, then gone.
     s.fail(&key("q", "b"), RunFailure::Error);
     assert_eq!(after(&s, &p)[0], "q/c cnpg_q_c l=c0 1");
     s.retain(&|k, _| &*k.database != "b");
     assert_eq!(after(&s, &p)[0], "q/c cnpg_q_c l=c0 1");
     // An entry that comes between is found.
-    s.apply(key("q", "bb"), Arc::clone(&d), 4, rows(1, "bb"));
-    assert_eq!(after(&s, &p)[0], "q/bb cnpg_q_c l=bb0 1");
-    // Past the end, and the extreme index.
-    let last = Position {
-        key: key("q", "c"),
-        series: u32::MAX,
-    };
+    s.apply(key("q", "bb"), Arc::clone(&d), 6, rows(&["0"]));
+    assert_eq!(after(&s, &p)[0], "q/bb cnpg_q_c l=0 1");
+    // Past the end, before the beginning, and the extremes.
+    let mut last = place(&c, "c", "c0");
     assert!(after(&s, &last).is_empty());
-    let none = Position {
-        key: key("z", ""),
-        series: 0,
-    };
-    assert!(after(&s, &none).is_empty());
-    let first = Position {
-        key: key("", ""),
-        series: u32::MAX,
-    };
-    assert_eq!(after(&s, &first), view(&s));
+    last.metric = u32::MAX;
+    assert!(after(&s, &last).is_empty());
+    assert!(after(&s, &place(&c, "cc", "")).is_empty());
+    assert_eq!(after(&s, &place(&c, "", "zz")), view(&s));
+}
+
+#[test]
+fn a_result_that_is_not_sorted_is_sorted() {
+    let mut o = One::new();
+    o.apply(100, &[("a", 1.0), ("b", 2.0), ("c", 3.0)]);
+    let sorted = view(&o.s);
+    let mut r = counters(&o.c, &[("a", 1.0), ("b", 2.0), ("c", 3.0)]);
+    r.series.reverse();
+    o.s.apply(key("q", "a"), Arc::clone(&o.d), 200, r);
+    assert_eq!(view(&o.s), sorted);
+    assert_eq!(got(&o.starts()), [("a", 100), ("b", 100), ("c", 100)]);
 }
 
 // --- against a naive model -----------------------------------------------

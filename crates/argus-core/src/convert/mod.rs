@@ -4,6 +4,7 @@
 pub mod array;
 pub mod histogram;
 
+use std::cmp::Ordering;
 use std::error::Error;
 use std::fmt::{self, Write};
 
@@ -56,7 +57,8 @@ impl fmt::Display for SampleError {
 
 impl Error for SampleError {}
 
-/// Label values packed in one allocation, in YAML order.
+/// Label values packed in one allocation, in YAML order. Two sets are ordered
+/// value by value, as byte strings.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LabelSet {
     text: Box<str>,
@@ -91,6 +93,18 @@ impl LabelSet {
     /// The values in YAML order.
     pub fn iter(&self) -> impl Iterator<Item = &str> + '_ {
         (0..self.len()).filter_map(|i| self.get(i))
+    }
+}
+
+impl Ord for LabelSet {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.iter().cmp(other.iter())
+    }
+}
+
+impl PartialOrd for LabelSet {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
     }
 }
 

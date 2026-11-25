@@ -600,6 +600,12 @@ fn put(s: &mut Snapshot, c: &Compiled, d: &Arc<QueryDef>, db: &str, labels: &[&s
     s.apply(key("q", db), Arc::clone(d), 10, r);
 }
 
+/// The place of the series of `db` in [`per_database`].
+fn position(db: &str) -> Position {
+    let (s, ..) = per_database(&[db]);
+    s.iter().next().unwrap().position()
+}
+
 fn one_point(e: &Encoder, s: &Snapshot, cur: &mut Cursor) -> Option<String> {
     let q = e.next_request(s, &resource(), NOW, cur)?;
     let mut ids = point_ids(&decode(&q.body));
@@ -632,10 +638,7 @@ fn an_export_visits_every_series_once_from_the_start() {
 fn an_export_resumes_after_a_position_and_wraps() {
     let (s, ..) = per_database(&["a", "b", "c", "d"]);
     let e = encoder(1, 1 << 20);
-    let from = Position {
-        key: key("q", "b"),
-        series: 0,
-    };
+    let from = position("b");
     let mut cur = Cursor::start_after(Some(from.clone()));
     assert_eq!(cur.position(), Some(from));
     let mut got = Vec::new();
@@ -660,8 +663,7 @@ fn the_position_is_where_the_last_request_ended() {
     let mut cur = Cursor::start_after(None);
     assert_eq!(cur.position(), None);
     e.next_request(&s, &resource(), NOW, &mut cur).unwrap();
-    let p = cur.position().unwrap();
-    assert_eq!((p.key, p.series), (key("q", "b"), 0));
+    assert_eq!(cur.position(), Some(position("b")));
     // A new export from there sends the rest first, and all four.
     let mut next = Cursor::start_after(cur.position());
     let ids = ids_of(&all(&e, &s, &resource(), &mut next));
@@ -680,10 +682,7 @@ fn the_position_is_where_the_last_request_ended() {
 fn entries_added_or_removed_between_requests() {
     let (mut s, c, d) = per_database(&["a", "b", "c", "d"]);
     let e = encoder(1, 1 << 20);
-    let from = Position {
-        key: key("q", "b"),
-        series: 0,
-    };
+    let from = position("b");
     let mut cur = Cursor::start_after(Some(from));
     let mut got = vec![one_point(&e, &s, &mut cur).unwrap()];
     assert_eq!(got[0], "cnpg_q_c|l=c");
@@ -737,39 +736,146 @@ fn new_values_between_requests_repeat_and_skip_nothing() {
 }
 
 #[test]
-fn an_entry_that_changes_its_series_is_followed_by_index() {
+fn an_entry_that_changes_its_series_is_followed_by_identity() {
     let c = built(COUNTER_ONLY);
     let d = Arc::new(QueryDef::new(&c));
-    let mut s = Snapshot::new(1000);
-    put(&mut s, &c, &d, "a", &["0", "1", "2", "3"]);
     let e = encoder(2, 1 << 20);
-    let mut cur = Cursor::start_after(None);
-    let q = e.next_request(&s, &resource(), NOW, &mut cur).unwrap();
-    assert_eq!(
-        point_ids(&decode(&q.body)),
-        ["cnpg_q_c|l=0", "cnpg_q_c|l=1"]
-    );
-    // The entry shrinks to one series: nothing is left of it.
-    put(&mut s, &c, &d, "a", &["x"]);
-    assert!(e.next_request(&s, &resource(), NOW, &mut cur).is_none());
-    // The entry grows: the series from the index on are sent.
-    put(&mut s, &c, &d, "a", &["0", "1", "2", "3"]);
-    let mut cur = Cursor::start_after(None);
-    e.next_request(&s, &resource(), NOW, &mut cur).unwrap();
-    put(&mut s, &c, &d, "a", &["p", "q", "r", "s"]);
-    let rest = ids_of(&all(&e, &s, &resource(), &mut cur));
-    // The series from the index on: two of the four.
-    assert_eq!(rest.len(), 2);
+    // (before, after, what the rest of the export sends)
+    let cases: [(&[&str], &[&str], &[&str]); 6] = [
+        // Gone before the position: nothing is missed.
+        (&["0", "1", "2", "3"], &["1", "2", "3"], &["2", "3"]),
+        (&["0", "1", "2", "3"], &["2", "3"], &["2", "3"]),
+        // New before the position: nothing is sent twice.
+        (
+            &["1", "2", "3", "4"],
+            &["0", "1", "2", "3", "4"],
+            &["3", "4"],
+        ),
+        // New after the position is sent.
+        (&["0", "1", "3"], &["0", "1", "2", "3"], &["2", "3"]),
+        // Another set: those that come after the position.
+        (&["b", "c", "d"], &["a", "bb", "cc", "x"], &["cc", "x"]),
+        (&["b", "c", "d"], &["a"], &[]),
+    ];
+    for (old, new, want) in cases {
+        let mut s = Snapshot::new(1000);
+        put(&mut s, &c, &d, "a", old);
+        let mut cur = Cursor::start_after(None);
+        e.next_request(&s, &resource(), NOW, &mut cur).unwrap();
+        put(&mut s, &c, &d, "a", new);
+        let rest = ids_of(&all(&e, &s, &resource(), &mut cur));
+        let want: Vec<String> = want.iter().map(|l| format!("cnpg_q_c|l={l}")).collect();
+        assert_eq!(rest, want, "{old:?} {new:?}");
+    }
+}
+
+/// A linear congruential generator: the same runs every time.
+struct Lcg(u64);
+
+impl Lcg {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        usize::try_from(self.0 >> 33).unwrap() % n
+    }
+}
+
+/// Replaces the series of an entry by a random set. The labels are those of
+/// the database, so that no two entries share a series.
+fn shuffle(s: &mut Snapshot, c: &Compiled, d: &Arc<QueryDef>, db: &str, rng: &mut Lcg) {
+    let labels: Vec<String> = (0..12)
+        .filter(|_| rng.below(4) != 0)
+        .map(|i| format!("{db}{i:02}"))
+        .collect();
+    let rows: Vec<Vec<Value<'_>>> = labels
+        .iter()
+        .map(|l| {
+            let m = if rng.below(2) == 0 { "x" } else { "" };
+            vec![
+                Value::Text(l),
+                Value::Text(m),
+                Value::Float(1.0),
+                Value::Float(1.0),
+            ]
+        })
+        .collect();
+    let r = run(c, &["l", "m", "c", "g"], &rows);
+    s.apply(key("q", db), Arc::clone(d), 10, r);
+}
+
+#[test]
+fn a_series_that_stays_is_sent_exactly_once_whatever_the_others_do() {
+    const DATABASES: [&str; 5] = ["a", "b", "c", "d", "e"];
+    let c = built(QUERY);
+    let d = Arc::new(QueryDef::new(&c));
+    let mut rng = Lcg(3);
+    let mut from = None;
+    let (mut stayed_all, mut sent_all, mut cut) = (0, 0, 0);
+    for round in 0..200 {
+        let mut s = Snapshot::new(10_000);
+        for db in DATABASES {
+            shuffle(&mut s, &c, &d, db, &mut rng);
+        }
+        let ids = |s: &Snapshot| -> BTreeSet<String> {
+            let mut cursor = Cursor::start_after(None);
+            ids_of(&all(&encoder(1000, 1 << 20), s, &resource(), &mut cursor))
+                .into_iter()
+                .collect()
+        };
+        let mut stayed = ids(&s);
+        let mut sent: Vec<String> = Vec::new();
+        let mut cursor = Cursor::start_after(from.take());
+        let e = encoder(1 + rng.below(9), 1 << 20);
+        let cut_after = rng.below(60);
+        let mut requests = 0;
+        while let Some(q) = e.next_request(&s, &resource(), NOW, &mut cursor) {
+            sent.extend(point_ids(&decode(&q.body)));
+            requests += 1;
+            for _ in 0..rng.below(8).saturating_sub(6) {
+                let db = DATABASES[rng.below(DATABASES.len())];
+                match rng.below(6) {
+                    0 => s.retain(&|k, _| &*k.database != db),
+                    1 => s.fail(&key("q", db), argus_core::snapshot::RunFailure::Error),
+                    _ => shuffle(&mut s, &c, &d, db, &mut rng),
+                }
+                let now = ids(&s);
+                stayed.retain(|id| now.contains(id));
+            }
+            assert!(requests < 1000, "the export does not end");
+            if round % 2 == 0 && requests > cut_after {
+                // Cut short: the next export starts here.
+                cut += 1;
+                break;
+            }
+        }
+        from = cursor.position();
+        let once: BTreeSet<&String> = sent.iter().collect();
+        assert_eq!(
+            once.len(),
+            sent.len(),
+            "round {round}: a series is sent twice"
+        );
+        if cursor.is_done() {
+            for id in &stayed {
+                assert!(once.contains(id), "round {round}: {id} is missed");
+            }
+            stayed_all += stayed.len();
+            sent_all += sent.len();
+        }
+    }
+    // The run reached what it is for.
+    assert!(stayed_all > 1000, "{stayed_all}");
+    assert!(sent_all > 5000, "{sent_all}");
+    assert!(cut > 20, "{cut}");
 }
 
 #[test]
 fn a_snapshot_that_changes_every_request_ends_without_repeats() {
     let (mut s, c, d) = per_database(&["a", "b", "c", "d", "e", "f"]);
     let e = encoder(1, 1 << 20);
-    let from = Position {
-        key: key("q", "c"),
-        series: 0,
-    };
+    let from = position("c");
     let mut cur = Cursor::start_after(Some(from));
     let mut seen = BTreeSet::new();
     let mut n = 0;
@@ -784,6 +890,61 @@ fn a_snapshot_that_changes_every_request_ends_without_repeats() {
     for l in ["a", "b", "c", "d", "e", "f"] {
         assert!(seen.contains(&format!("cnpg_q_c|l={l}")), "{l}");
     }
+}
+
+#[test]
+fn the_remaining_points_are_counted_without_encoding() {
+    let (mut s, c, d) = per_database(&["a", "b", "c", "d"]);
+    for from in [None, Some(position("b")), Some(position("d"))] {
+        let mut cur = Cursor::start_after(from);
+        let e = encoder(1, 1 << 20);
+        for left in (1..=4).rev() {
+            assert_eq!(cur.remaining_points(&s), left);
+            one_point(&e, &s, &mut cur).unwrap();
+        }
+        assert_eq!(cur.remaining_points(&s), 0);
+        assert!(one_point(&e, &s, &mut cur).is_none());
+        assert_eq!(cur.remaining_points(&s), 0);
+    }
+    // Duplicates and entries that are not exported are no points.
+    let mut cur = Cursor::start_after(None);
+    put(&mut s, &c, &d, "e", &["a", "e"]);
+    assert_eq!(cur.remaining_points(&s), 5);
+    s.fail(&key("q", "b"), argus_core::snapshot::RunFailure::Error);
+    assert_eq!(cur.remaining_points(&s), 4);
+    // Nothing is left of a finished export, also when series are added.
+    all(&encoder(100, 1 << 20), &s, &resource(), &mut cur);
+    put(&mut s, &c, &d, "f", &["f"]);
+    assert_eq!(cur.remaining_points(&s), 0);
+}
+
+#[test]
+fn a_winner_that_changes_during_the_export_is_sent_from_both_entries() {
+    let c = built(COUNTER_ONLY);
+    let d = Arc::new(QueryDef::new(&c));
+    let e = encoder(1, 1 << 20);
+    let mut s = Snapshot::new(100);
+    put(&mut s, &c, &d, "a", &["x"]);
+    put(&mut s, &c, &d, "b", &["x", "y"]);
+    let mut cur = Cursor::start_after(None);
+    assert_eq!(one_point(&e, &s, &mut cur).unwrap(), "cnpg_q_c|l=x");
+    s.fail(&key("q", "a"), argus_core::snapshot::RunFailure::Error);
+    let rest = ids_of(&all(&e, &s, &resource(), &mut cur));
+    assert_eq!(rest, ["cnpg_q_c|l=x", "cnpg_q_c|l=y"]);
+    // The next export has one winner.
+    let next = ids_of(&all(&e, &s, &resource(), &mut Cursor::start_after(None)));
+    assert_eq!(next, ["cnpg_q_c|l=x", "cnpg_q_c|l=y"]);
+    // The other way: the later entry is dropped before it is sent.
+    let mut cur = Cursor::start_after(Some(position("a")));
+    put(&mut s, &c, &d, "a", &["x"]);
+    let got = ids_of(&all(&e, &s, &resource(), &mut cur));
+    assert_eq!(got, ["cnpg_q_c|l=x", "cnpg_q_c|l=y"]);
+    let mut s = Snapshot::new(100);
+    put(&mut s, &c, &d, "b", &["w", "x"]);
+    let mut cur = Cursor::start_after(None);
+    assert_eq!(one_point(&e, &s, &mut cur).unwrap(), "cnpg_q_c|l=w");
+    put(&mut s, &c, &d, "a", &["x"]);
+    assert!(ids_of(&all(&e, &s, &resource(), &mut cur)).is_empty());
 }
 
 // --- the resource ----------------------------------------------------------

@@ -351,7 +351,7 @@ impl<'c> RunBuilder<'c> {
             // Equal labels cannot repeat within a metric, so the order is
             // total and the result does not depend on the hash map.
             if let Some(of_metric) = series.get_mut(start..) {
-                of_metric.sort_unstable_by(|a, b| a.labels.iter().cmp(b.labels.iter()));
+                of_metric.sort_unstable_by(|a, b| a.labels.cmp(&b.labels));
             }
         }
         RunResult {

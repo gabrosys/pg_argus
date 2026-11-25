@@ -258,11 +258,8 @@ const _: () = assert!(size_of::<Stored>() <= 32, "a series takes 32 bytes");
 
 impl Stored {
     /// Compares in the order of [`RunResult::series`].
-    fn cmp_series(&self, other: &Series) -> Ordering {
-        self.sample
-            .metric()
-            .cmp(&other.metric)
-            .then_with(|| self.labels.iter().cmp(other.labels.iter()))
+    fn cmp_series(&self, metric: u32, labels: &LabelSet) -> Ordering {
+        (self.sample.metric(), &*self.labels).cmp(&(metric, labels))
     }
 }
 
@@ -302,7 +299,7 @@ impl Entry {
 #[derive(Debug, Clone, Copy)]
 pub struct Labels<'a> {
     names: &'a [String],
-    values: &'a LabelSet,
+    values: &'a Arc<LabelSet>,
 }
 
 impl<'a> Labels<'a> {
@@ -353,11 +350,10 @@ pub enum SampleRef<'a> {
 pub struct Exported<'a> {
     /// The entry of the series.
     pub key: &'a EntryKey,
-    /// The index of the series in its entry. Series that are dropped have an
-    /// index too.
-    pub series: u32,
     /// The metric.
     pub metric: &'a MetricDef,
+    /// Its index in the definition.
+    metric_index: u32,
     /// The attributes.
     pub labels: Labels<'a>,
     /// The sample.
@@ -373,36 +369,41 @@ impl Exported<'_> {
     pub fn position(&self) -> Position {
         Position {
             key: self.key.clone(),
-            series: self.series,
+            metric: self.metric_index,
+            labels: Arc::clone(self.labels.values),
         }
     }
 
     /// Whether the series comes after `position` in the order of the export.
     #[must_use]
     pub fn is_after(&self, position: &Position) -> bool {
-        (self.key, self.series) > (&position.key, position.series)
+        (self.key, self.metric_index, self.labels.values)
+            > (&position.key, position.metric, &position.labels)
     }
 }
 
 /// The place of a series in the order of the export, for an export that goes
 /// on later ([`Snapshot::iter_after`], design section 9.3).
 ///
-/// It borrows nothing, so the snapshot may change in between. What comes
-/// after it is decided by key and index alone:
+/// It is the identity of the series, not an index, and borrows nothing, so
+/// the snapshot may change in between. The export goes on with what comes
+/// after it in the order of the snapshot at that time:
 ///
-/// - When the entry is gone or no longer exported, the entries after its key
-///   come next, also those that were added since.
-/// - When the entry has no more than `series + 1` series now, the next entry
-///   follows.
-/// - When the series of the entry changed, the index counts, whatever was
-///   there before: a series that moved across it is left out, or sent again,
-///   in this pass. The next pass sends it.
+/// - A series that stays is on the same side of the position, whatever is
+///   added to its entry or removed from it.
+/// - The series of the position may be gone, or its whole entry, or the entry
+///   no longer exported: what comes after its place follows.
+/// - A changed definition numbers its metrics anew, so after a reload the
+///   place in that entry is only approximate. Its series are new ones (design
+///   section 6.5).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Position {
     /// The entry.
     pub key: EntryKey,
-    /// The index of the series in the entry.
-    pub series: u32,
+    /// The index of the metric in the definition.
+    pub metric: u32,
+    /// The label values.
+    pub labels: Arc<LabelSet>,
 }
 
 /// The samples to export (design section 6.9). See the [module](self) for its
@@ -444,8 +445,8 @@ impl Snapshot {
 
     /// Takes the result of a run that ended, observed at
     /// `observed_unix_nanos` (the start of the run by the system clock).
-    /// `result` is as [`RunBuilder::finish`] gives it: sorted, with indexes
-    /// of `def.metrics`.
+    /// `result` is as [`RunBuilder::finish`] gives it, with indexes of
+    /// `def.metrics`. One that is not sorted is sorted first.
     ///
     /// The result replaces the entry, also when it has no series. Start times
     /// follow design section 6.4: a counter or histogram series starts at the
@@ -598,29 +599,27 @@ impl Snapshot {
         let (from, mut skip) = match after {
             None => (Bound::Unbounded, 0),
             Some(p) => {
-                let here = self.entries.get(&p.key).is_some_and(|e| e.exported);
-                let skip = if here {
-                    usize::try_from(p.series).map_or(usize::MAX, |n| n.saturating_add(1))
-                } else {
-                    0
-                };
+                let here = self.entries.get(&p.key).filter(|e| e.exported);
+                let skip = here.map_or(0, |e| {
+                    e.series
+                        .partition_point(|s| s.cmp_series(p.metric, &p.labels) != Ordering::Greater)
+                });
                 (Bound::Included(&p.key), skip)
             }
         };
         exported(self.entries.range((from, Bound::Unbounded))).flat_map(move |(key, entry)| {
-            let indexes = (0_u32..).zip(entry.place()..);
             entry
                 .series
                 .iter()
-                .zip(indexes)
+                .zip(entry.place()..)
                 .skip(mem::take(&mut skip))
-                .filter(|(_, (_, global))| !view.is_dropped(*global))
-                .filter_map(move |(stored, (series, _))| {
+                .filter(|(_, place)| !view.is_dropped(*place))
+                .filter_map(move |(stored, _)| {
                     let (metric, labels) = entry.identity(stored)?;
                     Some(Exported {
                         key,
-                        series,
                         metric,
+                        metric_index: stored.sample.metric(),
                         labels,
                         value: stored.sample.value(),
                         start_unix_nanos: stored.sample.start(),
@@ -655,6 +654,10 @@ fn exported<'a>(
     entries.filter(|(_, entry)| entry.exported)
 }
 
+const fn order(series: &Series) -> (u32, &Arc<LabelSet>) {
+    (series.metric, &series.labels)
+}
+
 /// The series of `result`, with the start times of those that `old` has.
 /// Both are sorted the same way, so they are read side by side. `matched`
 /// gets the number of series that both have.
@@ -667,15 +670,19 @@ fn merge(
 ) -> Box<[Stored]> {
     let (held, previous) = old.map_or((&[][..], 0), |e| (&*e.series, e.observed));
     let mut held = held.iter().peekable();
-    result
-        .series
+    let mut series = result.series;
+    // The order is what the merge and the positions rest on.
+    if !series.is_sorted_by(|a, b| order(a) <= order(b)) {
+        series.sort_by(|a, b| order(a).cmp(&order(b)));
+    }
+    series
         .into_iter()
         .map(|new| {
             while held
-                .next_if(|o| o.cmp_series(&new) == Ordering::Less)
+                .next_if(|o| o.cmp_series(new.metric, &new.labels) == Ordering::Less)
                 .is_some()
             {}
-            let before = held.next_if(|o| o.cmp_series(&new) == Ordering::Equal);
+            let before = held.next_if(|o| o.cmp_series(new.metric, &new.labels) == Ordering::Equal);
             if before.is_some() {
                 *matched = matched.saturating_add(1);
             }
