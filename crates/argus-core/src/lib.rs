@@ -13,6 +13,7 @@ pub mod gotext;
 pub mod http;
 pub mod pattern;
 pub mod result;
+pub mod snapshot;
 pub mod value;
 pub mod version;
 pub mod yaml;

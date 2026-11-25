@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
 use crate::convert::histogram::{HistogramValue, row_histograms};
 use crate::convert::{LabelSet, ResultPlan, RowError, number};
@@ -75,8 +76,9 @@ pub enum SampleValue {
 pub struct Series {
     /// The index of the metric in [`Compiled::metrics`].
     pub metric: u32,
-    /// The label values, in YAML order.
-    pub labels: LabelSet,
+    /// The label values, in YAML order. The series of a row share them, so
+    /// that a row with many value columns holds its labels once.
+    pub labels: Arc<LabelSet>,
     /// The sample.
     pub value: SampleValue,
 }
@@ -164,7 +166,7 @@ impl fmt::Debug for Stage<'_> {
 struct Sink {
     max_series: usize,
     /// The series by metric, then by labels. Empty once capped.
-    stored: Vec<HashMap<LabelSet, SampleValue>>,
+    stored: Vec<HashMap<Arc<LabelSet>, SampleValue>>,
     stored_len: usize,
     /// The samples counted since the limit was passed, once capped.
     beyond: Option<u64>,
@@ -274,7 +276,7 @@ impl<'c> RunBuilder<'c> {
             return ControlFlow::Break(());
         };
         let labels = match ready.plan.labels(row, self.max_label_len) {
-            Ok(labels) => labels,
+            Ok(labels) => Arc::new(labels),
             Err(RowError::LabelTooLong) => {
                 self.sink.dropped.label_too_long =
                     self.sink.dropped.label_too_long.saturating_add(1);
@@ -367,7 +369,7 @@ fn dropped_conversion(d: &mut Dropped) {
 impl Sink {
     /// Adds a series unless the run has it. The limit is checked before
     /// anything is stored.
-    fn add(&mut self, metric: u32, labels: &LabelSet, value: SampleValue) {
+    fn add(&mut self, metric: u32, labels: &Arc<LabelSet>, value: SampleValue) {
         let Some(of_metric) = usize::try_from(metric)
             .ok()
             .and_then(|i| self.stored.get_mut(i))
@@ -377,7 +379,7 @@ impl Sink {
         if of_metric.contains_key(labels) {
             self.dropped.duplicate = self.dropped.duplicate.saturating_add(1);
         } else if self.beyond.is_none() && self.stored_len < self.max_series {
-            of_metric.insert(labels.clone(), value);
+            of_metric.insert(Arc::clone(labels), value);
             self.stored_len = self.stored_len.saturating_add(1);
         } else {
             self.count_beyond();
