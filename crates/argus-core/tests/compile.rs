@@ -474,7 +474,7 @@ fn golden_fingerprint() {
     assert_eq!(hex(&c.fingerprint), GOLDEN);
 }
 
-const GOLDEN: &str = "198ddc53ed26b8c01a9badb2d9c0649e3b2bf63ab2801fd1c57a7b834652ebfc";
+const GOLDEN: &str = "08a9001ab7dafb17a1e4ddb36dd2755fd9d14f37d265a83c8bfdb1df5b9be3e4";
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -638,4 +638,124 @@ fn lookup_by_column_name() {
     assert!(c.column("zz").is_none());
     let h = built("q:\n  query: q\n  metrics:\n  - h: {usage: HISTOGRAM}\n");
     assert_eq!(h.column("h_sum").unwrap().role, Role::HistogramSum(0));
+}
+
+#[test]
+fn shadowed_definitions_are_part_of_the_fingerprint() {
+    let fp = |columns: &str| built(&format!("q:\n  query: q\n  metrics:\n{columns}")).fingerprint;
+    let h = "  - h: {usage: HISTOGRAM}\n";
+    let hg = "  - h: {usage: GAUGE}\n";
+    // The three other names of the histogram stay, as discarded columns.
+    assert_ne!(fp(&format!("{h}{hg}")), fp(hg));
+    let sum = "  - h_sum: {usage: GAUGE}\n";
+    let orders = [
+        format!("{h}{sum}"),
+        format!("{sum}{h}"),
+        format!("{h}{sum}{h}"),
+        format!("{sum}{h}{sum}"),
+        sum.to_owned(),
+        h.to_owned(),
+    ];
+    let all: BTreeSet<_> = orders.iter().map(|o| fp(o)).collect();
+    assert_eq!(all.len(), orders.len());
+}
+
+#[test]
+fn descriptions_of_labels_and_discards_count() {
+    let fp = |extra: &str| {
+        built(&format!(
+            "q:\n  query: q\n  metrics:\n  - g: {{usage: GAUGE}}\n  - l: {{usage: LABEL{extra}}}\n  - z: {{usage: DISCARD{extra}}}\n"
+        ))
+        .fingerprint
+    };
+    assert_ne!(fp(""), fp(", description: d"));
+    assert_ne!(fp(""), fp(", name: n"));
+}
+
+/// Random queries: two with the same fingerprint compile to the same thing.
+/// `ARGUS_FINGERPRINT_QUERIES` sets how many (default 100 000).
+#[test]
+fn equal_fingerprints_compile_alike() {
+    use std::collections::HashMap;
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    use argus_core::definition::Column;
+
+    let count: u64 = std::env::var("ARGUS_FINGERPRINT_QUERIES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100_000);
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = move |n: usize| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        usize::try_from(state >> 33).unwrap() % n
+    };
+    let names = ["h", "h_sum", "h_bucket", "h_count", "a", "b"];
+    let usages = [
+        None,
+        Some(Usage::Label),
+        Some(Usage::Counter),
+        Some(Usage::Gauge),
+        Some(Usage::Histogram),
+        Some(Usage::MappedMetric),
+        Some(Usage::Duration),
+        Some(Usage::Discard),
+    ];
+    let patterns = [
+        "*_h",
+        "*_a",
+        "*_h_sum",
+        "*_r",
+        "*_b_milliseconds",
+        "*_h_count",
+    ];
+    let mut seen: HashMap<[u8; 32], (u64, String)> = HashMap::new();
+    for _ in 0..count {
+        let columns = (0..=next(6))
+            .map(|_| Column {
+                name: names[next(names.len())].into(),
+                usage: usages[next(usages.len())],
+                description: ["", "d"][next(2)].into(),
+                rename: ["", "r"][next(2)].into(),
+                mapping: if next(2) == 0 {
+                    Default::default()
+                } else {
+                    [("x".into(), 1.0)].into()
+                },
+            })
+            .collect();
+        let q = Query {
+            sql: "q".into(),
+            columns,
+            ..Query::default()
+        };
+        let o = CompileOptions {
+            exclude_metrics: (0..next(3))
+                .map(|_| Pattern::new(patterns[next(patterns.len())]).unwrap())
+                .collect(),
+            ..options()
+        };
+        let Ok(c) = compile("k", &q, &o) else {
+            continue;
+        };
+        let output = format!(
+            "{:?}",
+            (
+                &c.namespace,
+                &c.columns,
+                c.expected_columns,
+                &c.labels,
+                &c.metrics
+            )
+        );
+        let mut hasher = DefaultHasher::new();
+        output.hash(&mut hasher);
+        let digest = hasher.finish();
+        if let Some((other, text)) = seen.insert(c.fingerprint, (digest, output.clone())) {
+            assert_eq!(other, digest, "same fingerprint:\n{text}\n{output}\n{q:?}");
+        }
+    }
 }

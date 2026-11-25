@@ -244,7 +244,6 @@ pub fn compile(key: &str, q: &Query, o: &CompileOptions) -> Result<Compiled, Dis
         }
     }
     let mut columns = Vec::with_capacity(slots.len());
-    let mut entries = Vec::new();
     for (name, slot) in &slots {
         columns.push(match slot {
             Slot::Defined(def, usage) => {
@@ -252,14 +251,6 @@ pub fn compile(key: &str, q: &Query, o: &CompileOptions) -> Result<Compiled, Dis
                     .get(name.as_str())
                     .copied()
                     .unwrap_or((Role::Discard, false));
-                entries.push(fingerprint::Entry {
-                    name: &def.name,
-                    usage: *usage,
-                    rename: &def.rename,
-                    description: &def.description,
-                    mapping: &def.mapping,
-                    excluded,
-                });
                 CompiledColumn {
                     name: Arc::clone(&def.name),
                     usage: if excluded { Usage::Discard } else { *usage },
@@ -293,14 +284,25 @@ pub fn compile(key: &str, q: &Query, o: &CompileOptions) -> Result<Compiled, Dis
     if metrics.is_empty() {
         return Err(Disabled::NoValueColumns);
     }
-    let fingerprint = fingerprint::compute(
-        &namespace,
-        &q.sql,
-        &q.predicate,
-        q.primary,
-        &labels,
-        &entries,
-    );
+    // Every definition, also one that a later one replaced: the columns that
+    // a histogram leaves behind depend on it.
+    let entries: Vec<fingerprint::Entry<'_>> = q
+        .columns
+        .iter()
+        .filter_map(|def| {
+            let usage = def.usage?;
+            Some(fingerprint::Entry {
+                name: &def.name,
+                usage,
+                rename: &def.rename,
+                description: &def.description,
+                mapping: &def.mapping,
+                excluded: metric_name(&namespace, def, usage)
+                    .is_some_and(|name| o.exclude_metrics.iter().any(|p| p.matches(&name))),
+            })
+        })
+        .collect();
+    let fingerprint = fingerprint::compute(&namespace, &q.sql, &q.predicate, q.primary, &entries);
     let by_name = columns
         .iter()
         .enumerate()
@@ -316,6 +318,24 @@ pub fn compile(key: &str, q: &Query, o: &CompileOptions) -> Result<Compiled, Dis
         fingerprint,
         by_name,
     })
+}
+
+/// The name of the metric of a value column; `None` for a label or a
+/// discarded column.
+fn metric_name(namespace: &str, def: &Column, usage: Usage) -> Option<String> {
+    if matches!(usage, Usage::Label | Usage::Discard) {
+        return None;
+    }
+    let base = if def.rename.is_empty() {
+        &def.name
+    } else {
+        &def.rename
+    };
+    let mut name = format!("{namespace}_{base}");
+    if usage == Usage::Duration {
+        name.push_str("_milliseconds");
+    }
+    Some(name)
 }
 
 /// The role of a defined column, and whether `exclude_metrics` removed it.
@@ -334,15 +354,9 @@ fn role_of(
         Usage::Gauge | Usage::MappedMetric | Usage::Duration => Kind::Gauge,
         Usage::Histogram => Kind::Histogram,
     };
-    let base = if def.rename.is_empty() {
-        &def.name
-    } else {
-        &def.rename
+    let Some(name) = metric_name(namespace, def, usage) else {
+        return (Role::Discard, false);
     };
-    let mut name = format!("{namespace}_{base}");
-    if usage == Usage::Duration {
-        name.push_str("_milliseconds");
-    }
     if o.exclude_metrics.iter().any(|p| p.matches(&name)) {
         return (Role::Discard, true);
     }
