@@ -199,14 +199,17 @@ func sortedKeys[M ~map[string]V, V any](m M) []string {
 // collectDocuments returns the inputs of yaml.json.
 func collectDocuments(cnpg, suite string) ([]document, error) {
 	var documents []document
-	for _, collect := range []func() ([]document, error){
-		func() ([]document, error) { return suiteDocuments(suite) },
-		func() ([]document, error) { return defaultQueries(cnpg) },
-		func() ([]document, error) { return pageExamples(cnpg) },
+	for _, source := range []struct {
+		name    string
+		collect func() ([]document, error)
+	}{
+		{"the YAML suite", func() ([]document, error) { return suiteDocuments(suite) }},
+		{"the default queries", func() ([]document, error) { return defaultQueries(cnpg) }},
+		{"the Monitoring page", func() ([]document, error) { return pageExamples(cnpg) }},
 	} {
-		d, err := collect()
+		d, err := source.collect()
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%s: %w", source.name, err)
 		}
 		documents = append(documents, d...)
 	}
@@ -219,19 +222,19 @@ func suiteDocuments(suite string) ([]document, error) {
 	for _, pattern := range []string{"????/in.yaml", "????/[0-9]*/in.yaml"} {
 		paths, err := filepath.Glob(filepath.Join(suite, pattern))
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("the pattern %s: %w", pattern, err)
 		}
 		for _, path := range paths {
 			id, err := filepath.Rel(suite, filepath.Dir(path))
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("the name of %s: %w", path, err)
 			}
 			if !regexp.MustCompile(`^[0-9A-Z]{4}(/[0-9]+)?$`).MatchString(id) {
 				continue // The directories "name" and "tags" hold links.
 			}
 			input, err := os.ReadFile(path)
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("read suite/%s: %w", id, err)
 			}
 			documents = append(documents, document{name: "suite/" + id, input: input})
 		}
@@ -253,7 +256,7 @@ const defaultMonitoringPath = "config/manager/default-monitoring.yaml"
 func defaultQueriesFile(path string) ([]document, error) {
 	content, err := os.ReadFile(path)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read the ConfigMap: %w", err)
 	}
 	data := configMapData(content)
 	if data["queries"] == "" {
@@ -285,7 +288,7 @@ var (
 func pageExamples(cnpg string) ([]document, error) {
 	page, err := os.ReadFile(filepath.Join(cnpg, "docs/src/monitoring.md"))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read the page: %w", err)
 	}
 	var documents []document
 	corrected, embedded := 0, 0

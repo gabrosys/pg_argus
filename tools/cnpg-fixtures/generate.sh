@@ -10,37 +10,22 @@ usage() {
 [[ $# -ge 1 && $# -le 2 && -n $1 ]] || usage
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
-# shellcheck source=/dev/null
+# shellcheck source=tools/cnpg-fixtures/lib.sh
 source "$here/commits.env"
-# shellcheck source=/dev/null
+# shellcheck source=tools/cnpg-fixtures/lib.sh
 source "$here/lib.sh"
 go_environment
 
-mkdir -p "$1"
-work=$(cd "$1" && pwd -P)
 output=${2:-$here/../../crates/argus-core/tests/fixtures}
 mkdir -p "$output"
 output=$(cd "$output" && pwd -P)
 
 # Every file is written under a private name and renamed, so that nothing else
 # in the two directories is touched and an interrupted run can be repeated.
-private=()
-cleanup() {
-    [[ ${#private[@]} -eq 0 ]] || rm -rf -- "${private[@]}"
-}
-trap cleanup EXIT
-tmp=$(mktemp -d "$work/.generate.XXXXXXXXXX")
-private+=("$tmp")
+prepare "$1" generate
 
-cd "$work"
-check_go
-
-cnpg=$work/cnpg-$CNPG_COMMIT
 suite=$work/yaml-test-suite-$YAML_SUITE_COMMIT
-fetch "$cnpg" "$CNPG_URL" "$CNPG_COMMIT"
 fetch "$suite" "$YAML_SUITE_URL" "$YAML_SUITE_COMMIT"
-
-write_overlay "$tmp/overlay.json" "$cnpg"
 
 mkdir "$tmp/out"
 cd "$cnpg"

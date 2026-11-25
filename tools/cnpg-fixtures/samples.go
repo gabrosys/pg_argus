@@ -33,6 +33,9 @@ type sample struct {
 	rows    [][]any
 	// The result set of the predicate query. Present when the query has one.
 	predicate *resultSet
+	// The server_version_num of the server that the query was recorded on, or 0.
+	// CNPG does not run the query when its runonserver excludes that version.
+	serverVersion int
 }
 
 type resultSet struct {
@@ -51,9 +54,11 @@ type sampleRecord struct {
 	Columns   []text           `json:"columns"`
 	Rows      [][]any          `json:"rows"`
 	Predicate *resultSetRecord `json:"predicate"`
-	Errors    []text           `json:"decode_errors"`
-	Error     *text            `json:"error"`
-	Metrics   []metric         `json:"metrics"`
+	// Only of a recorded query that has runonserver.
+	ServerVersion int      `json:"server_version_num,omitempty"`
+	Errors        []text   `json:"decode_errors"`
+	Error         *text    `json:"error"`
+	Metrics       []metric `json:"metrics"`
 }
 
 func (r sampleRecord) key() string { return string(r.Name) }
@@ -131,15 +136,15 @@ func sampleRecords(samples []sample) ([]record, error) {
 }
 
 func (s sample) record() (sampleRecord, error) {
-	r := sampleRecord{Name: text(s.name), YAML: text(s.yaml), Metrics: []metric{}}
+	r := sampleRecord{Name: text(s.name), YAML: text(s.yaml), Metrics: []metric{}, ServerVersion: s.serverVersion}
 	result, err := resultSet{s.columns, s.rows}.record()
 	if err != nil {
-		return r, err
+		return r, fmt.Errorf("the result set: %w", err)
 	}
 	r.Columns, r.Rows = result.Columns, result.Rows
 	if s.predicate != nil {
 		if r.Predicate, err = s.predicate.record(); err != nil {
-			return r, err
+			return r, fmt.Errorf("the predicate result: %w", err)
 		}
 	}
 
@@ -152,6 +157,18 @@ func (s sample) record() (sampleRecord, error) {
 		return r, fmt.Errorf("%d queries, expected 1", len(queries))
 	}
 	for key, q := range queries {
+		if s.serverVersion != 0 {
+			runs, err := runsOnServer(key, q, s.serverVersion)
+			if err != nil {
+				return r, fmt.Errorf("server_version_num %d: %w", s.serverVersion, err)
+			}
+			if !runs {
+				if s.predicate != nil || len(s.columns) != 0 || len(s.rows) != 0 {
+					return r, errors.New("a query that runonserver excludes has a result set")
+				}
+				continue
+			}
+		}
 		if (q.PredicateQuery != "") != (s.predicate != nil) {
 			return r, errors.New("a predicate query needs a result set, and the reverse")
 		}
@@ -164,7 +181,7 @@ func (s sample) record() (sampleRecord, error) {
 		for _, result := range results {
 			m, err := newMetric(result)
 			if err != nil {
-				return r, err
+				return r, fmt.Errorf("a metric of %s: %w", key, err)
 			}
 			r.Metrics = append(r.Metrics, m)
 		}
@@ -176,6 +193,19 @@ func (s sample) record() (sampleRecord, error) {
 		)
 	})
 	return r, nil
+}
+
+// runsOnServer says whether CNPG runs the query on a server with that
+// server_version_num, apart from its predicate: QueriesCollector.toBeChecked.
+func runsOnServer(key string, q metrics.UserQuery, serverVersion int) (bool, error) {
+	db := sql.OpenDB(replay{result: resultSet{
+		[]string{"server_version_num"}, [][]any{{strconv.Itoa(serverVersion)}},
+	}})
+	runs, err := metrics.FixtureRunsOn(metricPrefix, key, q, db)
+	if err := errors.Join(err, db.Close()); err != nil {
+		return false, fmt.Errorf("runonserver of %s: %w", key, err)
+	}
+	return runs, nil
 }
 
 func (r resultSet) record() (*resultSetRecord, error) {
@@ -209,18 +239,18 @@ func newMetric(in prometheus.Metric) (metric, error) {
 		}
 		quoted, err := strconv.QuotedPrefix(rest)
 		if err != nil {
-			return out, err
+			return out, fmt.Errorf("description %s: %w", in.Desc(), err)
 		}
 		value, err := strconv.Unquote(quoted)
 		if err != nil {
-			return out, err
+			return out, fmt.Errorf("description %s: %w", in.Desc(), err)
 		}
 		*field.value, rest = text(value), rest[len(quoted):]
 	}
 
 	var m dto.Metric
 	if err := in.Write(&m); err != nil {
-		return out, err
+		return out, fmt.Errorf("write %s: %w", out.Name, err)
 	}
 	out.Labels = [][]text{}
 	for _, l := range m.GetLabel() {
@@ -315,7 +345,7 @@ func collectSamples(documents []document) ([]sample, error) {
 	samples = append(samples, histogramSamples()...)
 	predicates, err := predicateSamples()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("the predicate samples: %w", err)
 	}
 	samples = append(samples, predicates...)
 	for _, d := range documents {
@@ -335,7 +365,7 @@ func collectSamples(documents []document) ([]sample, error) {
 func querySources(input []byte) (map[string]string, error) {
 	var node yaml.Node
 	if err := yaml.Unmarshal(input, &node); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("parse the file: %w", err)
 	}
 	lines := strings.SplitAfter(string(input), "\n")
 	sources := map[string]string{}
@@ -356,13 +386,13 @@ func syntheticSamples(d document) ([]sample, error) {
 	queries, err := metrics.ParseQueries(d.input)
 	if err != nil {
 		if d.queries {
-			return nil, err
+			return nil, fmt.Errorf("parse the queries: %w", err)
 		}
 		return nil, nil // A manifest on the page.
 	}
 	sources, err := querySources(d.input)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("split the queries: %w", err)
 	}
 
 	var samples []sample
@@ -504,7 +534,7 @@ func typeSamples() []sample {
 func predicateSamples() ([]sample, error) {
 	const file = "q:\n  query: q\n  predicate_query: p\n  metrics:\n  - v: {usage: GAUGE}\n"
 	one := func(name string, predicate resultSet) sample {
-		return sample{"predicate/" + name, file, []string{"v"}, [][]any{{int64(1)}}, &predicate}
+		return sample{"predicate/" + name, file, []string{"v"}, [][]any{{int64(1)}}, &predicate, 0}
 	}
 	column := []string{"predicate"}
 	two := []string{"predicate", "other"}
@@ -525,17 +555,17 @@ func predicateSamples() ([]sample, error) {
 		},
 		{
 			"predicate/blank_query", strings.Replace(file, "predicate_query: p", "predicate_query: \" \"", 1),
-			[]string{"v"}, [][]any{{int64(1)}}, &resultSet{column, [][]any{{false}}},
+			[]string{"v"}, [][]any{{int64(1)}}, &resultSet{column, [][]any{{false}}}, 0,
 		},
 		{
 			"predicate/columns_mismatch", file, []string{"v", "w"}, [][]any{{int64(1), int64(2)}},
-			&resultSet{column, [][]any{{false}}},
+			&resultSet{column, [][]any{{false}}}, 0,
 		},
 	}
 	for _, v := range append([]any{nil}, boolValues...) {
 		name, err := marshal(tagged(v))
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("the name of a sample: %w", err)
 		}
 		samples = append(samples, one("value/"+string(name), resultSet{column, [][]any{{v}}}))
 	}
@@ -659,7 +689,7 @@ func histogramSamples() []sample {
 func handWritten() []sample {
 	const header = "q:\n  query: q\n  metrics:\n"
 	one := func(name, metrics string, columns string, rows ...[]any) sample {
-		return sample{name, header + metrics, strings.Fields(columns), rows, nil}
+		return sample{name, header + metrics, strings.Fields(columns), rows, nil, 0}
 	}
 	hist := []any{"{1,2}", "{1,5}", 1.5, int64(7)}
 	return []sample{
@@ -700,9 +730,9 @@ func handWritten() []sample {
 			"l v", []any{"ok", int64(1)}, []any{"\xff", int64(2)}, []any{"ok2", int64(3)}),
 		one("label/invalid_name_dash", "  - \"l-1\": {usage: LABEL}\n  - v: {usage: GAUGE}\n", "l-1 v", []any{"z", int64(1)}),
 		{"label/invalid_name_space", header + "  - \"l 1\": {usage: LABEL}\n  - v: {usage: GAUGE}\n", []string{"l 1", "v"},
-			[][]any{{"z", int64(1)}}, nil},
+			[][]any{{"z", int64(1)}}, nil, 0},
 		{"label/invalid_name_empty", header + "  - \"\": {usage: LABEL}\n  - v: {usage: GAUGE}\n", []string{"", "v"},
-			[][]any{{"z", int64(1)}}, nil},
+			[][]any{{"z", int64(1)}}, nil, 0},
 		one("label/invalid_name_digit", "  - 1l: {usage: LABEL}\n  - v: {usage: GAUGE}\n", "1l v", []any{"z", int64(1)}),
 		one("label/invalid_name_reserved", "  - __x: {usage: LABEL}\n  - v: {usage: GAUGE}\n", "__x v", []any{"z", int64(1)}),
 		one("label/name_underscore", "  - _x: {usage: LABEL}\n  - v: {usage: GAUGE}\n", "_x v", []any{"z", int64(1)}),
@@ -719,20 +749,20 @@ func handWritten() []sample {
 		one("name/column", "  - v: {usage: GAUGE, name: w}\n", "v", []any{int64(1)}),
 		one("name/duration", "  - v: {usage: DURATION, name: w}\n", "v", []any{"1s"}),
 		one("name/histogram", "  - h: {usage: HISTOGRAM, name: w}\n", "h h_bucket h_sum h_count", hist),
-		{"name/query", "q:\n  query: q\n  name: r\n  metrics:\n  - v: {usage: GAUGE}\n", []string{"v"}, [][]any{{int64(1)}}, nil},
+		{"name/query", "q:\n  query: q\n  name: r\n  metrics:\n  - v: {usage: GAUGE}\n", []string{"v"}, [][]any{{int64(1)}}, nil, 0},
 		{"name/query_and_column", "q:\n  query: q\n  name: r\n  metrics:\n  - v: {usage: GAUGE, name: w}\n", []string{"v"},
-			[][]any{{int64(1)}}, nil},
-		{"name/query_number", "1:\n  query: q\n  metrics:\n  - 2: {usage: GAUGE, name: 1.50}\n", []string{"2"}, [][]any{{int64(1)}}, nil},
-		{"name/query_empty", "\"\":\n  query: q\n  metrics:\n  - v: {usage: GAUGE}\n", []string{"v"}, [][]any{{int64(1)}}, nil},
-		{"name/reserved", "argus_self_x:\n  query: q\n  metrics:\n  - v: {usage: GAUGE}\n", []string{"v"}, [][]any{{int64(1)}}, nil},
+			[][]any{{int64(1)}}, nil, 0},
+		{"name/query_number", "1:\n  query: q\n  metrics:\n  - 2: {usage: GAUGE, name: 1.50}\n", []string{"2"}, [][]any{{int64(1)}}, nil, 0},
+		{"name/query_empty", "\"\":\n  query: q\n  metrics:\n  - v: {usage: GAUGE}\n", []string{"v"}, [][]any{{int64(1)}}, nil, 0},
+		{"name/reserved", "argus_self_x:\n  query: q\n  metrics:\n  - v: {usage: GAUGE}\n", []string{"v"}, [][]any{{int64(1)}}, nil, 0},
 		{"name/column_with_space", header + "  - \"v x\": {usage: GAUGE}\n  - l: {usage: LABEL}\n", []string{"v x", "l"},
-			[][]any{{int64(1), "z"}}, nil},
+			[][]any{{int64(1), "z"}}, nil, 0},
 		{"name/column_with_space_and_bad_label", header + "  - \"v x\": {usage: GAUGE}\n  - \"l-1\": {usage: LABEL}\n",
-			[]string{"v x", "l-1"}, [][]any{{int64(1), "z"}}, nil},
-		{"name/query_with_dash", "a-b:\n  query: q\n  metrics:\n  - v: {usage: GAUGE}\n", []string{"v"}, [][]any{{int64(1)}}, nil},
-		{"name/query_unicode", "é:\n  query: q\n  metrics:\n  - v: {usage: GAUGE}\n", []string{"v"}, [][]any{{int64(1)}}, nil},
+			[]string{"v x", "l-1"}, [][]any{{int64(1), "z"}}, nil, 0},
+		{"name/query_with_dash", "a-b:\n  query: q\n  metrics:\n  - v: {usage: GAUGE}\n", []string{"v"}, [][]any{{int64(1)}}, nil, 0},
+		{"name/query_unicode", "é:\n  query: q\n  metrics:\n  - v: {usage: GAUGE}\n", []string{"v"}, [][]any{{int64(1)}}, nil, 0},
 		{"name/invalid_utf8", "q:\n  query: q\n  name: !!binary \"/w==\"\n  metrics:\n  - v: {usage: GAUGE}\n", []string{"v"},
-			[][]any{{int64(1)}}, nil},
+			[][]any{{int64(1)}}, nil, 0},
 		one("name/description_invalid_utf8", "  - v: {usage: GAUGE, description: !!binary \"/w==\"}\n", "v", []any{int64(1)}),
 		one("name/same_metric_by_rename", "  - v: {usage: GAUGE, name: x}\n  - w: {usage: GAUGE, name: x}\n",
 			"v w", []any{int64(1), int64(2)}),
@@ -823,20 +853,20 @@ func handWritten() []sample {
 
 		// Files that CNPG refuses.
 		{"refused/cache_seconds_text", "q:\n  query: q\n  cache_seconds: 30s\n  metrics:\n  - v: {usage: GAUGE}\n", []string{"v"},
-			[][]any{{int64(1)}}, nil},
+			[][]any{{int64(1)}}, nil, 0},
 		{"refused/cache_seconds_negative", "q:\n  query: q\n  cache_seconds: -1\n  metrics:\n  - v: {usage: GAUGE}\n", []string{"v"},
-			[][]any{{int64(1)}}, nil},
+			[][]any{{int64(1)}}, nil, 0},
 		{"refused/cache_seconds_fraction", "q:\n  query: q\n  cache_seconds: 1.5\n  metrics:\n  - v: {usage: GAUGE}\n", []string{"v"},
-			[][]any{{int64(1)}}, nil},
+			[][]any{{int64(1)}}, nil, 0},
 		{"refused/cache_seconds_quoted", "q:\n  query: q\n  cache_seconds: \"30\"\n  metrics:\n  - v: {usage: GAUGE}\n", []string{"v"},
-			[][]any{{int64(1)}}, nil},
+			[][]any{{int64(1)}}, nil, 0},
 		{"refused/cache_seconds_list", "q:\n  query: q\n  cache_seconds: [30]\n  metrics:\n  - v: {usage: GAUGE}\n", []string{"v"},
-			[][]any{{int64(1)}}, nil},
+			[][]any{{int64(1)}}, nil, 0},
 		{"refused/primary_quoted", "q:\n  query: q\n  primary: \"true\"\n  metrics:\n  - v: {usage: GAUGE}\n", []string{"v"},
-			[][]any{{int64(1)}}, nil},
+			[][]any{{int64(1)}}, nil, 0},
 		{"accepted/cache_seconds", "q:\n  query: q\n  cache_seconds: 30\n  metrics:\n  - v: {usage: GAUGE}\n", []string{"v"},
-			[][]any{{int64(1)}}, nil},
+			[][]any{{int64(1)}}, nil, 0},
 		{"accepted/cache_seconds_whole_float", "q:\n  query: q\n  cache_seconds: 30.0\n  metrics:\n  - v: {usage: GAUGE}\n", []string{"v"},
-			[][]any{{int64(1)}}, nil},
+			[][]any{{int64(1)}}, nil, 0},
 	}
 }

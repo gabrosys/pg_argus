@@ -10,14 +10,16 @@ It needs git, the Go version of `commits.env` and an amd64 host: Go does not def
 
 | File | Content |
 |---|---|
-| `zz_fixture.go` | Overlaid into CNPG's package `metrics`: runs one query as the exporter does |
+| `zz_fixture.go` | Overlaid into CNPG's package `metrics`: runs one query as the exporter does, and checks `runonserver` |
+| `zz_instance.go` | Overlaid into CNPG's package `postgres`: sets the server version that `runonserver` is checked against |
 | `main.go` | Writes the files. Two commands: `generate` and `record` |
 | `record.go` | `record`: runs queries on a server through CNPG's pool and pgx, and writes `types-<major>.json` and `default-<major>.json` |
 | `replay.go` | `generate`: reads the recorded files and gives each one more samples |
 | `yaml.go` | `yaml.json`: the documents and the edge cases |
 | `tables.go` | `semver.json`, `pathmatch.json`, `gotext.json` |
 | `samples.go` | `samples.json`: the driver that replays rows, and the cases |
-| `lib.sh` | Shared by the two scripts: Go environment, checkouts, overlay |
+| `*_test.go` | The tests, see below |
+| `lib.sh` | Shared by the scripts: Go environment, checkouts, overlay, servers |
 
 ## Recorded result sets
 
@@ -37,11 +39,20 @@ tools/cnpg-fixtures/record.sh check [FIXTURES_DIR]            # the file set and
 
 A stop between two renames leaves a mixed set, for example a new `types-18.json` beside an old `types-19.json`; `record.sh check` and CI catch it (a stray `.record.*` directory is an extra entry), and the next run replaces it. Nothing catches a commit that changes `recorded/default-*.json` and `SHA256SUMS` together: the check passes, so a change to either file needs review. The checksums only detect an edit that leaves them behind.
 
-`record.sh check` fails for a file that is not one of the five, for a link, and for a checksum that does not match. A default query that fails on a plain server keeps its error (`pg_stat_bgwriter` has `runonserver: "<17.0.0"`, which CNPG would not run on 18 or 19, and fails there), and gives no sample. A default query is run in the database `postgres`, whatever its `target_databases`, in a read-only transaction with `SET LOCAL search_path = pg_catalog, public, pg_temp` and `standard_conforming_strings` on, as CNPG's `createMonitoringTx` does; its predicate query shares that transaction (a failed predicate gives the query a new one). As in CNPG, a query is not run when its predicate query fails, returns no row, returns NULL or false (or not exactly one column, or a value `driver.Bool` refuses): its `result` then has `"skipped": true` and no columns or rows, which differs from a query that ran and returned no rows, and the replay gives it no result set. The generator checks the marker first, for every record: it must equal "the predicate failed or does not allow the query", a skipped result has no column, OID, row or error, and neither a type file nor a predicate result may have the key; an unknown key in a recorded file is refused. A query that fails keeps the columns and OIDs of its description and the rows read before the error.
+`record.sh check` fails for a file that is not one of the five, for a link, and for a checksum that does not match. A default query that fails on a plain server keeps its error, and gives no sample. A default query is run in the database `postgres`, whatever its `target_databases`, in a read-only transaction with `SET LOCAL search_path = pg_catalog, public, pg_temp` and `standard_conforming_strings` on, as CNPG's `createMonitoringTx` does; its predicate query shares that transaction (a failed predicate gives the query a new one). As in CNPG, nothing is run for a query whose `runonserver` excludes the server, not even its predicate query (`pg_stat_bgwriter` has `"<17.0.0"`): CNPG's `toBeChecked` decides. A query is not run either when its predicate query fails, returns no row, returns NULL or false (or not exactly one column, or a value `driver.Bool` refuses). In both cases its `result` has `"skipped": true` and no columns or rows, which differs from a query that ran and returned no rows, and the replay gives it no result set. The generator checks the marker first, for every record: it must equal "`runonserver` excludes the server, or the predicate failed or does not allow the query", a query that `runonserver` excludes has no predicate result, a skipped result has no column, OID, row or error, and neither a type file nor a predicate result may have the key; an unknown key in a recorded file is refused. A query that fails keeps the columns and OIDs of its description and the rows read before the error. A connection that ends, also by a FATAL error, stops the recording.
 
-A record has `name` (the type, or the key of the query), `result` and `predicate` (the same shape, or `null`). A result has `query`, `columns`, `oids` (from the description of the statement), `rows` and `error`. A value is typed as in the other files. A type that is not a Go driver value stops the recording. Timestamps keep their instant, not their zone; an infinite `date`, `timestamp` or `timestamptz` is the string `infinity` or `-infinity`.
+A record has `name` (the type, or the key of the query), `result` and `predicate` (the same shape, or `null`). A default query with `runonserver`, and no other record, also has `server_version_num`, which must be of the major of the file and the same in all its records. A result has `query`, `columns`, `oids` (from the description of the statement), `rows` and `error`. A value is typed as in the other files. A type that is not a Go driver value stops the recording. Timestamps keep their instant, not their zone; an infinite `date`, `timestamp` or `timestamptz` is the string `infinity` or `-infinity`.
 
-The generator replays each type record twice (`recorded/types-<major>/<type>/gauge` and `/label`) and each default query that has a result (`recorded/default-<major>/<key>`), through CNPG's code, into `samples.json`.
+The generator replays each type record twice (`recorded/types-<major>/<type>/gauge` and `/label`) and each default query that has a result or is skipped (`recorded/default-<major>/<key>`), through CNPG's code, into `samples.json`.
+
+## Tests
+
+```sh
+tools/cnpg-fixtures/test.sh unit WORK_DIR   # gofmt, go vet, go test; no docker
+tools/cnpg-fixtures/test.sh all WORK_DIR    # also the recorder on PostgreSQL 18 and 19
+```
+
+`go vet` and `go test` cannot work on a package that only an overlay has, so `test.sh` runs them in a private copy of the CNPG checkout. The tests read the recorded files of the repository and write none. `TestServer` and `TestServerTerminated` need a server and are skipped without `ARGUS_FIXTURE_DSN`; `all` runs them in the images of `record.sh`, and fails when they did not run there.
 
 ## Format
 
@@ -95,7 +106,8 @@ The `page` documents are all the YAML blocks of the CNPG Monitoring page, the da
 | `name` | `type/<usage>/<Go type>`, `recorded/<file>/<name>[/<usage>]`, `histogram/<column>_<Go type>`, `predicate/value/<typed value>`, `synthetic/<document>/<query>`, or a case |
 | `yaml` | A file with one query. The metric prefix is `cnpg` |
 | `columns`, `rows` | The result set, with typed values |
-| `predicate` | The result set of the predicate query (`columns`, `rows`), or `null` when the query has none |
+| `predicate` | The result set of the predicate query (`columns`, `rows`), or `null` when the query has none or was not asked |
+| `server_version_num` | Only of a recorded query with `runonserver`: the version of the server. When `runonserver` excludes it, CNPG does not run the query: no columns, rows, predicate or metrics |
 | `decode_errors` | CNPG's errors, or `null`. A refused file has no metrics |
 | `error` | The error of the run, or `null` |
 | `metrics` | What CNPG's `computeMetrics` returns, sorted by name and labels |

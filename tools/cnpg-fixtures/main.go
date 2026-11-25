@@ -58,7 +58,7 @@ func generateCommand(args []string) error {
 	recorded := flags.String("recorded", "", "directory of the recorded result sets")
 	out := flags.String("out", "", "output directory")
 	if err := flags.Parse(args); err != nil {
-		return err
+		return fmt.Errorf("flags: %w", err)
 	}
 	return run(*cnpg, *suite, *recorded, *out)
 }
@@ -66,21 +66,21 @@ func generateCommand(args []string) error {
 func run(cnpg, suite, recorded, out string) error {
 	documents, err := collectDocuments(cnpg, suite)
 	if err != nil {
-		return err
+		return fmt.Errorf("collect the documents: %w", err)
 	}
 	samples, err := collectSamples(documents)
 	if err != nil {
-		return err
+		return fmt.Errorf("collect the samples: %w", err)
 	}
 	replayed, err := recordedSamples(recorded, documents)
 	if err != nil {
-		return err
+		return fmt.Errorf("replay the recorded files: %w", err)
 	}
 	samples = append(samples, replayed...)
 
 	sampleRecords, err := sampleRecords(samples)
 	if err != nil {
-		return err
+		return fmt.Errorf("run the samples: %w", err)
 	}
 	files := []file{
 		{"yaml.json", yamlRecords(documents)},
@@ -128,7 +128,7 @@ func marshal(v any) ([]byte, error) {
 	e := json.NewEncoder(&b)
 	e.SetEscapeHTML(false)
 	if err := e.Encode(v); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("encode %T: %w", v, err)
 	}
 	return bytes.TrimSuffix(b.Bytes(), []byte("\n")), nil
 }

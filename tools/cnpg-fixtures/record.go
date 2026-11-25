@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/stdlib"
 
 	"github.com/cloudnative-pg/cloudnative-pg/pkg/management/postgres/metrics"
@@ -26,8 +27,8 @@ type recordedResult struct {
 	Rows    [][]any  `json:"rows"`
 	Error   *text    `json:"error"`
 	// Skipped is set, and only then written, on the result of a query that was
-	// not run because its predicate refused it. A query that ran and returned
-	// no row has none.
+	// not run because its runonserver excludes the server or its predicate
+	// refused it. A query that ran and returned no row has none.
 	Skipped bool `json:"skipped,omitempty"`
 	// The driver values of the rows, before they are given their Go type.
 	raw [][]any
@@ -39,6 +40,8 @@ type recordedRecord struct {
 	Result recordedResult `json:"result"`
 	// The result of the predicate query of a default query, or null.
 	Predicate *recordedResult `json:"predicate"`
+	// The server_version_num of the server, only of a query with runonserver.
+	ServerVersion int `json:"server_version_num,omitempty"`
 }
 
 func (r recordedRecord) key() string { return string(r.Name) }
@@ -53,53 +56,77 @@ func recordCommand(args []string) error {
 	defaults := flags.Bool("default", false, "also record the default queries")
 	out := flags.String("out", "", "output directory")
 	if err := flags.Parse(args); err != nil {
-		return err
+		return fmt.Errorf("flags: %w", err)
 	}
 	if *major <= 0 || *dsn == "" || *out == "" {
 		return errors.New("-dsn, -major and -out are required")
 	}
 
-	ctx := context.Background()
 	// The connection of CNPG's metrics: its profile sets the datestyle, the
 	// search path and the encoding.
 	db, err := pool.NewDBConnection(*dsn, pool.ConnectionProfilePostgresql)
 	if err != nil {
-		return err
+		return fmt.Errorf("connection string: %w", err)
 	}
-	defer db.Close()
+	return recordFrom(context.Background(), db, recordOptions{*major, *monitoring, *defaults, *out})
+}
+
+// recordOptions are the flags of the command "record", apart from the server.
+type recordOptions struct {
+	major      int
+	monitoring string
+	defaults   bool
+	out        string
+}
+
+// recordFrom writes the result sets of the server of db, and closes db.
+func recordFrom(ctx context.Context, db *sql.DB, o recordOptions) (err error) {
+	defer func() { err = errors.Join(err, wrap("close the database", db.Close())) }()
 	// One session for all, so that the types created first are there.
 	conn, err := db.Conn(ctx)
 	if err != nil {
-		return err
+		return fmt.Errorf("connect: %w", err)
 	}
-	defer conn.Close()
+	defer func() { err = errors.Join(err, wrap("close the connection", conn.Close())) }()
 
 	var version string
 	if err := conn.QueryRowContext(ctx, "SHOW server_version_num").Scan(&version); err != nil {
-		return err
+		return fmt.Errorf("SHOW server_version_num: %w", err)
 	}
-	if n, err := strconv.Atoi(version); err != nil || n/10000 != *major {
-		return fmt.Errorf("the server is %s, expected major %d", version, *major)
+	serverVersion, err := strconv.Atoi(version)
+	if err != nil {
+		return fmt.Errorf("server_version_num: %w", err)
+	}
+	if serverVersion/10000 != o.major {
+		return fmt.Errorf("the server is %s, expected major %d", version, o.major)
 	}
 
 	types, err := recordTypes(ctx, conn)
 	if err != nil {
-		return err
+		return fmt.Errorf("record the types: %w", err)
 	}
-	files := []file{{fmt.Sprintf("types-%d.json", *major), types}}
-	if *defaults {
-		queries, err := recordDefaults(ctx, conn, *monitoring)
+	files := []file{{fmt.Sprintf("types-%d.json", o.major), types}}
+	if o.defaults {
+		queries, err := recordDefaults(ctx, conn, o.monitoring, serverVersion)
 		if err != nil {
-			return err
+			return fmt.Errorf("record the default queries: %w", err)
 		}
-		files = append(files, file{fmt.Sprintf("default-%d.json", *major), queries})
+		files = append(files, file{fmt.Sprintf("default-%d.json", o.major), queries})
 	}
 	for _, f := range files {
-		if err := f.write(*out); err != nil {
+		if err := f.write(o.out); err != nil {
 			return fmt.Errorf("%s: %w", f.name, err)
 		}
 	}
 	return nil
+}
+
+// wrap adds the step to an error, if there is one.
+func wrap(step string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%s: %w", step, err)
 }
 
 // queryer is what a connection and a transaction have in common.
@@ -111,24 +138,27 @@ type queryer interface {
 // pgx driver, and keeps the driver values. The type OIDs come from the
 // description of the statement, which database/sql does not show. A query that
 // fails keeps the error, the columns that the description gave and the rows
-// read before it.
-func recordRun(ctx context.Context, conn *sql.Conn, q queryer, query string) (recordedResult, error) {
-	result := recordedResult{
+// read before it. An error of this program, and a lost connection, are returned.
+func recordRun(ctx context.Context, conn *sql.Conn, q queryer, query string) (result recordedResult, err error) {
+	result = recordedResult{
 		Query: text(query), Columns: []text{}, OIDs: []uint32{}, Rows: [][]any{},
 	}
 	fail := func(err error) (recordedResult, error) {
+		if lost := connectionLost(conn, err); lost != nil {
+			return result, lost
+		}
 		t := text(err.Error())
 		result.Error = &t
 		return result, nil
 	}
-	err := conn.Raw(func(driverConn any) error {
+	err = conn.Raw(func(driverConn any) error {
 		c, ok := driverConn.(*stdlib.Conn)
 		if !ok {
 			return fmt.Errorf("the driver connection is %T", driverConn)
 		}
 		description, err := c.Conn().Prepare(ctx, "", query)
 		if err != nil {
-			return err
+			return fmt.Errorf("describe: %w", err)
 		}
 		for _, field := range description.Fields {
 			result.Columns = append(result.Columns, text(field.Name))
@@ -136,14 +166,25 @@ func recordRun(ctx context.Context, conn *sql.Conn, q queryer, query string) (re
 		}
 		return nil
 	})
+	// Only an error of the server is the result of the query. Its own text is
+	// recorded: "describe" in it would change the bytes of the record, which
+	// TestRecordQueriesKeepsAnSQLError and TestServer check.
+	var sqlError *pgconn.PgError
+	if errors.As(err, &sqlError) {
+		return fail(sqlError)
+	}
 	if err != nil {
-		return fail(err)
+		if lost := connectionLost(conn, err); lost != nil {
+			return result, lost
+		}
+		return result, fmt.Errorf("prepare the query: %w", err)
 	}
 	rows, err := q.QueryContext(ctx, query)
 	if err != nil {
 		return fail(err)
 	}
-	defer rows.Close()
+	// Closed already when every row was read, also if that ended in an error.
+	defer func() { err = errors.Join(err, wrap("close the rows", rows.Close())) }()
 	for rows.Next() {
 		values := make([]any, len(result.Columns))
 		pointers := make([]any, len(values))
@@ -172,24 +213,41 @@ func recordRun(ctx context.Context, conn *sql.Conn, q queryer, query string) (re
 	return result, nil
 }
 
+// connectionLost returns why the query has no result, if err is there because
+// the connection ended, or nil. A FATAL error of the server is also one.
+func connectionLost(conn *sql.Conn, err error) error {
+	closed := errors.Is(err, driver.ErrBadConn)
+	rawErr := conn.Raw(func(driverConn any) error {
+		c, ok := driverConn.(*stdlib.Conn)
+		closed = closed || ok && c.Conn().IsClosed()
+		return nil
+	})
+	if closed || rawErr != nil {
+		return wrap("the connection was lost", errors.Join(err, wrap("the session", rawErr)))
+	}
+	return nil
+}
+
 // monitoringTx begins the transaction of CNPG's createMonitoringTx: read only,
 // with the search path and standard_conforming_strings it sets.
 func monitoringTx(ctx context.Context, conn *sql.Conn) (*sql.Tx, error) {
 	tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("begin: %w", err)
 	}
 	for _, statement := range []string{
 		"SET LOCAL search_path = pg_catalog, public, pg_temp",
 		"SET standard_conforming_strings TO on",
 	} {
 		if _, err := tx.ExecContext(ctx, statement); err != nil {
-			_ = tx.Rollback()
-			return nil, fmt.Errorf("%s: %w", statement, err)
+			return nil, errors.Join(wrap(statement, err), rollback(tx))
 		}
 	}
 	return tx, nil
 }
+
+// rollback ends the transaction.
+func rollback(tx *sql.Tx) error { return wrap("rollback", tx.Rollback()) }
 
 // predicateAllows says whether CNPG runs the query after its predicate query
 // (UserQuery.isCollectable): the first row of the result is scanned into a
@@ -205,18 +263,18 @@ func predicateAllows(failed bool, columns int, rows [][]any) bool {
 }
 
 // recordDefaults records the default queries of the file at path.
-func recordDefaults(ctx context.Context, conn *sql.Conn, path string) ([]record, error) {
+func recordDefaults(ctx context.Context, conn *sql.Conn, path string, serverVersion int) ([]record, error) {
 	documents, err := defaultQueriesFile(path)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("default queries: %w", err)
 	}
 	queries, err := metrics.ParseQueries(documents[0].input)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("parse the default queries: %w", err)
 	}
-	records, err := recordQueries(ctx, conn, queries)
+	records, err := recordQueries(ctx, conn, queries, serverVersion)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("run the default queries: %w", err)
 	}
 	if len(records) == 0 {
 		return nil, errors.New("no default queries")
@@ -227,13 +285,28 @@ func recordDefaults(ctx context.Context, conn *sql.Conn, path string) ([]record,
 // recordQueries runs every query, and its predicate query when it has one, in
 // the database postgres of a plain server, in a monitoring transaction. A
 // query that fails there, for example because it needs an object that CNPG
-// creates, keeps its error. As in CNPG, the query is not run when its
-// predicate fails or does not allow it; its result then has skipped set.
-func recordQueries(ctx context.Context, conn *sql.Conn, queries map[string]metrics.UserQuery) ([]record, error) {
+// creates, keeps its error. As in CNPG, nothing is run, the predicate query
+// included, when runonserver excludes the server, and the query is not run when
+// its predicate fails or does not allow it; its result then has skipped set.
+func recordQueries(
+	ctx context.Context, conn *sql.Conn, queries map[string]metrics.UserQuery, serverVersion int,
+) ([]record, error) {
 	var records []record
 	for _, key := range sortedKeys(queries) {
 		q := queries[key]
 		r := recordedRecord{Name: text(key)}
+		if q.RunOnServer != "" {
+			r.ServerVersion = serverVersion
+			runs, err := runsOnServer(key, q, serverVersion)
+			if err != nil {
+				return nil, fmt.Errorf("server_version_num %d: %w", serverVersion, err)
+			}
+			if !runs {
+				r.Result = skippedResult(q)
+				records = append(records, r)
+				continue
+			}
+		}
 		tx, err := monitoringTx(ctx, conn)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", key, err)
@@ -242,28 +315,31 @@ func recordQueries(ctx context.Context, conn *sql.Conn, queries map[string]metri
 		if q.PredicateQuery != "" {
 			p, err := recordRun(ctx, conn, tx, q.PredicateQuery)
 			if err != nil {
-				_ = tx.Rollback()
-				return nil, fmt.Errorf("%s: %w", key, err)
+				return nil, fmt.Errorf("%s: %w", key, errors.Join(wrap("predicate query", err), rollback(tx)))
 			}
 			r.Predicate = &p
 			skipped = !predicateAllows(p.Error != nil, len(p.Columns), p.raw)
 		}
 		if skipped {
-			r.Result = recordedResult{
-				Query: text(q.Query), Columns: []text{}, OIDs: []uint32{}, Rows: [][]any{}, Skipped: true,
-			}
+			r.Result = skippedResult(q)
 		} else if r.Result, err = recordRun(ctx, conn, tx, q.Query); err != nil {
-			_ = tx.Rollback()
-			return nil, fmt.Errorf("%s: %w", key, err)
+			return nil, fmt.Errorf("%s: %w", key, errors.Join(wrap("query", err), rollback(tx)))
 		}
 		// Rolling back a read-only transaction is the same as committing it,
 		// and a transaction that failed cannot commit.
-		if err := tx.Rollback(); err != nil {
+		if err := rollback(tx); err != nil {
 			return nil, fmt.Errorf("%s: %w", key, err)
 		}
 		records = append(records, r)
 	}
 	return records, nil
+}
+
+// skippedResult is the result of a query that CNPG does not run.
+func skippedResult(q metrics.UserQuery) recordedResult {
+	return recordedResult{
+		Query: text(q.Query), Columns: []text{}, OIDs: []uint32{}, Rows: [][]any{}, Skipped: true,
+	}
 }
 
 // typeSetup creates the types that the cases use. The OIDs of an enum, a
