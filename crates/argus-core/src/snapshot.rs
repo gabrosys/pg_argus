@@ -521,17 +521,20 @@ impl Snapshot {
     }
 
     /// Changes the limit of [`new`](Self::new), `pg_argus.max_series_total`.
-    /// Nothing that is held is dropped: a limit that is lower than what is
-    /// held makes the next calls of [`apply`](Self::apply) capped until
-    /// entries are replaced by smaller results or removed.
+    ///
+    /// Nothing that is held is dropped, and an entry stays exported with a
+    /// limit lower than what is held, as long as its results are no larger
+    /// than what it holds (see [`apply`](Self::apply)). The total comes down
+    /// to the limit as results get smaller and entries are removed.
     pub fn set_max_series_total(&mut self, max_series_total: usize) {
         let most = usize::try_from(u32::MAX).unwrap_or(usize::MAX);
         self.max_series_total = max_series_total.min(most);
     }
 
     /// Keeps room for `series` series of self-metrics (design section 6.9).
-    /// Planning sets it to what the jobs of the plan need. As with the limit,
-    /// nothing that is held is dropped.
+    /// Planning sets it to what the jobs of the plan need. A larger reserve
+    /// lowers the limit of the queries, with the effect of
+    /// [`set_max_series_total`](Self::set_max_series_total).
     pub const fn set_reserved(&mut self, series: usize) {
         self.reserved = series;
     }
@@ -587,14 +590,16 @@ impl Snapshot {
     /// observation. It then becomes that observation, also when the value is
     /// lower, and stays there when the clock returns.
     ///
-    /// The result is capped when it says so, or when the series of all
-    /// queries would be more than
-    /// [`query_series_limit`](Self::query_series_limit), where those that the
-    /// entry holds now do not count. This is decided before anything is
-    /// allocated. The entry then stops being exported and keeps its series,
-    /// start times and share until its next successful run. Self-metrics are
-    /// not held against the limit: what is beyond their reserve takes room
-    /// from the queries.
+    /// The result is capped when it says so, or when it would push the series
+    /// of all queries over [`query_series_limit`](Self::query_series_limit):
+    /// when it has more series than the entry holds now, and the total with
+    /// them in place of those is over the limit. A result no larger than what
+    /// the entry holds pushes nothing over, also when a lowered limit or a
+    /// grown reserve has left the total above it. This is decided before
+    /// anything is allocated. The entry then stops being exported and keeps
+    /// its series, start times and share until its next successful run.
+    /// Self-metrics are not held against the limit: what is beyond their
+    /// reserve takes room from the queries.
     ///
     /// [`RunBuilder::finish`]: crate::result::RunBuilder::finish
     pub fn apply(
@@ -613,7 +618,9 @@ impl Snapshot {
         }
         let (share, len) = (entry.series.len(), result.series.len());
         let others = self.totals.queries.saturating_sub(share);
-        let over = entry.def.class == EntryClass::Query && others.saturating_add(len) > limit;
+        let over = entry.def.class == EntryClass::Query
+            && len > share
+            && others.saturating_add(len) > limit;
         if result.capped_series.is_some() || over {
             self.stop(key);
             return Applied::Capped;

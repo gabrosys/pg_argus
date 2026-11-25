@@ -1144,13 +1144,13 @@ impl MetricValue {
 // --- the limit changes -------------------------------------------------------
 
 #[test]
-fn a_lower_series_limit_drops_nothing_held_and_caps_later_runs() {
+fn a_lower_series_limit_drops_nothing_held_and_caps_larger_results() {
     let mut o = One::new();
     o.apply(1, &[("x", 1.0), ("y", 2.0), ("z", 3.0)]);
     o.s.set_max_series_total(2);
     assert_eq!(o.s.series_total(), 3);
     assert_eq!(view(&o.s).len(), 3);
-    // Another entry would take the total past the new limit.
+    // Another entry would push the total further over the new limit.
     let r = counters(&o.c, &[("w", 1.0)]);
     assert_eq!(
         o.s.hold_and_apply(key("q", "b"), Arc::clone(&o.d), 2, r),
@@ -1158,24 +1158,116 @@ fn a_lower_series_limit_drops_nothing_held_and_caps_later_runs() {
     );
     assert_eq!(o.s.series_total(), 3);
     assert_eq!(view(&o.s).len(), 3);
-    // The entry itself, with its three series again: capped, and stopped.
+    // The entry itself, with as many series again, pushes nothing over.
     assert_eq!(
-        o.apply(3, &[("x", 1.0), ("y", 2.0), ("z", 3.0)]),
+        o.apply(3, &[("x", 1.0), ("y", 2.0), ("w", 3.0)]),
+        Applied::Replaced
+    );
+    assert_eq!(view(&o.s).len(), 3);
+    // With one more it does: capped, and stopped, with its share kept.
+    assert_eq!(
+        o.apply(4, &[("w", 1.0), ("x", 1.0), ("y", 2.0), ("z", 3.0)]),
         Applied::Capped
     );
     assert!(view(&o.s).is_empty());
-    // With two series it fits.
-    assert_eq!(o.apply(4, &[("x", 1.0), ("y", 2.0)]), Applied::Replaced);
-    assert_eq!(o.s.series_total(), 2);
+    assert_eq!(o.s.series_total(), 3);
+    // A smaller result shrinks the total, and what it gave up is gone.
+    assert_eq!(o.apply(5, &[("x", 1.0)]), Applied::Replaced);
+    assert_eq!(o.s.series_total(), 1);
+    assert_eq!(
+        o.apply(6, &[("x", 1.0), ("y", 2.0), ("z", 3.0)]),
+        Applied::Capped
+    );
+    assert_eq!(o.apply(7, &[("x", 1.0), ("y", 2.0)]), Applied::Replaced);
     // A higher limit lets more in.
     o.s.set_max_series_total(10);
     assert_eq!(
-        o.apply(5, &[("x", 1.0), ("y", 2.0), ("z", 3.0)]),
+        o.apply(8, &[("x", 1.0), ("y", 2.0), ("z", 3.0)]),
         Applied::Replaced
     );
     // As for a new snapshot, the limit never passes what the index can hold.
     o.s.set_max_series_total(usize::MAX);
-    assert_eq!(o.apply(6, &[("x", 1.0)]), Applied::Replaced);
+    assert_eq!(o.apply(9, &[("x", 1.0)]), Applied::Replaced);
+}
+
+const DATABASES: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+
+/// Runs `q` in `database` with `n` series that no other database has.
+fn apply_first(o: &mut One, database: &str, at: u64, n: usize) -> Applied {
+    let labels: Vec<String> = (0..n).map(|i| format!("{database}/{i:02}")).collect();
+    let rows: Vec<(&str, f64)> = labels.iter().map(|l| (l.as_str(), 1.0)).collect();
+    let r = counters(&o.c, &rows);
+    o.s.hold_and_apply(key("q", database), Arc::clone(&o.d), at, r)
+}
+
+/// Ten entries of ten series, as many as the limit.
+fn full() -> One {
+    let mut o = One::with_max(100);
+    for db in DATABASES {
+        assert_eq!(apply_first(&mut o, db, 1, 10), Applied::Replaced);
+    }
+    o
+}
+
+#[test]
+fn a_grown_reserve_at_capacity_stops_no_query() {
+    let mut o = full();
+    o.s.set_reserved(1);
+    assert_eq!(o.s.query_series_limit(), 99);
+    for round in 2..5 {
+        for db in DATABASES {
+            assert_eq!(
+                apply_first(&mut o, db, round, 10),
+                Applied::Replaced,
+                "{db}"
+            );
+        }
+        assert_eq!((o.s.iter().count(), o.s.series_total()), (100, 100));
+    }
+    // A result larger than its entry is capped while the total is over, and
+    // the entry is exported again with its next run.
+    assert_eq!(apply_first(&mut o, "3", 5, 11), Applied::Capped);
+    assert_eq!((o.s.iter().count(), o.s.series_total()), (90, 100));
+    assert_eq!(apply_first(&mut o, "3", 6, 10), Applied::Replaced);
+    assert_eq!((o.s.iter().count(), o.s.series_total()), (100, 100));
+    assert!(o.s.iter().all(|e| e.start_unix_nanos == Some(1)));
+}
+
+#[test]
+fn a_lower_limit_at_capacity_is_reached_as_the_entries_shrink() {
+    let mut o = full();
+    o.s.set_max_series_total(80);
+    // Smaller results, though the total stays over the limit.
+    for (n, db) in (1..).zip(&DATABASES[..4]) {
+        assert_eq!(apply_first(&mut o, db, 2, 5), Applied::Replaced);
+        assert_eq!(o.s.series_total(), 100 - 5 * n);
+    }
+    // At the limit, not over it: an entry that grows is over again.
+    assert_eq!(o.s.series_total(), 80);
+    assert_eq!(apply_first(&mut o, "0", 3, 6), Applied::Capped);
+    assert_eq!(apply_first(&mut o, "1", 3, 1), Applied::Replaced);
+    assert_eq!(apply_first(&mut o, "0", 4, 9), Applied::Replaced);
+    assert_eq!(apply_first(&mut o, "0", 5, 10), Applied::Capped);
+    assert_eq!(o.s.series_total(), 80);
+    // Entries that are gone count too.
+    o.s.retain(&|k, _| &*k.database != "9");
+    assert_eq!(apply_first(&mut o, "0", 6, 10), Applied::Replaced);
+    assert_eq!(o.s.series_total(), 71);
+}
+
+#[test]
+fn an_entry_without_series_that_is_over_the_limit_gets_none() {
+    let mut o = full();
+    o.s.set_max_series_total(0);
+    assert_eq!(apply_first(&mut o, "new", 2, 1), Applied::Capped);
+    assert_eq!(apply_first(&mut o, "new", 2, 0), Applied::Replaced);
+    for n in (0..=10).rev() {
+        for db in DATABASES {
+            assert_eq!(apply_first(&mut o, db, 2, n), Applied::Replaced);
+        }
+    }
+    assert_eq!(o.s.series_total(), 0);
+    assert_eq!(apply_first(&mut o, "0", 3, 1), Applied::Capped);
 }
 
 // --- definitions -------------------------------------------------------------
@@ -1403,7 +1495,11 @@ fn self_metrics_are_never_rejected_and_take_their_reserve() {
     // have what is left.
     assert_eq!(o.s.apply(&k, &d.fingerprint, 2, of(4)), Applied::Replaced);
     assert_eq!(o.s.query_series_limit(), 1);
-    assert_eq!(o.apply(3, &[("x", 1.0), ("y", 1.0)]), Applied::Capped);
+    assert_eq!(o.apply(3, &[("x", 1.0), ("y", 1.0)]), Applied::Replaced);
+    assert_eq!(
+        o.apply(3, &[("x", 1.0), ("y", 1.0), ("z", 1.0)]),
+        Applied::Capped
+    );
     assert_eq!(o.s.apply(&k, &d.fingerprint, 3, of(9)), Applied::Replaced);
     assert_eq!((o.s.query_series_limit(), o.s.self_metrics_total()), (0, 9));
     assert_eq!(o.s.series_total(), 2);
