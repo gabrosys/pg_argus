@@ -698,7 +698,7 @@ Self-metrics are exported with the other metrics. Their names start with `argus_
 | `argus_self_query_last_success_timestamp_seconds` | `query`, `database` | Last `ok` run. |
 | `argus_self_query_interval_seconds` | `query` | Effective interval. |
 | `argus_self_query_capped_series` | `query`, `database` | Series a capped run would have produced. |
-| `argus_self_query_dropped_series_total` | `query`, `database`, `reason` | `conversion`, `label`, `label_too_long`, `duplicate`. A result rejected by `max_series_total` is a `capped` run instead (section 6.9). |
+| `argus_self_query_dropped_series_total` | `query`, `database`, `reason` | `conversion`, `label`, `label_too_long`, `duplicate`. Duplicates between entries are added once per export. A result rejected by `max_series_total` is a `capped` run instead (section 6.9). |
 | `argus_self_series` | | Series in the snapshot. |
 | `argus_self_config_loads_total` | `source`, `outcome` | File loads. |
 | `argus_self_config_duplicate_queries_total` | `source` | Duplicate query names. |
