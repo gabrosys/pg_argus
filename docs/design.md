@@ -666,7 +666,7 @@ On SIGTERM the metrics exporter stops at once; the next start exports the cumula
 
 ### 9.4 TLS
 
-`https` URLs use rustls with the system roots (`SSL_CERT_FILE` or `SSL_CERT_DIR` in the server's environment replace them) plus `pg_argus.otlp_ca_file`, verify the server name, and support a client certificate. `http` is allowed and logged once as a warning, because records and headers then travel in clear text.
+`https` URLs use rustls with the system roots (`SSL_CERT_FILE` or `SSL_CERT_DIR` in the server's environment replace them) plus `pg_argus.otlp_ca_file`, verify the server name, and support a client certificate. The CA file, the client certificate and its key are read at start and at a reload. `http` is allowed and logged once as a warning, because records and headers then travel in clear text.
 
 ### 9.5 Temporality
 
@@ -892,7 +892,7 @@ The harness is a program in the repository, run with `cargo xtask stress --tier 
 | XL | 1 000 × 20 | as L, then shorter intervals until runs are skipped | 500 000 | 1 000 TPS | database and table churn |
 
 - The application load is `pgbench` with `-R 1000`, spread over 20 hot databases (all 10 in tier S) with 200 clients. A quarter of the clients reconnect for every transaction, so that the postmaster forks sessions and collectors at the same time. A saturation run has no rate limit.
-- Tiers M to XL raise `max_series_total`, `max_databases`, `max_collectors`, `max_rows_per_query` and `max_series_per_query` to fit. Each is also run once with the default limits, where the expected result is capping that is counted and logged, with no other effect.
+- Tiers M to XL raise `max_series_total`, `max_databases`, `max_collectors`, `max_rows_per_query`, `max_series_per_query` and `max_snapshot_bytes` to fit. Each is also run once with the default limits, where the expected result is capping that is counted and logged, with no other effect.
 - The event source is a table that receives one row per transaction, with a sequence number. Log records carry one too. The receiver stores every sequence number, so that loss and duplicates are exact counts.
 - The receiver decodes every request, checks it against the OTLP schema, and can delay, refuse, cut or rate-limit responses. Tier M also runs once against the OpenTelemetry Collector.
 - The runs of tiers S to L contain no hostile tables or queries. A separate hostile run of tier M adds tables under exclusive locks, 10 000-partition tables, values of 100 MB and queries that return a million rows. It has no latency targets; its pass conditions are those of section 13.5.
