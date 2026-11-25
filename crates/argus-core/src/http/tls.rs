@@ -45,6 +45,15 @@
 //! [`io::ErrorKind::UnexpectedEof`], so that a response cut short is never
 //! taken for a whole one.
 //!
+//! # An answer before the request is sent
+//!
+//! As the socket transport (see [`socket`](super::socket)), this one stops a
+//! send that cannot go on when the peer has answered, ended its side or sent
+//! an alert, or when the connection broke; discards the rest of the output;
+//! and reads what the peer sent, writing nothing more. What the peer sends
+//! during a send is decrypted to tell: a session ticket or a key update ends
+//! no send, nor does an interim answer. The connection is not used again.
+//!
 //! Dropping the transport sends no `close_notify`: it would be a write that
 //! could block.
 
@@ -56,14 +65,13 @@ use std::sync::Arc;
 use rustls::pki_types::pem::{self, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, SupportedProtocolVersion};
-use ureq::Error;
-use ureq::unversioned::transport::time::Duration as UDuration;
+use ureq::unversioned::transport::time::{Duration as UDuration, Instant as UInstant};
 use ureq::unversioned::transport::{
     Buffers, ConnectionDetails, Connector, Either, LazyBuffers, NextTimeout, Transport,
-    TransportAdapter,
 };
+use ureq::{Error, Timeout};
 
-use super::socket::{elapsed, not_an_end};
+use super::socket::{SendSome, Sent, elapsed, is_interim, not_an_end};
 
 /// The oldest TLS version the client offers (`pg_argus.otlp_tls_min_version`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -430,7 +438,7 @@ fn handshake_timeout(details: &ConnectionDetails) -> NextTimeout {
     t
 }
 
-impl<In: Transport> Connector<In> for TlsConnector {
+impl<In: SendSome> Connector<In> for TlsConnector {
     type Out = Either<In, TlsTransport<In>>;
 
     fn connect(
@@ -456,11 +464,12 @@ impl<In: Transport> Connector<In> for TlsConnector {
         };
         let mut conn = ClientConnection::new(self.config.clone(), name)
             .map_err(|e| Error::Other(Box::new(e)))?;
-        let mut sock = TransportAdapter::new(inner, details.current_time.clone());
+        let mut sock = Stream::new(inner, details.current_time.clone());
         sock.set_timeout(handshake_timeout(details));
         while conn.is_handshaking() {
             conn.complete_io(&mut sock).map_err(from_io)?;
         }
+        sock.established = true;
         Ok(Some(Either::B(TlsTransport {
             buffers: LazyBuffers::new(
                 details.config.input_buffer_size(),
@@ -469,30 +478,135 @@ impl<In: Transport> Connector<In> for TlsConnector {
             conn,
             sock,
             closed: false,
+            stopped: false,
+            failed: None,
+            watch: true,
         })))
+    }
+}
+
+/// Why a write of a [`Stream`] sent nothing and is no failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    Input,
+    Broken,
+}
+
+/// The transport below as the [`Read`] and [`Write`] that rustls wants, with
+/// the time that is left for the call.
+struct Stream<In: SendSome> {
+    inner: In,
+    timeout: NextTimeout,
+    set_at: UInstant,
+    now: Arc<dyn Fn() -> UInstant + Send + Sync>,
+    /// Whether a write stops when there is something to read.
+    watch: bool,
+    /// Whether a write on a broken connection leaves the rest of what the
+    /// peer sent to be read. In the handshake it is an error.
+    established: bool,
+    /// Why the last write stopped, when it did.
+    stop: Option<Stop>,
+}
+
+impl<In: SendSome> Stream<In> {
+    fn new(inner: In, now: Arc<dyn Fn() -> UInstant + Send + Sync>) -> Self {
+        Self {
+            inner,
+            timeout: NextTimeout {
+                after: UDuration::NotHappening,
+                reason: Timeout::Global,
+                per_read: None,
+                per_write: None,
+            },
+            set_at: now(),
+            now,
+            watch: false,
+            established: false,
+            stop: None,
+        }
+    }
+
+    fn set_timeout(&mut self, timeout: NextTimeout) {
+        self.timeout = timeout;
+        self.set_at = (self.now)();
+    }
+
+    /// The timeout less the time since it was set.
+    fn left(&self) -> NextTimeout {
+        let mut t = self.timeout;
+        if let UDuration::Exact(after) = t.after {
+            let used = elapsed(self.set_at, (self.now)());
+            t.after = UDuration::Exact(after.saturating_sub(used));
+        }
+        t
+    }
+}
+
+impl<In: SendSome> Read for Stream<In> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = self.left();
+        self.inner.maybe_await_input(left).map_err(Error::into_io)?;
+        let input = self.inner.buffers().input();
+        let n = buf.len().min(input.len());
+        if let (Some(to), Some(from)) = (buf.get_mut(..n), input.get(..n)) {
+            to.copy_from_slice(from);
+        }
+        self.inner.buffers().input_consume(n);
+        Ok(n)
+    }
+}
+
+impl<In: SendSome> Write for Stream<In> {
+    /// Sends the start of `buf`. A write that has to stop is `WouldBlock`,
+    /// with the reason in `stop`.
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let left = self.left();
+        let stop = match self.inner.send_some(buf, self.watch, left) {
+            Ok(Sent::Bytes(n)) => return Ok(n),
+            Ok(Sent::Input) => Stop::Input,
+            Ok(Sent::Broken) if self.established => Stop::Broken,
+            Ok(Sent::Broken) => return Err(io::ErrorKind::BrokenPipe.into()),
+            Err(e) => return Err(e.into_io()),
+        };
+        self.stop = Some(stop);
+        Err(io::ErrorKind::WouldBlock.into())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
 /// A transport in TLS, over the transport of the connector before.
 ///
 /// After an error it is closed for good.
-pub struct TlsTransport<In: Transport> {
+pub struct TlsTransport<In: SendSome> {
     buffers: LazyBuffers,
     conn: ClientConnection,
-    sock: TransportAdapter<In>,
+    sock: Stream<In>,
     closed: bool,
+    /// The output is discarded: what the peer sent is to be read.
+    stopped: bool,
+    /// A failure of rustls, returned once what came before it is read.
+    failed: Option<rustls::Error>,
+    /// Whether a send looks for an answer: not after an interim one, until
+    /// the next read.
+    watch: bool,
 }
 
-impl<In: Transport> fmt::Debug for TlsTransport<In> {
+impl<In: SendSome> fmt::Debug for TlsTransport<In> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TlsTransport")
-            .field("transport", &self.sock.inner())
+            .field("transport", &self.sock.inner)
             .finish_non_exhaustive()
     }
 }
 
-impl<In: Transport> TlsTransport<In> {
+impl<In: SendSome> TlsTransport<In> {
     fn send(&mut self, amount: usize) -> Result<(), Error> {
+        if self.stopped {
+            return Ok(());
+        }
         let Some(data) = self.buffers.output().get(..amount) else {
             return Err(Error::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -509,11 +623,27 @@ impl<In: Transport> TlsTransport<In> {
             rest = rest.get(taken..).unwrap_or_default();
             let mut flushed = 0_usize;
             while self.conn.wants_write() {
-                let n = self.conn.write_tls(&mut self.sock).map_err(from_io)?;
-                if n == 0 {
-                    return Err(Error::Io(io::ErrorKind::WriteZero.into()));
+                self.sock.watch = self.watch;
+                let result = self.conn.write_tls(&mut self.sock);
+                self.sock.watch = false;
+                match (result, self.sock.stop.take()) {
+                    (Ok(0), _) => return Err(Error::Io(io::ErrorKind::WriteZero.into())),
+                    (Ok(n), _) => flushed = flushed.saturating_add(n),
+                    (Err(_), Some(Stop::Broken)) => self.stopped = true,
+                    (Err(_), Some(Stop::Input)) => match look(&mut self.conn, &mut self.sock)? {
+                        Found::Nothing => {}
+                        Found::Interim => self.watch = false,
+                        Found::End(e) => {
+                            self.stopped = true;
+                            self.failed = e;
+                        }
+                    },
+                    (Err(e), None) => return Err(from_io(e)),
                 }
-                flushed = flushed.saturating_add(n);
+                if self.stopped {
+                    self.sock.inner.discard_output();
+                    return Ok(());
+                }
             }
             if taken == 0 && flushed == 0 {
                 return Err(Error::Io(io::ErrorKind::WriteZero.into()));
@@ -539,16 +669,82 @@ impl<In: Transport> TlsTransport<In> {
     }
 
     fn receive(&mut self) -> Result<bool, Error> {
-        let buf = self.buffers.input_append_buf();
-        let n = rustls::Stream::new(&mut self.conn, &mut self.sock)
-            .read(buf)
-            .map_err(from_io)?;
-        self.buffers.input_appended(n);
-        Ok(n > 0)
+        if !self.stopped {
+            let buf = self.buffers.input_append_buf();
+            let result = rustls::Stream::new(&mut self.conn, &mut self.sock).read(buf);
+            // A read may have to write, for example the answer to a key
+            // update.
+            if self.sock.stop.take().is_some() {
+                self.stopped = true;
+            }
+            match result {
+                Ok(n) => {
+                    self.buffers.input_appended(n);
+                    return Ok(n > 0);
+                }
+                Err(_) if self.stopped => {}
+                Err(e) => return Err(from_io(e)),
+            }
+        }
+        self.receive_only()
+    }
+
+    /// Reads what the peer sent, and writes nothing.
+    fn receive_only(&mut self) -> Result<bool, Error> {
+        loop {
+            let buf = self.buffers.input_append_buf();
+            match self.conn.reader().read(buf) {
+                Ok(n) => {
+                    self.buffers.input_appended(n);
+                    return Ok(n > 0);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(self.failed.take().map_or_else(|| from_io(e), other)),
+            }
+            if let Some(e) = self.failed.take() {
+                return Err(other(e));
+            }
+            self.conn.read_tls(&mut self.sock).map_err(from_io)?;
+            // What it decrypted before a failure is read first.
+            self.failed = self.conn.process_new_packets().err();
+        }
     }
 }
 
-impl<In: Transport> Transport for TlsTransport<In> {
+fn other(e: rustls::Error) -> Error {
+    Error::Other(Box::new(e))
+}
+
+/// What [`look`] found.
+enum Found {
+    /// Nothing that ends a send.
+    Nothing,
+    /// An interim answer.
+    Interim,
+    /// An answer, the end of the peer's side, or a failure such as an alert.
+    End(Option<rustls::Error>),
+}
+
+/// Reads what the socket has from the peer, without a wait, and tells what
+/// it is. Plaintext stays in rustls for the next read.
+fn look<In: SendSome>(conn: &mut ClientConnection, sock: &mut Stream<In>) -> Result<Found, Error> {
+    loop {
+        conn.read_tls(sock).map_err(from_io)?;
+        if let Err(e) = conn.process_new_packets() {
+            return Ok(Found::End(Some(e)));
+        }
+        match conn.reader().into_first_chunk() {
+            Ok(plain) if is_interim(plain) => return Ok(Found::Interim),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Ok(_) | Err(_) => return Ok(Found::End(None)),
+        }
+        if sock.inner.buffers().input().is_empty() {
+            return Ok(Found::Nothing);
+        }
+    }
+}
+
+impl<In: SendSome> Transport for TlsTransport<In> {
     fn buffers(&mut self) -> &mut dyn Buffers {
         &mut self.buffers
     }
@@ -565,6 +761,8 @@ impl<In: Transport> Transport for TlsTransport<In> {
 
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, Error> {
         self.sock.set_timeout(timeout);
+        // The sends of the request are over.
+        self.watch = true;
         let r = self.receive();
         if r.is_err() {
             self.closed = true;
@@ -572,17 +770,18 @@ impl<In: Transport> Transport for TlsTransport<In> {
         r
     }
 
-    /// Open when nothing is waiting on an idle connection, at any layer:
+    /// Open when no request was cut short on it and nothing is waiting on an
+    /// idle connection, at any layer:
     /// the socket has no byte and is not closed, the transport below holds no
     /// input, and rustls has no plaintext, no alert and no `close_notify`
     /// (a peer may send it and keep the socket open). Anything there is
     /// not the answer to the next request, so the connection is not reused.
     fn is_open(&mut self) -> bool {
-        if self.closed {
+        if self.closed || self.stopped {
             return false;
         }
-        let open = self.sock.get_mut().buffers().input().is_empty()
-            && self.sock.get_mut().is_open()
+        let open = self.sock.inner.buffers().input().is_empty()
+            && self.sock.inner.is_open()
             && self.nothing_pending();
         if !open {
             self.closed = true;
@@ -594,7 +793,6 @@ impl<In: Transport> Transport for TlsTransport<In> {
         true
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

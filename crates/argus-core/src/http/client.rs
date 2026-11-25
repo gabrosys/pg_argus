@@ -52,6 +52,13 @@
 //! body is decoded only when its `Content-Type` is missing or
 //! `application/x-protobuf`.
 //!
+//! A server may answer before it has read the whole body, for example with a
+//! 413 or a 401, and close the connection or read no further. The answer is
+//! read and returned like any other, the rest of the body is not sent, and the
+//! connection is not reused (see [`socket`](super::socket)). A 2xx status that
+//! comes this way is a `Protocol` error, and the request is repeated: a server
+//! that does not have the whole request does not have the data.
+//!
 //! # Errors
 //!
 //! [`PostError`] says what the caller does about a failure. After any
@@ -65,8 +72,9 @@
 //! | a rustls failure, `Tls`, `TlsRequired`, an invalid server name | `Tls` |
 //! | `HostNotFound`, a lookup that failed | `Lookup` |
 //! | a lookup that cannot run here (no `getent`, postmaster PID 1) | `LookupUnavailable` |
-//! | `Io` (refused, reset, unreachable, closed), `ConnectionFailed`, other | `Connect` |
+//! | `Io` (refused, unreachable, reset or closed with no answer), `ConnectionFailed`, other | `Connect` |
 //! | `Protocol`, `Http`, `LargeResponseHeader`, `BadUri`, and the rest | `Protocol` |
+//! | a 2xx status before the whole request was sent | `Protocol` |
 //!
 //! The text of a cause never holds the URL, its path or a header value, and
 //! has no control character.
@@ -89,7 +97,7 @@ use ureq::{Agent, Body, Error, Timeout};
 
 use super::endpoint::{Endpoint, Headers, Signal};
 use super::lookup::{AddressCache, LookupError, SharedCache};
-use super::socket::{InterruptMode, SocketConnector, is_interrupted, is_interrupted_io};
+use super::socket::{CutShort, InterruptMode, SocketConnector, is_interrupted, is_interrupted_io};
 use super::tls::{TlsConnector, TlsError, TlsSettings, tls_error};
 use super::wait::{Interrupt, Wait};
 
@@ -266,7 +274,8 @@ pub enum PostError {
     /// configuration, and the exporter treats it as a connection error all
     /// the same, but its log line names the cause.
     LookupUnavailable(Cause),
-    /// The request cannot be made, or the response is not HTTP/1.1.
+    /// The request cannot be made, the response is not HTTP/1.1, or a 2xx
+    /// status came before the whole request was sent.
     Protocol(Cause),
 }
 
@@ -311,6 +320,7 @@ pub struct Client {
     signal: Signal,
     compression: Compression,
     mode: InterruptMode,
+    cut_short: CutShort,
     wait: Arc<dyn Wait>,
     cache: Arc<AddressCache>,
 }
@@ -344,6 +354,7 @@ impl Client {
         cache.set_otlp_timeout(options.otlp_timeout);
         let sock = SocketConnector::new(Arc::new(wait.clone()));
         let mode = sock.interrupt_mode();
+        let cut_short = sock.cut_short();
         let config = Config::builder()
             .http_status_as_error(false)
             .proxy(None)
@@ -369,6 +380,7 @@ impl Client {
             signal: options.signal,
             compression: options.compression,
             mode,
+            cut_short,
             wait,
             cache,
         })
@@ -424,8 +436,16 @@ impl Client {
         if mode == Interrupt::OnShutdown && self.wait.shutdown_requested() {
             return Err(PostError::Shutdown);
         }
-        self.exchange(headers, body, timeout)
-            .map_err(|e| classify(e, self.cache.last_error()))
+        self.cut_short.clear();
+        let response = self
+            .exchange(headers, body, timeout)
+            .map_err(|e| classify(e, self.cache.last_error()))?;
+        if (200..=299).contains(&response.status) && self.cut_short.get() {
+            return Err(PostError::Protocol(Cause::new(
+                "the endpoint accepted the request before it was sent",
+            )));
+        }
+        Ok(response)
     }
 
     fn exchange(

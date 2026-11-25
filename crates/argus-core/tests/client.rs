@@ -1207,6 +1207,439 @@ fn the_mode_of_a_call_does_not_stay() {
     shutdown_ends(&f, &c, b"x", ms(200));
 }
 
+// ---- an answer before the whole body is read ----
+
+/// What a server of these cases does with the connection: it gets what
+/// reads and writes the request and the answer, the socket below, and whether
+/// the test has ended.
+type Early = fn(&mut dyn ReadWrite, &TcpStream, &AtomicBool);
+
+trait ReadWrite: Read + Write {}
+impl<T: Read + Write> ReadWrite for T {}
+
+/// Reads `n` bytes at least, or to the end.
+fn read_some(s: &mut dyn ReadWrite, n: usize) -> usize {
+    let mut buf = vec![0_u8; 16 * 1024];
+    let mut got = 0;
+    while got < n {
+        match s.read(&mut buf) {
+            Ok(k) if k > 0 => got += k,
+            _ => break,
+        }
+    }
+    got
+}
+
+fn answer(s: &mut dyn ReadWrite, status: u16) {
+    s.write_all(&reply(status, &[("Retry-After", "7")], b"no"))
+        .unwrap();
+    s.flush().unwrap();
+}
+
+/// A server for one connection, plain or in TLS, that runs `f` on it. The
+/// receive buffer is small, so that a body that is not read stops the client.
+/// The connection ends with `f`.
+struct EarlyServer {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    accepts: Arc<AtomicUsize>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl EarlyServer {
+    fn start(tls: Option<Arc<ServerConfig>>, f: Early) -> Self {
+        let fd = rustix::net::socket(
+            rustix::net::AddressFamily::INET,
+            rustix::net::SocketType::STREAM,
+            None,
+        )
+        .unwrap();
+        rustix::net::sockopt::set_socket_recv_buffer_size(&fd, 64 * 1024).unwrap();
+        rustix::net::bind(&fd, &SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        rustix::net::listen(&fd, 8).unwrap();
+        let l = TcpListener::from(fd);
+        let port = l.local_addr().unwrap().port();
+        l.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let handle = {
+            let (stop, accepts) = (stop.clone(), accepts.clone());
+            thread::spawn(move || {
+                let mut conns = Vec::new();
+                while !stop.load(Ordering::SeqCst) {
+                    let Ok((mut s, _)) = l.accept() else {
+                        thread::sleep(ms(2));
+                        continue;
+                    };
+                    accepts.fetch_add(1, Ordering::SeqCst);
+                    let (tls, stop) = (tls.clone(), stop.clone());
+                    conns.push(thread::spawn(move || {
+                        s.set_nonblocking(false).unwrap();
+                        s.set_read_timeout(Some(10 * SECOND)).unwrap();
+                        let raw = s.try_clone().unwrap();
+                        let Some(cfg) = tls else {
+                            return f(&mut s, &raw, &stop);
+                        };
+                        let mut conn = ServerConnection::new(cfg).unwrap();
+                        while conn.is_handshaking() {
+                            conn.complete_io(&mut s).unwrap();
+                        }
+                        f(&mut StreamOwned::new(conn, s), &raw, &stop);
+                    }));
+                }
+                for c in conns {
+                    let _ = c.join();
+                }
+            })
+        };
+        Self {
+            port,
+            stop,
+            accepts,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for EarlyServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Keeps the connection open, reading nothing, until the server is dropped.
+/// The end of the client cannot be waited for: its FIN is behind the bytes
+/// that are not read.
+fn hold(stop: &AtomicBool) {
+    let until = Instant::now() + 20 * SECOND;
+    while !stop.load(Ordering::SeqCst) && Instant::now() < until {
+        thread::sleep(ms(2));
+    }
+}
+
+const MIB: usize = 1 << 20;
+
+struct EarlyClient {
+    f: Fx,
+    client: Client,
+    server: EarlyServer,
+}
+
+fn early(tls: bool, case: Early) -> EarlyClient {
+    let f = fx();
+    let ca = root("ca");
+    let dir = scratch("early");
+    let pem = dir.join("ca.pem");
+    fs::write(&pem, &ca.pem).unwrap();
+    let server = EarlyServer::start(tls.then(|| server_config(&ca, "collector.example")), case);
+    let mut o = options(&name_url(server.port, if tls { "https" } else { "http" }));
+    o.compression = Compression::None;
+    o.tls = TlsSettings {
+        ca_file: Some(pem),
+        ..TlsSettings::default()
+    };
+    let client = client_of(&f, o);
+    EarlyClient { f, client, server }
+}
+
+/// Posts a body of `size` to a server that does `case`, plain and in TLS,
+/// and checks that its answer is `status`, with the header and the body.
+fn early_answer(sizes: &[usize], status: u16, case: Early) {
+    let _l = lock();
+    for tls in [false, true] {
+        for size in sizes {
+            for _ in 0..5 {
+                let e = early(tls, case);
+                let start = Instant::now();
+                let r = post(&e.client, &body_of(*size), 8 * SECOND)
+                    .unwrap_or_else(|err| panic!("tls {tls}, {size} bytes: {err}"));
+                assert_eq!(r.status, status, "tls {tls}, {size} bytes");
+                assert_eq!(r.retry_after.as_deref(), Some("7"));
+                let took = start.elapsed();
+                assert!(took < 4 * SECOND, "tls {tls}, {size} bytes: {took:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_413_and_a_close_before_the_body_is_read_is_the_answer() {
+    early_answer(&[MIB, 8 * MIB], 413, |s, _, _| {
+        read_some(s, 1);
+        answer(s, 413);
+        // The close with unread bytes resets the connection.
+    });
+}
+
+#[test]
+fn a_413_and_a_half_close_after_256_kib_is_the_answer() {
+    early_answer(&[MIB, 8 * MIB], 413, |s, raw, stop| {
+        read_some(s, 256 * 1024);
+        answer(s, 413);
+        raw.shutdown(std::net::Shutdown::Write).unwrap();
+        hold(stop);
+    });
+}
+
+#[test]
+fn an_answer_without_reading_is_the_answer() {
+    early_answer(&[MIB, 8 * MIB], 413, |s, _, stop| {
+        answer(s, 413);
+        hold(stop);
+    });
+}
+
+#[test]
+fn a_401_before_the_body_is_read_is_the_answer() {
+    early_answer(&[MIB, 8 * MIB], 401, |s, _, stop| {
+        read_some(s, 1);
+        answer(s, 401);
+        hold(stop);
+    });
+}
+
+#[test]
+fn an_answer_while_the_server_reads_slowly_is_the_answer() {
+    early_answer(&[8 * MIB], 429, |s, _, stop| {
+        answer(s, 429);
+        for _ in 0..4 {
+            thread::sleep(ms(20));
+            read_some(s, 4096);
+        }
+        hold(stop);
+    });
+}
+
+#[test]
+fn a_success_before_the_body_is_read_accepts_nothing() {
+    let _l = lock();
+    // Without the whole body the server cannot have the data.
+    for tls in [false, true] {
+        let cases: [Early; 2] = [
+            |s, _, stop| {
+                read_some(s, 1);
+                answer(s, 200);
+                hold(stop);
+            },
+            |s, _, _| {
+                read_some(s, 1);
+                answer(s, 200);
+            },
+        ];
+        for (i, case) in cases.into_iter().enumerate() {
+            let e = early(tls, case);
+            let err = post(&e.client, &body_of(8 * MIB), 8 * SECOND).unwrap_err();
+            assert!(
+                matches!(err, PostError::Protocol(_)),
+                "tls {tls}, case {i}: {err:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_request_after_one_that_was_cut_short_is_judged_on_its_own() {
+    let _l = lock();
+    for tls in [false, true] {
+        let e = early(tls, |s, _, _| {
+            read_some(s, 1);
+            answer(s, 200);
+        });
+        let err = post(&e.client, &body_of(8 * MIB), 8 * SECOND).unwrap_err();
+        assert!(matches!(err, PostError::Protocol(_)), "{err:?}");
+        // A body that one read of the server holds.
+        assert_eq!(post(&e.client, b"x", 8 * SECOND).unwrap().status, 200);
+    }
+}
+
+#[test]
+fn an_interim_answer_does_not_stop_the_body() {
+    let _l = lock();
+    for tls in [false, true] {
+        let e = early(tls, |s, _, _| {
+            s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
+            s.flush().unwrap();
+            thread::sleep(ms(200));
+            assert!(read_some(s, 8 * MIB + 1) > 8 * MIB);
+            answer(s, 200);
+        });
+        let r = post(&e.client, &body_of(8 * MIB), 8 * SECOND).unwrap();
+        assert_eq!(r.status, 200, "tls {tls}");
+    }
+}
+
+#[test]
+fn a_connection_with_an_early_answer_is_not_reused() {
+    let _l = lock();
+    for tls in [false, true] {
+        let e = early(tls, |s, _, stop| {
+            read_some(s, 1);
+            answer(s, 413);
+            hold(stop);
+        });
+        for n in 1..=3 {
+            let r = post(&e.client, &body_of(8 * MIB), 8 * SECOND).unwrap();
+            assert_eq!(r.status, 413, "tls {tls}");
+            assert_eq!(e.server.accepts.load(Ordering::SeqCst), n, "tls {tls}");
+        }
+    }
+}
+
+#[test]
+fn a_reset_during_the_body_without_an_answer_is_a_connect_error() {
+    let _l = lock();
+    for tls in [false, true] {
+        for size in [MIB, 8 * MIB] {
+            let cases: [Early; 3] = [
+                // A reset, a close that resets, and an end without an answer.
+                |s, raw, _| {
+                    read_some(s, 1);
+                    rustix::net::sockopt::set_socket_linger(raw, Some(Duration::ZERO)).unwrap();
+                },
+                |s, _, _| {
+                    read_some(s, 1);
+                },
+                |s, raw, stop| {
+                    read_some(s, 1);
+                    raw.shutdown(std::net::Shutdown::Write).unwrap();
+                    hold(stop);
+                },
+            ];
+            for (i, case) in cases.into_iter().enumerate() {
+                let e = early(tls, case);
+                let start = Instant::now();
+                let err = post(&e.client, &body_of(size), 8 * SECOND).unwrap_err();
+                assert!(
+                    matches!(err, PostError::Connect(_)),
+                    "tls {tls}, {size} bytes, case {i}: {err:?}"
+                );
+                assert!(start.elapsed() < 4 * SECOND);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_server_that_stalls_during_the_body_ends_with_the_timeout() {
+    let _l = lock();
+    for tls in [false, true] {
+        let e = early(tls, |s, _, stop| {
+            read_some(s, 1);
+            hold(stop);
+        });
+        let start = Instant::now();
+        let err = post(&e.client, &body_of(8 * MIB), ms(600)).unwrap_err();
+        let took = start.elapsed();
+        assert!(matches!(err, PostError::Timeout(_)), "tls {tls}: {err:?}");
+        assert!(took >= ms(550) && took < ms(1600), "tls {tls}: {took:?}");
+    }
+}
+
+#[test]
+fn an_answer_that_never_ends_after_an_early_stop_ends_with_the_timeout() {
+    let _l = lock();
+    for tls in [false, true] {
+        let e = early(tls, |s, _, stop| {
+            read_some(s, 1);
+            s.write_all(b"HTTP/1.1 4").unwrap();
+            s.flush().unwrap();
+            hold(stop);
+        });
+        let start = Instant::now();
+        let err = post(&e.client, &body_of(8 * MIB), ms(600)).unwrap_err();
+        assert!(matches!(err, PostError::Timeout(_)), "tls {tls}: {err:?}");
+        assert!(start.elapsed() < ms(1600));
+    }
+}
+
+#[test]
+fn a_shutdown_ends_a_body_and_an_early_answer_under_a_second() {
+    let _l = lock();
+    for tls in [false, true] {
+        let cases: [Early; 2] = [
+            |s, _, stop| {
+                read_some(s, 1);
+                hold(stop);
+            },
+            |s, _, stop| {
+                read_some(s, 1);
+                s.write_all(b"HTTP/1.1 4").unwrap();
+                s.flush().unwrap();
+                hold(stop);
+            },
+        ];
+        for case in cases {
+            let e = early(tls, case);
+            shutdown_ends(&e.f, &e.client, &body_of(8 * MIB), ms(300));
+        }
+    }
+}
+
+#[test]
+fn large_bodies_with_an_answer_at_the_end_arrive_whole() {
+    let _l = lock();
+    for tls in [false, true] {
+        for size in [MIB, 8 * MIB, 16 * MIB] {
+            let e = early(tls, |s, _, _| {
+                // The head says how long the body is, which is read slowly.
+                let mut got = Vec::new();
+                let mut buf = vec![0_u8; 64 * 1024];
+                let end = loop {
+                    if let Some(i) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break i + 4;
+                    }
+                    let n = s.read(&mut buf).unwrap();
+                    got.extend_from_slice(&buf[..n]);
+                };
+                let head = String::from_utf8_lossy(&got[..end]).to_ascii_lowercase();
+                let len: usize = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                while got.len() < end + len {
+                    let n = s.read(&mut buf).unwrap();
+                    assert!(n > 0);
+                    got.extend_from_slice(&buf[..n]);
+                }
+                let whole = got[end..] == body_of(len)[..];
+                answer(s, if whole { 200 } else { 500 });
+            });
+            let r = post(&e.client, &body_of(size), 8 * SECOND).unwrap();
+            assert_eq!(r.status, 200, "tls {tls}, {size} bytes");
+        }
+    }
+}
+
+#[test]
+fn an_early_tls_alert_is_a_tls_error() {
+    let _l = lock();
+    for close in [false, true] {
+        let case: Early = if close {
+            |s, raw, _| {
+                read_some(s, 1);
+                let _ = (&mut &*raw).write_all(&[0x15, 3, 3, 0, 2, 2, 40]);
+            }
+        } else {
+            |s, raw, stop| {
+                read_some(s, 1);
+                let _ = (&mut &*raw).write_all(&[0x15, 3, 3, 0, 2, 2, 40]);
+                hold(stop);
+            }
+        };
+        let e = early(true, case);
+        let start = Instant::now();
+        let err = post(&e.client, &body_of(8 * MIB), 8 * SECOND).unwrap_err();
+        assert!(matches!(err, PostError::Tls(_)), "{err:?}");
+        assert!(start.elapsed() < 4 * SECOND);
+    }
+}
+
 // ---- TLS ----
 
 struct Ca {

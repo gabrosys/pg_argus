@@ -898,7 +898,7 @@ fn a_peer_that_resets_is_an_error() {
 }
 
 #[test]
-fn a_send_to_a_reset_peer_is_an_error_and_not_a_signal() {
+fn a_send_to_a_reset_peer_is_an_error_of_the_read_and_not_a_signal() {
     let r = rig();
     let (l, a) = local();
     let mut c = r.ok(a);
@@ -906,20 +906,84 @@ fn a_send_to_a_reset_peer_is_an_error_and_not_a_signal() {
     sockopt::set_socket_linger(&s, Some(Duration::ZERO)).unwrap();
     drop(s);
     thread::sleep(Duration::from_millis(50));
-    let mut result = Ok(());
     for _ in 0..4 {
         c.buffers().output()[0] = b'x';
-        result = c.transmit_output(1, timeout(Duration::from_secs(5)));
-        if result.is_err() {
-            break;
-        }
+        c.transmit_output(1, timeout(Duration::from_secs(5)))
+            .unwrap();
     }
-    let e = result.unwrap_err();
-    assert!(
-        matches!(io_kind(&e), Some(io::ErrorKind::BrokenPipe))
-            || source_kind(&e) == Some(io::ErrorKind::ConnectionReset),
+    // There is no answer, so the read gives the error of the first send.
+    let e = c.await_input(timeout(Duration::from_secs(5))).unwrap_err();
+    assert_eq!(
+        source_kind(&e),
+        Some(io::ErrorKind::ConnectionReset),
         "{e:?}"
     );
+    assert!(!c.is_open());
+}
+
+#[test]
+fn what_a_peer_sent_before_a_reset_is_read_after_the_send_failed() {
+    let r = rig();
+    let (l, a) = local();
+    let mut c = r.ok(a);
+    let (mut s, _) = l.accept().unwrap();
+    s.write_all(b"abc").unwrap();
+    sockopt::set_socket_linger(&s, Some(Duration::ZERO)).unwrap();
+    drop(s);
+    thread::sleep(Duration::from_millis(50));
+    send_all(&mut c, b"xyz", Duration::from_secs(5)).unwrap();
+    assert!(!c.is_open());
+    let got = recv_n(&mut c, 3, Duration::from_secs(5), Duration::ZERO).unwrap();
+    assert_eq!(got, b"abc");
+    // The end is the reset, not a close by the peer, which would end a body
+    // that has no length.
+    let e = c.await_input(timeout(Duration::from_secs(5))).unwrap_err();
+    assert_eq!(
+        source_kind(&e),
+        Some(io::ErrorKind::ConnectionReset),
+        "{e:?}"
+    );
+}
+
+#[test]
+fn a_send_that_the_peer_does_not_read_stops_for_what_it_sent() {
+    let r = rig();
+    let (l, a) = local();
+    let mut c = r.ok(a);
+    let (mut s, _) = l.accept().unwrap();
+    s.write_all(b"HTTP/1.1 413 ").unwrap();
+    let start = Instant::now();
+    send_all(&mut c, &pattern(64 << 20), Duration::from_secs(5)).unwrap();
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert!(!c.is_open());
+    let got = recv_n(&mut c, 13, Duration::from_secs(5), Duration::ZERO).unwrap();
+    assert_eq!(got, b"HTTP/1.1 413 ");
+}
+
+#[test]
+fn a_send_stops_at_the_end_of_the_peer_and_does_not_spin() {
+    let r = rig();
+    let (l, a) = local();
+    let mut c = r.ok(a);
+    let (s, _) = l.accept().unwrap();
+    s.shutdown(Shutdown::Write).unwrap();
+    send_all(&mut c, &pattern(64 << 20), Duration::from_secs(5)).unwrap();
+    assert!(!c.await_input(timeout(Duration::from_secs(5))).unwrap());
+    let calls = r.wait.calls.load(Ordering::SeqCst);
+    assert!(calls < 50, "{calls}");
+}
+
+#[test]
+fn an_interim_answer_does_not_make_a_stalled_send_spin() {
+    let r = rig();
+    let (l, a) = local();
+    let mut c = r.ok(a);
+    let (mut s, _) = l.accept().unwrap();
+    s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
+    let e = send_all(&mut c, &pattern(64 << 20), Duration::from_millis(300)).unwrap_err();
+    assert!(matches!(e, Error::Timeout(_)), "{e:?}");
+    let calls = r.wait.calls.load(Ordering::SeqCst);
+    assert!(calls < 50, "{calls}");
 }
 
 #[test]

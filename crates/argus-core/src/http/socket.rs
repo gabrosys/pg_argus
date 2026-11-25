@@ -22,17 +22,33 @@
 //! flight applies. The process has one request in flight (section 9.1), so
 //! nothing races on it.
 //!
+//! # An answer before the request is sent
+//!
+//! A server may answer before it has read the whole request, for example
+//! with a 413 or a 401, and close the connection or read no further. The
+//! answer is what the retry code needs, so a send that cannot go on looks for
+//! it: when the socket buffer is full and the peer has sent something or
+//! closed its side, and when the send meets `EPIPE` or `ECONNRESET`. The rest
+//! of the output is then discarded, as if it had been sent, and the next
+//! [`Transport::await_input`] reads what the peer sent. The connection is not
+//! closed for it, but it is never open for another request. After `EPIPE` or
+//! `ECONNRESET` with no answer, that read gives the error of the send.
+//!
+//! An interim answer (1xx) ends no send: a server that asks for the body gets
+//! it. Under TLS the bytes can also be a session ticket, which only the layer
+//! above can tell, so it sends through [`SendSome`] and decides itself.
+//!
 //! # Errors
 //!
 //! A shutdown ends a call with an [`Error::Io`] whose source is
 //! [`Interrupted`]; [`is_interrupted`] and [`is_interrupted_io`] recognise
-//! it. After any error the transport is closed and [`Transport::is_open`]
-//! says no.
+//! it. After any error that a call returns the transport is closed and
+//! [`Transport::is_open`] says no.
 
 use std::fmt;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -88,6 +104,32 @@ impl InterruptMode {
     }
 }
 
+/// Whether the request in flight was cut short: the rest of its output was
+/// discarded, because the peer answered early or the connection broke.
+///
+/// It is shared as [`InterruptMode`] is: cloning gives another handle to the
+/// same cell. The client clears it before a request. A success that answers
+/// a request cut short does not mean that the peer has the data.
+#[derive(Debug, Clone, Default)]
+pub struct CutShort(Arc<AtomicBool>);
+
+impl CutShort {
+    /// Forgets the request before.
+    pub fn clear(&self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+
+    /// Whether a request was cut short since it was cleared.
+    #[must_use]
+    pub fn get(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    fn set(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
 /// The transport stopped because a shutdown is pending.
 ///
 /// It is the source of the [`io::Error`] in an [`Error::Io`]; test for it
@@ -138,6 +180,7 @@ pub fn is_interrupted_io(error: &io::Error) -> bool {
 pub struct SocketConnector<W: Wait> {
     wait: Arc<W>,
     interrupt: InterruptMode,
+    cut_short: CutShort,
 }
 
 impl<W: Wait> SocketConnector<W> {
@@ -148,6 +191,7 @@ impl<W: Wait> SocketConnector<W> {
         Self {
             wait,
             interrupt: InterruptMode::default(),
+            cut_short: CutShort::default(),
         }
     }
 
@@ -155,6 +199,13 @@ impl<W: Wait> SocketConnector<W> {
     #[must_use]
     pub fn interrupt_mode(&self) -> InterruptMode {
         self.interrupt.clone()
+    }
+
+    /// The cell that says whether a request was cut short, to keep with the
+    /// client.
+    #[must_use]
+    pub fn cut_short(&self) -> CutShort {
+        self.cut_short.clone()
     }
 }
 
@@ -189,7 +240,12 @@ impl<W: Wait> Connector<()> for SocketConnector<W> {
             buffers: LazyBuffers::new(config.input_buffer_size(), config.output_buffer_size()),
             wait: self.wait.clone(),
             interrupt: self.interrupt.clone(),
+            cut_short: self.cut_short.clone(),
             closed: false,
+            stopped: false,
+            broken: None,
+            received: false,
+            watch: true,
         }))
     }
 }
@@ -411,6 +467,48 @@ fn wait_for<W: Wait>(
     }
 }
 
+/// How a [`SendSome::send_some`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Sent {
+    /// This many bytes were sent, at least one.
+    Bytes(usize),
+    /// Nothing was sent, because the peer does not read, and there is
+    /// something to read from it: bytes, or the end of its side.
+    Input,
+    /// The connection is broken for sending. What the peer sent before is
+    /// still to be read; with nothing left, the read gives the error.
+    Broken,
+}
+
+/// A transport under TLS: a send that can stop for what the peer sends.
+pub trait SendSome: Transport {
+    /// Sends the first part of `data`, waiting until the peer takes some.
+    ///
+    /// With `watch` the wait ends with [`Sent::Input`] as soon as there is
+    /// something to read; a byte that is there is not consumed. The wait is
+    /// bounded by `timeout`, and a shutdown ends it.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Transport::transmit_output`]; a broken connection is
+    /// [`Sent::Broken`] instead.
+    fn send_some(&mut self, data: &[u8], watch: bool, timeout: NextTimeout) -> Result<Sent, Error>;
+
+    /// Notes that the layer above discards the rest of its request: the
+    /// request was cut short, and the connection is not for another one.
+    fn discard_output(&mut self);
+}
+
+/// The start of a status line up to the first digit of an interim status.
+const INTERIM: [&[u8]; 2] = [b"HTTP/1.1 1", b"HTTP/1.0 1"];
+
+/// Whether `input` is the start of an interim answer (1xx), after which the
+/// peer still wants the body.
+pub(super) fn is_interim(input: &[u8]) -> bool {
+    INTERIM.iter().any(|i| input.starts_with(i))
+}
+
 /// A connected, non-blocking TCP socket as a ureq [`Transport`].
 ///
 /// It never blocks outside [`Wait`]. After an error it is closed for good.
@@ -420,7 +518,17 @@ pub struct SocketTransport<W: Wait> {
     buffers: LazyBuffers,
     wait: Arc<W>,
     interrupt: InterruptMode,
+    cut_short: CutShort,
     closed: bool,
+    /// The output is discarded: what the peer sent is to be read.
+    stopped: bool,
+    /// The error that ended the sends.
+    broken: Option<Errno>,
+    /// The peer sent something after `broken`.
+    received: bool,
+    /// Whether a send looks for an answer: not after an interim one, until
+    /// the next read.
+    watch: bool,
 }
 
 impl<W: Wait> SocketTransport<W> {
@@ -432,33 +540,39 @@ impl<W: Wait> SocketTransport<W> {
     fn send_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), Error> {
         let mode = self.interrupt.get();
         let deadline = deadline(exact(timeout.after));
-        let out = self.buffers.output();
-        let Some(data) = out.get(..amount) else {
-            return Err(Error::Io(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "more output than the buffer holds",
-            )));
-        };
         let mut sent = 0;
-        while let Some(rest) = data.get(sent..).filter(|r| !r.is_empty()) {
-            if mode == Interrupt::OnShutdown && self.wait.shutdown_requested() {
-                return Err(interrupted());
-            }
-            match send(
+        while !self.stopped && sent < amount {
+            let Some(rest) = self.buffers.output().get(sent..amount) else {
+                return Err(Error::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "more output than the buffer holds",
+                )));
+            };
+            let step = send_step(
                 &self.sock.0,
+                &*self.wait,
                 rest,
-                SendFlags::NOSIGNAL | SendFlags::DONTWAIT,
-            ) {
-                Ok(0) => return Err(Error::Io(io::ErrorKind::WriteZero.into())),
-                Ok(n) => sent = sent.saturating_add(n),
-                Err(Errno::INTR) => {}
-                Err(Errno::AGAIN) => {
-                    match wait_for(&*self.wait, &self.sock.0, Interest::Write, deadline, mode)? {
-                        Step::Ready => {}
-                        Step::TimedOut => return Err(Error::Timeout(timeout.reason)),
+                self.watch,
+                deadline,
+                timeout.reason,
+                mode,
+            )?;
+            match step {
+                SendStep::Bytes(n) => sent = sent.saturating_add(n),
+                SendStep::Input => {
+                    let mut start = [0_u8; INTERIM[0].len()];
+                    let interim = peek(&self.sock.0, &mut start)
+                        .is_ok_and(|n| start.get(..n).is_some_and(is_interim));
+                    if interim {
+                        self.watch = false;
+                    } else {
+                        self.discard_output();
                     }
                 }
-                Err(e) => return Err(io_error(e)),
+                SendStep::Broken(e) => {
+                    self.broken.get_or_insert(e);
+                    self.discard_output();
+                }
             }
         }
         Ok(())
@@ -473,9 +587,19 @@ impl<W: Wait> SocketTransport<W> {
                 return Err(interrupted());
             }
             match recv(&self.sock.0, &mut *buf, RecvFlags::DONTWAIT) {
+                Ok((0, _)) => {
+                    return match self.broken {
+                        // The send took the error of the reset, so that the
+                        // end read here is not one the peer made, or there is
+                        // no answer.
+                        Some(e) if e == Errno::CONNRESET || !self.received => Err(io_error(e)),
+                        _ => Ok(false),
+                    };
+                }
                 Ok((n, _)) => {
+                    self.received = true;
                     self.buffers.input_appended(n);
-                    return Ok(n > 0);
+                    return Ok(true);
                 }
                 Err(Errno::INTR) => {}
                 Err(Errno::AGAIN) => {
@@ -486,6 +610,70 @@ impl<W: Wait> SocketTransport<W> {
                 }
                 Err(e) => return Err(io_error(e)),
             }
+        }
+    }
+}
+
+enum SendStep {
+    Bytes(usize),
+    Input,
+    Broken(Errno),
+}
+
+/// One send of the start of `data`, with the waits for room before it.
+fn send_step<W: Wait>(
+    fd: &OwnedFd,
+    wait: &W,
+    data: &[u8],
+    watch: bool,
+    deadline: Mono,
+    reason: Timeout,
+    mode: Interrupt,
+) -> Result<SendStep, Error> {
+    let interest = if watch {
+        Interest::ReadWrite
+    } else {
+        Interest::Write
+    };
+    loop {
+        if mode == Interrupt::OnShutdown && wait.shutdown_requested() {
+            return Err(interrupted());
+        }
+        match send(fd, data, SendFlags::NOSIGNAL | SendFlags::DONTWAIT) {
+            Ok(0) => return Err(Error::Io(io::ErrorKind::WriteZero.into())),
+            Ok(n) => return Ok(SendStep::Bytes(n)),
+            Err(Errno::INTR) => {}
+            Err(Errno::AGAIN) => {
+                match wait_for(wait, fd, interest, deadline, mode)? {
+                    Step::Ready => {}
+                    Step::TimedOut => return Err(Error::Timeout(reason)),
+                }
+                // The wait does not say which of the two it found.
+                if watch {
+                    match peek(fd, &mut [0_u8; 1]) {
+                        Ok(_) => return Ok(SendStep::Input),
+                        Err(Errno::AGAIN) => {}
+                        Err(e @ (Errno::PIPE | Errno::CONNRESET)) => {
+                            return Ok(SendStep::Broken(e));
+                        }
+                        Err(e) => return Err(io_error(e)),
+                    }
+                }
+            }
+            Err(e @ (Errno::PIPE | Errno::CONNRESET)) => return Ok(SendStep::Broken(e)),
+            Err(e) => return Err(io_error(e)),
+        }
+    }
+}
+
+/// What can be read now, without taking it: the bytes copied to `buf`, 0 at
+/// the end of the peer's side.
+fn peek(fd: &OwnedFd, buf: &mut [u8]) -> Result<usize, Errno> {
+    loop {
+        match recv(fd, &mut *buf, RecvFlags::PEEK | RecvFlags::DONTWAIT) {
+            Ok((n, _)) => return Ok(n),
+            Err(Errno::INTR) => {}
+            Err(e) => return Err(e),
         }
     }
 }
@@ -526,6 +714,8 @@ impl<W: Wait> Transport for SocketTransport<W> {
 
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, Error> {
         let timeout = timeout.for_read();
+        // The sends of the request are over.
+        self.watch = true;
         if timeout.after.is_zero() {
             self.close();
             return Err(Error::Timeout(timeout.reason));
@@ -537,31 +727,57 @@ impl<W: Wait> Transport for SocketTransport<W> {
         result
     }
 
-    /// Open when the peer has not closed it and sent nothing: a byte
+    /// Open when no request was cut short on it, and the peer has not closed
+    /// it and sent nothing: a byte
     /// waiting on an idle connection is data that nobody asked for, so the
     /// connection is not reused. The probe peeks without blocking and
     /// consumes nothing.
     fn is_open(&mut self) -> bool {
-        if self.closed {
+        if self.closed || self.stopped || self.broken.is_some() {
             return false;
         }
-        let mut probe = [0_u8; 1];
-        let open = loop {
-            match recv(
-                &self.sock.0,
-                &mut probe,
-                RecvFlags::PEEK | RecvFlags::DONTWAIT,
-            ) {
-                Err(Errno::AGAIN) => break true,
-                Err(Errno::INTR) => {}
-                // Data, end of input or an error.
-                Ok(_) | Err(_) => break false,
-            }
-        };
+        // Data, end of input or an error.
+        let open = matches!(peek(&self.sock.0, &mut [0_u8; 1]), Err(Errno::AGAIN));
         if !open {
             self.close();
         }
         open
+    }
+}
+
+impl<W: Wait> SendSome for SocketTransport<W> {
+    fn send_some(&mut self, data: &[u8], watch: bool, timeout: NextTimeout) -> Result<Sent, Error> {
+        let timeout = timeout.for_write();
+        if timeout.after.is_zero() {
+            self.close();
+            return Err(Error::Timeout(timeout.reason));
+        }
+        let step = send_step(
+            &self.sock.0,
+            &*self.wait,
+            data,
+            watch,
+            deadline(exact(timeout.after)),
+            timeout.reason,
+            self.interrupt.get(),
+        );
+        match step {
+            Ok(SendStep::Bytes(n)) => Ok(Sent::Bytes(n)),
+            Ok(SendStep::Input) => Ok(Sent::Input),
+            Ok(SendStep::Broken(e)) => {
+                self.broken.get_or_insert(e);
+                Ok(Sent::Broken)
+            }
+            Err(e) => {
+                self.close();
+                Err(e)
+            }
+        }
+    }
+
+    fn discard_output(&mut self) {
+        self.stopped = true;
+        self.cut_short.set();
     }
 }
 
@@ -647,6 +863,16 @@ mod tests {
         }
         let e = not_an_end(io::Error::from(io::ErrorKind::BrokenPipe));
         assert_eq!(e.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn an_interim_answer_is_one_with_a_status_of_1xx() {
+        for t in ["HTTP/1.1 100 Continue", "HTTP/1.1 103 x", "HTTP/1.0 100"] {
+            assert!(is_interim(t.as_bytes()), "{t}");
+        }
+        for t in ["HTTP/1.1 200 OK", "HTTP/1.1 413", "", "HTTP/1.1 ", "x"] {
+            assert!(!is_interim(t.as_bytes()), "{t}");
+        }
     }
 
     #[test]
