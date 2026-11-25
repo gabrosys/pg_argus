@@ -1,11 +1,13 @@
 //! The fingerprint of a compiled query (design section 6.5).
 //!
 //! SHA-256 over a canonical encoding. Every field is a tag byte, the length
-//! of its bytes as a `u32` in little-endian order, and the bytes, so that
-//! two splits of the same text give different input. The fields come in a
-//! fixed order: namespace, SQL, predicate, primary flag, then each column in
+//! of its bytes as a `u64` in little-endian order, and the bytes, so that
+//! two splits of the same text give different input. The width holds any
+//! length, so the encoding is injective for every input. The fields come in a
+//! fixed order: namespace, SQL, predicate, primary flag, the label list (a
+//! count, then each name), then each column in
 //! order with its name, usage, rename, description, the pairs of its mapping
-//! sorted by key and its exclusion flag.
+//! sorted by key (for `MAPPEDMETRIC` only) and its exclusion flag.
 //!
 //! The version range, the target databases and the interval are not part of
 //! it, and neither is anything that does not change what a run does or
@@ -29,6 +31,8 @@ const DESCRIPTION: u8 = 8;
 const MAPPING_KEY: u8 = 9;
 const MAPPING_VALUE: u8 = 10;
 const EXCLUDED: u8 = 11;
+const LABEL_COUNT: u8 = 12;
+const LABEL: u8 = 13;
 
 /// A column as the fingerprint sees it: the definition, and whether
 /// `exclude_metrics` removed it.
@@ -42,10 +46,8 @@ pub(super) struct Entry<'a> {
 }
 
 fn field(hash: &mut Sha256, tag: u8, bytes: &[u8]) {
-    // A text is at most 1 MiB, which a `u32` holds.
-    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
     hash.update([tag]);
-    hash.update(len.to_le_bytes());
+    hash.update((bytes.len() as u64).to_le_bytes());
     hash.update(bytes);
 }
 
@@ -68,6 +70,7 @@ pub(super) fn compute(
     sql: &str,
     predicate: &str,
     primary: bool,
+    labels: &[String],
     columns: &[Entry<'_>],
 ) -> [u8; 32] {
     let mut hash = Sha256::new();
@@ -75,14 +78,23 @@ pub(super) fn compute(
     field(&mut hash, SQL, sql.as_bytes());
     field(&mut hash, PREDICATE, predicate.as_bytes());
     field(&mut hash, PRIMARY, &[u8::from(primary)]);
+    // The labels of CNPG's list, which a later definition of a name does not
+    // change, in order.
+    field(&mut hash, LABEL_COUNT, &(labels.len() as u64).to_le_bytes());
+    for label in labels {
+        field(&mut hash, LABEL, label.as_bytes());
+    }
     for column in columns {
         field(&mut hash, COLUMN, column.name.as_bytes());
         field(&mut hash, USAGE, usage_text(column.usage).as_bytes());
         field(&mut hash, RENAME, column.rename.as_bytes());
         field(&mut hash, DESCRIPTION, column.description.as_bytes());
-        for (key, value) in column.mapping {
-            field(&mut hash, MAPPING_KEY, key.as_bytes());
-            field(&mut hash, MAPPING_VALUE, &value.to_bits().to_le_bytes());
+        // Only a MAPPEDMETRIC reads its mapping.
+        if column.usage == Usage::MappedMetric {
+            for (key, value) in column.mapping {
+                field(&mut hash, MAPPING_KEY, key.as_bytes());
+                field(&mut hash, MAPPING_VALUE, &value.to_bits().to_le_bytes());
+            }
         }
         field(&mut hash, EXCLUDED, &[u8::from(column.excluded)]);
     }

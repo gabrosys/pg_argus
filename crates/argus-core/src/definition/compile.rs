@@ -104,15 +104,28 @@ pub struct Compiled {
     pub expected_columns: usize,
     /// The names of the label columns, in the order of the file. CNPG lists
     /// every `LABEL` definition, also one that a later definition of the same
-    /// name replaced.
+    /// name replaced. A name that [`column`](Self::column) does not give as a
+    /// [`Role::Label`] (shadowed) has no column to take its value from: every
+    /// row is dropped and the query exports nothing.
     pub labels: Vec<String>,
     /// The metrics, in the order of their columns.
     pub metrics: Vec<MetricDef>,
     /// The versions of the server that the query runs on. `None` when the
     /// query names none. Whether a server matches is for the caller to say.
     pub run_on_server: Option<Constraint>,
-    /// The fingerprint of design section 6.5.
+    /// The fingerprint of design section 6.5. It leaves out what does not
+    /// change the series, such as `run_on_server`: when a reload gives an
+    /// equal fingerprint, the caller still takes the new `Compiled`.
     pub fingerprint: [u8; 32],
+    by_name: HashMap<Arc<str>, usize>,
+}
+
+impl Compiled {
+    /// The column of the result with this name.
+    #[must_use]
+    pub fn column(&self, name: &str) -> Option<&CompiledColumn> {
+        self.by_name.get(name).and_then(|&i| self.columns.get(i))
+    }
 }
 
 /// Why a query gets no metric. When more than one reason applies, the first
@@ -280,7 +293,19 @@ pub fn compile(key: &str, q: &Query, o: &CompileOptions) -> Result<Compiled, Dis
     if metrics.is_empty() {
         return Err(Disabled::NoValueColumns);
     }
-    let fingerprint = fingerprint::compute(&namespace, &q.sql, &q.predicate, q.primary, &entries);
+    let fingerprint = fingerprint::compute(
+        &namespace,
+        &q.sql,
+        &q.predicate,
+        q.primary,
+        &labels,
+        &entries,
+    );
+    let by_name = columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (Arc::clone(&c.name), i))
+        .collect();
     Ok(Compiled {
         namespace,
         expected_columns: columns.len(),
@@ -289,6 +314,7 @@ pub fn compile(key: &str, q: &Query, o: &CompileOptions) -> Result<Compiled, Dis
         metrics,
         run_on_server,
         fingerprint,
+        by_name,
     })
 }
 

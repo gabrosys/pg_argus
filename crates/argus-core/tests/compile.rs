@@ -474,7 +474,7 @@ fn golden_fingerprint() {
     assert_eq!(hex(&c.fingerprint), GOLDEN);
 }
 
-const GOLDEN: &str = "f1b6ba366a3cf8becae01f6df5340b60ab3ff0850dfc29d87e5446d2e283cb8b";
+const GOLDEN: &str = "198ddc53ed26b8c01a9badb2d9c0649e3b2bf63ab2801fd1c57a7b834652ebfc";
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -600,4 +600,42 @@ fn prefix_changes_the_fingerprint() {
         compile(&key, &q, &o).unwrap().fingerprint,
         compile(&key, &q, &options()).unwrap().fingerprint
     );
+}
+
+#[test]
+fn labels_are_part_of_the_fingerprint() {
+    let fp = |columns: &str| built(&format!("q:\n  query: q\n  metrics:\n{columns}")).fingerprint;
+    let l = "  - l: {usage: LABEL}\n";
+    let g = "  - g: {usage: GAUGE}\n";
+    let lg = "  - l: {usage: GAUGE}\n";
+    assert_ne!(
+        fp("  - a: {usage: LABEL}
+  - a: {usage: GAUGE}
+"),
+        fp("  - a: {usage: GAUGE}\n")
+    );
+    assert_ne!(fp(&format!("{l}{g}{lg}")), fp(&format!("{g}{lg}")));
+    // Another order of the labels gives other series.
+    let ab = "  - a: {usage: LABEL}\n  - b: {usage: LABEL}\n";
+    let ba = "  - b: {usage: LABEL}\n  - a: {usage: LABEL}\n";
+    assert_ne!(fp(&format!("{g}{ab}")), fp(&format!("{g}{ba}")));
+}
+
+#[test]
+fn a_mapping_counts_only_for_mappedmetric() {
+    let base = built(BASE).fingerprint;
+    let stray = BASE.replace(
+        "g: {usage: GAUGE}",
+        "g: {usage: GAUGE, metric_mapping: {x: 1}}",
+    );
+    assert_eq!(built(&stray).fingerprint, base);
+}
+
+#[test]
+fn lookup_by_column_name() {
+    let c = built(BASE);
+    assert_eq!(c.column("m").unwrap().usage, Usage::MappedMetric);
+    assert!(c.column("zz").is_none());
+    let h = built("q:\n  query: q\n  metrics:\n  - h: {usage: HISTOGRAM}\n");
+    assert_eq!(h.column("h_sum").unwrap().role, Role::HistogramSum(0));
 }
