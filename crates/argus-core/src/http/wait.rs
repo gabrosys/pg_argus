@@ -68,8 +68,10 @@ pub enum Interrupt {
 ///   shutdown wins over a ready descriptor on every return, also when both
 ///   are found by the same wake.
 /// - A wake without a shutdown, for example a reload, resets the latch and
-///   the wait goes on for the time that is left. The postmaster's death does
-///   not return; the implementation exits the process.
+///   the wait goes on for the time that is left. A wait therefore consumes
+///   wakes meant for others, so phase 2 rechecks its state before each
+///   main-loop wait. The postmaster's death does not return; the
+///   implementation exits the process.
 /// - With [`Interrupt::Ignore`] a pending shutdown never ends the wait early
 ///   and never makes it spin.
 /// - A zero timeout polls once. A timeout too long for the clock is waited

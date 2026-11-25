@@ -27,7 +27,7 @@ printf 'nameserver 127.0.0.1\nnameserver 127.0.0.2\n' > "$out/resolv.conf"
 
 # No network but the loopback of the container, where the name servers listen.
 # The files in OUT_DIR belong to the caller, who may bind port 53 there.
-docker run --detach --init --name "$name" --network none --memory 1g --memory-swap 1g \
+docker run --detach --rm --init --name "$name" --network none --memory 1g --memory-swap 1g \
     --user "$(id -u):$(id -g)" --sysctl net.ipv4.ip_unprivileged_port_start=0 \
     --mount "type=bind,src=$binary,dst=/usr/local/bin/lookup,readonly" \
     --mount "type=bind,src=$out/resolv.conf,dst=/etc/resolv.conf,readonly" \

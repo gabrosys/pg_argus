@@ -760,7 +760,10 @@ fn defaults() {
         [Path::new("/usr/bin/getent"), Path::new("/bin/getent")]
     );
     assert!(o.postmaster_is_init);
-    let here: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    // Only the variables of the resolver are kept.
+    let here: Vec<(OsString, OsString)> = std::env::vars_os()
+        .filter(|(k, _)| k == "RES_OPTIONS" || k == "LOCALDOMAIN")
+        .collect();
     assert_eq!(o.env, here);
 }
 

@@ -32,7 +32,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use argus_core::http::socket::{InterruptMode, SocketConnector, is_interrupted, is_interrupted_io};
-use argus_core::http::tls::{TlsConnector, TlsError, TlsSettings, TlsVersion, tls_error};
+use argus_core::http::tls::{
+    RootErrorKind, TlsConnector, TlsError, TlsSettings, TlsVersion, tls_error,
+};
 use argus_core::http::wait::{Interrupt, TestWait};
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
@@ -1565,6 +1567,22 @@ fn the_ca_file_is_added_to_the_roots_of_the_environment() {
 }
 
 #[test]
+fn what_failed_while_the_roots_were_read_is_kept_for_a_warning() {
+    let _l = lock();
+    let f = env_files("env_errors");
+    // The file loads; the directory does not exist.
+    run_child(
+        "load_errors",
+        &f,
+        &[
+            ("SSL_CERT_FILE", f.dir.join("ca.pem")),
+            ("SSL_CERT_DIR", f.dir.join("nodir")),
+        ],
+    );
+    run_child("load_clean", &f, &[("SSL_CERT_FILE", f.dir.join("ca.pem"))]);
+}
+
+#[test]
 fn no_root_at_all_is_a_tls_error() {
     let _l = lock();
     let f = env_files("env_none");
@@ -1585,6 +1603,19 @@ fn child_env_case() {
         "none" => {
             let e = TlsConnector::new(&plain).unwrap_err();
             assert!(e.to_string().contains("root"), "{e}");
+        }
+        "load_errors" => {
+            let c = TlsConnector::new(&plain).unwrap();
+            assert_eq!(c.root_count(), 1);
+            assert_eq!(
+                c.root_errors(),
+                [RootErrorKind::Io(io::ErrorKind::NotFound)]
+            );
+            assert_eq!(c.roots_ignored(), 0);
+        }
+        "load_clean" => {
+            let c = TlsConnector::new(&plain).unwrap();
+            assert!(c.root_errors().is_empty());
         }
         "ok" | "untrusted" | "plus_ca_file" => {
             let s = if case == "plus_ca_file" {

@@ -13,15 +13,19 @@
 //!
 //! `std::process::Command` starts the child with `posix_spawn`, which shares
 //! no page of the parent's memory with the running program. It forks instead
-//! when a user, a group, groups, a root directory, a process group with
-//! `setsid`, a `pre_exec` hook or, on a C library without
-//! `posix_spawn_file_actions_addchdir_np`, a working directory is set, and
-//! when the environment or `PATH` changed while the program's name has no
-//! `/` (`library/std/src/sys/process/unix/unix.rs`, `Command::posix_spawn`,
-//! Rust 1.99.1). None of these is set here, and the program is an absolute
-//! path.
+//! when a user, a group, groups, a root directory or a `pre_exec` hook is
+//! set; when `PATH` is set while the program's name has no `/`; when a
+//! working directory is set and the C library has no
+//! `posix_spawn_file_actions_addchdir_np`; when `setsid` is set outside glibc
+//! (glibc has `POSIX_SPAWN_SETSID`); when `create_pidfd` is set and the
+//! kernel or library cannot return a pidfd from `posix_spawn`; and on glibc
+//! older than 2.24 or of unknown version. A process group never forks. It
+//! also forks where `posix_spawn` is not supported (Rust 1.99.1,
+//! `library/std/src/sys/process/unix/unix.rs`, `Command::posix_spawn`). None
+//! of these is set here, and the program is an absolute path.
 
 use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::fs;
 use std::io::{self, Read};
 use std::net::IpAddr;
@@ -45,6 +49,8 @@ use crate::clock::Mono;
 
 /// Where `getent` is looked for.
 const EXECUTABLES: [&str; 2] = ["/usr/bin/getent", "/bin/getent"];
+/// The variables of the environment that the child gets.
+const RESOLVER_VARS: [&str; 2] = ["RES_OPTIONS", "LOCALDOMAIN"];
 /// The most bytes of output that are read.
 const MAX_OUTPUT: usize = 64 * 1024;
 /// How long one wait for the child's end is.
@@ -55,16 +61,18 @@ const REAP_LIMIT: Duration = Duration::from_millis(100);
 const EXIT_STEP: Duration = Duration::from_millis(1);
 
 /// What a [`Getent`] needs from its caller.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Options {
     /// The paths of `getent`; the first that is a file is run. A path that is
     /// not absolute is not used.
     pub executables: Vec<PathBuf>,
     /// Whether the postmaster is PID 1. No lookup starts then.
     pub postmaster_is_init: bool,
-    /// The server's environment. The child gets `LOCALDOMAIN` and
-    /// `RES_OPTIONS` from it and nothing else; without `RES_OPTIONS` it gets
-    /// `timeout:1 attempts:2`.
+    /// The server's environment, of which only `LOCALDOMAIN` and
+    /// `RES_OPTIONS` matter: the child gets these and nothing else; without
+    /// `RES_OPTIONS` it gets `timeout:1 attempts:2`. [`Options::new`] keeps
+    /// only these two, and `Debug` shows names only, since an environment
+    /// holds secrets (`PGPASSWORD`, the headers of the exporter).
     pub env: Vec<(OsString, OsString)>,
     /// The PID of the child that is not reaped yet, else 0. It belongs to
     /// this process (not to shared memory) and to one [`Getent`] at a time,
@@ -74,16 +82,39 @@ pub struct Options {
 }
 
 impl Options {
-    /// Options with the usual paths of `getent` and the environment of this
-    /// process.
+    /// Options with the usual paths of `getent` and, from the environment of
+    /// this process, `RES_OPTIONS` and `LOCALDOMAIN`.
     #[must_use]
     pub fn new(postmaster_is_init: bool, pid: &'static AtomicI32) -> Self {
+        Self::with_vars(postmaster_is_init, pid, std::env::vars_os())
+    }
+
+    fn with_vars(
+        postmaster_is_init: bool,
+        pid: &'static AtomicI32,
+        vars: impl Iterator<Item = (OsString, OsString)>,
+    ) -> Self {
         Self {
             executables: EXECUTABLES.iter().map(PathBuf::from).collect(),
             postmaster_is_init,
-            env: std::env::vars_os().collect(),
+            env: vars
+                .filter(|(k, _)| RESOLVER_VARS.iter().any(|v| k.as_os_str() == OsStr::new(v)))
+                .collect(),
             pid,
         }
+    }
+}
+
+impl fmt::Debug for Options {
+    /// Names the variables of the environment and not their values.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<&OsStr> = self.env.iter().map(|(k, _)| k.as_os_str()).collect();
+        f.debug_struct("Options")
+            .field("executables", &self.executables)
+            .field("postmaster_is_init", &self.postmaster_is_init)
+            .field("env", &names)
+            .field("pid", &self.pid)
+            .finish()
     }
 }
 
@@ -752,6 +783,51 @@ mod tests {
         println!("best of five: {best:?}");
         assert!(best < Duration::from_millis(120), "{best:?}");
         clear(slot);
+    }
+
+    fn secret_vars() -> Vec<(OsString, OsString)> {
+        [
+            ("PGPASSWORD", "hunter2"),
+            ("OTEL_EXPORTER_OTLP_HEADERS", "authorization=Bearer s3cret"),
+            ("RES_OPTIONS", "timeout:3"),
+            ("PATH", "/opt/only-here"),
+            ("LOCALDOMAIN", "example.test"),
+        ]
+        .iter()
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+        .collect()
+    }
+
+    #[test]
+    fn options_keep_only_the_resolver_variables() {
+        let o = Options::with_vars(false, slot(), secret_vars().into_iter());
+        let names: Vec<_> = o.env.iter().map(|(k, _)| k.to_string_lossy()).collect();
+        assert_eq!(names, ["RES_OPTIONS", "LOCALDOMAIN"]);
+    }
+
+    #[test]
+    fn debug_output_has_no_value_of_the_environment() {
+        let o = Options {
+            env: secret_vars(),
+            ..Options::new(false, slot())
+        };
+        let text = format!("{o:?}");
+        for secret in [
+            "hunter2",
+            "s3cret",
+            "timeout:3",
+            "/opt/only-here",
+            "example.test",
+        ] {
+            assert!(!text.contains(secret), "{text}");
+        }
+        assert!(text.contains("PGPASSWORD"), "names are shown: {text}");
+        let g = Getent::new(Arc::new(TestWait::new().unwrap()), o);
+        let text = format!("{g:?}");
+        assert!(
+            !text.contains("hunter2") && !text.contains("s3cret"),
+            "{text}"
+        );
     }
 
     #[test]

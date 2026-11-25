@@ -241,12 +241,17 @@ fn parse(url: &str) -> Result<(Uri, Scheme, u16), EndpointError> {
 /// The port written after the host, read from the text: `Uri` drops one that
 /// is not a number below 65536, and reads `host:` as a host without a port.
 fn explicit_port(authority: &str) -> Result<Option<u16>, EndpointError> {
-    let after_host = match authority.rfind(']') {
-        Some(end) => authority.get(end..).unwrap_or_default(),
-        None => authority,
-    };
-    let Some((_, port)) = after_host.rsplit_once(':') else {
-        return Ok(None);
+    let port = match authority.rfind(']') {
+        // After the brackets of an IPv6 host: nothing, or `:` and the port.
+        Some(end) => match authority.get(end.saturating_add(1)..) {
+            Some("") => return Ok(None),
+            Some(rest) => rest.strip_prefix(':').ok_or(EndpointError::Malformed)?,
+            None => return Err(EndpointError::Malformed),
+        },
+        None => match authority.rsplit_once(':') {
+            Some((_, port)) => port,
+            None => return Ok(None),
+        },
     };
     if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
         return Err(EndpointError::BadPort);
@@ -277,7 +282,7 @@ fn check_host(host: &str) -> Result<(), EndpointError> {
 }
 
 /// Headers the client sets itself, which a user cannot set.
-const RESERVED: [&str; 7] = [
+const RESERVED: [&str; 14] = [
     "content-type",
     "content-encoding",
     "content-length",
@@ -285,6 +290,13 @@ const RESERVED: [&str; 7] = [
     "transfer-encoding",
     "connection",
     "user-agent",
+    "expect",
+    "accept-encoding",
+    "te",
+    "trailer",
+    "upgrade",
+    "keep-alive",
+    "proxy-connection",
 ];
 
 /// Why a list of headers is refused. The numbers count the elements of the

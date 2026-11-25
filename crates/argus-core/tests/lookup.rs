@@ -16,7 +16,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use argus_core::clock::{Mono, TestClock};
-use argus_core::http::lookup::{AddressCache, HostName, Lookup, LookupError, parse_getent};
+use argus_core::http::lookup::{
+    AddressCache, HostName, Lookup, LookupError, SharedCache, parse_getent,
+};
 use argus_core::http::wait::TestWait;
 use ureq::config::Config;
 use ureq::http::Uri;
@@ -304,6 +306,65 @@ fn limit_is_a_quarter_of_the_timeout_only_with_previous_addresses() {
     f.cache.addresses(&h, Duration::from_secs(1)).unwrap();
     let limits: Vec<_> = f.script.calls().iter().map(|c| c.1).collect();
     assert_eq!(limits, vec![secs(8), Duration::from_millis(2500), secs(1)]);
+}
+
+#[test]
+fn a_new_otlp_timeout_changes_the_limit_and_keeps_the_addresses() {
+    // A client that is rebuilt after a reload keeps the cache and its
+    // addresses, and sets the new timeout on it.
+    let f = fixture();
+    let h = host("a.example");
+    f.script.push(Ok(vec![ip("10.0.0.1")]));
+    f.cache.addresses(&h, secs(30)).unwrap();
+    f.cache.set_otlp_timeout(secs(40));
+    f.clock.advance(secs(61));
+    f.script.push(Err(LookupError::Timeout));
+    // The previous addresses stand in, and the lookup got a quarter of 40 s.
+    assert_eq!(f.cache.addresses(&h, secs(30)).unwrap(), [ip("10.0.0.1")]);
+    assert_eq!(f.script.calls()[1].1, secs(10));
+    // A timeout that never happens limits a lookup to the new timeout.
+    f.cache.set_otlp_timeout(secs(7));
+    let uri: Uri = "http://b.example/".parse().unwrap();
+    f.script.push(Ok(vec![ip("10.0.0.2")]));
+    let none = NextTimeout {
+        after: ureq::unversioned::transport::time::Duration::NotHappening,
+        ..next(secs(1))
+    };
+    f.cache.resolve(&uri, &Config::default(), none).unwrap();
+    assert_eq!(f.script.calls()[2].1, secs(7));
+}
+
+#[test]
+fn the_error_of_the_last_lookup_is_reachable_through_a_shared_resolver() {
+    let script = Arc::new(Script::default());
+    let cache = Arc::new(AddressCache::new(
+        script.clone(),
+        Arc::new(TestClock::new(Mono::from_nanos(1_000_000_000_000))),
+        Arc::new(TestWait::new().unwrap()),
+        OTLP_TIMEOUT,
+    ));
+    // The agent takes the resolver by value; the caller keeps the cache.
+    let resolver = SharedCache::new(cache.clone());
+    let copy = resolver.clone();
+    script.push(Err(LookupError::Unavailable("no getent".into())));
+    let uri: Uri = "http://a.example/".parse().unwrap();
+    let e = copy
+        .resolve(&uri, &Config::default(), next(secs(5)))
+        .unwrap_err();
+    assert!(matches!(e, ureq::Error::HostNotFound), "{e:?}");
+    assert_eq!(
+        cache.last_error(),
+        Some(LookupError::Unavailable("no getent".into()))
+    );
+    script.push(Ok(vec![ip("10.0.0.1")]));
+    // Another host: a failure is remembered for 10 s.
+    let uri: Uri = "http://b.example/".parse().unwrap();
+    let found = resolver
+        .resolve(&uri, &Config::default(), next(secs(5)))
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(cache.last_error(), None);
+    assert!(Arc::ptr_eq(&resolver.cache(), &cache));
 }
 
 #[test]

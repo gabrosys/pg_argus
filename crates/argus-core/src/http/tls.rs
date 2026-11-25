@@ -175,6 +175,19 @@ impl std::error::Error for TlsError {
     }
 }
 
+/// What kind of failure a system root store had, as far as the connector
+/// keeps it (see [`TlsConnector::root_errors`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum RootErrorKind {
+    /// A file or a directory could not be read.
+    Io(io::ErrorKind),
+    /// The operating system's store failed.
+    Os,
+    /// A PEM file was malformed.
+    Pem,
+}
+
 /// A ureq [`Connector`] that wraps an `https` connection in TLS.
 ///
 /// It holds the rustls configuration, built once; a connection costs no file
@@ -183,6 +196,8 @@ pub struct TlsConnector {
     config: Arc<ClientConfig>,
     server_name: Option<ServerName<'static>>,
     roots: usize,
+    root_errors: Vec<RootErrorKind>,
+    roots_ignored: usize,
 }
 
 impl fmt::Debug for TlsConnector {
@@ -191,6 +206,8 @@ impl fmt::Debug for TlsConnector {
         f.debug_struct("TlsConnector")
             .field("server_name", &self.server_name)
             .field("roots", &self.roots)
+            .field("root_errors", &self.root_errors)
+            .field("roots_ignored", &self.roots_ignored)
             .finish_non_exhaustive()
     }
 }
@@ -223,7 +240,16 @@ impl TlsConnector {
         // rest of the store is as good as it was, and a store with nothing
         // is caught below.
         let system = rustls_native_certs::load_native_certs();
-        roots.add_parsable_certificates(system.certs);
+        let root_errors = system
+            .errors
+            .iter()
+            .map(|e| match &e.kind {
+                rustls_native_certs::ErrorKind::Io { inner, .. } => RootErrorKind::Io(inner.kind()),
+                rustls_native_certs::ErrorKind::Os(_) => RootErrorKind::Os,
+                _ => RootErrorKind::Pem,
+            })
+            .collect();
+        let (_, roots_ignored) = roots.add_parsable_certificates(system.certs);
         if let Some(path) = &settings.ca_file {
             add_ca_file(&mut roots, path)?;
         }
@@ -254,7 +280,24 @@ impl TlsConnector {
             config: Arc::new(config),
             server_name,
             roots: root_count,
+            root_errors,
+            roots_ignored,
         })
+    }
+
+    /// What failed while the system roots were read, one entry for each
+    /// error: the connector works with the roots that did load, so this is
+    /// for a warning. It holds kinds and no paths.
+    #[must_use]
+    pub fn root_errors(&self) -> &[RootErrorKind] {
+        &self.root_errors
+    }
+
+    /// How many certificates of the system roots were refused as not
+    /// parsable.
+    #[must_use]
+    pub fn roots_ignored(&self) -> usize {
+        self.roots_ignored
     }
 
     /// How many root certificates the connector trusts.

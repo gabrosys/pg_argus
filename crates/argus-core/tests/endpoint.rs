@@ -117,6 +117,13 @@ fn a_bad_endpoint_is_an_error() {
         "http://[::1",
         "http://[zz]",
         "http://[::1%25eth0]",
+        "http://[::1]x",
+        "http://[::1]x:4318",
+        "http://[::1]:4318x",
+        "http://[::1]:",
+        "http://[::1]4318",
+        "http://[::1]::4318",
+        "http://[::1]:43:18",
         "http://-h",
         "http://h h",
         " http://h",
@@ -254,6 +261,13 @@ fn the_client_owns_some_headers() {
         "transfer-encoding",
         "Connection",
         "User-Agent",
+        "Expect",
+        "accept-encoding",
+        "TE",
+        "Trailer",
+        "Upgrade",
+        "Keep-Alive",
+        "Proxy-Connection",
     ] {
         let e = Headers::parse(&format!("ok=1,{name}=x")).unwrap_err();
         assert_eq!(e, HeadersError::Reserved(2), "{name}");

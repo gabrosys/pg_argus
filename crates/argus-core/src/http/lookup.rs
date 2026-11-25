@@ -9,6 +9,7 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -290,7 +291,8 @@ pub struct AddressCache {
     lookup: Box<dyn Lookup>,
     clock: Box<dyn Clock>,
     wait: Box<dyn Wait>,
-    otlp_timeout: Duration,
+    /// `pg_argus.otlp_timeout` in nanoseconds; see [`Self::set_otlp_timeout`].
+    otlp_timeout: AtomicU64,
     state: Mutex<State>,
     last_error: Mutex<Option<LookupError>>,
 }
@@ -309,10 +311,22 @@ impl AddressCache {
             lookup: Box::new(lookup),
             clock: Box::new(clock),
             wait: Box::new(wait),
-            otlp_timeout,
+            otlp_timeout: AtomicU64::new(nanos(otlp_timeout)),
             state: Mutex::new(State::default()),
             last_error: Mutex::new(None),
         }
+    }
+
+    /// Sets `pg_argus.otlp_timeout` anew. A client that is rebuilt after a
+    /// change of the setting keeps this cache, so that it keeps the
+    /// addresses it has, and sets the new timeout on it.
+    pub fn set_otlp_timeout(&self, otlp_timeout: Duration) {
+        self.otlp_timeout
+            .store(nanos(otlp_timeout), Ordering::Relaxed);
+    }
+
+    fn otlp_timeout(&self) -> Duration {
+        Duration::from_nanos(self.otlp_timeout.load(Ordering::Relaxed))
     }
 
     /// The error of the last [`Resolver::resolve`] call, or `None` when it
@@ -354,9 +368,9 @@ impl AddressCache {
         };
         let limit = match previous {
             Some(_) => limit.min(
-                self.otlp_timeout
+                self.otlp_timeout()
                     .checked_div(4)
-                    .unwrap_or(self.otlp_timeout),
+                    .unwrap_or(self.otlp_timeout()),
             ),
             None => limit,
         };
@@ -417,7 +431,7 @@ impl AddressCache {
             let name = HostName::parse(host).map_err(|e| Error::BadUri(e.to_string()))?;
             let limit = match timeout.after {
                 UreqDuration::Exact(d) => d,
-                UreqDuration::NotHappening => self.otlp_timeout,
+                UreqDuration::NotHappening => self.otlp_timeout(),
             };
             self.addresses(&name, limit).map_err(|e| {
                 *lock(&self.last_error) = Some(e.clone());
@@ -454,6 +468,45 @@ impl Resolver for AddressCache {
     ) -> Result<ResolvedSocketAddrs, Error> {
         *lock(&self.last_error) = None;
         self.resolve_uri(uri, config, timeout)
+    }
+}
+
+/// `d` in nanoseconds, as far as a `u64` goes (584 years).
+fn nanos(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// An [`AddressCache`] shared with the caller, as a ureq [`Resolver`].
+///
+/// An agent takes its resolver by value, so a cache that is the resolver
+/// cannot be asked for [`AddressCache::last_error`] or given a new timeout
+/// afterwards. The caller keeps the [`Arc`], and the agent gets a clone of
+/// this handle.
+#[derive(Debug, Clone)]
+pub struct SharedCache(Arc<AddressCache>);
+
+impl SharedCache {
+    /// A resolver on `cache`.
+    #[must_use]
+    pub fn new(cache: Arc<AddressCache>) -> Self {
+        Self(cache)
+    }
+
+    /// The cache.
+    #[must_use]
+    pub fn cache(&self) -> Arc<AddressCache> {
+        self.0.clone()
+    }
+}
+
+impl Resolver for SharedCache {
+    fn resolve(
+        &self,
+        uri: &Uri,
+        config: &Config,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, Error> {
+        self.0.resolve(uri, config, timeout)
     }
 }
 
