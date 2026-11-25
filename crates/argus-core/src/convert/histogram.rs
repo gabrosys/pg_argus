@@ -6,10 +6,11 @@
 //! the counts are converted here.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 
 use super::array::{ArrayError, scan};
 use super::{SampleError, to_float};
-use crate::definition::{Compiled, Kind, Role};
+use crate::definition::{Compiled, Role};
 use crate::gotext;
 use crate::value::Value;
 
@@ -115,13 +116,57 @@ fn build(
     sum: Value<'_>,
     count: Value<'_>,
 ) -> Result<HistogramValue, Dropped> {
+    assemble(read(bounds, counts, sum, count)?)
+}
+
+/// The four columns, read but not put together.
+struct Parts {
+    bounds: Vec<f64>,
+    /// Cumulative, at most one for each bound.
+    counts: Vec<u64>,
+    sum: f64,
+    count: u64,
+}
+
+fn read(
+    bounds: Value<'_>,
+    counts: Value<'_>,
+    sum: Value<'_>,
+    count: Value<'_>,
+) -> Result<Parts, Dropped> {
     // The bounds come first: they are limited, so a huge array ends here
     // before anything else is read.
     let bounds = read_bounds(array_text(&bounds).ok_or(Dropped::Bounds)?)?;
     let counts = read_counts(array_text(&counts).ok_or(Dropped::Counts)?, bounds.len())?;
     let sum = to_float(&sum).map_err(|_| Dropped::Sum)?;
     let count = to_count(&count)?;
+    Ok(Parts {
+        bounds,
+        counts,
+        sum,
+        count,
+    })
+}
 
+impl Parts {
+    /// Whether the buckets cannot add up to more than 2^64 - 1. Each one is
+    /// at most its cumulative count, and the overflow bucket is at most the
+    /// count. `false` says nothing.
+    fn surely_fits(&self) -> bool {
+        self.counts
+            .iter()
+            .try_fold(self.count, |acc, n| acc.checked_add(*n))
+            .is_some()
+    }
+}
+
+fn assemble(parts: Parts) -> Result<HistogramValue, Dropped> {
+    let Parts {
+        bounds,
+        counts,
+        sum,
+        count,
+    } = parts;
     let mut pairs: Vec<(f64, u64)> = bounds.into_iter().zip(counts).collect();
     // No bound is NaN, so the order is total. The sort is stable: of equal
     // bounds the last one given stays last.
@@ -156,66 +201,131 @@ fn build(
     })
 }
 
-/// The histograms of a result row, as `(metric, histogram)`, where the metric
-/// is an index into [`Compiled::metrics`].
+/// The histograms of a result and the columns that each is made of. Built
+/// once per result from the names of its columns.
 ///
 /// A histogram `h` takes the columns named `h`, `h_bucket`, `h_sum` and
 /// `h_count`, found by name, whatever their definition and position; of a
 /// name that the result repeats, the first column counts. A histogram whose
 /// column is missing is dropped like one that cannot be converted, except
 /// that a result with no bounds column gives no entry: CNPG makes a histogram
-/// from that column. The other columns of the row do not depend on the
-/// result.
+/// from that column.
+#[derive(Debug, Clone)]
+pub struct HistogramPlan {
+    histograms: Box<[HistogramColumns]>,
+}
+
+/// The result columns of a histogram.
+#[derive(Debug, Clone, Copy)]
+pub struct HistogramColumns {
+    metric: u32,
+    bounds: usize,
+    counts: Option<usize>,
+    sum: Option<usize>,
+    count: Option<usize>,
+}
+
+impl HistogramPlan {
+    /// Plans a result with the column names `columns` of the query `c`.
+    #[must_use]
+    pub fn new(c: &Compiled, columns: &[&str]) -> Self {
+        let mut first = HashMap::with_capacity(columns.len());
+        for (i, name) in columns.iter().enumerate() {
+            first.entry(*name).or_insert(i);
+        }
+        let part = |base: &str, suffix: &str| first.get(&*format!("{base}{suffix}")).copied();
+        let mut histograms = Vec::new();
+        for column in &c.columns {
+            let Role::HistogramBounds(metric) = column.role else {
+                continue;
+            };
+            let base = &*column.name;
+            let Some(bounds) = first.get(base).copied() else {
+                continue;
+            };
+            histograms.push(HistogramColumns {
+                metric,
+                bounds,
+                counts: part(base, "_bucket"),
+                sum: part(base, "_sum"),
+                count: part(base, "_count"),
+            });
+        }
+        histograms.sort_by_key(|h| h.metric);
+        Self {
+            histograms: histograms.into_boxed_slice(),
+        }
+    }
+
+    /// The histograms, in the order of [`Compiled::metrics`].
+    pub fn iter(&self) -> impl Iterator<Item = &HistogramColumns> {
+        self.histograms.iter()
+    }
+}
+
+impl HistogramColumns {
+    /// The index of the histogram in [`Compiled::metrics`].
+    #[must_use]
+    pub const fn metric(&self) -> u32 {
+        self.metric
+    }
+
+    /// The histogram of a row, as [`histogram`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SampleError::Conversion`] when the histogram is dropped: it
+    /// cannot be converted, or the result or the row lacks a column of it.
+    pub fn value(&self, row: &[Value<'_>]) -> Result<HistogramValue, SampleError> {
+        self.build(row).map_err(|_| SampleError::Conversion)
+    }
+
+    /// Whether the row has a histogram, for a caller that needs no value. The
+    /// arrays are read, but as a rule nothing is sorted, merged or kept.
+    ///
+    /// # Errors
+    ///
+    /// As [`value`](Self::value).
+    pub fn check(&self, row: &[Value<'_>]) -> Result<(), SampleError> {
+        self.parts(row)
+            .and_then(|parts| {
+                if parts.surely_fits() {
+                    return Ok(());
+                }
+                assemble(parts).map(|_| ())
+            })
+            .map_err(|_| SampleError::Conversion)
+    }
+
+    fn build(&self, row: &[Value<'_>]) -> Result<HistogramValue, Dropped> {
+        assemble(self.parts(row)?)
+    }
+
+    fn parts(&self, row: &[Value<'_>]) -> Result<Parts, Dropped> {
+        let cell =
+            |i: Option<usize>, missing: Dropped| i.and_then(|i| row.get(i)).copied().ok_or(missing);
+        // A short row lacks the bounds like any other part.
+        let bounds = cell(Some(self.bounds), Dropped::Bounds)?;
+        let counts = cell(self.counts, Dropped::MissingBuckets)?;
+        let sum = cell(self.sum, Dropped::MissingSum)?;
+        let count = cell(self.count, Dropped::MissingCount)?;
+        read(bounds, counts, sum, count)
+    }
+}
+
+/// The histograms of a result row, as `(metric, histogram)`, where the metric
+/// is an index into [`Compiled::metrics`]. For many rows of a result, build a
+/// [`HistogramPlan`] once; this plans for this row alone.
 #[must_use]
 pub fn row_histograms(
     c: &Compiled,
     columns: &[&str],
     row: &[Value<'_>],
 ) -> Vec<(u32, Result<HistogramValue, SampleError>)> {
-    checked(c, columns, row)
-        .into_iter()
-        .map(|(n, r)| (n, r.map_err(|_| SampleError::Conversion)))
+    HistogramPlan::new(c, columns)
+        .iter()
+        .map(|h| (h.metric, h.value(row)))
         .collect()
-}
-
-fn checked(
-    c: &Compiled,
-    columns: &[&str],
-    row: &[Value<'_>],
-) -> Vec<(u32, Result<HistogramValue, Dropped>)> {
-    let mut out = Vec::new();
-    for (n, metric) in (0_u32..).zip(&c.metrics) {
-        if metric.kind != Kind::Histogram {
-            continue;
-        }
-        let Some(base) = c
-            .columns
-            .iter()
-            .find(|m| m.role == Role::HistogramBounds(n))
-            .map(|m| &*m.name)
-        else {
-            continue;
-        };
-        // The first column of a name is the one that counts.
-        let find = |suffix: &str| {
-            columns
-                .iter()
-                .position(|name| name.strip_prefix(base) == Some(suffix))
-        };
-        let Some(bounds) = find("") else { continue };
-        let cell =
-            |i: Option<usize>, missing: Dropped| i.and_then(|i| row.get(i)).copied().ok_or(missing);
-        let result = (|| {
-            // A short row lacks the bounds like any other part.
-            let bounds = cell(Some(bounds), Dropped::Bounds)?;
-            let counts = cell(find("_bucket"), Dropped::MissingBuckets)?;
-            let sum = cell(find("_sum"), Dropped::MissingSum)?;
-            let count = cell(find("_count"), Dropped::MissingCount)?;
-            build(bounds, counts, sum, count)
-        })();
-        out.push((n, result));
-    }
-    out
 }
 
 /// The text of an array column. pgx gives arrays as text; bytes are read as
@@ -317,8 +427,8 @@ pub fn row_histograms_why(
     columns: &[&str],
     row: &[Value<'_>],
 ) -> Vec<(u32, Result<HistogramValue, &'static str>)> {
-    checked(c, columns, row)
-        .into_iter()
-        .map(|(n, r)| (n, r.map_err(Dropped::name)))
+    HistogramPlan::new(c, columns)
+        .iter()
+        .map(|h| (h.metric, h.build(row).map_err(Dropped::name)))
         .collect()
 }

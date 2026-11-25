@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use argus_core::convert::array::{ArrayError, parse_array};
 use argus_core::convert::histogram::{
-    HistogramValue, MAX_BOUNDS, histogram, row_histograms, row_histograms_why,
+    HistogramPlan, HistogramValue, MAX_BOUNDS, histogram, row_histograms, row_histograms_why,
 };
 use argus_core::convert::{SampleError, labels};
 use argus_core::definition::{Compiled, Kind};
@@ -770,6 +770,7 @@ fn replay(c: &Compiled, sample: &Json) -> Replay {
                 .map(|(n, v)| (n.clone(), v.to_owned()))
                 .collect();
             pairs.sort();
+            checks_like_it_converts(c, &refs, &values);
             for (n, result) in row_histograms_why(c, &refs, &values) {
                 got.push((
                     (c.metrics[n as usize].name.clone(), pairs.clone()),
@@ -795,6 +796,94 @@ fn wanted(sample: &Json) -> BTreeMap<Key, Vec<Want>> {
             .push(from_cnpg(m));
     }
     out
+}
+
+/// Without the value, a row gives the same histograms and drops.
+fn checks_like_it_converts(c: &Compiled, names: &[&str], row: &[Value<'_>]) {
+    let plan = HistogramPlan::new(c, names);
+    let checked: Vec<_> = plan.iter().map(|h| (h.metric(), h.check(row))).collect();
+    let converted: Vec<_> = plan
+        .iter()
+        .map(|h| (h.metric(), h.value(row).map(|_| ())))
+        .collect();
+    assert_eq!(checked, converted, "{row:?}");
+    let by_row: Vec<_> = row_histograms(c, names, row)
+        .into_iter()
+        .map(|(n, r)| (n, r.map(|_| ())))
+        .collect();
+    assert_eq!(converted, by_row, "{row:?}");
+}
+
+#[test]
+fn a_check_says_what_a_conversion_would() {
+    let c = built("q:\n  query: q\n  metrics:\n  - h: {usage: HISTOGRAM}\n");
+    let names = ["h", "h_bucket", "h_sum", "h_count"];
+    let max = i64::MAX;
+    // Sums around 2^64: the cumulative counts fall and rise again.
+    let twice = format!("{{{max},0,{max}}}");
+    let thrice = format!("{{{max},0,{max},0,{max}}}");
+    let edge = format!("{{{max},0,{max},0,2}}");
+    let below = format!("{{{max},0,{max},0,1}}");
+    let counts = [
+        "{1,2,3,4,5}",
+        "{5,4,3,2,1}",
+        "{}",
+        "{-1,-2,-3}",
+        &twice,
+        &thrice,
+        &edge,
+        &below,
+        "{1,x}",
+        "{1",
+    ];
+    let bounds = [
+        "{1,2,3,4,5}",
+        "{5,4,3,2,1}",
+        "{1,1,1,1,1}",
+        "{1,2,3,4,Infinity}",
+        "{}",
+        "{1,NaN}",
+        "{1,",
+    ];
+    let totals = [
+        Value::Null,
+        Value::Int(0),
+        Value::Int(max),
+        Value::Int(-1),
+        Value::Text("18446744073709551615"),
+        Value::Text("x"),
+        Value::Float(f64::NAN),
+    ];
+    let mut overflows = 0;
+    for b in bounds {
+        for n in counts {
+            for total in totals {
+                for sum in [Value::Float(1.0), Value::Text("x")] {
+                    let row = [Value::Text(b), Value::Text(n), sum, total];
+                    checks_like_it_converts(&c, &names, &row);
+                    overflows += row_histograms_why(&c, &names, &row)
+                        .iter()
+                        .filter(|(_, r)| matches!(r, Err("bucket_overflow")))
+                        .count();
+                }
+            }
+        }
+    }
+    assert!(overflows > 5, "{overflows}");
+    // Parts that the result or the row lacks.
+    for n in 0..=4 {
+        checks_like_it_converts(&c, &names[..n], &histogram_cells()[..n]);
+        checks_like_it_converts(&c, &names, &histogram_cells()[..n]);
+    }
+}
+
+fn histogram_cells() -> [Value<'static>; 4] {
+    [
+        Value::Text("{1,2}"),
+        Value::Text("{1,2}"),
+        Value::Float(1.0),
+        Value::Int(2),
+    ]
 }
 
 #[test]

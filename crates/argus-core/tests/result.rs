@@ -11,6 +11,7 @@
 mod common;
 
 use std::ops::ControlFlow;
+use std::time::Instant;
 
 use argus_core::convert::histogram::MAX_BOUNDS;
 use argus_core::definition::Compiled;
@@ -415,4 +416,78 @@ fn unix_nanos_are_not_part_of_the_series() {
     );
     assert_eq!(r.series.len(), 2);
     assert_eq!(r.dropped.duplicate, 2);
+}
+
+/// `n` histograms without labels, and the columns of their result.
+fn histograms(n: usize) -> (Compiled, Vec<String>) {
+    let mut yaml = String::from("q:\n  query: q\n  metrics:\n");
+    let mut names = Vec::new();
+    for i in 0..n {
+        yaml.push_str(&format!("  - h{i:03}: {{usage: HISTOGRAM}}\n"));
+        for part in ["", "_bucket", "_sum", "_count"] {
+            names.push(format!("h{i:03}{part}"));
+        }
+    }
+    (built(&yaml), names)
+}
+
+fn histogram_row(n: usize) -> Vec<Value<'static>> {
+    let one = [
+        Value::Text("{1,2}"),
+        Value::Text("{1,2}"),
+        Value::Float(1.0),
+        Value::Int(2),
+    ];
+    one.repeat(n)
+}
+
+#[test]
+fn the_columns_of_histograms_are_resolved_once() {
+    // The time of a row grows with its histograms, not with their square:
+    // the columns are looked up when the result begins.
+    let time = |n: usize| {
+        let (c, names) = histograms(n);
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let row = histogram_row(n);
+        let mut b = RunBuilder::new(&c, LIMITS);
+        b.columns(&names).unwrap();
+        let runs = (0..5).map(|_| {
+            let started = Instant::now();
+            for _ in 0..40 {
+                assert!(b.row(&row).is_continue());
+            }
+            started.elapsed()
+        });
+        runs.min().unwrap()
+    };
+    let (few, many) = (time(10), time(100));
+    assert!(many < few * 20, "10 histograms {few:?}, 100 {many:?}");
+}
+
+#[test]
+fn histograms_past_the_limit_are_counted_as_before() {
+    let (c, names) = histograms(3);
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let good = histogram_row(3);
+    // The second histogram of the row cannot be converted.
+    let mut bad = histogram_row(3);
+    bad[4] = Value::Text("{1,2");
+    let of = |max_series: usize, rows: &[Vec<Value<'_>>]| {
+        let limits = Limits {
+            max_series,
+            max_label_len: 10,
+        };
+        run(&c, limits, &names, rows)
+    };
+    // Never stored: past the limit of 0, and of 2 for the third histogram.
+    let r = of(0, &[good.clone(), bad.clone()]);
+    assert_eq!((r.capped_series, r.dropped.conversion), (Some(5), 1));
+    assert_eq!(r.dropped.duplicate, 0);
+    let r = of(2, &[good.clone(), bad.clone()]);
+    assert_eq!((r.capped_series, r.dropped.conversion), (Some(4), 1));
+    assert_eq!(r.dropped.duplicate, 1);
+    // A histogram that repeats, or that fails, at the limit exactly.
+    let r = of(3, &[good.clone(), bad, good]);
+    assert_eq!((r.capped_series, r.dropped.conversion), (None, 1));
+    assert_eq!((r.series.len(), r.dropped.duplicate), (3, 5));
 }

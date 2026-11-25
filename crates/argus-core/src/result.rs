@@ -11,7 +11,7 @@ use std::fmt;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use crate::convert::histogram::{HistogramValue, row_histograms};
+use crate::convert::histogram::{HistogramPlan, HistogramValue};
 use crate::convert::{LabelSet, ResultPlan, RowError, number};
 use crate::definition::{Compiled, CompiledColumn, Role};
 use crate::value::Value;
@@ -108,8 +108,7 @@ struct Ready<'c> {
     /// The value columns that give a number, in result order. Of a repeated
     /// name only the first is here.
     numbers: Vec<NumberColumn<'c>>,
-    /// The column names, kept when a histogram needs them for each row.
-    names: Option<Vec<Box<str>>>,
+    histograms: HistogramPlan,
     /// The columns that repeat the name of an earlier one and would be
     /// samples: each row counts them as duplicates.
     repeated: u64,
@@ -221,7 +220,6 @@ impl<'c> RunBuilder<'c> {
         let mut seen = HashSet::new();
         let mut numbers = Vec::new();
         let mut repeated = 0_u64;
-        let mut histogram = false;
         for (index, name) in names.iter().enumerate() {
             let Some(column) = plan.column(index) else {
                 continue;
@@ -231,10 +229,7 @@ impl<'c> RunBuilder<'c> {
                 Role::HistogramBounds(_)
                 | Role::HistogramBuckets(_)
                 | Role::HistogramSum(_)
-                | Role::HistogramCount(_) => {
-                    histogram = true;
-                    true
-                }
+                | Role::HistogramCount(_) => true,
                 Role::Label | Role::Discard => false,
             };
             if !is_sample {
@@ -253,7 +248,7 @@ impl<'c> RunBuilder<'c> {
         self.stage = Stage::Ready(Ready {
             plan,
             numbers,
-            names: histogram.then(|| names.iter().map(|n| Box::from(*n)).collect()),
+            histograms: HistogramPlan::new(self.c, names),
             repeated,
         });
         Ok(())
@@ -299,15 +294,17 @@ impl<'c> RunBuilder<'c> {
                 None => dropped_conversion(&mut self.sink.dropped),
             }
         }
-        if let Some(names) = &ready.names {
-            let refs: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
-            for (metric, result) in row_histograms(self.c, &refs, row) {
-                match result {
-                    Ok(h) => self
-                        .sink
-                        .add(metric, &labels, SampleValue::Histogram(Box::new(h))),
-                    Err(_) => dropped_conversion(&mut self.sink.dropped),
-                }
+        for h in ready.histograms.iter() {
+            // A histogram that cannot be stored only counts, so its value is
+            // not built.
+            let sample = if self.sink.is_full() {
+                h.check(row).map(|()| SampleValue::Number(0.0))
+            } else {
+                h.value(row).map(|h| SampleValue::Histogram(Box::new(h)))
+            };
+            match sample {
+                Ok(value) => self.sink.add(h.metric(), &labels, value),
+                Err(_) => dropped_conversion(&mut self.sink.dropped),
             }
         }
         ControlFlow::Continue(())
@@ -367,9 +364,16 @@ fn dropped_conversion(d: &mut Dropped) {
 }
 
 impl Sink {
+    /// Whether no series can be stored any more: a sample is a duplicate or
+    /// counts, and its value is not used.
+    const fn is_full(&self) -> bool {
+        self.beyond.is_some() || self.stored_len >= self.max_series
+    }
+
     /// Adds a series unless the run has it. The limit is checked before
     /// anything is stored.
     fn add(&mut self, metric: u32, labels: &Arc<LabelSet>, value: SampleValue) {
+        let full = self.is_full();
         let Some(of_metric) = usize::try_from(metric)
             .ok()
             .and_then(|i| self.stored.get_mut(i))
@@ -378,7 +382,7 @@ impl Sink {
         };
         if of_metric.contains_key(labels) {
             self.dropped.duplicate = self.dropped.duplicate.saturating_add(1);
-        } else if self.beyond.is_none() && self.stored_len < self.max_series {
+        } else if !full {
             of_metric.insert(Arc::clone(labels), value);
             self.stored_len = self.stored_len.saturating_add(1);
         } else {
