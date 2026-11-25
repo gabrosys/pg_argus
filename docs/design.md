@@ -207,7 +207,7 @@ For the exporter, a GUC that is set wins over the matching standard `OTEL_*` env
 | `pg_argus.default_interval` | interval | `30s` | sighup | Run interval of a query that no rule below matches. |
 | `pg_argus.query_intervals` | string list | empty | sighup | `pattern=interval` rules, first match wins, patterns as in section 6.6. Example: `pg_stat_user_*=300s, backends*=15s`. |
 | `pg_argus.exclude_queries` | string list | empty | sighup | Query-name patterns never run. |
-| `pg_argus.exclude_metrics` | string list | empty | sighup | Metric-name patterns never exported. The patterns of this and the other `exclude_*` settings follow section 6.6. |
+| `pg_argus.exclude_metrics` | string list | empty | sighup | Metric-name patterns never exported. The patterns of this and the other `exclude_*` settings follow section 6.6, and the check of a setting refuses a malformed one. |
 | `pg_argus.exclude_databases` | string list | empty | sighup | Database-name patterns never targeted. |
 | `pg_argus.export_interval` | interval | `30s` | sighup | Metric export period. |
 
