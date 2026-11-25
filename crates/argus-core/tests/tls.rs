@@ -581,6 +581,21 @@ fn an_invalid_server_name_is_refused_when_the_connector_is_made() {
     assert!(e.to_string().contains("server name"), "{e}");
 }
 
+#[test]
+fn a_url_host_that_is_no_name_is_a_tls_error() {
+    let _l = lock();
+    let dir = scratch("badhost");
+    let ca = root("ca");
+    let (addr, _h) = serve(|_| ());
+    let c = client(addr, &settings(&ca, &dir));
+    let e = c.get("-bad.example").unwrap_err();
+    let t = tls_error(&e).unwrap_or_else(|| panic!("not a tls error: {e:?}"));
+    assert!(
+        matches!(t.downcast_ref::<TlsError>(), Some(TlsError::ServerName(_))),
+        "{e:?}"
+    );
+}
+
 // ---- versions ----
 
 #[test]
@@ -1058,12 +1073,177 @@ fn a_body_cut_off_without_close_notify_is_an_error() {
         let mut r = c.agent.get(c.url("localhost")).call().unwrap();
         let e = r.body_mut().read_to_vec().unwrap_err();
         // rustls reports the end without close_notify as an unexpected end
-        // of file, which ureq returns for a body that is not whole.
-        assert!(
-            matches!(&e, Error::Io(io) if io.kind() == io::ErrorKind::UnexpectedEof),
+        // of file; it is the source of the error, whose own kind is not one
+        // that ureq reads as the end of a body.
+        let Error::Io(io) = &e else { panic!("{e:?}") };
+        let source = io.get_ref().and_then(|s| s.downcast_ref::<io::Error>());
+        assert_eq!(
+            source.map(io::Error::kind),
+            Some(io::ErrorKind::UnexpectedEof),
             "{e:?}"
         );
         h.join().unwrap();
+    }
+}
+
+/// A server that takes `n` connections, one after the other, and runs `f`
+/// with the number of each on its own thread, so that an earlier connection
+/// stays open while a later one is served. A thread ends with its client.
+fn serve_conns(
+    n: usize,
+    f: impl Fn(usize, TcpStream) + Send + Sync + 'static,
+) -> (SocketAddr, JoinHandle<()>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let f = Arc::new(f);
+    let handle = thread::spawn(move || {
+        let mut threads = Vec::new();
+        for i in 0..n {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+            let f = f.clone();
+            threads.push(thread::spawn(move || f(i, stream)));
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+    });
+    (addr, handle)
+}
+
+/// Waits until the client ends the connection.
+fn until_closed(s: &mut Tls) {
+    let mut buf = [0_u8; 256];
+    while s.read(&mut buf).is_ok_and(|n| n > 0) {}
+}
+
+/// Two requests on a client; the server (`first`, run on the first
+/// connection after it read the request) answers and leaves something on it
+/// that is not an answer to a request. The second request must get its own answer, on a
+/// new connection.
+fn second_request_gets_its_own_answer(
+    versions: &[&'static SupportedProtocolVersion],
+    dir: &str,
+    first: fn(&mut Tls),
+) {
+    let dir = scratch(dir);
+    let ca = root("ca");
+    let srv = leaf(&ca, &["localhost"]);
+    let cfg = server_config(&srv, versions, None);
+    let (addr, h) = serve_conns(2, move |i, stream| {
+        let mut s = handshake(stream, &cfg).unwrap();
+        read_request(&mut s).unwrap();
+        if i == 0 {
+            first(&mut s);
+        } else {
+            respond(&mut s, b"second").unwrap();
+        }
+        until_closed(&mut s);
+    });
+    let c = client(addr, &settings(&ca, &dir));
+    assert_eq!(c.get("localhost").unwrap(), "first");
+    // The server's thread of the first connection may still be writing.
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(c.get("localhost").unwrap(), "second");
+    drop(c);
+    h.join().unwrap();
+}
+
+#[test]
+fn an_unsolicited_second_answer_is_not_the_answer_to_the_next_request() {
+    let _l = lock();
+    for (name, v) in [("stale13", ONLY_13), ("stale12", ONLY_12)] {
+        second_request_gets_its_own_answer(v, name, |s| {
+            // In one write, so that it arrives with the first answer.
+            s.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst\
+                  HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nSTALE",
+            )
+            .unwrap();
+            s.flush().unwrap();
+        });
+    }
+}
+
+#[test]
+fn ten_thousand_filler_bytes_after_an_answer_end_the_connection() {
+    let _l = lock();
+    for (name, v) in [("filler13", ONLY_13), ("filler12", ONLY_12)] {
+        second_request_gets_its_own_answer(v, name, |s| {
+            let mut data = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst".to_vec();
+            data.extend_from_slice(&[b'x'; 10_000]);
+            s.write_all(&data).unwrap();
+            s.flush().unwrap();
+        });
+    }
+}
+
+#[test]
+fn a_close_notify_without_a_fin_ends_the_connection() {
+    let _l = lock();
+    for (name, v) in [("notify13", ONLY_13), ("notify12", ONLY_12)] {
+        second_request_gets_its_own_answer(v, name, |s| {
+            respond(s, b"first").unwrap();
+            // The socket stays open: only the TLS layer says it is over.
+            s.conn.send_close_notify();
+            s.conn.complete_io(&mut s.sock).unwrap();
+        });
+    }
+}
+
+/// A response with no length and `Connection: close`: it ends where the
+/// connection does.
+fn close_delimited(
+    versions: &[&'static SupportedProtocolVersion],
+    dir: &str,
+    notify: bool,
+) -> Result<Vec<u8>, Error> {
+    let dir = scratch(dir);
+    let ca = root("ca");
+    let srv = leaf(&ca, &["localhost"]);
+    let cfg = server_config(&srv, versions, None);
+    let (addr, h) = serve(move |stream| {
+        let mut s = handshake(stream, &cfg).unwrap();
+        read_request(&mut s).unwrap();
+        s.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabc")
+            .unwrap();
+        s.flush().unwrap();
+        if notify {
+            close(&mut s);
+        }
+        drop(s);
+    });
+    let c = client(addr, &settings(&ca, &dir));
+    let mut r = c.agent.get(c.url("localhost")).call().unwrap();
+    let body = r.body_mut().read_to_vec();
+    h.join().unwrap();
+    body
+}
+
+#[test]
+fn a_close_delimited_body_ends_at_close_notify() {
+    let _l = lock();
+    for (name, v) in [("cd13", ONLY_13), ("cd12", ONLY_12)] {
+        assert_eq!(close_delimited(v, name, true).unwrap(), b"abc");
+    }
+}
+
+#[test]
+fn a_close_delimited_body_without_close_notify_is_an_error() {
+    let _l = lock();
+    for (name, v) in [("cut13", ONLY_13), ("cut12", ONLY_12)] {
+        let e = close_delimited(v, name, false).unwrap_err();
+        // Not `UnexpectedEof`, which ureq reads as the end of a body.
+        let Error::Io(io) = &e else { panic!("{e:?}") };
+        assert_eq!(io.kind(), io::ErrorKind::Other, "{e:?}");
+        let source = io.get_ref().and_then(|s| s.downcast_ref::<io::Error>());
+        assert_eq!(
+            source.map(io::Error::kind),
+            Some(io::ErrorKind::UnexpectedEof),
+            "{e:?}"
+        );
     }
 }
 

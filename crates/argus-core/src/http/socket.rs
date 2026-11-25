@@ -48,6 +48,7 @@ use ureq::unversioned::transport::{
 };
 use ureq::{Error, Timeout};
 
+use super::lookup::LookupError;
 use super::wait::{Interest, Interrupt, Wait, Woken};
 use crate::clock::Mono;
 
@@ -106,12 +107,17 @@ fn interrupted() -> Error {
     Error::Io(io::Error::other(Interrupted))
 }
 
-/// Whether `error` is the end of a call by a shutdown.
+/// Whether `error` is the end of a call by a shutdown: from a wait of the
+/// transport, or from the host name lookup ([`LookupError::Shutdown`]).
 #[must_use]
 pub fn is_interrupted(error: &Error) -> bool {
     match error {
         Error::Io(e) => is_interrupted_io(e),
-        Error::Other(e) => e.is::<Interrupted>(),
+        Error::Other(e) => {
+            e.is::<Interrupted>()
+                || e.downcast_ref::<LookupError>()
+                    .is_some_and(|l| *l == LookupError::Shutdown)
+        }
         _ => false,
     }
 }
@@ -200,17 +206,46 @@ fn share(total: Duration, weight: f64, total_weight: f64) -> Duration {
 }
 
 /// Whether a failed connect concerns the address only, so that the next one
-/// may work: refused, or rejected by routing, as ureq's own transport
-/// decides (`is_addr_specific_error`, ureq 3.5.2).
+/// may work.
+///
+/// ureq's own transport moves on after a refused connection or a route
+/// that does not exist (`is_addr_specific_error`, ureq 3.5.2). So does this
+/// one, and also after what `socket(2)` and `connect(2)` report for one
+/// address in a host with several: `EAFNOSUPPORT` and `EPROTONOSUPPORT` (no
+/// IPv6 in the kernel), `EACCES` and `EPERM` (a firewall rule or an
+/// address that may not be reached), `ETIMEDOUT` (the kernel gave up on
+/// that address), `ECONNRESET`, `ECONNABORTED`, `EHOSTDOWN` and
+/// `EADDRINUSE` (no local port for that route).
+///
+/// The test is on the error number: the kinds of `ECONNRESET` and
+/// `ECONNABORTED` are not given to a caller (see [`io_error`]).
 fn is_addr_specific(e: &io::Error) -> bool {
-    matches!(
-        e.kind(),
-        io::ErrorKind::ConnectionRefused
-            | io::ErrorKind::HostUnreachable
-            | io::ErrorKind::NetworkUnreachable
-            | io::ErrorKind::NetworkDown
-            | io::ErrorKind::AddrNotAvailable
-    )
+    let code = e.raw_os_error().or_else(|| {
+        e.get_ref()?
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::raw_os_error)
+    });
+    let Some(code) = code else {
+        return false;
+    };
+    [
+        Errno::CONNREFUSED,
+        Errno::HOSTUNREACH,
+        Errno::NETUNREACH,
+        Errno::NETDOWN,
+        Errno::ADDRNOTAVAIL,
+        Errno::AFNOSUPPORT,
+        Errno::PROTONOSUPPORT,
+        Errno::ACCESS,
+        Errno::PERM,
+        Errno::TIMEDOUT,
+        Errno::CONNRESET,
+        Errno::CONNABORTED,
+        Errno::HOSTDOWN,
+        Errno::ADDRINUSE,
+    ]
+    .iter()
+    .any(|n| n.raw_os_error() == code)
 }
 
 pub(super) fn elapsed(start: UInstant, now: UInstant) -> Duration {
@@ -225,20 +260,35 @@ pub(super) fn elapsed(start: UInstant, now: UInstant) -> Duration {
 /// unreachable leaves its share to the next, and the last error is the one
 /// reported. A timeout reports the reason of `details.timeout` once its
 /// whole time has passed.
+///
+/// No attempt gets more than the time left. A connect with no time left is a
+/// timeout at once: ureq's `NextTimeout::not_zero` would turn a zero into one
+/// second, and the minimum share of an address would let the attempts
+/// outlast the limit.
 fn connect_any<W: Wait>(
     wait: &W,
     mode: Interrupt,
     details: &ConnectionDetails,
 ) -> Result<OwnedFd, Error> {
+    let total = exact(details.timeout.after);
+    let time_left =
+        || total.map(|t| t.saturating_sub(elapsed(details.now, (details.current_time)())));
+    if total.is_some_and(|t| t.is_zero()) {
+        return Err(Error::Timeout(details.timeout.reason));
+    }
     let n = i32::try_from(details.addrs.len()).unwrap_or(i32::MAX);
     let total_weight = 2.0 * (1.0 - 0.5_f64.powi(n));
     let mut weight = 1.0_f64;
     let mut last: Option<Error> = None;
     for addr in details.addrs.iter() {
-        let per_addr = details
-            .timeout
-            .not_zero()
-            .map(|t| share(*t, weight, total_weight));
+        let left = time_left();
+        if left.is_some_and(|l| l.is_zero()) {
+            return Err(Error::Timeout(details.timeout.reason));
+        }
+        let per_addr = total.map(|t| {
+            let own = share(t, weight, total_weight);
+            left.map_or(own, |l| own.min(l))
+        });
         match connect_one(wait, mode, *addr, per_addr, details.config) {
             Ok(fd) => return Ok(fd),
             Err(Error::Io(e)) if is_addr_specific(&e) => {
@@ -247,8 +297,7 @@ fn connect_any<W: Wait>(
                 continue;
             }
             Err(e @ Error::Timeout(_)) => {
-                let now = (details.current_time)();
-                if elapsed(details.now, now) > *details.timeout.after {
+                if time_left().is_some_and(|l| l.is_zero()) {
                     return Err(Error::Timeout(details.timeout.reason));
                 }
                 last = Some(e);
@@ -310,7 +359,24 @@ fn connect_one<W: Wait>(
 }
 
 fn io_error(e: Errno) -> Error {
-    Error::Io(io::Error::from(e))
+    Error::Io(not_an_end(io::Error::from(e)))
+}
+
+/// `error` with a kind that ureq does not read as the end of a body.
+///
+/// While it reads a body, ureq takes `UnexpectedEof`, `ConnectionReset` and
+/// `ConnectionAborted` from a transport as the end of the stream. A body
+/// that has no length ends at the close of the connection, so a reset or a
+/// TLS stream cut without `close_notify` would pass for a whole body. Any
+/// other kind is an error of the read. The error goes on as the source, so
+/// that its kind and its message are not lost.
+pub(super) fn not_an_end(error: io::Error) -> io::Error {
+    match error.kind() {
+        io::ErrorKind::UnexpectedEof
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::ConnectionAborted => io::Error::other(error),
+        _ => error,
+    }
 }
 
 /// The monotonic point `after` from now; none means as far as the clock
@@ -529,6 +595,66 @@ mod tests {
         let total = Duration::from_millis(20);
         let total_weight = 2.0 * (1.0 - 0.5_f64.powi(8));
         assert_eq!(share(total, 1.0 / 128.0, total_weight), MIN_PER_ADDRESS);
+    }
+
+    fn os(e: Errno) -> io::Error {
+        io::Error::from(e)
+    }
+
+    #[test]
+    fn errors_of_one_address_move_on_to_the_next() {
+        for e in [
+            Errno::CONNREFUSED,
+            Errno::HOSTUNREACH,
+            Errno::NETUNREACH,
+            Errno::NETDOWN,
+            Errno::ADDRNOTAVAIL,
+            Errno::AFNOSUPPORT,
+            Errno::PROTONOSUPPORT,
+            Errno::ACCESS,
+            Errno::PERM,
+            Errno::TIMEDOUT,
+            Errno::CONNRESET,
+            Errno::CONNABORTED,
+            Errno::HOSTDOWN,
+            Errno::ADDRINUSE,
+        ] {
+            assert!(is_addr_specific(&os(e)), "{e}");
+            // As `io_error` gives them to a caller.
+            assert!(is_addr_specific(&not_an_end(os(e))), "wrapped {e}");
+        }
+    }
+
+    #[test]
+    fn other_errors_do_not_move_on() {
+        for e in [Errno::MFILE, Errno::NOMEM, Errno::INVAL, Errno::NOBUFS] {
+            assert!(!is_addr_specific(&os(e)), "{e}");
+        }
+        assert!(!is_addr_specific(&io::Error::other("no number")));
+    }
+
+    #[test]
+    fn a_reset_and_an_end_are_not_an_end_for_ureq() {
+        for kind in [
+            io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+        ] {
+            let e = not_an_end(io::Error::from(kind));
+            assert_eq!(e.kind(), io::ErrorKind::Other);
+            let source = e.get_ref().and_then(|s| s.downcast_ref::<io::Error>());
+            assert_eq!(source.map(io::Error::kind), Some(kind));
+        }
+        let e = not_an_end(io::Error::from(io::ErrorKind::BrokenPipe));
+        assert_eq!(e.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn a_lookup_interrupted_by_a_shutdown_is_a_shutdown() {
+        let e = Error::Other(Box::new(LookupError::Shutdown));
+        assert!(is_interrupted(&e));
+        let e = Error::Other(Box::new(LookupError::Timeout));
+        assert!(!is_interrupted(&e));
     }
 
     #[test]

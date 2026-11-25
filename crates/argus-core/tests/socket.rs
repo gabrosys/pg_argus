@@ -20,7 +20,8 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::BorrowedFd;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -44,6 +45,8 @@ static LOCK: Mutex<()> = Mutex::new(());
 struct CountingWait {
     inner: TestWait,
     calls: AtomicUsize,
+    /// The longest time that a wait was asked for, in microseconds.
+    longest: AtomicU64,
 }
 
 impl Wait for CountingWait {
@@ -55,6 +58,8 @@ impl Wait for CountingWait {
         mode: Interrupt,
     ) -> io::Result<Woken> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        let micros = u64::try_from(timeout.as_micros()).unwrap_or(u64::MAX);
+        self.longest.fetch_max(micros, Ordering::SeqCst);
         self.inner.wait(fd, interest, timeout, mode)
     }
 
@@ -87,6 +92,7 @@ fn rig() -> Rig {
     let wait = Arc::new(CountingWait {
         inner: TestWait::new().unwrap(),
         calls: AtomicUsize::new(0),
+        longest: AtomicU64::new(0),
     });
     Rig {
         conn: SocketConnector::new(wait.clone()),
@@ -244,7 +250,60 @@ fn io_kind(e: &Error) -> Option<io::ErrorKind> {
     }
 }
 
+/// The kind of the [`io::Error`] inside an [`Error::Io`].
+fn source_kind(e: &Error) -> Option<io::ErrorKind> {
+    match e {
+        Error::Io(e) => e
+            .get_ref()?
+            .downcast_ref::<io::Error>()
+            .map(io::Error::kind),
+        _ => None,
+    }
+}
+
 // ---- connect ----
+
+#[test]
+fn a_connect_with_no_time_left_is_a_timeout_and_does_not_wait() {
+    // ureq turns a zero wait into one second (`NextTimeout::not_zero`).
+    let r = rig();
+    let (_l, a) = local();
+    let before = open_fds();
+    let e = r
+        .connect_with(
+            &[a],
+            &Config::default(),
+            NextTimeout {
+                reason: Timeout::Connect,
+                ..timeout(Duration::ZERO)
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(e, Error::Timeout(Timeout::Connect)), "{e:?}");
+    assert_eq!(r.calls(), 0);
+    assert_eq!(open_fds(), before);
+}
+
+#[test]
+fn the_share_of_an_address_is_capped_by_the_time_left() {
+    // 1 ms over two addresses: the 10 ms minimum of a share does not apply
+    // beyond what is left, and the second address gets nothing.
+    let r = rig();
+    let (_c1, bad1, _h1) = clogged();
+    let (_c2, bad2, _h2) = clogged();
+    let t = Instant::now();
+    let e = r
+        .connect(&[bad1, bad2], Duration::from_millis(1))
+        .unwrap_err();
+    assert!(matches!(e, Error::Timeout(_)), "{e:?}");
+    assert!(t.elapsed() < SLACK, "{:?}", t.elapsed());
+    assert!(r.calls() <= 2, "{}", r.calls());
+    assert!(
+        r.wait.longest.load(Ordering::SeqCst) <= 1_000,
+        "a wait of {} us",
+        r.wait.longest.load(Ordering::SeqCst)
+    );
+}
 
 #[test]
 fn connect_refused() {
@@ -827,7 +886,14 @@ fn a_peer_that_resets_is_an_error() {
     drop(s);
     thread::sleep(Duration::from_millis(50));
     let e = c.await_input(timeout(Duration::from_secs(5))).unwrap_err();
-    assert_eq!(io_kind(&e), Some(io::ErrorKind::ConnectionReset), "{e:?}");
+    // Not `ConnectionReset`, which ureq reads as the end of a body: the
+    // kind is `Other` and the source is the reset.
+    assert_eq!(io_kind(&e), Some(io::ErrorKind::Other), "{e:?}");
+    assert_eq!(
+        source_kind(&e),
+        Some(io::ErrorKind::ConnectionReset),
+        "{e:?}"
+    );
     assert!(!c.is_open());
 }
 
@@ -850,10 +916,8 @@ fn a_send_to_a_reset_peer_is_an_error_and_not_a_signal() {
     }
     let e = result.unwrap_err();
     assert!(
-        matches!(
-            io_kind(&e),
-            Some(io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset)
-        ),
+        matches!(io_kind(&e), Some(io::ErrorKind::BrokenPipe))
+            || source_kind(&e) == Some(io::ErrorKind::ConnectionReset),
         "{e:?}"
     );
 }
@@ -885,6 +949,53 @@ fn half_close_still_lets_us_send() {
     let mut b = [0_u8; 3];
     s.read_exact(&mut b).unwrap();
     assert_eq!(&b, b"xyz");
+}
+
+// ---- the end of a body ----
+
+/// A server that sends a head with no length, `Connection: close`, and
+/// "abc"; then, once the client has the head, ends the connection with
+/// `end`.
+fn close_delimited(end: fn(TcpStream)) -> (SocketAddr, mpsc::Sender<()>, thread::JoinHandle<()>) {
+    let (l, a) = local();
+    let (tx, rx) = mpsc::channel();
+    let h = thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        read_request(&mut s).unwrap();
+        s.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabc")
+            .unwrap();
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        end(s);
+    });
+    (a, tx, h)
+}
+
+#[test]
+fn a_close_delimited_body_ends_at_the_close() {
+    let r = rig();
+    let (a, tx, h) = close_delimited(drop);
+    let agent = r.agent(&[a]);
+    let mut resp = agent.get("http://test.invalid/").call().unwrap();
+    tx.send(()).unwrap();
+    assert_eq!(resp.body_mut().read_to_string().unwrap(), "abc");
+    h.join().unwrap();
+}
+
+#[test]
+fn a_close_delimited_body_cut_by_a_reset_is_an_error() {
+    let r = rig();
+    let (a, tx, h) = close_delimited(|s| {
+        sockopt::set_socket_linger(&s, Some(Duration::ZERO)).unwrap();
+    });
+    let agent = r.agent(&[a]);
+    let mut resp = agent.get("http://test.invalid/").call().unwrap();
+    tx.send(()).unwrap();
+    let e = resp.body_mut().read_to_vec().unwrap_err();
+    assert!(
+        matches!(&e, Error::Io(io) if io.kind() == io::ErrorKind::Other),
+        "{e:?}"
+    );
+    h.join().unwrap();
 }
 
 // ---- is_open ----

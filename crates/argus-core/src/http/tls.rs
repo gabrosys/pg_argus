@@ -63,7 +63,7 @@ use ureq::unversioned::transport::{
     TransportAdapter,
 };
 
-use super::socket::elapsed;
+use super::socket::{elapsed, not_an_end};
 
 /// The oldest TLS version the client offers (`pg_argus.otlp_tls_min_version`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -318,16 +318,29 @@ fn add_ca_file(roots: &mut RootCertStore, path: &Path) -> Result<(), TlsError> {
     Ok(())
 }
 
-/// The rustls error behind `error`, when it is a TLS failure: refused
-/// certificate or name, alert, protocol error.
+/// The TLS failure behind `error`: a [`rustls::Error`] (refused certificate
+/// or name, alert, protocol error), or the [`TlsError::ServerName`] of a URL
+/// host that is not a name, which the connector finds when it connects.
+/// `downcast_ref` tells them apart.
 ///
-/// It looks in the two forms of this module, [`Error::Other`] and an
-/// [`Error::Io`] that wraps it.
+/// It looks in the forms of this module: [`Error::Other`] and an
+/// [`Error::Io`] that wraps a [`rustls::Error`].
 #[must_use]
-pub fn tls_error(error: &Error) -> Option<&rustls::Error> {
+pub fn tls_error(error: &Error) -> Option<&(dyn std::error::Error + 'static)> {
     match error {
-        Error::Other(e) => e.downcast_ref::<rustls::Error>(),
-        Error::Io(e) => e.get_ref()?.downcast_ref::<rustls::Error>(),
+        Error::Other(e) => {
+            if let Some(r) = e.downcast_ref::<rustls::Error>() {
+                Some(r)
+            } else {
+                e.downcast_ref::<TlsError>()
+                    .filter(|t| matches!(t, TlsError::ServerName(_)))
+                    .map(|t| t as &(dyn std::error::Error + 'static))
+            }
+        }
+        Error::Io(e) => e
+            .get_ref()?
+            .downcast_ref::<rustls::Error>()
+            .map(|r| r as &(dyn std::error::Error + 'static)),
         _ => None,
     }
 }
@@ -345,8 +358,13 @@ fn from_io(e: io::Error) -> Error {
         // `get_ref` just said there is an inner error.
         return Error::Io(io::Error::other("TLS error"));
     }
-    // Unwraps a ureq error that the transport below put in an io::Error.
-    Error::from(e)
+    // Unwraps a ureq error that the transport below put in an io::Error. An
+    // end that rustls reports (a stream cut without `close_notify`) is not
+    // given the kind that ureq reads as the end of a body.
+    match Error::from(e) {
+        Error::Io(e) => Error::Io(not_an_end(e)),
+        other => other,
+    }
 }
 
 /// The name to check: the host of the URL, an IP address as such.
@@ -461,6 +479,22 @@ impl<In: Transport> TlsTransport<In> {
         Ok(())
     }
 
+    /// Whether rustls holds nothing from the peer: it processes what it has
+    /// already read and looks for plaintext, an end or an error. It reads
+    /// nothing from the socket.
+    fn nothing_pending(&mut self) -> bool {
+        if self.conn.process_new_packets().is_err() {
+            return false;
+        }
+        // A byte of plaintext, the end (`Ok(0)`) and an end without
+        // `close_notify` all mean that the connection is not idle; only
+        // `WouldBlock` does.
+        matches!(
+            self.conn.reader().read(&mut [0_u8; 1]),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock
+        )
+    }
+
     fn receive(&mut self) -> Result<bool, Error> {
         let buf = self.buffers.input_append_buf();
         let n = rustls::Stream::new(&mut self.conn, &mut self.sock)
@@ -495,8 +529,22 @@ impl<In: Transport> Transport for TlsTransport<In> {
         r
     }
 
+    /// Open when nothing is waiting on an idle connection, at any layer:
+    /// the socket has no byte and is not closed, the transport below holds no
+    /// input, and rustls has no plaintext, no alert and no `close_notify`
+    /// (a peer may send it and keep the socket open). Anything there is
+    /// not the answer to the next request, so the connection is not reused.
     fn is_open(&mut self) -> bool {
-        !self.closed && self.sock.get_mut().is_open()
+        if self.closed {
+            return false;
+        }
+        let open = self.sock.get_mut().buffers().input().is_empty()
+            && self.sock.get_mut().is_open()
+            && self.nothing_pending();
+        if !open {
+            self.closed = true;
+        }
+        open
     }
 
     fn is_tls(&self) -> bool {
