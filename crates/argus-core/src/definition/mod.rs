@@ -16,12 +16,17 @@
 //! `runonserver` is a range, or whether a name can be sent to PostgreSQL. A
 //! text can hold any character, also U+0000.
 
+mod compile;
 mod decode;
 mod error;
+mod fingerprint;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+pub use compile::{
+    CompileOptions, Compiled, CompiledColumn, Disabled, Kind, MetricDef, Role, compile,
+};
 pub use error::{DefinitionError, Warning};
 
 use crate::yaml;
