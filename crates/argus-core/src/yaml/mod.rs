@@ -31,6 +31,7 @@ mod binary;
 mod directive;
 mod error;
 mod event;
+pub(crate) mod scalar;
 mod tree;
 
 pub use error::YamlError;
