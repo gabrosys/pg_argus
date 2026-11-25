@@ -676,13 +676,13 @@ Metrics are cumulative. Counter and histogram start times follow section 6.4. Ev
 |---|---|
 | `service.name` | `pg_argus.service_name`, else `OTEL_SERVICE_NAME`, else `CLUSTER_NAME` (set by CNPG in the instance pod), else the `cluster_name` setting, else `postgresql` |
 | `service.namespace` | `NAMESPACE` when set |
-| `service.instance.id` | `<NAMESPACE>.<POD_NAME>.postgres` when `POD_NAME` is set, else `<host name>:<port>` |
+| `service.instance.id` | `<NAMESPACE>.<POD_NAME>.postgres` when `POD_NAME` is set (`<POD_NAME>.postgres` without `NAMESPACE`), else `<host name>:<port>` |
 | `k8s.namespace.name`, `k8s.pod.name`, `k8s.pod.uid`, `k8s.node.name` | from `NAMESPACE`, `POD_NAME`, `POD_UID`, `NODE_NAME` when set |
 | `k8s.container.name` | `postgres` when `POD_NAME` is set |
 | `host.name` | host name |
 | `db.system.name` | `postgresql` |
 
-CNPG's instance pod sets `POD_NAME`, `NAMESPACE` and `CLUSTER_NAME` but not `POD_UID` or `NODE_NAME`. On CNPG those two come from the `Cluster`'s `env` with the downward API (section 11.2). Attributes from `pg_argus.resource_attributes` and `OTEL_RESOURCE_ATTRIBUTES` are added, but they cannot override the attributes in this table. The instance role (primary or standby) is not a resource attribute, because a promotion would change the identity of every series. It is exported as data, for example by CNPG's default `pg_replication` query (`in_recovery`).
+CNPG's instance pod sets `POD_NAME`, `NAMESPACE` and `CLUSTER_NAME` but not `POD_UID` or `NODE_NAME`. On CNPG those two come from the `Cluster`'s `env` with the downward API (section 11.2). Attributes from `pg_argus.resource_attributes` and `OTEL_RESOURCE_ATTRIBUTES` are added, but they cannot override the attributes in this table. An invalid element refuses its whole list, the first of a repeated key is kept, and the setting wins over the environment. The instance role (primary or standby) is not a resource attribute, because a promotion would change the identity of every series. It is exported as data, for example by CNPG's default `pg_replication` query (`in_recovery`).
 
 ## 10. Self-observability
 
