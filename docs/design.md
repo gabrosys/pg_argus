@@ -648,7 +648,7 @@ Metric exports are split into requests of at most `pg_argus.otlp_max_points_per_
 
 ### 9.3 Retries and timeouts
 
-Every attempt is bounded by `pg_argus.otlp_timeout` and by the time left to the export deadline. A `Retry-After` given as a date is converted to a wait when the response arrives, a `Retry-After` longer than one hour is treated as one hour, and it replaces the backoff of that wait. The backoff starts at 1 s, doubles up to 60 s, and is multiplied by a random factor from 0.5 to 1. Responses are handled per the OTLP specification, except for the last row in the logs column:
+Every attempt is bounded by `pg_argus.otlp_timeout` and by the time left to the export deadline. A `Retry-After` given as a date is converted to a wait when the response arrives, a `Retry-After` longer than one hour is treated as one hour. The wait is the larger of it and the backoff, which still grows, so a `Retry-After` of 0 or in the past never causes a retry without a wait. The backoff starts at 1 s, doubles up to 60 s, and is multiplied by a random factor from 0.5 to 1. Responses are handled per the OTLP specification, except for the last row in the logs column:
 
 | Response | Metrics | Events and server logs |
 |---|---|---|
