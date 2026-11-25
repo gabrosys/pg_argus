@@ -9,8 +9,12 @@ description = "PostgreSQL-independent core of pg_argus"
 
 [features]
 # Test helpers shared with integration tests and benches: the reasons of a
-# dropped histogram.
+# dropped histogram, and how many series a run holds.
 test-support = []
+
+[[test]]
+name = "result"
+required-features = ["test-support"]
 
 [[test]]
 name = "histogram"

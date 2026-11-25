@@ -336,11 +336,39 @@ fn past_the_limit_storing_stops_and_counting_goes_on() {
         max_series: 5,
         max_label_len: 1024,
     };
-    // 20 labels and two metrics are 40 series; the second pass repeats them.
+    // 20 labels and two metrics are 40 series, 5 of them stored. The second
+    // pass repeats them: the 5 stored ones are duplicates, and the 35 that
+    // were never stored count again, so the count is an upper bound.
     let r = many(&c, limits, 20, 2);
     assert!(r.series.is_empty());
+    assert_eq!(r.capped_series, Some(75));
+    assert_eq!(r.dropped.duplicate, 5);
+    // Without repeats past the limit the count is exact.
+    let r = many(&c, limits, 20, 1);
     assert_eq!(r.capped_series, Some(40));
-    assert_eq!(r.dropped.duplicate, 40);
+    assert_eq!(r.dropped.duplicate, 0);
+}
+
+#[test]
+fn counting_past_the_limit_holds_no_more_than_the_limit() {
+    let c = built(ONE_LABEL);
+    let limits = Limits {
+        max_series: 10,
+        max_label_len: 1024,
+    };
+    let mut b = RunBuilder::new(&c, limits);
+    b.columns(&["l", "a", "b"]).unwrap();
+    // 500 000 rows of two samples each.
+    for i in 0..500_000 {
+        let l = i.to_string();
+        assert!(
+            b.row(&[Value::Text(&l), Value::Int(1), Value::Int(1)])
+                .is_continue()
+        );
+        assert!(b.held_series() <= 10);
+    }
+    assert_eq!(b.held_series(), 10);
+    assert_eq!(b.finish().capped_series, Some(1_000_000));
 }
 
 #[test]

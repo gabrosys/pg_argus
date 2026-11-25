@@ -5,11 +5,9 @@
 //! turns them into the series of the run: labels and numbers through
 //! [`crate::convert`], duplicates removed, [`Limits::max_series`] enforced.
 
-use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
-use std::hash::BuildHasher;
 use std::ops::ControlFlow;
 
 use crate::convert::histogram::{HistogramValue, row_histograms};
@@ -93,8 +91,12 @@ pub struct RunResult {
     /// What was dropped.
     pub dropped: Dropped,
     /// Set when the run produced more than [`Limits::max_series`] series: the
-    /// number of series that the rows fed would produce, with no series kept.
-    /// The count is exact up to a collision of 64-bit hashes.
+    /// number of series that the rows would give, with no series kept. It is
+    /// an upper bound: past the limit a sample counts as a new series unless
+    /// it repeats one of the first `max_series` series, which are remembered,
+    /// so a series that repeats past the limit and was never stored counts
+    /// each time. It is exact when no series repeats among the rows past the
+    /// limit.
     pub capped_series: Option<u64>,
 }
 
@@ -133,13 +135,12 @@ enum Stage<'c> {
 /// 6.3).
 ///
 /// Past [`Limits::max_series`] the builder stops storing series and goes on
-/// counting those that the rows would give. To count without keeping the
-/// series, it holds one 64-bit hash for each distinct series counted: 8
-/// bytes where a stored series takes its labels and value. The memory grows
-/// with the rows fed, which the caller bounds with `max_rows_per_query` and
-/// `max_bytes_per_query` (design section 6.9), and never with a label length.
-/// A collision of two hashes counts two series as one, with a probability of
-/// about 2^-64 for each pair.
+/// counting those that the rows would give, without remembering them: it
+/// holds at most `max_series` series however many rows follow, so no result
+/// size makes its memory grow (design section 6.9). The values of the stored
+/// series are dropped at that point; their labels stay, so that a repeat of
+/// one is still a duplicate. See [`RunResult::capped_series`] for what the
+/// count means.
 #[derive(Debug)]
 pub struct RunBuilder<'c> {
     c: &'c Compiled,
@@ -165,9 +166,8 @@ struct Sink {
     /// The series by metric, then by labels. Empty once capped.
     stored: Vec<HashMap<LabelSet, SampleValue>>,
     stored_len: usize,
-    /// The hashes of the series seen, once capped.
-    counted: Option<HashSet<u64>>,
-    hasher: RandomState,
+    /// The samples counted since the limit was passed, once capped.
+    beyond: Option<u64>,
     dropped: Dropped,
 }
 
@@ -183,8 +183,7 @@ impl<'c> RunBuilder<'c> {
                 max_series: limits.max_series,
                 stored: c.metrics.iter().map(|_| HashMap::new()).collect(),
                 stored_len: 0,
-                counted: None,
-                hasher: RandomState::new(),
+                beyond: None,
                 dropped: Dropped::default(),
             },
         }
@@ -312,20 +311,31 @@ impl<'c> RunBuilder<'c> {
         ControlFlow::Continue(())
     }
 
+    /// The series that the builder holds, never more than
+    /// [`Limits::max_series`].
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn held_series(&self) -> usize {
+        self.sink.held()
+    }
+
     /// Ends the run.
     #[must_use]
     pub fn finish(self) -> RunResult {
         let Sink {
             stored,
-            counted,
+            stored_len,
+            beyond,
             dropped,
             ..
         } = self.sink;
-        if let Some(counted) = counted {
+        if let Some(beyond) = beyond {
+            let held = u64::try_from(stored_len).unwrap_or(u64::MAX);
             return RunResult {
                 series: Vec::new(),
                 dropped,
-                capped_series: Some(u64::try_from(counted.len()).unwrap_or(u64::MAX)),
+                capped_series: Some(held.saturating_add(beyond)),
             };
         }
         let mut series = Vec::new();
@@ -358,12 +368,6 @@ impl Sink {
     /// Adds a series unless the run has it. The limit is checked before
     /// anything is stored.
     fn add(&mut self, metric: u32, labels: &LabelSet, value: SampleValue) {
-        if let Some(counted) = &mut self.counted {
-            if !counted.insert(self.hasher.hash_one((metric, labels))) {
-                self.dropped.duplicate = self.dropped.duplicate.saturating_add(1);
-            }
-            return;
-        }
         let Some(of_metric) = usize::try_from(metric)
             .ok()
             .and_then(|i| self.stored.get_mut(i))
@@ -372,25 +376,30 @@ impl Sink {
         };
         if of_metric.contains_key(labels) {
             self.dropped.duplicate = self.dropped.duplicate.saturating_add(1);
-        } else if self.stored_len < self.max_series {
+        } else if self.beyond.is_none() && self.stored_len < self.max_series {
             of_metric.insert(labels.clone(), value);
             self.stored_len = self.stored_len.saturating_add(1);
         } else {
-            self.start_counting(metric, labels);
+            self.count_beyond();
         }
     }
 
-    /// Replaces the stored series by their hashes and counts the series that
-    /// is over the limit.
-    fn start_counting(&mut self, metric: u32, labels: &LabelSet) {
-        let mut counted = HashSet::with_capacity(self.stored_len.saturating_add(1));
-        for (m, by_labels) in (0_u32..).zip(self.stored.drain(..)) {
-            for key in by_labels.keys() {
-                counted.insert(self.hasher.hash_one((m, key)));
+    /// Counts a series over the limit. The first one frees the values of the
+    /// stored series.
+    fn count_beyond(&mut self) {
+        if self.beyond.is_none() {
+            for by_labels in &mut self.stored {
+                for value in by_labels.values_mut() {
+                    *value = SampleValue::Number(0.0);
+                }
             }
         }
-        counted.insert(self.hasher.hash_one((metric, labels)));
-        self.counted = Some(counted);
-        self.stored_len = 0;
+        self.beyond = Some(self.beyond.unwrap_or(0).saturating_add(1));
+    }
+
+    /// The series held: at most the limit.
+    #[cfg(feature = "test-support")]
+    fn held(&self) -> usize {
+        self.stored_len
     }
 }
