@@ -1,0 +1,40 @@
+//! Percent decoding of list values (design section 4.6), shared by the
+//! resource attributes and the headers.
+
+/// Why a value does not decode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PercentError {
+    /// A `%` is not followed by two hexadecimal digits.
+    BadEscape,
+    /// The decoded bytes are not UTF-8.
+    NotUtf8,
+}
+
+/// Replaces each `%XY` by its byte. Other bytes stay as they are, so a `+`
+/// is not a space.
+pub(crate) fn decode(value: &str) -> Result<String, PercentError> {
+    let mut out = Vec::with_capacity(value.len());
+    let mut bytes = value.bytes();
+    while let Some(b) = bytes.next() {
+        if b != b'%' {
+            out.push(b);
+            continue;
+        }
+        let high = bytes.next().and_then(hex);
+        let low = bytes.next().and_then(hex);
+        let (Some(high), Some(low)) = (high, low) else {
+            return Err(PercentError::BadEscape);
+        };
+        out.push(high.saturating_mul(16).saturating_add(low));
+    }
+    String::from_utf8(out).map_err(|_| PercentError::NotUtf8)
+}
+
+const fn hex(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b.saturating_sub(b'0')),
+        b'a'..=b'f' => Some(b.saturating_sub(b'a').saturating_add(10)),
+        b'A'..=b'F' => Some(b.saturating_sub(b'A').saturating_add(10)),
+        _ => None,
+    }
+}

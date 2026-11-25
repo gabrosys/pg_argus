@@ -14,7 +14,7 @@ On CNPG, pg_argus is loaded as an image-volume extension. Elsewhere it is instal
 
 ### 1.1 Goals for v1
 
-1. Run unmodified CNPG custom-query files and export the series that CNPG documents for the same input: same metric names (with `pg_argus.metric_prefix = 'cnpg'`), label sets, metric types and values (section 6). The parity target is the CNPG Monitoring page for 1.31. That version has no release candidate as of 2026-11-24, so the target is the page on CNPG `main` at commit `b379692e` (<https://cloudnative-pg.io/docs/devel/monitoring/>). It moves to the 1.31 release candidate and then to 1.31.0 when they appear. Where this document states a rule, the document applies; where it is silent, the page applies; and where the page gives no detail, the exporter code of the same commit decides.
+1. Run unmodified CNPG custom-query files and export the series that CNPG documents for the same input: same metric names (with `pg_argus.metric_prefix = 'cnpg'`), label sets, metric types and values (section 6). The parity target is the CNPG Monitoring page for 1.31. The target is the page of 1.31.0-rc1, commit `1a61c1ac` (<https://cloudnative-pg.io/docs/devel/monitoring/>), and it moves to 1.31.0 when that appears. Where this document states a rule, the document applies; where it is silent, the page applies; and where the page gives no detail, the exporter code of the same commit decides.
 2. Export the rows of any configured SQL query as OTLP log records, either as a snapshot on every run or incrementally with a persisted cursor (section 7).
 3. Ship PostgreSQL server logs from `jsonlog` files on servers not managed by CNPG (section 8).
 4. Need no sidecar, no database password, no `pg_hba.conf` entry and no client connection slot.
@@ -52,7 +52,7 @@ A crash in a pg_argus process restarts every backend of the server, and a pg_arg
 |---|---|
 | S1 | No pg_argus process may exit by a signal, with an exit code other than 0 or 1, or without PostgreSQL's exit cleanup. The postmaster treats each of these as a crash and restarts every backend. |
 | S2 | No process runs more than one thread. This covers the postmaster code in `_PG_init`, the launcher, the collectors and both exporters. HTTP and TLS run on the calling thread, and a name lookup runs in a child process (section 9.1). |
-| S3 | pg_argus delays a shutdown by at most `pg_argus.shutdown_flush_timeout` (default 1 s) plus one second. Smart shutdown waits for client sessions without signalling background workers; once it signals them, the postmaster waits for every background worker to exit before the shutdown checkpoint. After SIGTERM the launcher, the collectors and the metrics exporter exit within one second. The logs exporter makes one last send of server log records, bounded by `shutdown_flush_timeout`, then exits. A hung endpoint or a name server that does not answer does not change these bounds (section 9.1). |
+| S3 | pg_argus delays a shutdown by at most `pg_argus.shutdown_flush_timeout` (default 1 s) plus one second. Smart shutdown waits for client sessions without signalling background workers; once it signals them, the postmaster waits for every background worker to exit before the shutdown checkpoint. After SIGTERM the launcher, the collectors and the metrics exporter exit within one second. The logs exporter makes one last send of server log records, bounded by `shutdown_flush_timeout`, then exits. A hung endpoint or a name server that does not answer does not change these bounds. One case does: the start of a lookup process when the storage that holds its executable does not answer (section 9.1). |
 | S4 | No pg_argus process stays connected to a database between runs. The launcher and the exporters connect to no database, and a collector holds its database only while it runs. `DROP DATABASE`, `CREATE DATABASE ... TEMPLATE`, `ALTER DATABASE ... RENAME` and `ALTER DATABASE ... SET TABLESPACE` wait up to 5 s for other sessions and then fail. On PostgreSQL 19 and later these commands terminate a collector in that database within that wait, because collectors register with `BGWORKER_INTERRUPTIBLE`. On earlier versions, a collector run stops starting jobs after `pg_argus.collector_run_budget` (default 4 s), so a run outlasts that wait only when one query runs past the budget, bounded by `pg_argus.query_timeout`, and in any case by the deadlines of section 3.3. Typical runs take tens of milliseconds (appendix B.2). The same commands also wait, without a timeout, until every process that has a ProcSignal slot has absorbed a barrier; the launcher and the collectors have one and absorb it at their next interrupt check, and the exporters have none (section 3.1). |
 | S5 | Memory is bounded by limits applied before allocation (section 6.9). Target: the launcher's private memory stays under 96 MiB with 50 000 series. |
 | S6 | pg_argus installs no hook in client backends in v1, and its GUC check and assign hooks, which run in every backend at each reload, only check syntax: they read no file and allocate nothing beyond the value. Monitoring queries run in read-only transactions with a statement timeout (10 s by default) and, except for queries that read the settings views (section 6.8), `lock_timeout` (1 s by default). |
@@ -146,7 +146,7 @@ The collector:
 2. connects with `BackgroundWorkerInitializeConnection(db, role, BGWORKER_BYPASS_ROLELOGINCHECK)` on PostgreSQL 17 and later, so the role can be `NOLOGIN`. On PostgreSQL 16 the flag does not exist and the role needs `LOGIN`. pgrx's `connect_worker_to_spi` passes no flags, so pg_argus calls the function through `pg_sys`;
 3. sets `application_name` to `pg_argus.application_name` and reports its activity, so it shows in `pg_stat_activity` with `backend_type` set to the worker type;
 4. marks itself connected in the segment header and sets the launcher's latch, then reports every job as `skipped` with reason `superuser` and runs nothing if the session role is a superuser; the launcher then re-plans, and planning refuses the role (section 6.8);
-5. runs the jobs in the order given (section 6.8). Each job's result is buffered in the collector, within the job's byte budget, and sent to the launcher after the job's transaction has committed, followed by an end marker, so a transaction never waits on the queue. After `pg_argus.collector_run_budget` the collector starts no further job; the jobs left are reported `skipped` with reason `run budget` and go first in the next run. The collector then exits with code 0.
+5. runs the jobs in the order given (section 6.8). Each job's result is buffered in the collector, within the job's byte budget, and sent to the launcher after the job's transaction has committed, followed by an end marker, so a transaction never waits on the queue. Once `pg_argus.collector_run_budget` has passed since it marked itself connected, the collector starts no further job; the jobs left are reported `skipped` with reason `run budget` and go first in the next run. The collector then exits with code 0.
 
 Collectors keep PostgreSQL's own signal handling for a database-connected worker and do not install pgrx's. SIGINT keeps `StatementCancelHandler`, which `BackgroundWorkerMain` installs, so the statement timer can cancel a query. SIGTERM uses `die`, the handler of regular backends, so that a shutdown or a `DROP DATABASE ... WITH (FORCE)` interrupts a running query at its next interrupt check and the collector exits with code 1. On PostgreSQL 16 to 18 the default handler, `bgworker_die`, raises `FATAL` inside the signal handler, which is not safe while Rust code runs; on 19 `die` is already the default. A worker starts with all signals blocked and must unblock them itself, so the collector calls `pqsignal(SIGTERM, die)` and then `BackgroundWorkerUnblockSignals()` before it connects. Without that, SIGALRM would stay pending and no timer, statement or lock, would ever fire.
 
@@ -158,7 +158,7 @@ The launcher reads collector queues without blocking, and it does no network I/O
 
 pg_argus requests one fixed block at startup through `shmem_request_hook`. It holds the PIDs and latches of the static workers, the configuration generation, status fields for `argus.status()`, counters that the exporters update and the launcher exports as self-metrics, and one hand-off slot per exporter. Multi-field updates take one LWLock from a named tranche.
 
-For a hand-off, the launcher encodes one OTLP request (protobuf, not yet compressed) into a new DSM segment, writes the segment handle, a request ID and the request's absolute deadline into the exporter's slot, marks it ready and sets the exporter's latch. The exporter attaches, compresses and sends the request (section 9), writes the outcome into the slot (accepted, partially accepted with counts, rejected, or failed after retries), detaches and sets the launcher's latch. The launcher reads the outcome, frees the slot and destroys the segment. Each slot holds one request at a time:
+For a hand-off, the launcher encodes one OTLP request (protobuf, not yet compressed) into a new DSM segment, writes the segment handle, a request ID and the request's absolute deadline (0 for a request without one, as events are) into the exporter's slot, marks it ready and sets the exporter's latch. The exporter attaches, compresses and sends the request (section 9), writes the outcome into the slot (accepted, partially accepted with counts, rejected, or failed after retries), detaches and sets the launcher's latch. The launcher reads the outcome, frees the slot and destroys the segment. Each slot holds one request at a time:
 
 - metrics: an export ends at its deadline (section 9.3), so the slot is normally free at the next tick. When it is still busy, that tick is skipped and counted (`argus_self_exports_total{outcome="skipped"}`);
 - events: the launcher keeps later batches in its own queue, bounded by `pg_argus.event_max_pending_bytes`, and hands them over one at a time.
@@ -171,7 +171,7 @@ Either side can exit while a request is in the slot. These rules keep a restart 
 - An exporter that cannot attach a ready segment, because the launcher that created it has exited, marks the request failed.
 - An exporter clears its PID from the fixed block in a `before_shmem_exit` callback. A new exporter that finds a request taken by its predecessor marks it failed, and so does the launcher when it finds the exporter PID cleared. A crash of any process resets shared memory, so no slot survives one. The postmaster restarts the exporter after 10 s.
 
-Deadlines, schedules and the run budget use `CLOCK_MONOTONIC`, which is the same for every process on the host, so a change of the system clock does not move them. Times sent to the endpoint and event windows use the system clock.
+All durations, waits, schedules, deadlines and ages (retry backoff, address cache and run budget among them) use `CLOCK_MONOTONIC`, which is the same for the postmaster and all its children, so a change of the system clock does not move them. Times sent to the endpoint and event windows use the system clock.
 
 Segments are created with no resource owner, so a segment stays mapped until its process detaches it or exits (`dsm.c:508-513`), and it is destroyed when the last mapping goes away. No request outlives both processes. Collector data never passes through the fixed block, only through the per-run DSM segment.
 
@@ -207,7 +207,7 @@ For the exporter, a GUC that is set wins over the matching standard `OTEL_*` env
 | `pg_argus.default_interval` | interval | `30s` | sighup | Run interval of a query that no rule below matches. |
 | `pg_argus.query_intervals` | string list | empty | sighup | `pattern=interval` rules, first match wins, patterns as in section 6.6. Example: `pg_stat_user_*=300s, backends*=15s`. |
 | `pg_argus.exclude_queries` | string list | empty | sighup | Query-name patterns never run. |
-| `pg_argus.exclude_metrics` | string list | empty | sighup | Metric-name patterns never exported. |
+| `pg_argus.exclude_metrics` | string list | empty | sighup | Metric-name patterns never exported. The patterns of this and the other `exclude_*` settings follow section 6.6, and the check of a setting refuses a malformed one. |
 | `pg_argus.exclude_databases` | string list | empty | sighup | Database-name patterns never targeted. |
 | `pg_argus.export_interval` | interval | `30s` | sighup | Metric export period. |
 
@@ -221,6 +221,7 @@ For the exporter, a GUC that is set wins over the matching standard `OTEL_*` env
 | `pg_argus.max_bytes_per_query` | `16MB` | Bytes of result data read per run, counted from the raw size of each value before it is detoasted or copied. More give outcome `capped`. |
 | `pg_argus.max_series_per_query` | `10000` | Series per (query, database). More give outcome `capped`. |
 | `pg_argus.max_series_total` | `50000` | Series held across all queries. A result that would exceed it is rejected and counted. |
+| `pg_argus.max_snapshot_bytes` | `32MB` | Bytes of series data held across all queries: label values, sample values and histograms, as the snapshot stores them. A result that would push the total over it is `capped` (section 6.9). Self-metrics are not counted. |
 | `pg_argus.max_databases` | `50` | Databases a single query may target after pattern expansion. |
 | `pg_argus.max_label_value_length` | `1024` | Bytes. Longer label values drop the row (`label_too_long`). |
 | `pg_argus.max_labels_per_series` | `32` | Queries with more label columns are disabled. |
@@ -278,7 +279,7 @@ All limits are `sighup` integers or intervals. CNPG Monitoring has no such limit
 
 pg_argus reads two kinds of YAML files: metric files in the CNPG format, unchanged, and event files in a pg_argus format that reuses the CNPG query keys. They are kept apart because every top-level key of a CNPG file is a query name, and CNPG would read an event query as a broken metric query.
 
-Files are parsed with unknown keys ignored, as CNPG does. Whoever can write a query file can run SQL as `pg_argus.role`, so files are checked before they are read. pg_argus resolves symbolic links (CNPG's projected files are reached through `..data` links), then refuses a file whose owner is neither the server's OS user nor root, or that the group or other users can write, and applies the same test to the directory that holds it. Parent directories are not tested: CNPG's `/projected` has mode 1777, while the directory that holds the files belongs to root with mode 0755 and the files have mode 0644. The checks use the open descriptors (`fstat` of the directory, then `openat` with `O_NOFOLLOW` and `O_NONBLOCK`, and `fstat` of the file), so the file read is the file checked. Anything but a regular file is refused, and so is a file larger than 1 MiB.
+Files are decoded as CNPG's Go decoder (`go.yaml.in/yaml/v4`) does, with unknown keys ignored: `yes`, `on` and `y` are booleans, also when quoted, while a quoted `"true"` is an error; numbers and booleans are accepted where text is expected, a key repeated in a mapping that is read is an error (a repeat inside an unknown key is not, and null keys are ignored), `!!binary` text is decoded, and only the first document of a stream is read. A `%YAML` directive other than 1.1, an unknown directive, or content after the first document that does not start a new one makes the file invalid, as in CNPG. pg_argus also refuses some files that CNPG accepts: UTF-16, invalid UTF-8 or a control character anywhere in the file (CNPG reads no further than the start of the second document), a `%YAML` directive other than 1.1 before the second document, an unknown directive before a later document that the reader reaches, a noncharacter such as U+FFFE, and `!!binary` text that is not UTF-8. Nesting is limited to 255 levels, block and flow together and after aliases are expanded, and a document may have 100 000 nodes in all, counting those that its aliases expand to, 16 MiB of text from aliases, and 1 MiB of tags in their resolved form. Beyond those limits, some files differ from CNPG (appendix D lists the rarer forms): pg_argus refuses an implicit key, plain or quoted, whose `:` comes after 1024 characters, a block scalar that opens with a blank line and continues with a `#` line indented more than its parent, and a tab as indentation inside a flow collection. CNPG refuses a file whose aliases make up more than 99 % of its nodes even below 100 000. Whoever can write a query file can run SQL as `pg_argus.role`, so files are checked before they are read. pg_argus resolves symbolic links (CNPG's projected files are reached through `..data` links), then refuses a file whose owner is neither the server's OS user nor root, or that the group or other users can write, and applies the same test to the directory that holds it. Parent directories are not tested: CNPG's `/projected` has mode 1777, while the directory that holds the files belongs to root with mode 0755 and the files have mode 0644. The checks use the open descriptors (`fstat` of the directory, then `openat` with `O_NOFOLLOW` and `O_NONBLOCK`, and `fstat` of the file), so the file read is the file checked. Anything but a regular file is refused, and so is a file larger than 1 MiB.
 
 ## 6. Metrics
 
@@ -292,44 +293,44 @@ Files are parsed with unknown keys ignored, as CNPG does. Whoever can write a qu
 | `primary`, `master` | Run only while the server is not in recovery. `master` is the deprecated alias. |
 | `runonserver` | Semantic-version range (for example `>=17.0.0`) checked against the version CNPG builds from `server_version_num`: `n / 10000`, `(n / 100) % 100`, `n % 100`, so 18.7 (180007) is `18.0.7`. An invalid range disables the query. |
 | `target_databases` | Databases to run in (6.6). Without it the query runs in the default database. |
-| `predicate_query` | SQL whose first row's first column decides whether the query runs. Runs first, in the same transaction and database. The value is read as CNPG reads it, with Go's `driver.Bool` rules: a boolean, the integers 0 and 1, or the text forms `1`, `t`, `T`, `true`, `TRUE`, `True`, `0`, `f`, `F`, `false`, `FALSE`, `False`. False, NULL or no row skips the query with outcome `ok` and no samples; any other value is an `error`. |
-| `cache_seconds` | Ignored, as in CNPG. `pg_argus.query_intervals` sets the interval of a query. |
+| `predicate_query` | SQL whose first row's first column decides whether the query runs. Runs first, in the same transaction and database. The value is read as CNPG reads it, with Go's `driver.Bool` rules: a boolean, the integers 0 and 1, or the text forms `1`, `t`, `T`, `true`, `TRUE`, `True`, `0`, `f`, `F`, `false`, `FALSE`, `False`. False, NULL or no row skips the query with outcome `ok` and no samples; any other value is an `error`. A predicate that returns more than one column is an error in CNPG; pg_argus reads the first. |
+| `cache_seconds` | Ignored, whatever its value. CNPG does not use it either, but refuses a file where it is not an unsigned integer. `pg_argus.query_intervals` sets the interval of a query. |
 
 ### 6.2 Column mappings
 
 | Key | Meaning |
 |---|---|
-| `usage` | One of `LABEL`, `COUNTER`, `GAUGE`, `HISTOGRAM`, `MAPPEDMETRIC`, `DURATION`, `DISCARD`. Case sensitive. An unknown usage leaves the column unmapped, with a warning. |
+| `usage` | One of `LABEL`, `COUNTER`, `GAUGE`, `HISTOGRAM`, `MAPPEDMETRIC`, `DURATION`, `DISCARD`. Case sensitive. An unknown or missing usage leaves the column unmapped, with a warning. |
 | `description` | Metric description. |
-| `metric_mapping`, `metrics_mapping` | Text-to-number map for `MAPPEDMETRIC`. CNPG's code reads `metric_mapping` and its documentation names `metrics_mapping`; both are accepted, and `metric_mapping` wins when both are set. |
-| `pg_version` | Semantic-version range, checked against the same version as `runonserver`: the column is mapped only on matching servers. An invalid range is ignored with a warning. |
+| `metric_mapping`, `metrics_mapping` | Text-to-number map for `MAPPEDMETRIC`. CNPG's code reads `metric_mapping` and its documentation names `metrics_mapping`; both are accepted, and `metric_mapping` wins when both are set. A `metrics_mapping` that cannot be read as a map of numbers is ignored with a warning, since CNPG does not read the key. Numbers are correctly rounded, as in section 6.3. |
+| `pg_version` | Ignored, as in CNPG, which parses the key and never uses it: the column is mapped on every server. |
 | `name` | Overrides the column name in the metric name. |
 
-The result must have exactly as many columns as the mapping, as CNPG requires; otherwise the run fails with outcome `error`.
+The result must have exactly as many columns as the mapping, as CNPG requires; otherwise the run fails with outcome `error`. CNPG logs a warning there and reports no error, so `<prefix>_last_error` is 1 in pg_argus and 0 in CNPG.
 
 ### 6.3 Names and instruments
 
-A value column produces the metric `<prefix>_<name or key>_<name or column>`. `DURATION` adds `_milliseconds`. Label columns become attributes of every metric of the row, in YAML order. A query whose metric names start with `argus_self_` is disabled, because that namespace belongs to self-metrics.
+A value column produces the metric `<prefix>_<name or key>_<name or column>`. `DURATION` adds `_milliseconds`. Label columns become attributes of every metric of the row, in YAML order (a name that is empty, repeated, not UTF-8 or starts with `__` gives the query no metric), and each label takes the value of the result column with its name. CNPG pairs them by position, so a result whose label columns come in another order than the mapping has its values swapped there. A query whose metric names start with `argus_self_` is disabled, because that namespace belongs to self-metrics.
 
 | Usage | OTLP data | Value conversion (as CNPG) |
 |---|---|---|
-| `COUNTER` | Sum, monotonic, cumulative | Numbers as is; text parsed as float; `timestamp` as Unix seconds; booleans 1 or 0; NULL becomes NaN. |
+| `COUNTER` | Sum, monotonic, cumulative | Numbers as is; text parsed as float (correctly rounded, where Go is wrong by a power of ten beyond 800 digits); `timestamp` as Unix seconds; booleans 1 or 0; NULL becomes NaN. |
 | `GAUGE` | Gauge | Same as `COUNTER`. |
-| `HISTOGRAM` | Histogram, explicit bounds, cumulative | The column holds the bounds (`float8[]`), `<column>_bucket` the counts (`int8[]`), and `<column>_sum` and `<column>_count` the totals. The three extra columns count in the mapping, so the result must have them. A bound without a count is ignored, a repeated bound keeps its last count, negative counts become 0. Empty, malformed or multi-dimensional arrays, or a NaN bound, drop the row (`conversion`). |
+| `HISTOGRAM` | Histogram, explicit bounds, cumulative | The column holds the bounds (`float8[]`), `<column>_bucket` the counts (`int8[]`), and `<column>_sum` and `<column>_count` the totals. The three extra columns count in the mapping, so the result must have them. A bound without a count is ignored, a repeated bound keeps its last count, negative bucket counts become 0. Empty arrays (`{}` and `{{}}`) give a histogram with the overflow bucket only. A NULL count is 0 and a NULL sum is NaN. A NULL, malformed or multi-dimensional array, a NaN anywhere in the bounds, bucket counts that add up to more than 2^64 - 1, a sum or count column that the result lacks, a sum or count that cannot be converted, a count that is NaN, infinite or above 2^64 - 1, a count below zero after its fraction is cut off, or more than 512 elements in the bounds array drops the histogram (`conversion`) and leaves the other metrics of the row. |
 | `MAPPEDMETRIC` | Gauge | The text value looked up in the mapping. Unmapped text drops the sample (`conversion`). |
 | `DURATION` | Gauge | Text in Go duration syntax (`1h2m3.5s`) converted to whole milliseconds. `-1` and unparsable text drop the sample. |
 | `LABEL` | Attribute | Text as is; integers in decimal; floats in Go's `%v` format, which uses an exponent for large values (`1e+06`); `timestamp` as Unix seconds; booleans `true` or `false`; NULL as the empty string. |
 | `DISCARD` | none | Ignored. |
 
-Text values are converted from the database encoding to UTF-8 with PostgreSQL's conversion functions. In a `SQL_ASCII` database, where no conversion exists, invalid UTF-8 sequences are replaced with U+FFFD and counted. A row whose label value cannot be converted is dropped (`label`). A series that repeats within a run is dropped (`duplicate`). When two (query, database) entries of the snapshot produce the same series, the first in (query, database) order is exported and the others are counted as `duplicate`. When a metric name appears with two instrument kinds, the points of the later kind are dropped the same way.
+Text values are converted from the database encoding to UTF-8 with PostgreSQL's conversion functions. In a `SQL_ASCII` database, where no conversion exists, invalid UTF-8 sequences are replaced with U+FFFD and counted. A row whose label value cannot be converted is dropped (`label`). Of a series that repeats within a run, the first row is kept and the others are dropped (`duplicate`), and the same holds for a value column that the result repeats. A repeated label column drops the row (`label`). When two (query, database) entries of the snapshot produce the same series, the first in (query, database) order is exported and the others are counted as `duplicate`. When a metric name appears with two instrument kinds, the points of the later kind are dropped the same way.
 
-CNPG histogram counts are cumulative per upper bound, as in Prometheus, while OTLP wants one count per bucket plus an overflow bucket. pg_argus converts them: an explicit `+Inf` bound is removed, each bucket count is the difference between consecutive cumulative counts, and the overflow bucket is `<column>_count` minus the last cumulative count. Differences that would be negative are set to 0.
+CNPG histogram counts are cumulative per upper bound, as in Prometheus, while OTLP wants one count per bucket plus an overflow bucket. pg_argus converts them: an explicit `+Inf` bound is removed, each bucket count is the difference between consecutive cumulative counts, and the overflow bucket is `<column>_count` minus the last cumulative count. Differences that would be negative are set to 0. OTLP requires the count to equal the sum of the buckets, so when `<column>_count` is lower than that sum, the sum is sent as the count.
 
-`pg_argus.exclude_metrics` removes the matching value columns from a query's definition, which changes its fingerprint. A query whose value columns are all excluded is skipped.
+`pg_argus.exclude_metrics` removes the matching value columns from a query's definition, which changes its fingerprint. An excluded column still counts in the column rule of section 6.2. A query whose value columns are all excluded is skipped.
 
 ### 6.4 Start times and resets
 
-Gauges have no start time. The observation time of a sample is the start time of the run that produced it. For a counter or histogram series, the start time is the observation time of its first sample. When a new value is lower than the previous one (the histogram count for histograms), the start time moves to the previous observation, which is the OpenTelemetry reset rule. A failed run stops exporting that query's series but keeps their start times. A reload that changes a query's fingerprint starts its series fresh.
+Gauges have no start time. The observation time of a sample is the start time of the run that produced it. For a counter or histogram series, the start time is the observation time of its first sample. When a new value is lower than the last one that is not NaN (the histogram count for histograms), the start time moves to the observation just before, whatever its value, which is the OpenTelemetry reset rule. A failed run stops exporting that query's series but keeps their start times. A series that a successful run does not produce loses its start time. A reload that changes a query's fingerprint starts its series fresh.
 
 ### 6.5 Reloading query files
 
@@ -347,7 +348,7 @@ The state of a file decides what happens to its queries:
 
 The second and third cases are logged once and counted in `argus_self_config_loads_total{outcome="error"}`, and a file in the second case is tried again at every round, so a repaired permission or a passing read error needs no further change to the file. A pattern whose directory cannot be read keeps the files it matched before. The last good version lives in the launcher's memory: after a launcher restart, a broken or missing file contributes no query until it is fixed. CNPG Monitoring drops the queries of a file that does not parse.
 
-Each query has a fingerprint: SHA-256 over a canonical encoding of its namespace, SQL, predicate, primary flag and column mappings, and for an event query all keys of the `event` block except `interval`. Other scheduling settings and target databases are not part of it. Each fingerprint also identifies a version of the query, and every job, window and queued batch carries the version it came from. The launcher compares fingerprints query by query:
+Each query has a fingerprint: SHA-256 over a canonical encoding (fixed field order, columns in YAML order, `metric_mapping` sorted by key, a tag and a length before every field) of its namespace, SQL, predicate, primary flag and column mappings, and for an event query all keys of the `event` block except `interval`. Other scheduling settings and target databases are not part of it. Each fingerprint also identifies a version of the query, and every job, window and queued batch carries the version it came from. The launcher compares fingerprints query by query:
 
 | Query | Effect |
 |---|---|
@@ -374,7 +375,7 @@ When the default database does not exist, does not allow connections, or the rol
 
 Each query's interval comes from the first matching `pg_argus.query_intervals` rule, else `pg_argus.default_interval`.
 
-Runs are scheduled per database. Each database has a phase, `hash(database name) mod interval`, computed for every distinct interval among its jobs. At each tick the launcher starts one collector that runs every job of that database due at that moment; jobs due within one second of each other share the run. When one interval divides another (15 s and 30 s, 30 s and 300 s), the larger interval's ticks fall on the smaller one's, so such a database gets one collector start per tick of its shortest interval. Ticks are counted on the monotonic clock (section 3.4). The phase depends only on the name, so a restart of the server keeps it, and different databases spread over the interval. The first run of a new or changed query is outside this schedule (section 6.5).
+Runs are scheduled per database. Each database has a phase, `hash(database name) mod interval`, computed for every distinct interval among its jobs. At each tick the launcher starts one collector that runs every job of that database due at that moment; jobs due within one second of each other share the run. When one interval divides another (15 s and 30 s, 30 s and 300 s), the larger interval's ticks fall on the smaller one's, so such a database gets one collector start per tick of its shortest interval. Ticks are counted on the monotonic clock (section 3.4) from its zero. The phase depends only on the name, so a restart of the server keeps it while a reboot of the host shifts the ticks, and different databases spread over the interval. The first run of a new or changed query is outside this schedule (section 6.5).
 
 At most `pg_argus.max_collectors` collectors run at once; further starts wait in arrival order. A job whose previous run has not finished, or whose run has waited for a slot longer than its interval, is skipped with outcome `skipped`.
 
@@ -414,16 +415,16 @@ The launcher keeps one snapshot entry per (query, database): the samples of the 
 | Run result | Effect on the entry |
 |---|---|
 | `ok` | Replaced atomically by the new samples. |
-| `ok`, but the new samples would push the total over `max_series_total` | Outcome becomes `capped`; the entry stops being exported. |
+| `ok`, but the new samples would push the total over `max_series_total` or `max_snapshot_bytes` | Outcome becomes `capped`; the entry stops being exported. A result no larger than what the entry holds never pushes a total over, so a limit lowered below what is held is reached as the entries shrink. |
 | `capped`, `error`, `timeout`, `denied` | The entry stops being exported. |
 | `skipped` because no worker slot was free in time, or because the role is a superuser | The entry stops being exported. |
 | `skipped` because the previous run is still going, or `run budget` | No change. |
 
 An entry that stops being exported keeps its start times and its share of `max_series_total` until its next successful run, so a short failure does not reset counters. Entries of queries or databases that are no longer planned (removed, disabled, excluded, `runonserver` no longer matching, primary-only on a standby, database gone) are deleted at the next planning round.
 
-Limits are checked before allocation. The collector reads at most one batch beyond `max_rows_per_query` and counts value sizes before it copies them. Past `max_series_per_query` it stops storing samples but keeps counting the series the remaining rows would produce, up to the row or byte cap, and reports that count as `argus_self_query_capped_series`. The launcher checks `max_series_total` before it copies a result into the snapshot. Self-metrics with `query` and `database` attributes count too: planning reserves room for them for each job, so they are never rejected, and a plan whose self-metrics leave no room for the queries is logged.
+Limits are checked before allocation. The collector reads at most one batch beyond `max_rows_per_query` and counts value sizes before it copies them. Past `max_series_per_query` it stops storing samples but keeps counting the series the remaining rows would produce, up to the row or byte cap, and reports that count as `argus_self_query_capped_series`. It remembers no series past the limit, so the count is an upper bound when those rows repeat a series. The launcher checks `max_series_total` before it copies a result into the snapshot. Self-metrics with `query` and `database` attributes count too: planning reserves room for them for each job, so they are never rejected, and a plan whose self-metrics leave no room for the queries is logged.
 
-When planning finds that `pg_argus.role` is a superuser, it plans no job, drops every snapshot entry, reports `argus_self_check{check="superuser"}` as 1, stops reporting `<prefix>_collector_up`, and logs the condition once. Planning resumes when a later round finds the role acceptable.
+When planning finds that `pg_argus.role` is a superuser, it plans no job, drops every snapshot entry except the self-metrics, reports `argus_self_check{check="superuser"}` as 1, stops reporting `<prefix>_collector_up`, and logs the condition once. Planning resumes when a later round finds the role acceptable.
 
 ### 6.10 Built-in metrics
 
@@ -618,18 +619,24 @@ OTLP/HTTP with protobuf bodies: `POST <endpoint>/v1/metrics` and `POST <endpoint
 
 Messages come from the `opentelemetry-proto` crate with `default-features = false` and the `gen-tonic-messages`, `metrics` and `logs` features, which produce prost types without tonic or tokio. The pinned version must contain `LogRecord.event_name`; 0.33.1 does. pg_argus builds the messages from its own snapshot and queues; it does not use the OpenTelemetry SDK. The Rust metrics SDK has no observable histogram, so it cannot carry CNPG histograms, and it assigns start times itself. The SDK readers and processors also start threads (S2). `opentelemetry-proto` 0.33.1 still depends on `opentelemetry_sdk` and turns on its `metrics` and `logs` features, so the SDK is linked in; pg_argus never calls it, and the S2 test of section 13.2 catches any thread it would start.
 
-The HTTP client is `ureq` 3.x with rustls, with two replacements:
+The HTTP client is `ureq` 3.x without its TLS features, with rustls and three replacements:
 
-- A custom `Transport` (the ureq 3 extension point with `transmit_output` and `await_input`) on a non-blocking TCP socket. It waits with `WaitLatchOrSocket`, so a SIGTERM, which sets the latch, ends the transfer at once. PostgreSQL installs its signal handlers with `SA_RESTART`, so a plain blocking read would not be interrupted.
+- A custom `Transport` (the ureq 3 extension point with `transmit_output` and `await_input`) on a non-blocking TCP socket. It waits with `WaitLatchOrSocket`, so a SIGTERM, which sets the latch, ends the transfer at once. Addresses are tried in turn within the time left, divided as ureq does. PostgreSQL installs its signal handlers with `SA_RESTART`, so a plain blocking read would not be interrupted.
 - A custom `Resolver`. ureq's default resolver starts a thread whenever a timeout applies to name resolution (`src/unversioned/resolver.rs:113-147` in 3.5.2), and `getaddrinfo` on the calling thread cannot be interrupted. pg_argus looks names up in a child process that it can kill.
+- A TLS `Connector` built on rustls. ureq's own offers every TLS version and takes the server name from the URL (`src/tls/rustls.rs`), so it cannot carry `otlp_tls_min_version` or `otlp_tls_server_name`, and it panics when a client key does not match its certificate. pg_argus reports such a key as a TLS error.
 
-For a lookup, the exporter starts `getent ahosts <host>` without a shell and reads its output through a pipe. It waits with `WaitLatchOrSocket` on the pipe, the latch and the postmaster, for at most a quarter of `pg_argus.otlp_timeout`, so a name server that does not answer leaves most of the attempt to a cached address. On SIGTERM or at that limit it sends SIGKILL to the child. End of file on the pipe does not mean that the child has exited, so the exporter reaps it with `WNOHANG`, waiting on the latch for 10 ms at a time until the limit. After SIGKILL it waits at most 100 ms. A child that still has not exited, for example in uninterruptible I/O, is left to a later reap or to the exporter's exit, so it cannot hold up a shutdown. The exporter clears the stored PID as soon as the child is reaped, so that the exit callback cannot signal a reused PID. The lookup follows `nsswitch.conf`, `/etc/hosts` and `resolv.conf` as any program on the host does, and since each lookup is a new process, a changed `resolv.conf` applies at once.
+The client uses no proxy and ignores the proxy variables of the environment, which ureq would otherwise read, and follows no redirect. It reads at most 64 KiB of a response body; a longer one is not searched for `partial_success`, and the connection is closed.
 
-- Addresses are cached for 60 seconds. When a lookup fails, the failure is remembered for 10 s and the previous addresses are used without a new lookup; with no previous addresses the export fails, and no lookup starts in those 10 s. No lookup starts after SIGTERM, and an endpoint given as an IP address needs none.
+For a lookup, the exporter starts `getent ahosts <host>` without a shell and reads its output through a pipe. It waits with `WaitLatchOrSocket` on the pipe, the latch and the postmaster. The limit is the lowest of the time left in the attempt, the time left to the export deadline and, when previous addresses exist, a quarter of `pg_argus.otlp_timeout`, so that a name server that does not answer leaves most of the attempt to a cached address. When the latch is set without a SIGTERM, for example by a reload, the exporter resets it and waits for the time that is left. On SIGTERM, at the limit, on output above 64 KiB or on a read error it sends SIGKILL to the child. End of file on the pipe does not mean that the child has exited, so the exporter reaps it with `WNOHANG`, waiting on the latch and the postmaster for 10 ms at a time until the limit. After SIGKILL it waits in the same way for at most 100 ms. The postmaster's death ends every one of these waits (`WL_EXIT_ON_PM_DEATH`). The lookup succeeds only when the child exits with 0.
+
+A child that still has not exited, for example in uninterruptible I/O, is left, so it cannot hold up a shutdown. The exporter tries to reap it before each later lookup, and while it is not reaped no lookup starts and each one counts as failed. The exporter clears the stored PID as soon as the child is reaped, so that the exit callback cannot signal a reused PID. When `waitpid` reports `ECHILD`, the child counts as reaped and the lookup as failed. `posix_spawn` suspends the exporter until the child has executed `getent`, so an exec on storage that does not answer can exceed every limit above. The lookup follows `nsswitch.conf`, `/etc/hosts` and `resolv.conf` as any program on the host does, and since each lookup is a new process, a changed `resolv.conf` applies at once.
+
+- Addresses are cached by host for 60 seconds. When a lookup fails, the failure is remembered by host for 10 s and the previous addresses, if they are at most one hour old, are used without a new lookup. With no previous addresses the attempt fails as a connection error (section 9.3), and no lookup starts in those 10 s. No lookup starts after SIGTERM: the last send of the logs exporter uses the previous addresses under the same one-hour rule. An endpoint given as an IP address needs no lookup.
+- When the postmaster is PID 1, as in the official PostgreSQL container image without an init process, no lookup starts, and an endpoint with a host name fails with a logged error. An orphaned child would become the postmaster's own, and the postmaster treats an unknown child that ends with anything but 0 or 1 as a crash and restarts every backend (S1).
 - The executable is `/usr/bin/getent`, else `/bin/getent`. Debian, Ubuntu, RHEL, Fedora and Alpine have it. Without it, an endpoint with a host name fails with a logged error; there is no fallback to an in-process lookup, because it could block a shutdown.
-- A host name may contain only letters, digits, `-`, `.` and `_`, and may not start with `-`. Output above 64 KiB, output without an address, or a non-zero exit fails the lookup.
-- The child starts with an empty environment apart from `RES_OPTIONS` and `LOCALDOMAIN`, in the server's own working directory, with standard input and error on `/dev/null`. Rust's `Command` starts it with `posix_spawn`, so it has no mapping of PostgreSQL's shared memory and inherits no descriptor of the server. No working directory, hook or other option that makes `Command` fork instead is used: setting a directory would do that on glibc older than 2.29. For the duration of the spawn the exporter lowers its soft `RLIMIT_CORE` to 0, which the child inherits, so a SIGQUIT from an immediate shutdown leaves no core file of `getent`.
-- Every PostgreSQL child process leads its own process group (`miscinit.c:141`), and the postmaster signals the group as well as the process (`postmaster.c:3444-3472`), so a shutdown also reaches the child directly. An `on_proc_exit` callback kills it when the exporter ends by `FATAL` or after the postmaster's death. Only a SIGKILL of the exporter leaves it behind; it then holds nothing of the server and ends when its own lookup does.
+- A host name may contain only letters, digits, `-`, `.` and `_`, and may not start with `-`. Output above 64 KiB or without an address fails the lookup.
+- The child starts with an empty environment apart from `LOCALDOMAIN` and `RES_OPTIONS`. When the server's environment has no `RES_OPTIONS`, the child gets `timeout:1 attempts:2`, which takes precedence over those options in `resolv.conf`: with glibc's default of 5 s per name server, a first server that does not answer would use up the limit. The child runs in the server's own working directory, with standard input and error on `/dev/null`. Rust's `Command` starts it with `posix_spawn`, so it has no mapping of PostgreSQL's shared memory and inherits no descriptor of the server. No working directory, hook or other option that makes `Command` fork instead is used: setting a directory would do that on glibc older than 2.29. For the duration of the spawn the exporter lowers its soft `RLIMIT_CORE` to 0, which the child inherits, so a SIGQUIT from an immediate shutdown writes no core file of `getent`. Where `core_pattern` pipes to a program, the kernel ignores the limit and that program decides.
+- Every PostgreSQL child process leads its own process group (`miscinit.c:141`), and the postmaster signals the group as well as the process (`postmaster.c:3444-3472`), so a shutdown also reaches the child directly. An `on_proc_exit` callback kills it when the exporter ends by `FATAL` or after the postmaster's death, and reaps it with `WNOHANG` for up to 100 ms. This bounded wait is the only one that does not watch the latch, because the process is already exiting. The child can outlive the exporter when the exporter is killed with SIGKILL, when the child is in uninterruptible I/O, or when it was created after the postmaster's signal to the group and before the exporter handled its own. It then holds nothing of the server and ends when its own lookup does.
 - SIGCHLD has its default action in background workers (`bgworker.c:778`), so the exporter reaps the child itself.
 - SELinux: the reference policy and Fedora's allow `postgresql_t` to run ordinary binaries (`corecmd_exec_bin`).
 
@@ -637,17 +644,18 @@ On PostgreSQL 16 to 19, with a name server that never answered, the exporter end
 
 ### 9.2 Requests and limits
 
-Metric exports are split into requests of at most `pg_argus.otlp_max_points_per_request` points and `pg_argus.otlp_max_request_bytes` uncompressed bytes. The OpenTelemetry Collector's OTLP/HTTP receiver accepts 20 MiB by default, checked before and after decompression, so the 16 MB default leaves a margin. Log exports are split by `log_batch_max_records` and the same byte cap.
+Metric exports are split into requests of at most `pg_argus.otlp_max_points_per_request` points and `pg_argus.otlp_max_request_bytes` uncompressed bytes. The OpenTelemetry Collector's OTLP/HTTP receiver accepts 20 MiB by default, checked before and after decompression, so the 16 MB default leaves a margin. A single point above the byte cap is dropped and counted. Log exports are split by `log_batch_max_records` and the same byte cap.
 
 ### 9.3 Retries and timeouts
 
-Every attempt is bounded by `pg_argus.otlp_timeout`. Responses are handled per the OTLP specification, except for the last row in the logs column:
+Every attempt is bounded by `pg_argus.otlp_timeout` and by the time left to the export deadline. A `Retry-After` given as a date is converted to a wait when the response arrives, a `Retry-After` longer than one hour is treated as one hour. The wait is the larger of it and the backoff, which still grows, so a `Retry-After` of 0 or in the past never causes a retry without a wait. The backoff starts at 1 s, doubles up to 60 s, and is multiplied by a random factor from 0.5 to 1. Responses are handled per the OTLP specification, except for the last row in the logs column:
 
 | Response | Metrics | Events and server logs |
 |---|---|---|
-| 2xx | Accepted. Points listed in `partial_success` are counted as rejected. | Same. The window or file position advances. |
+| 2xx | Accepted. Points listed in `partial_success` are counted as rejected. A body that cannot be decoded counts as accepted. An answer that arrives before the whole request was sent is not accepted, even a 2xx: the request is retried. | Same. The window or file position advances. |
 | 429, 502, 503, 504, connection error, timeout | Retried with exponential backoff and jitter, honouring `Retry-After`, until the deadline in the hand-off slot: the export tick plus 0.9 times the export interval, the same for every request of that export. Then dropped: the next export carries newer cumulative values. | Retried with the same backoff, from 1 s up to 60 s, without a deadline. The window or position does not advance. |
 | 400, 413 | Not retried as such. The request is split in two and each half is sent, recursively, within the same deadline. A single point that is still refused is dropped and counted. | Same splitting. A single record that is still refused is dropped and counted as `rejected`, and the rest go through. |
+| A TLS error | Retried like a connection error, until the deadline. | The export is blocked, as for 401. |
 | 401, 403, 404, 405 and every other status | Dropped and counted. | The export is blocked. Nothing is dropped, the window or position stays, the condition is logged once, and the same data is sent again after `pg_argus.otlp_blocked_retry` or right after a reload. |
 
 A metric export that reaches its deadline before its last request stops there. The next export starts with the first entry that was not sent and wraps around, so a slow endpoint delays each series instead of always cutting the same ones. The unsent points are counted, and the export counts as `partial`.
@@ -658,7 +666,7 @@ On SIGTERM the metrics exporter stops at once; the next start exports the cumula
 
 ### 9.4 TLS
 
-`https` URLs use rustls with the system roots plus `pg_argus.otlp_ca_file`, verify the server name, and support a client certificate. `http` is allowed and logged once as a warning, because records and headers then travel in clear text.
+`https` URLs use rustls with the system roots (`SSL_CERT_FILE` or `SSL_CERT_DIR` in the server's environment replace them) plus `pg_argus.otlp_ca_file`, verify the server name, and support a client certificate. The CA file, the client certificate and its key are read at start and at a reload. `http` is allowed and logged once as a warning, because records and headers then travel in clear text.
 
 ### 9.5 Temporality
 
@@ -670,13 +678,13 @@ Metrics are cumulative. Counter and histogram start times follow section 6.4. Ev
 |---|---|
 | `service.name` | `pg_argus.service_name`, else `OTEL_SERVICE_NAME`, else `CLUSTER_NAME` (set by CNPG in the instance pod), else the `cluster_name` setting, else `postgresql` |
 | `service.namespace` | `NAMESPACE` when set |
-| `service.instance.id` | `<NAMESPACE>.<POD_NAME>.postgres` when `POD_NAME` is set, else `<host name>:<port>` |
+| `service.instance.id` | `<NAMESPACE>.<POD_NAME>.postgres` when `POD_NAME` is set (`<POD_NAME>.postgres` without `NAMESPACE`), else `<host name>:<port>` |
 | `k8s.namespace.name`, `k8s.pod.name`, `k8s.pod.uid`, `k8s.node.name` | from `NAMESPACE`, `POD_NAME`, `POD_UID`, `NODE_NAME` when set |
 | `k8s.container.name` | `postgres` when `POD_NAME` is set |
 | `host.name` | host name |
 | `db.system.name` | `postgresql` |
 
-CNPG's instance pod sets `POD_NAME`, `NAMESPACE` and `CLUSTER_NAME` but not `POD_UID` or `NODE_NAME`. On CNPG those two come from the `Cluster`'s `env` with the downward API (section 11.2). Attributes from `pg_argus.resource_attributes` and `OTEL_RESOURCE_ATTRIBUTES` are added, but they cannot override the attributes in this table. The instance role (primary or standby) is not a resource attribute, because a promotion would change the identity of every series. It is exported as data, for example by CNPG's default `pg_replication` query (`in_recovery`).
+CNPG's instance pod sets `POD_NAME`, `NAMESPACE` and `CLUSTER_NAME` but not `POD_UID` or `NODE_NAME`. On CNPG those two come from the `Cluster`'s `env` with the downward API (section 11.2). Attributes from `pg_argus.resource_attributes` and `OTEL_RESOURCE_ATTRIBUTES` are added, but they cannot override the attributes in this table. An invalid element refuses its whole list, the first of a repeated key is kept, and the setting wins over the environment. The instance role (primary or standby) is not a resource attribute, because a promotion would change the identity of every series. It is exported as data, for example by CNPG's default `pg_replication` query (`in_recovery`).
 
 ## 10. Self-observability
 
@@ -692,7 +700,7 @@ Self-metrics are exported with the other metrics. Their names start with `argus_
 | `argus_self_query_last_success_timestamp_seconds` | `query`, `database` | Last `ok` run. |
 | `argus_self_query_interval_seconds` | `query` | Effective interval. |
 | `argus_self_query_capped_series` | `query`, `database` | Series a capped run would have produced. |
-| `argus_self_query_dropped_series_total` | `query`, `database`, `reason` | `conversion`, `label`, `label_too_long`, `duplicate`. A result rejected by `max_series_total` is a `capped` run instead (section 6.9). |
+| `argus_self_query_dropped_series_total` | `query`, `database`, `reason` | `conversion`, `label`, `label_too_long`, `duplicate`. Duplicates between entries are added once per export. A result rejected by `max_series_total` is a `capped` run instead (section 6.9). |
 | `argus_self_series` | | Series in the snapshot. |
 | `argus_self_config_loads_total` | `source`, `outcome` | File loads. |
 | `argus_self_config_duplicate_queries_total` | `source` | Duplicate query names. |
@@ -752,6 +760,8 @@ The library works without `CREATE EXTENSION`. Running `CREATE EXTENSION pg_argus
    ```
 
 4. Raise `max_worker_processes` by 2 + `pg_argus.max_collectors`, and by 1 more with the logs exporter, then restart the server.
+
+In a container, run the server under an init process (`docker run --init`) when the endpoint has a host name (section 9.1).
 
 For events, set `pg_argus.logs_exporter = on`. For server logs, also set `logging_collector = on`, add `jsonlog` to `log_destination`, and set `pg_argus.server_logs = on`.
 
@@ -850,13 +860,13 @@ With `pg_argus.metric_prefix = 'cnpg'` both exporters produce the same names, an
 
 | Level | What | Tool |
 |---|---|---|
-| Unit | Parser, definitions, conversion, snapshot, start-time rule, OTLP encoding, pattern matching, jsonlog mapping, severity mapping | `cargo test` on the core crate, which has no pgrx dependency |
-| Fuzz | YAML parser, jsonlog line parser | `cargo fuzz` |
-| Conformance | Fixtures produced by CNPG's own Go parser and collector, at the target commit, for the default queries, the examples on the page and recorded result sets: identical definitions and identical samples | `cargo test` against files generated with Go |
+| Unit | Parser, definitions, conversion, snapshot, start-time rule, OTLP encoding, pattern matching; from phase 4 also jsonlog and severity mapping | `cargo test` on the core crate, which has no pgrx dependency |
+| Fuzz | YAML parser; from phase 4 also the jsonlog line parser | `cargo fuzz` |
+| Conformance | Fixtures produced by CNPG's own Go parser and collector, at the target commit, for the default queries, the examples on the page and recorded result sets: identical definitions and identical samples, apart from the differences stated in sections 5 and 6. Recorded results of the default queries cannot be generated again, so their checksums are committed and verified | `cargo test` against files generated with Go |
 | Pattern semantics | Go `path.Match` cases, including `/`, classes, negation and escapes | `cargo test` against a table generated with Go |
-| Integration | Guard settings, statement timer, transaction timer with a non-zero server `transaction_timeout`, caps, outcomes, superuser refusal, `SET ROLE` blocked inside a job, predicate, `runonserver` and `pg_version` on minor versions, primary-only, standby start, promotion, every row of the two tables of section 6.5, a SIGHUP reload, a file written in two parts, collector SIGTERM during a query, DROP DATABASE during and between runs, an invalid database skipped, a `SHOW` query, a setting changed with `set_config` not reaching the next job, no XID assigned by any job, `pg_cancel_backend` on the launcher ignored | `cargo pgrx test` on every supported major |
+| Integration | Guard settings, statement timer, transaction timer with a non-zero server `transaction_timeout`, caps, outcomes, superuser refusal, `SET ROLE` blocked inside a job, predicate, `runonserver` on minor versions, primary-only, standby start, promotion, every row of the two tables of section 6.5, a SIGHUP reload, a file written in two parts, collector SIGTERM during a query, DROP DATABASE during and between runs, an invalid database skipped, a `SHOW` query, a setting changed with `set_config` not reaching the next job, no XID assigned by any job, `pg_cancel_backend` on the launcher ignored | `cargo pgrx test` on every supported major |
 | End to end | Self-managed server and CNPG on kind, exporting to an OpenTelemetry Collector: with `metric_prefix = 'cnpg'`, series match CNPG's metrics endpoint for the default queries and the page's examples | CI |
-| Failure injection | Endpoint down, slow, returning 429 or 400; DNS failure; `getent` missing, failing, hanging, ignoring SIGTERM or flooding its output; TLS failure; database dropped mid-run; role dropped; file deleted; disk full while writing state; launcher and exporters killed at random during hand-offs, with the `/dev/shm` segments counted | CI |
+| Failure injection | Endpoint down, slow, returning 429 or 400; DNS failure, also of the first name server only; postmaster as PID 1; `getent` missing, failing, hanging, ignoring SIGTERM, closing its output early or flooding it; TLS failure; database dropped mid-run; role dropped; file deleted; disk full while writing state; launcher and exporters killed at random during hand-offs, with the `/dev/shm` segments counted | CI |
 
 ### 13.2 Acceptance targets
 
@@ -882,7 +892,7 @@ The harness is a program in the repository, run with `cargo xtask stress --tier 
 | XL | 1 000 × 20 | as L, then shorter intervals until runs are skipped | 500 000 | 1 000 TPS | database and table churn |
 
 - The application load is `pgbench` with `-R 1000`, spread over 20 hot databases (all 10 in tier S) with 200 clients. A quarter of the clients reconnect for every transaction, so that the postmaster forks sessions and collectors at the same time. A saturation run has no rate limit.
-- Tiers M to XL raise `max_series_total`, `max_databases`, `max_collectors`, `max_rows_per_query` and `max_series_per_query` to fit. Each is also run once with the default limits, where the expected result is capping that is counted and logged, with no other effect.
+- Tiers M to XL raise `max_series_total`, `max_databases`, `max_collectors`, `max_rows_per_query`, `max_series_per_query` and `max_snapshot_bytes` to fit. Each is also run once with the default limits, where the expected result is capping that is counted and logged, with no other effect.
 - The event source is a table that receives one row per transaction, with a sequence number. Log records carry one too. The receiver stores every sequence number, so that loss and duplicates are exact counts.
 - The receiver decodes every request, checks it against the OTLP schema, and can delay, refuse, cut or rate-limit responses. Tier M also runs once against the OpenTelemetry Collector.
 - The runs of tiers S to L contain no hostile tables or queries. A separate hostile run of tier M adds tables under exclusive locks, 10 000-partition tables, values of 100 MB and queries that return a million rows. It has no latency targets; its pass conditions are those of section 13.5.
@@ -920,7 +930,7 @@ Each fault below is injected for two minutes while tier M runs, and five minutes
 |---|---|
 | Endpoint refuses connections, hangs, resets, answers 429 or 503, or is limited to 1 Mbit/s; one case lasts an hour | Memory stays under its limit. Metrics resume within two export intervals. No event or log record is lost while its source still holds it |
 | Responses delayed by 200 ms and by 5 s | Exports end at their deadline, unsent points are counted, every series is sent at least once in each full pass over the snapshot, and collectors and planning keep their schedule |
-| Name server dead, or answering only after 10 s | As for a hung endpoint; no `getent` process is left |
+| Name server dead, or answering only after 10 s; the first of two dead | As for a hung endpoint, and with one server alive exports continue; no `getent` process is left |
 | TLS certificate expired, token revoked (401), then repaired | Logs and events resume without loss within `otlp_blocked_retry` |
 | Random SIGTERM of any pg_argus process every second | Every process is back within 11 s, no segment leaks, no event is lost |
 | SIGKILL of any pg_argus process | PostgreSQL restarts all backends, as it does for any killed backend; pg_argus resumes after it without loss of events |
@@ -1016,7 +1026,7 @@ The prototype did not cover these points:
 
 ## Appendix A. Upstream facts this design depends on
 
-Versions: PostgreSQL `REL_18_STABLE` (rows added after the prototype checked against 18.7); CNPG `main` at `b379692e`, the parity target; pgrx v0.20.1; ureq 3.5.2; opentelemetry-proto 0.33.1; OpenTelemetry Collector `main` (release v0.166.0).
+Versions: PostgreSQL `REL_18_STABLE` (rows added after the prototype checked against 18.7); CNPG `main` at `b379692e`, whose monitoring page, default queries and metrics code are the same in the parity target, 1.31.0-rc1; pgrx v0.20.1; ureq 3.5.2; opentelemetry-proto 0.33.1; OpenTelemetry Collector `main` (release v0.166.0).
 
 | Fact | Source |
 |---|---|
@@ -1076,6 +1086,9 @@ Versions: PostgreSQL `REL_18_STABLE` (rows added after the prototype checked aga
 | `sync_replicas{observed}` counts `sync` and `quorum` standbys on the primary and is -1 on failure; `replicas_diverged` comes from the `Cluster` status | `pkg/management/postgres/webserver/metricserver/pg_collector.go:546-586, 609-616, 642-655` |
 | `cnpg_last_error` is set by user-query errors | `pkg/management/postgres/metrics/collector.go:357-361` |
 | CNPG Monitoring runs queries on scrape and caches them for `metricsQueriesTTL`, 30 s by default; `cache_seconds` is not implemented | `pkg/management/postgres/webserver/metricserver/pg_collector.go:328-351`; `api/v1/cluster_types.go:2680-2686`; `docs/src/monitoring.md:872` |
+| CNPG parses `pg_version` and never reads it; pairs label values by position; keeps the rest of a row whose histogram fails; returns no error on a column count mismatch | `pkg/management/postgres/metrics/parser.go:59-60`; `mappings.go:72-79`; `collector.go:476-482, 505-521, 547-558` |
+| The postmaster treats an unknown child's exit status other than 0 or 1 as a crash | 18.7 `postmaster.c:2543-2547`; 19.0 `postmaster.c:2581-2585`; 17.12 `postmaster.c:2805-2807` |
+| OTLP histograms: the count equals the sum of the bucket counts | `opentelemetry-proto` `src/proto/tonic/opentelemetry.proto.metrics.v1.rs:480` |
 | `ureq` spawns a thread for DNS when a timeout applies; `Transport` is pluggable | `src/unversioned/resolver.rs:113-147`; `src/unversioned/transport/mod.rs:290-337` |
 | `opentelemetry-proto` messages without tonic; `LogRecord.event_name` present; `opentelemetry_sdk` is a required dependency whose features `metrics` and `logs` enable | `opentelemetry-proto/Cargo.toml` features and `[dependencies.opentelemetry_sdk]`; `src/proto/tonic/opentelemetry.proto.logs.v1.rs:199` |
 | Collector OTLP/HTTP default body limit 20 MiB; gRPC uses the gRPC default (4 MiB) | `config/confighttp/server.go:35, 216-227`; `config/configgrpc/configgrpc.go:486-487` |
@@ -1204,3 +1217,33 @@ Surveyed 2026-11-23.
 | OpenTelemetry Collector `postgresqlreceiver` | Fixed metrics, query samples as events, external | No user queries |
 | OpenTelemetry Collector `sqlqueryreceiver` | User SQL to metrics and logs, external | Missing parts of the CNPG format (section 16) |
 | prometheus-community postgres_exporter | Prometheus pull; its `queries.yaml` is the ancestor of the CNPG format | Prometheus only; the custom-query flag is deprecated |
+
+## Appendix D. YAML differences from CNPG
+
+pg_argus reads YAML 1.2 with `granit-parser` 2.2.0 and CNPG reads it with `go.yaml.in/yaml/v4` 4.0.0. Section 5 lists the limits and the differences in character and document handling. The remaining ones are rare forms:
+
+| Form | CNPG | pg_argus |
+|---|---|---|
+| U+2028 or U+2029 anywhere | Line break | Refused |
+| An anchor or alias name that ends in `:` | A mapping key or an alias key | Refused |
+| A tab after an anchor, a tag, `?` or `:` at the start of a line, before its text | Refused | Read |
+| A multi-line flow collection with a `:` or an entry's key at or below its key's indentation | Refused | Read |
+| A `%TAG` directive without a blank before its prefix | Refused | Read |
+| `{:{a: b}}` and `{:[a]}` | A null key | Refused |
+| A comment directly after `:` in a flow collection | Refused | Read |
+| An anchor that contains itself | Accepted where it is not read | Refused |
+| The start of the document after the first | Read up to two tokens | Some errors there are refused where CNPG accepts them, and some accepted where CNPG refuses them |
+| A directive after `...` with no document after it, such as `%YAML 1.2` at the end of the file | Accepted in some forms | Refused in some of them |
+| A tag or an anchor followed by plain text that starts with `:` in a flow collection | A key, or an error | Refused, also where it would be text (`[!!str ::1/128]`) |
+| A byte order mark after the first characters of the first document, outside quoted and block text | Text, or ignored | Refused |
+| Tag characters such as `{`, `#` or `!` in a tag | Go's set | YAML 1.2's set |
+| A `%TAG` directive longer than 1024 bytes | Accepted | Refused |
+| A block scalar header or flow collection on its own line at its key's indentation | Accepted | Refused |
+| A multi-line implicit key with `:` on the next line, or `:x` after an alias or comment, in a flow collection | Accepted | Refused |
+| A line of blanks and a tab around a block scalar, indented less than it, also when a comment follows | Refused | Accepted |
+| A block scalar at the root with a tab before its header or text | Mostly read | Refused |
+| A first line that starts with a tab, before a scalar at the root | Refused | Read, then refused as it is not a mapping |
+| A block scalar at the root whose text holds `---` or `...` lines | Part of the text | Document marks |
+| A `\|+` scalar that ends the file on a line of blanks | One line feed more | One line feed fewer |
+| Two byte order marks at the start | Loses a character of a later line | Reads the text |
+| The line number of a left-out node in a message | As in Go | May differ |

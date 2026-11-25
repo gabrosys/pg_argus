@@ -1,0 +1,5 @@
+q:
+  query: q
+  metrics:
+  - h_sum: {usage: GAUGE}
+  - h: {usage: HISTOGRAM}

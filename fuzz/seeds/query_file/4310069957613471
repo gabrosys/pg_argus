@@ -1,0 +1,5 @@
+q:
+  query: q
+  name: !!binary "/w=="
+  metrics:
+  - v: {usage: GAUGE}

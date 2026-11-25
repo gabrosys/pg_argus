@@ -1,0 +1,4 @@
+a:
+  metrics:
+  - c: {usage: GAUGE}
+    c: {usage: LABEL}

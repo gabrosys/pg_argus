@@ -1,0 +1,6 @@
+q:
+  query: q
+  metrics:
+  - a: {usage: LABEL, name: x}
+  - b: {usage: LABEL, name: x}
+  - v: {usage: GAUGE}

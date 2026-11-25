@@ -1,0 +1,15 @@
+pg_settings:
+  query: |
+    SELECT name,
+    CASE setting WHEN 'on' THEN '1' WHEN 'off' THEN '0' ELSE setting END AS setting
+    FROM pg_catalog.pg_settings
+    WHERE vartype IN ('integer', 'real', 'bool')
+    ORDER BY 1
+  metrics:
+    - name:
+        usage: "LABEL"
+        description: "Name of the setting"
+    - setting:
+        usage: "GAUGE"
+        description: "Setting value"
+

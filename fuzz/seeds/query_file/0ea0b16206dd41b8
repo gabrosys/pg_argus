@@ -1,0 +1,10 @@
+q:
+  query: q
+  metrics:
+  - l: {usage: LABEL}
+  - c: {usage: COUNTER}
+  - g: {usage: GAUGE}
+  - m: {usage: MAPPEDMETRIC, metric_mapping: {x: 1.5}}
+  - d: {usage: DURATION}
+  - z: {usage: DISCARD}
+  - h: {usage: HISTOGRAM}

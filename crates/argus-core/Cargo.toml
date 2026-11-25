@@ -1,0 +1,82 @@
+[package]
+name = "argus-core"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "PostgreSQL-independent core of pg_argus"
+
+[features]
+# Test helpers shared with integration tests and benches: `TestClock` and
+# `TestWait`, the reasons of a dropped histogram, and how many series a run
+# holds. A test binary that uses them lists the feature in `required-features`
+# below, so a plain `cargo test` skips it; run it with
+# `--features test-support`.
+test-support = []
+
+[[test]]
+name = "result"
+required-features = ["test-support"]
+
+[[test]]
+name = "histogram"
+required-features = ["test-support"]
+
+[[test]]
+name = "lookup"
+required-features = ["test-support"]
+
+[[test]]
+name = "transport"
+required-features = ["test-support"]
+
+[[test]]
+name = "socket"
+required-features = ["test-support"]
+
+[[test]]
+name = "tls"
+required-features = ["test-support"]
+
+[[test]]
+name = "client"
+required-features = ["test-support"]
+
+[[test]]
+name = "retry"
+required-features = ["test-support"]
+
+# The programs that tests/container.rs traces.
+[[example]]
+name = "lookup"
+required-features = ["test-support"]
+
+[[example]]
+name = "post_probe"
+required-features = ["test-support"]
+
+[dependencies]
+granit-parser = { version = "=2.2.0", default-features = false, features = ["std", "error_messages"] }
+regex-lite = "=0.1.9"
+sha2 = { version = "=0.11.1", default-features = false }
+opentelemetry-proto = { version = "=0.33.1", default-features = false, features = ["gen-tonic-messages", "metrics", "logs"] }
+prost = { version = "=0.14.6", default-features = false, features = ["std"] }
+flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
+ureq = { version = "=3.5.2", default-features = false }
+rustls = { version = "=0.23.46", default-features = false, features = ["std", "tls12", "ring"] }
+rustls-native-certs = "=0.8.5"
+rustix = { version = "=1.1.6", default-features = false, features = ["std", "net", "fs", "process", "event", "time"] }
+
+[dev-dependencies]
+serde_json = "=1.0.154"
+rcgen = "=0.14.10"
+
+[lints]
+workspace = true
+
+# Not a test: `cargo bench --bench snapshot_memory` prints the memory and
+# encoding figures of design appendix B.7 and asserts S5.
+[[bench]]
+name = "snapshot_memory"
+harness = false

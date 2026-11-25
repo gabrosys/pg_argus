@@ -1,0 +1,59 @@
+date: 2026-11-25
+machine: AMD Ryzen 7 5800X 8-Core Processor, 16 threads, 30.2 GiB RAM
+kernel: Linux 7.0.0-44-generic
+glibc: ldd (Ubuntu GLIBC 2.43-2ubuntu2.7) 2.43
+rustc: rustc 1.99.1 (58cf8f9c3 2026-10-13)
+page size: 4096 B
+command: cargo bench -p argus-core --bench snapshot_memory (release profile, memory limit 6 GB)
+
+== mix: 50000 series
+shape: 40000 counters in 2000 table rows (2 labels, 20 counters, 4 databases), 7500 gauges in backend rows (4 labels), 2500 histograms of 15 bounds (2 labels)
+allocated: 3381241 B total, 68 B per series (349816 allocator calls)
+resident growth after the first round: 4890624 B total (4.7 MiB), 98 B per series
+Snapshot::apply, all entries: 1.1 ms
+iter: first 3.5 ms (duplicate bookkeeping, peak +406304 B), second 0.1 ms; 50000 series exported
+resident growth after the first iteration: 5287936 B total (5.0 MiB), 106 B per series
+encoding: 25 requests of at most 2000 points, 50000 points, 5051433 B; 101 B per point
+encode all requests: median of 5 25.9 ms (runs: 26.2 25.9 25.9 25.3 25.7)
+largest request: 679611 B
+extra memory during export: 680768 B encoding (one request at a time), 406304 B first iter
+resident growth after the encoding: 5570560 B total (5.3 MiB), 111 B per series
+second round: Snapshot::apply, all entries 3.1 ms; peak +1361798 B (one result at a time, with its rows); 0 B differ after the release
+resident growth after the second round: 6410240 B total (6.1 MiB), 128 B per series
+resident growth after its encoding: 7090176 B total (6.8 MiB), 142 B per series
+S5: highest resident growth 6.8 MiB, below 96 MiB: ok
+
+== own-labels: 50000 series
+shape: 50000 rows of 4 labels of 32 bytes and 1 counter
+allocated: 11201155 B total, 224 B per series (850181 allocator calls)
+resident growth after the first round: 14233600 B total (13.6 MiB), 285 B per series
+Snapshot::apply, all entries: 0.7 ms
+iter: first 6.1 ms (duplicate bookkeeping, peak +406264 B), second 0.1 ms; 50000 series exported
+resident growth after the first iteration: 14639104 B total (14.0 MiB), 293 B per series
+encoding: 25 requests of at most 2000 points, 50000 points, 11502900 B; 230 B per point
+encode all requests: median of 5 32.9 ms (runs: 33.5 32.9 32.6 33.3 32.9)
+largest request: 460116 B
+extra memory during export: 461161 B encoding (one request at a time), 406264 B first iter
+resident growth after the encoding: 14700544 B total (14.0 MiB), 294 B per series
+second round: Snapshot::apply, all entries 4.2 ms; peak +12841182 B (one result at a time, with its rows); 0 B differ after the release
+resident growth after the second round: 27971584 B total (26.7 MiB), 559 B per series
+resident growth after its encoding: 27971584 B total (26.7 MiB), 559 B per series
+S5: highest resident growth 26.7 MiB, below 96 MiB: ok
+
+== mix-500k: 500000 series
+shape: 400000 counters in 20000 table rows (2 labels, 20 counters, 4 databases), 75000 gauges in backend rows (4 labels), 25000 histograms of 15 bounds (2 labels)
+allocated: 33785051 B total, 68 B per series (3482062 allocator calls)
+resident growth after the first round: 42455040 B total (40.5 MiB), 85 B per series
+Snapshot::apply, all entries: 11.1 ms
+iter: first 41.0 ms (duplicate bookkeeping, peak +4062552 B), second 0.7 ms; 500000 series exported
+resident growth after the first iteration: 42455040 B total (40.5 MiB), 85 B per series
+encoding: 250 requests of at most 2000 points, 500000 points, 50497972 B; 101 B per point
+encode all requests: median of 5 263.7 ms (runs: 263.7 263.7 264.9 263.7 269.8)
+largest request: 680115 B
+extra memory during export: 681272 B encoding (one request at a time), 4062552 B first iter
+resident growth after the encoding: 42455040 B total (40.5 MiB), 85 B per series
+second round: Snapshot::apply, all entries 40.8 ms; peak +12732428 B (one result at a time, with its rows); 0 B differ after the release
+resident growth after the second round: 55562240 B total (53.0 MiB), 111 B per series
+resident growth after its encoding: 55562240 B total (53.0 MiB), 111 B per series
+S5 does not apply at 500 000 series (tier L); not asserted
+

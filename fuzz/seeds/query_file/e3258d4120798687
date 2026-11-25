@@ -1,0 +1,5 @@
+q:
+  query: q
+  cache_seconds: [30]
+  metrics:
+  - v: {usage: GAUGE}

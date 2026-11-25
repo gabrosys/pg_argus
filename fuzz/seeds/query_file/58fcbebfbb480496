@@ -1,0 +1,23 @@
+pg_stat_bgwriter_17:
+  runonserver: ">=17.0.0"
+  name: pg_stat_bgwriter
+  query: |
+    SELECT buffers_clean
+      , maxwritten_clean
+      , buffers_alloc
+      , EXTRACT(EPOCH FROM stats_reset) AS stats_reset_time
+    FROM pg_catalog.pg_stat_bgwriter
+  metrics:
+    - buffers_clean:
+        usage: "COUNTER"
+        description: "Number of buffers written by the background writer"
+    - maxwritten_clean:
+        usage: "COUNTER"
+        description: "Number of times the background writer stopped a cleaning scan because it had written too many buffers"
+    - buffers_alloc:
+        usage: "COUNTER"
+        description: "Number of buffers allocated"
+    - stats_reset_time:
+        usage: "GAUGE"
+        description: "Time at which these statistics were last reset"
+

@@ -1,0 +1,44 @@
+[graph]
+all-features = false
+
+[advisories]
+version = 2
+yanked = "deny"
+unmaintained = "workspace"
+
+[licenses]
+version = 2
+# Taken from `cargo deny list` of the pinned set and reviewed by hand.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.9
+# libFuzzer is NCSA-licensed code that only the fuzz crate builds. It is not
+# in the extension, so the licence is allowed for that crate alone.
+exceptions = [{ name = "libfuzzer-sys", allow = ["NCSA"] }]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# The fuzz crate depends on argus-core by path. This covers path dependencies
+# of private crates only.
+allow-wildcard-paths = true
+# No async runtime and no second TLS stack (design S1, S2, 9.1).
+deny = [
+    { name = "tokio" },
+    { name = "openssl" },
+    { name = "native-tls" },
+    { name = "aws-lc-rs" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

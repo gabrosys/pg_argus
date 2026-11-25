@@ -1,0 +1,40 @@
+name: release
+
+# A push to main runs the full CI, then release-please opens or updates the
+# release pull request, or tags and creates the release when that pull
+# request is merged. Phase 1 publishes nothing (no package, no image).
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  ci:
+    # A called workflow can only narrow the caller's token, so this job
+    # grants the read that ci.yml's jobs ask for.
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  release-please:
+    needs: ci
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # One release job at a time, and none cancelled while it may be tagging.
+    # GitHub keeps one pending run per group: a newer one replaces it, and
+    # covers both commits because release-please reads the head of main. The
+    # group is on this job so that every push runs CI. It never equals the
+    # "ci-<sha>" of ci.yml.
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json

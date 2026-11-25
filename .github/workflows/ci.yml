@@ -1,0 +1,315 @@
+name: ci
+
+# Pull requests run this directly. A push to main reaches it through
+# release.yml, which calls it with workflow_call.
+on:
+  pull_request:
+  workflow_call:
+
+permissions: {}
+
+# In a called workflow the github context is the caller's: event_name is
+# "push" and ref is the pushed ref. The group has a literal prefix so it never
+# equals the "release" group of the caller's release job. A pull-request
+# run shares a group with its predecessor and cancels it; any other run gets a
+# group of its own (the commit) and never cancels anything.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # Equal to GO_VERSION in tools/cnpg-fixtures/commits.env, which generate.sh
+  # checks.
+  GO_VERSION: 1.27.4
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      CARGO_DENY_VERSION: 0.22.1
+      ACTIONLINT_VERSION: 1.7.12
+      SHELLCHECK_VERSION: 0.11.0
+      # sha256 of shellcheck-v0.11.0.linux.x86_64.tar.gz, as published in the
+      # release asset digest.
+      SHELLCHECK_SHA256: b7af85e41cc99489dcc21d66c6d5f3685138f06d34651e6d34b42ec6d54fe6f6
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Cache the cargo registry
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-lint-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-registry-lint-${{ runner.os }}-
+      - name: Install the toolchain
+        run: rustup toolchain install --profile minimal
+      - name: Cache cargo-deny
+        id: cache-deny
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/cargo-deny
+          key: cargo-deny-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ env.CARGO_DENY_VERSION }}
+      - name: Install cargo-deny
+        if: steps.cache-deny.outputs.cache-hit != 'true'
+        run: cargo install --locked --version "$CARGO_DENY_VERSION" --root ~/.local/cargo-deny cargo-deny
+      - name: Install shellcheck
+        run: |
+          set -euo pipefail
+          archive="shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.gz"
+          dir=$(mktemp -d)
+          curl --fail --silent --show-error --location --retry 3 --output "$dir/$archive" \
+            "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/${archive}"
+          echo "${SHELLCHECK_SHA256}  $dir/$archive" | sha256sum --check --strict -
+          tar --extract --gzip --file "$dir/$archive" --directory "$dir"
+          install -D "$dir/shellcheck-v${SHELLCHECK_VERSION}/shellcheck" ~/.local/bin/shellcheck
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - name: Cache actionlint
+        id: cache-actionlint
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/actionlint
+          key: actionlint-${{ runner.os }}-${{ runner.arch }}-go${{ env.GO_VERSION }}-${{ env.ACTIONLINT_VERSION }}
+      - name: Install actionlint
+        if: steps.cache-actionlint.outputs.cache-hit != 'true'
+        run: GOBIN="$HOME/.local/actionlint/bin" go install "github.com/rhysd/actionlint/cmd/actionlint@v${ACTIONLINT_VERSION}"
+      - name: Put the tools on PATH
+        run: |
+          {
+            echo "$HOME/.local/bin"
+            echo "$HOME/.local/cargo-deny/bin"
+            echo "$HOME/.local/actionlint/bin"
+          } >> "$GITHUB_PATH"
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked --features test-support -- -D warnings
+      - name: Documentation
+        run: cargo doc --workspace --no-deps --locked --features test-support
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - name: Dependency policy
+        run: cargo deny --locked check
+      # The fuzz crate is its own workspace, with its own manifest and lock.
+      - name: Format of the fuzz crate
+        run: cargo fmt --manifest-path fuzz/Cargo.toml --check
+      - name: Clippy of the fuzz crate
+        run: cargo clippy --manifest-path fuzz/Cargo.toml --bins --locked -- -D warnings
+      - name: Dependency policy of the fuzz crate
+        run: cargo deny --locked --manifest-path fuzz/Cargo.toml check
+      - name: Panic strategy
+        run: |
+          tools/test-check-panic.sh
+          tools/check-panic.sh
+      - name: Shell scripts
+        run: git ls-files -z '*.sh' | xargs -0 --no-run-if-empty shellcheck
+      - name: Workflows
+        run: actionlint
+
+  # Each target runs 60 s, from the seeds of fuzz/seeds. The sanitizer flags of
+  # cargo-fuzz need a nightly compiler: RUSTC_BOOTSTRAP lets the pinned
+  # toolchain take them.
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      CARGO_FUZZ_VERSION: 0.13.2
+      RUSTC_BOOTSTRAP: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Cache the cargo registry
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-fuzz-${{ runner.os }}-${{ hashFiles('fuzz/Cargo.lock') }}
+          restore-keys: cargo-registry-fuzz-${{ runner.os }}-
+      - name: Install the toolchain
+        run: rustup toolchain install --profile minimal
+      - name: Cache cargo-fuzz
+        id: cache-fuzz
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/cargo-fuzz
+          key: cargo-fuzz-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ env.CARGO_FUZZ_VERSION }}
+      - name: Install cargo-fuzz
+        if: steps.cache-fuzz.outputs.cache-hit != 'true'
+        run: cargo install --locked --version "$CARGO_FUZZ_VERSION" --root ~/.local/cargo-fuzz cargo-fuzz
+      - name: Put cargo-fuzz on PATH
+        run: echo "$HOME/.local/cargo-fuzz/bin" >> "$GITHUB_PATH"
+      - name: Build the targets
+        run: |
+          set -euo pipefail
+          cargo fuzz build
+          # The build must not change the lock file.
+          git diff --exit-code -- fuzz/Cargo.lock
+      # Inputs stop at 64 KiB, a process at 512 MiB, an input at 5 s.
+      - name: Run the targets
+        run: |
+          set -euo pipefail
+          # Every target runs, also after one that failed.
+          failed=()
+          for target in query_file semver pg_array getent_output headers; do
+            # libFuzzer writes new inputs to the first directory: a corpus
+            # outside git, so that fuzz/seeds stays as committed.
+            mkdir -p "fuzz/corpus/$target"
+            cargo fuzz run "$target" -- \
+              "fuzz/corpus/$target" "fuzz/seeds/$target" -max_total_time=60 -max_len=65536 \
+              -rss_limit_mb=512 -timeout=5 || failed+=("$target")
+          done
+          if ((${#failed[@]} > 0)); then
+            echo "::error::fuzz targets that failed: ${failed[*]}"
+            exit 1
+          fi
+      - name: Keep the inputs that failed
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts
+          retention-days: 7
+          if-no-files-found: ignore
+
+  generated:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - name: Cache Go modules and builds
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-fixtures-${{ runner.os }}-${{ runner.arch }}-go${{ env.GO_VERSION }}-${{ hashFiles('tools/cnpg-fixtures/commits.env') }}
+      # The default result sets hold times, PIDs and sizes, so only their
+      # checksums are verified. A file that is not expected in recorded/ fails
+      # here, and in the record step.
+      - name: Check the recorded result sets
+        run: tools/cnpg-fixtures/record.sh check
+      # Both servers run from images pinned by digest. The type files are
+      # written again and compared below.
+      - name: Record the type result sets
+        run: tools/cnpg-fixtures/record.sh types "$RUNNER_TEMP/cnpg-fixtures"
+      # The script refuses a fixtures directory with a file that it does not
+      # produce, so a committed file that nothing generates fails here.
+      - name: Generate the fixtures
+        run: tools/cnpg-fixtures/generate.sh "$RUNNER_TEMP/cnpg-fixtures"
+      # The seeds come from the fixtures and the tests.
+      - name: Make the fuzz seeds
+        run: python3 -I fuzz/make-seeds.py
+      - name: Compare with the committed fixtures and seeds
+        run: |
+          set -euo pipefail
+          git diff --exit-code -- crates/argus-core/tests/fixtures fuzz/seeds
+          status=$(git status --porcelain)
+          if [[ -n $status ]]; then
+            printf '%s\n' "$status"
+            exit 1
+          fi
+
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Cache the cargo registry
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-registry-${{ runner.os }}-
+      - name: Install the toolchain
+        run: rustup toolchain install --profile minimal
+      # The time limits of the tests are written for a developer machine. They
+      # are multiplied by this factor on the slower hosted runners.
+      - name: Test
+        env:
+          ARGUS_TEST_TIME_FACTOR: "5"
+        run: cargo test --workspace --locked --features test-support --no-fail-fast
+
+  container:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Cache the cargo registry
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-registry-${{ runner.os }}-
+      - name: Install the toolchain
+        run: rustup toolchain install --profile minimal
+      # The image is built from a base pinned by digest, with strace inside.
+      - name: Test in containers
+        run: cargo test --package argus-core --locked --features test-support --test container -- --ignored --nocapture
+
+  build:
+    name: build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Cache the cargo registry
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-registry-${{ runner.os }}-${{ runner.arch }}-
+      - name: Install the toolchain
+        run: rustup toolchain install --profile minimal
+      - name: Build
+        run: cargo build --release --workspace --locked

@@ -1,0 +1,5 @@
+
+not-an-address STREAM x
+ÿþ STREAM
+::ffff:10.0.0.1 STREAM x
+10.0.0.1 DGRAM

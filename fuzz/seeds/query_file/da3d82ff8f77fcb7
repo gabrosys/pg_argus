@@ -1,0 +1,6 @@
+q:
+  query: q
+  metrics:
+  - h: {usage: HISTOGRAM}
+  - h_bucket: {usage: LABEL}
+  - g: {usage: GAUGE}

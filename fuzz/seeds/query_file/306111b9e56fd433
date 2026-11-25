@@ -1,0 +1,4 @@
+q:
+  query: q
+  metrics:
+  - x: {usage: FOO}

@@ -1,0 +1,5 @@
+q:
+  query: q
+  metrics:
+  - le: {usage: LABEL}
+  - h: {usage: HISTOGRAM}

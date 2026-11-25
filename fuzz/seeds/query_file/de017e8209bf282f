@@ -1,0 +1,6 @@
+<MetricName>:
+      query: "<SQLQuery>"
+      metrics:
+        - <ColumnName>:
+            usage: "<MetricType>"
+            description: "<MetricDescription>"
