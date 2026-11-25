@@ -1374,11 +1374,11 @@ fn labels(prefix: &str, n: usize) -> Vec<[String; 2]> {
 }
 
 #[test]
-fn the_default_limit_is_64_mib() {
-    assert_eq!(Snapshot::DEFAULT_MAX_BYTES, 64 * 1024 * 1024);
+fn the_default_limit_is_32_mib() {
+    assert_eq!(Snapshot::DEFAULT_MAX_BYTES, 32 * 1024 * 1024);
     let c = built(COUNTER);
     let text = "x".repeat(1024);
-    let rows: Vec<String> = (0..65_000).map(|i| format!("{i:08}{text}")).collect();
+    let rows: Vec<String> = (0..33_000).map(|i| format!("{i:08}{text}")).collect();
     let rows: Vec<(&str, f64)> = rows.iter().map(|l| (l.as_str(), 1.0)).collect();
     let mut b = RunBuilder::new(
         &c,

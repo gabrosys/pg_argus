@@ -574,7 +574,7 @@ impl Totals {
 
 impl Snapshot {
     /// The default of `pg_argus.max_snapshot_bytes` (design section 4.3).
-    pub const DEFAULT_MAX_BYTES: usize = 64 * 1024 * 1024;
+    pub const DEFAULT_MAX_BYTES: usize = 32 * 1024 * 1024;
 
     /// An empty snapshot that holds at most `max_series_total` series, and
     /// never more than [`u32::MAX`], with nothing reserved. They take at most
