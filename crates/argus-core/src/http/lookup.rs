@@ -1,10 +1,10 @@
 //! Host names and their addresses (design section 9.1).
 //!
 //! A lookup runs `getent ahosts` in a child process that the exporter can
-//! kill (phase 2). This module holds what needs no process: the host name
-//! check, the parser of `getent`'s output, and [`AddressCache`], which keeps
-//! the addresses per host, decides when a lookup starts and which limit it
-//! gets, and plugs into ureq as its [`Resolver`].
+//! kill ([`super::getent`]). This module holds what needs no process: the
+//! host name check, the parser of `getent`'s output, and [`AddressCache`],
+//! which keeps the addresses per host, decides when a lookup starts and which
+//! limit it gets, and plugs into ureq as its [`Resolver`].
 
 use std::collections::HashSet;
 use std::fmt;
@@ -147,7 +147,8 @@ impl std::error::Error for LookupError {}
 
 /// Finds the addresses of a host name.
 ///
-/// Phase 2 implements it with `getent ahosts` in a child process.
+/// [`super::getent::Getent`] implements it with `getent ahosts` in a child
+/// process.
 pub trait Lookup: fmt::Debug + Send + Sync + 'static {
     /// Looks `host` up, taking at most `limit`.
     ///

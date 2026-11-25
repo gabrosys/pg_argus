@@ -27,6 +27,15 @@ required-features = ["test-support"]
 name = "lookup"
 required-features = ["test-support"]
 
+[[test]]
+name = "transport"
+required-features = ["test-support"]
+
+# The program that tests/container.rs traces.
+[[example]]
+name = "lookup"
+required-features = ["test-support"]
+
 [dependencies]
 granit-parser = { version = "=2.2.0", default-features = false, features = ["std", "error_messages"] }
 regex-lite = "=0.1.9"

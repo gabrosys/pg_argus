@@ -178,6 +178,30 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked --features test-support
 
+  container:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Cache the cargo registry
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-registry-${{ runner.os }}-
+      - name: Install the toolchain
+        run: rustup toolchain install --profile minimal
+      # The image is built from a base pinned by digest, with strace inside.
+      - name: Test in containers
+        run: cargo test --package argus-core --locked --features test-support --test container -- --ignored --nocapture
+
   build:
     name: build (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
