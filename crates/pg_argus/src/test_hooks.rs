@@ -1,0 +1,120 @@
+//! Worker functions and fault injection of the server tests.
+#![expect(
+    unsafe_code,
+    reason = "exported worker functions and GUC hooks of the tests"
+)]
+
+use std::alloc::{Layout, alloc, dealloc};
+use std::ffi::c_void;
+use std::hint::black_box;
+use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
+
+use pgrx::bgworkers::{BackgroundWorkerBuilder, BgWorkerStartTime};
+use pgrx::guc::{GucContext, GucFlags, GucRegistry, GucSetting};
+use pgrx::prelude::*;
+
+/// PID of the process whose allocations all fail, 0 for none.
+static FAILING_PID: AtomicI32 = AtomicI32::new(0);
+
+static FAIL_POSTMASTER_ALLOC: GucSetting<bool> = GucSetting::<bool>::new(false);
+static ALLOC_IN_HOOK: GucSetting<bool> = GucSetting::<bool>::new(false);
+
+/// Whether allocations of this process must fail.
+pub(crate) fn allocation_fails() -> bool {
+    let pid = FAILING_PID.load(Relaxed);
+    // SAFETY: MyProcPid is written before any code of this library runs in
+    // the process, and only by its single thread.
+    pid != 0 && pid == unsafe { pg_sys::MyProcPid }
+}
+
+fn in_postmaster() -> bool {
+    // SAFETY: both are written at process start, by its single thread.
+    unsafe { pg_sys::IsPostmasterEnvironment && !pg_sys::IsUnderPostmaster }
+}
+
+/// Makes the allocations of the postmaster fail, or work again.
+unsafe extern "C-unwind" fn assign_fail_postmaster_alloc(newval: bool, _extra: *mut c_void) {
+    if !in_postmaster() {
+        return;
+    }
+    // SAFETY: see `allocation_fails`.
+    let pid = unsafe { pg_sys::MyProcPid };
+    FAILING_PID.store(if newval { pid } else { 0 }, Relaxed);
+}
+
+/// Control: breaks the rule of `guc` and allocates in the postmaster.
+unsafe extern "C-unwind" fn assign_alloc_in_hook(newval: bool, _extra: *mut c_void) {
+    if newval && in_postmaster() {
+        allocate(64);
+    }
+}
+
+/// Defines the settings of the tests.
+pub(crate) fn register_gucs() {
+    // SAFETY: called from _PG_init. Both hooks have the signature of
+    // GucBoolAssignHook and do not raise; the second one ends the postmaster
+    // when its allocation fails, which is its purpose.
+    unsafe {
+        GucRegistry::define_bool_guc_with_hooks(
+            c"pg_argus.test_fail_postmaster_alloc",
+            c"Makes every allocation of the postmaster fail.",
+            c"",
+            &FAIL_POSTMASTER_ALLOC,
+            GucContext::Sighup,
+            GucFlags::empty(),
+            None,
+            Some(assign_fail_postmaster_alloc),
+            None,
+        );
+        GucRegistry::define_bool_guc_with_hooks(
+            c"pg_argus.test_alloc_in_hook",
+            c"Allocates in the assign hook, in the postmaster.",
+            c"",
+            &ALLOC_IN_HOOK,
+            GucContext::Sighup,
+            GucFlags::empty(),
+            None,
+            Some(assign_alloc_in_hook),
+            None,
+        );
+    }
+}
+
+fn allocate(size: usize) {
+    let Ok(layout) = Layout::from_size_align(black_box(size), 16) else {
+        return;
+    };
+    // SAFETY: the callers pass a size that is not zero, and the block is
+    // freed with the layout it was allocated with.
+    unsafe { dealloc(black_box(alloc(layout)), layout) };
+}
+
+/// Worker that allocates 2^46 bytes.
+#[unsafe(no_mangle)]
+#[pg_guard]
+pub extern "C-unwind" fn pg_argus_test_alloc_main(_arg: pg_sys::Datum) {
+    allocate(1 << 46);
+}
+
+/// Control of the crash checks: worker that ends by SIGABRT.
+#[unsafe(no_mangle)]
+#[pg_guard]
+pub extern "C-unwind" fn pg_argus_test_abort_main(_arg: pg_sys::Datum) {
+    std::process::abort();
+}
+
+/// Starts a worker that runs `function` once. Not part of the extension's
+/// SQL: a test creates it with
+/// `CREATE FUNCTION start_worker(text) RETURNS bool LANGUAGE c STRICT
+/// AS 'pg_argus', 'pg_argus_test_start_worker_wrapper'`.
+#[pg_extern(sql = false)]
+fn pg_argus_test_start_worker(function: &str) -> bool {
+    BackgroundWorkerBuilder::new(function)
+        .set_library("pg_argus")
+        .set_function(function)
+        .enable_shmem_access(None)
+        .set_restart_time(None)
+        .set_start_time(BgWorkerStartTime::ConsistentState)
+        .load_dynamic()
+        .is_ok()
+}

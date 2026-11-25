@@ -1,0 +1,31 @@
+[package]
+name = "pg_argus"
+# A literal version: release-please's cargo-workspace plugin refuses a member
+# that inherits it.
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "PostgreSQL metrics and logs export over OTLP"
+
+[lib]
+crate-type = ["cdylib"]
+# A unit-test executable would not link: the symbols of PostgreSQL exist only
+# in a server. Code that needs no PostgreSQL is tested in argus-core.
+test = false
+doctest = false
+
+# No default: one of pg18 and pg19 is always named.
+[features]
+pg18 = ["pgrx/pg18"]
+pg19 = ["pgrx/pg19"]
+# Worker functions and fault injection of the server tests. A package never
+# enables it.
+test-hooks = []
+
+[dependencies]
+pgrx = { version = "=0.20.1", default-features = false, features = ["cshim"] }
+
+[lints]
+workspace = true
