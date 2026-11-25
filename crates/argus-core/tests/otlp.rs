@@ -17,7 +17,6 @@ mod common;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::time::Instant;
 
 use argus_core::definition::Compiled;
 use argus_core::otlp::split::{Halves, halve_logs, halve_metrics};
@@ -1497,9 +1496,9 @@ fn many_extra_attributes_take_linear_time() {
             ..ResourceInput::default()
         };
         let runs = (0..3).map(|_| {
-            let started = Instant::now();
+            let started = common::thread_cpu();
             let r = Resource::new(&input);
-            let took = started.elapsed();
+            let took = common::thread_cpu() - started;
             // Each key once, after the two of the table.
             assert_eq!(r.attributes().len(), n + 2);
             took
@@ -1507,10 +1506,7 @@ fn many_extra_attributes_take_linear_time() {
         runs.min().unwrap()
     };
     let (few, many) = (time(500), time(5000));
-    assert!(
-        !common::timing_enforced() || many < few * 25,
-        "500 attributes {few:?}, 5000 {many:?}"
-    );
+    assert!(many < few * 25, "500 attributes {few:?}, 5000 {many:?}");
 }
 
 #[test]

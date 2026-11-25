@@ -16,8 +16,7 @@ use std::time::Duration;
 mod common;
 
 use argus_core::yaml::{Event, Node, events, parse};
-use common::within;
-use rustix::time::{ClockId, clock_gettime};
+use common::{thread_cpu, within};
 
 const YAML: &str = include_str!("fixtures/yaml.json");
 
@@ -1628,15 +1627,6 @@ fn nesting_never_overflows_the_stack() {
             assert!(error_text(input.as_bytes()).contains("nested deeper than 255 levels"));
         }
     });
-}
-
-/// The processor time of this thread, which other processes do not add to.
-fn thread_cpu() -> Duration {
-    let t = clock_gettime(ClockId::ThreadCPUTime);
-    Duration::new(
-        u64::try_from(t.tv_sec).unwrap(),
-        u32::try_from(t.tv_nsec).unwrap(),
-    )
 }
 
 /// The processor time of `parse`, best of three runs.

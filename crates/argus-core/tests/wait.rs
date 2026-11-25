@@ -22,21 +22,12 @@ use std::time::{Duration, Instant};
 mod common;
 
 use argus_core::http::wait::{Interest, Interrupt, TestWait, Wait, Woken};
-use common::{scaled, within};
-use rustix::time::{ClockId, clock_gettime};
+use common::{scaled, thread_cpu, within};
 
 const SLACK: Duration = Duration::from_secs(1);
 
 fn tw() -> Arc<TestWait> {
     Arc::new(TestWait::new().unwrap())
-}
-
-fn thread_cpu() -> Duration {
-    let t = clock_gettime(ClockId::ThreadCPUTime);
-    Duration::new(
-        u64::try_from(t.tv_sec).unwrap(),
-        u32::try_from(t.tv_nsec).unwrap(),
-    )
 }
 
 #[test]

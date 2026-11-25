@@ -19,7 +19,17 @@ use argus_core::result::RunResult;
 use argus_core::snapshot::{Applied, EntryKey, QueryDef, Snapshot};
 use argus_core::value::Value;
 use argus_core::version::PgVersion;
+use rustix::time::{ClockId, clock_gettime};
 use serde_json::Value as Json;
+
+/// The processor time of this thread, which other processes do not add to.
+pub fn thread_cpu() -> Duration {
+    let t = clock_gettime(ClockId::ThreadCPUTime);
+    Duration::new(
+        u64::try_from(t.tv_sec).unwrap(),
+        u32::try_from(t.tv_nsec).unwrap(),
+    )
+}
 
 /// An upper limit on how long something may take. It is enforced only when
 /// `ARGUS_TEST_TIMING` is 1, as in the CI job "timing", and multiplied by the
