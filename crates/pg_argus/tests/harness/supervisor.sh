@@ -6,7 +6,8 @@
 #   BASE   directory of the server: data, lib, log
 #   LIMIT  seconds of the fast stop
 # Start, report, wait for the end of the test, fast stop, immediate stop,
-# SIGKILL for what is left. Exit code 1 if a process is left even then.
+# SIGKILL for what is left. Exit code 1 if a process is left even then, or
+# the shared memory of a killed postmaster could not be removed.
 bin=${1:?} base=${2:?} limit=${3:?}
 data=$base/data
 
@@ -24,6 +25,11 @@ running() {
     [ -r "$data/postmaster.pid" ] && read -r pid <"$data/postmaster.pid"
     [ -n "$pid" ] && [ "$(readlink "/proc/$pid/cwd" 2>/dev/null)" = "$data" ]
 }
+# What went wrong on the way, for the test and on standard error.
+say() {
+    echo "harness: $1" >&2
+    echo "$1" >>"$base/supervisor"
+}
 stop() { # MODE SECONDS
     "$bin/pg_ctl" -D "$data" -m "$1" -t "$2" -w stop >>"$base/stop" 2>&1
 }
@@ -33,9 +39,9 @@ echo "$?"
 while read -r _; do :; done
 
 if running && ! stop fast "$limit"; then
-    echo "harness: the fast stop of $data failed, immediate stop" >&2
+    say "the fast stop of $data failed, immediate stop"
     if running && ! stop immediate 15; then
-        echo "harness: the immediate stop of $data failed, SIGKILL" >&2
+        say "the immediate stop of $data failed, SIGKILL"
     fi
 fi
 # Children of a postmaster that is gone, and one that ignores both stops. A
@@ -52,10 +58,19 @@ while [ -n "$(pids)" ] && [ "$tries" -lt 100 ]; do
 done
 # A postmaster that was killed left its shared memory. The next start of the
 # cluster removes it, and single-user mode is a start without a port.
+# It refuses when the PID of the file belongs to another process now, and then
+# the segments stay: a failure.
+failed=0
 if [ -e "$data/postmaster.pid" ]; then
-    "$bin/postgres" --single -D "$data" -c shared_preload_libraries= postgres \
+    say "the postmaster of $data left its shared memory, single-user clean-up"
+    timeout 60 "$bin/postgres" --single -D "$data" -c shared_preload_libraries= postgres \
         </dev/null >>"$base/single" 2>&1
+    if [ -e "$data/postmaster.pid" ]; then
+        say "the clean-up of $data failed: $(tail -n 3 "$base/single")"
+        failed=1
+    fi
 fi
 left=$(pids)
+[ -n "$left" ] && say "processes are left: $left"
 rm -rf "${base:?}/data" "${base:?}/lib"
-[ -z "$left" ]
+[ -z "$left" ] && [ "$failed" -eq 0 ]

@@ -100,6 +100,7 @@ fn an_aborted_worker_is_a_crash() {
     );
     assert!(found.contains("was terminated by signal 6"), "{found}");
     assert!(found.contains("terminating any other active"), "{found}");
+    server.expect_crash();
 
     // The server goes on, with restart_after_crash, and the log still tells.
     wait_log(&server, "all server processes terminated; reinitializing");
@@ -121,6 +122,7 @@ fn an_exit_code_above_1_is_a_crash() {
     let worker = r#"background worker "pg_argus_test_exit_main" (PID "#;
     assert!(found.contains(worker), "{found}");
     assert!(found.contains("exited with exit code 3"), "{found}");
+    server.expect_crash();
 }
 
 #[test]
@@ -135,6 +137,7 @@ fn a_postmaster_that_ends_by_itself_is_a_failure() {
         found.starts_with("the postmaster ended by itself"),
         "{found}"
     );
+    server.expect_crash();
 }
 
 #[test]
@@ -230,16 +233,29 @@ fn a_port_in_use_is_named() {
     assert!(error.starts_with(&expected), "{error}");
 }
 
+/// The ports of this test lie in the range that the kernel also gives out
+/// (`ip_local_port_range`, 32768 to 60999 by default): a connection of another
+/// test can take one between the probe and the start, so the pair is retried.
 #[test]
 fn a_chosen_port_is_used() {
-    let port = (56700..56900)
-        .find(|port| TcpListener::bind(("127.0.0.1", *port)).is_ok())
-        .expect("a free port");
-    let server = Server::start(&Options {
-        port: Some(port),
-        ..Options::default()
-    });
-    assert_eq!(server.psql("SHOW port").unwrap(), port.to_string());
+    let mut ports = (56700..56900).filter(|port| TcpListener::bind(("127.0.0.1", *port)).is_ok());
+    for _ in 0..5 {
+        let port = ports.next().expect("a free port");
+        let options = Options {
+            port: Some(port),
+            ..Options::default()
+        };
+        let mut started = None;
+        let error = panic_of(|| started = Some(Server::start(&options)));
+        if let Some(server) = started {
+            assert_eq!(server.psql("SHOW port").unwrap(), port.to_string());
+            return;
+        }
+        let error = error.expect("a start or a panic");
+        let taken = format!("port {port} on 127.0.0.1 is in use");
+        assert!(error.starts_with(&taken), "{error}");
+    }
+    panic!("five ports were taken between the probe and the start");
 }
 
 #[test]
@@ -255,11 +271,13 @@ fn a_server_that_does_not_start_shows_its_log() {
 fn a_process_is_found_by_its_title() {
     let mut server = Server::start(&Options::default());
     let name = "logical replication launcher";
-    let pid = server
-        .psql(&format!(
-            "SELECT pid FROM pg_stat_activity WHERE backend_type = '{name}'"
-        ))
-        .unwrap();
+    let query = format!("SELECT pid FROM pg_stat_activity WHERE backend_type = '{name}'");
+    // It starts after the server is ready.
+    let mut pid = String::new();
+    wait_until("the launcher is in pg_stat_activity", || {
+        pid = server.psql(&query).unwrap();
+        !pid.is_empty()
+    });
     assert_eq!(server.worker_pid(name), Some(pid.parse().unwrap()));
     assert_eq!(server.worker_pid("logical replication"), None);
     server.stop("fast");
@@ -369,10 +387,15 @@ fn drop_stops_a_server_that_refuses_the_fast_stop() {
     let checkpointer = server.worker_pid("checkpointer").expect("a checkpointer");
     kill(checkpointer, SIGSTOP);
     let start = Instant::now();
-    drop(server);
+    let report = server.close();
     let elapsed = start.elapsed();
     assert!(elapsed >= Duration::from_secs(2), "{elapsed:?}");
-    assert!(elapsed < Duration::from_secs(30), "{elapsed:?}");
+    // The immediate stop ended it, not the SIGKILL that follows.
+    let path = format!(
+        "the fast stop of {} failed, immediate stop\n",
+        data.display()
+    );
+    assert_eq!(report, path);
     assert!(!any_runs_in(&data));
     assert!(!data.exists());
 }
@@ -385,7 +408,12 @@ fn drop_ends_a_server_that_refuses_every_stop() {
     });
     let data = server.data();
     kill(server.postmaster(), SIGSTOP);
-    drop(server);
+    let report = server.close();
+    let path = format!(
+        "the fast stop of {0} failed, immediate stop\nthe immediate stop of {0} failed, SIGKILL\nthe postmaster of {0} left its shared memory, single-user clean-up\n",
+        data.display()
+    );
+    assert_eq!(report, path);
     assert!(!any_runs_in(&data));
     assert!(!data.exists());
 }
@@ -488,4 +516,95 @@ fn a_wrong_library_is_refused() {
         "set PG_ARGUS_PG_CONFIG",
     ];
     assert!(refused.iter().any(|text| found.contains(text)), "{found}");
+}
+
+/// Each setting that would take the crash lines out of the log file.
+const QUIET: [&str; 6] = [
+    "logging_collector = on",
+    "log_destination = jsonlog",
+    "log_min_messages = fatal",
+    "log_line_prefix = ''",
+    "log_min_messages = log",
+    "log_min_messages = 'warning, postmaster:fatal'",
+];
+
+#[test]
+fn hides_crashes_reads_the_line() {
+    for line in QUIET {
+        assert!(harness::hides_crashes(line).is_some(), "{line}");
+    }
+    for line in [
+        "log_min_messages = error",
+        "log_min_messages = 'debug1' # comment",
+        "LOG_DESTINATION='stderr'",
+        "logging_collector = off",
+        "#logging_collector = on",
+        "log_line_prefix = '%b [%p] '",
+        "work_mem = 5MB",
+        "",
+    ] {
+        assert_eq!(harness::hides_crashes(line), None, "{line}");
+    }
+}
+
+#[test]
+fn a_setting_that_hides_crashes_is_refused() {
+    for line in QUIET {
+        let error = panic_of(|| drop(Server::start(&Options::conf(&[line])))).expect(line);
+        assert!(error.contains("hides crashes"), "{line}: {error}");
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_crash_after_a_reload_to_a_quiet_log_is_found() {
+    let mut server = Server::start(&Options::default());
+    harness::append(
+        &server.data().join("postgresql.conf"),
+        "log_min_messages = fatal\n",
+    );
+    server.kill_postmaster(SIGHUP);
+    wait_until("the reload", || {
+        server.psql("SHOW log_min_messages").as_deref() == Ok("fatal")
+    });
+    let checkpointer = server.worker_pid("checkpointer");
+    harness::start_worker(&server, "pg_argus_test_abort_main");
+    // The crash restart starts a new checkpointer.
+    wait_until("a crash restart", || {
+        let now = server.worker_pid("checkpointer");
+        now.is_some() && now != checkpointer
+    });
+    assert!(crash_lines(&server.log()).is_empty(), "the log has no line");
+    let found = panic_of(|| server.assert_no_crash_restart()).expect("a refusal");
+    assert!(found.contains("hides crashes"), "{found}");
+    server.expect_crash();
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_crash_fails_the_drop() {
+    let found = panic_of(|| {
+        let server = Server::start(&Options::default());
+        harness::start_worker(&server, "pg_argus_test_abort_main");
+        wait_log(&server, "terminating any other active server processes");
+        drop(server);
+    })
+    .expect("a failure of the drop");
+    assert!(found.starts_with("a process crashed"), "{found}");
+    assert!(found.contains("was terminated by signal 6"), "{found}");
+}
+
+#[test]
+fn a_postmaster_that_ends_by_itself_fails_the_drop() {
+    let found = panic_of(|| {
+        let server = Server::start(&Options::default());
+        kill(server.postmaster(), SIGTERM);
+        wait_until("the postmaster ends", || !server.postmaster_alive());
+        drop(server);
+    })
+    .expect("a failure of the drop");
+    assert!(
+        found.starts_with("the postmaster ended by itself"),
+        "{found}"
+    );
 }

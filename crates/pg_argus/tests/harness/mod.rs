@@ -31,6 +31,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime};
@@ -90,7 +91,8 @@ enum State {
 }
 
 /// A running server. `Drop` ends it, deletes its cluster, and deletes its log
-/// unless the test fails.
+/// unless the test fails. Unless `expect_crash` was called, `Drop` also fails
+/// the test when `assert_no_crash_restart` would.
 pub struct Server {
     bin: PathBuf,
     base: PathBuf,
@@ -100,6 +102,10 @@ pub struct Server {
     /// Segments that the cluster was seen to have, its control segment too.
     known: Mutex<BTreeSet<u32>>,
     supervisor: Child,
+    /// The test makes a crash on purpose: `Drop` does not check the log.
+    crash_expected: AtomicBool,
+    /// `close` or `Drop` ended the server.
+    closed: bool,
 }
 
 enum StartError {
@@ -135,6 +141,11 @@ impl Server {
     }
 
     fn create(opts: &Options, cluster: impl Fn(&Path, &Path) -> Command) -> Server {
+        for line in &opts.conf {
+            if let Some(why) = hides_crashes(line) {
+                panic!("the line \"{line}\" hides crashes from the log: {why}");
+            }
+        }
         let bin = bin_dir(opts.major);
         // Another process can take the port between the choice and the start.
         for _ in 0..5 {
@@ -177,6 +188,8 @@ impl Server {
             state: State::Stopped,
             known: Mutex::default(),
             supervisor,
+            crash_expected: AtomicBool::new(false),
+            closed: false,
         };
         let mut status = String::new();
         BufReader::new(stdout)
@@ -284,14 +297,95 @@ impl Server {
     /// crashed, since its start (design 13.2, S1). The server may have been
     /// stopped. An immediate stop hides the exit codes of the processes that
     /// it ends.
+    ///
+    /// It also fails when a setting of the cluster takes crash lines out of
+    /// the log file: see `hides_crashes`.
     pub fn assert_no_crash_restart(&self) {
+        if let Some(found) = self.crash_finding() {
+            panic!("{found}");
+        }
+    }
+
+    /// What `assert_no_crash_restart` finds, if anything.
+    fn crash_finding(&self) -> Option<String> {
+        if let Some(why) = self.quiet_setting() {
+            return Some(format!("a setting of the cluster hides crashes: {why}"));
+        }
         let log = self.log();
         let found = crash_lines(&log);
-        assert!(found.is_empty(), "a process crashed:\n{}", found.join("\n"));
-        assert!(
-            self.state != State::Running || self.postmaster_alive(),
-            "the postmaster ended by itself\n{log}"
-        );
+        if !found.is_empty() {
+            return Some(format!("a process crashed:\n{}", found.join("\n")));
+        }
+        if self.state == State::Running && !self.postmaster_alive() {
+            return Some(format!("the postmaster ended by itself\n{log}"));
+        }
+        None
+    }
+
+    /// The last setting in the configuration files of the data directory that
+    /// hides crashes. `include` directives are not followed. After the end of
+    /// the server, the files are gone and nothing is found.
+    fn quiet_setting(&self) -> Option<String> {
+        let mut last = std::collections::BTreeMap::new();
+        for file in ["postgresql.conf", "postgresql.auto.conf"] {
+            let text = fs::read_to_string(self.data().join(file)).unwrap_or_default();
+            for line in text.lines() {
+                if let Some((name, _)) = setting(line) {
+                    last.insert(name, line.to_owned());
+                }
+            }
+        }
+        last.values().find_map(|line| hides_crashes(line))
+    }
+
+    /// The test makes a process crash, or the postmaster end, on purpose:
+    /// `Drop` does not check the log. `assert_no_crash_restart` still does.
+    pub fn expect_crash(&self) {
+        self.crash_expected.store(true, Ordering::Relaxed);
+    }
+
+    /// Ends the server as `Drop` does, with the same checks, and returns what
+    /// the supervisor reported on the way: a failed fast or immediate stop.
+    pub fn close(mut self) -> String {
+        self.finish()
+    }
+
+    /// Ends the server, once, and checks the log unless a crash is expected.
+    fn finish(&mut self) -> String {
+        self.closed = true;
+        let expected = self.crash_expected.load(Ordering::Relaxed);
+        // Before the end: the end removes the configuration files, and a
+        // postmaster that is gone now ended by itself.
+        let before = if expected { None } else { self.crash_finding() };
+        drop(self.supervisor.stdin.take());
+        let ended = self.supervisor.wait().is_ok_and(|status| status.success());
+        let report = fs::read_to_string(self.base.join("supervisor")).unwrap_or_default();
+        // The log of the stop too: a crash then is still logged, because only
+        // an immediate stop silences it.
+        let after = if expected {
+            None
+        } else {
+            let log = self.log();
+            let found = crash_lines(&log);
+            (!found.is_empty()).then(|| format!("a process crashed:\n{}", found.join("\n")))
+        };
+        let left = format!("a process of {} is left\n{report}", self.data().display());
+        if std::thread::panicking() {
+            if !ended {
+                eprintln!("{left}");
+            }
+            eprintln!("log of the server: {}", self.base.join("log").display());
+            return report;
+        }
+        if let Some(found) = before.or(after) {
+            panic!(
+                "{found}\nlog of the server: {}",
+                self.base.join("log").display()
+            );
+        }
+        let _ = fs::remove_dir_all(&self.base);
+        assert!(ended, "{left}");
+        report
     }
 
     /// Number of POSIX shared memory segments in `/dev/shm` that belong to
@@ -354,15 +448,45 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        drop(self.supervisor.stdin.take());
-        let ended = self.supervisor.wait().is_ok_and(|status| status.success());
-        if std::thread::panicking() {
-            eprintln!("log of the server: {}", self.base.join("log").display());
-        } else {
-            let _ = fs::remove_dir_all(&self.base);
-            assert!(ended, "a process of {} is left", self.data().display());
+        if !self.closed {
+            self.finish();
         }
     }
+}
+
+/// Name, in lower case, and value, without quotes, of a configuration line,
+/// None for a comment or a blank line.
+fn setting(line: &str) -> Option<(String, String)> {
+    let line = line.split('#').next()?.trim();
+    let (name, value) = line
+        .split_once('=')
+        .or_else(|| line.split_once(char::is_whitespace))?;
+    let value = value.trim().trim_matches('\'').trim().to_lowercase();
+    Some((name.trim().to_lowercase(), value))
+}
+
+/// Why a configuration line hides crash lines from the log file that
+/// `assert_no_crash_restart` reads, None if it does not.
+///
+/// The check reads the standard error of the postmaster, in `log`. A
+/// collector or another destination sends the lines elsewhere. The crash lines
+/// are at level LOG, which `fatal` and `panic` hide, and `log` hides ERROR
+/// (`is_log_level_output` of elog.c, 18 and 19). On 19 the setting is a list
+/// by process type, which is refused as a whole. `log_line_prefix` stays,
+/// because tests match the process name it puts in front.
+pub fn hides_crashes(line: &str) -> Option<String> {
+    const LEVELS: [&str; 9] = [
+        "debug5", "debug4", "debug3", "debug2", "debug1", "info", "notice", "warning", "error",
+    ];
+    let (name, value) = setting(line)?;
+    let hides = match name.as_str() {
+        "logging_collector" => !matches!(value.as_str(), "off" | "false" | "no" | "0"),
+        "log_destination" => value != "stderr",
+        "log_min_messages" => !LEVELS.contains(&value.as_str()),
+        "log_line_prefix" => value != "%b [%p]",
+        _ => false,
+    };
+    hides.then(|| format!("{name} = '{value}'"))
 }
 
 /// The lines of a server log that show a crash, or an exit code that the

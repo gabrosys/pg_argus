@@ -462,6 +462,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$PGRX_HOME"
+          failed=0
           for major in 18 19; do
             config=PG${major}_CONFIG
             export PGRX_PG_CONFIG_PATH=${!config}
@@ -476,7 +477,9 @@ jobs:
             # The tests start servers with the library of their own profile,
             # and with the package for those that are ignored without it.
             export PG_ARGUS_PG_CONFIG=$PGRX_PG_CONFIG_PATH PG_ARGUS_PACKAGE=$CARGO_TARGET_DIR/package
-            cargo test "${build[@]}" --no-fail-fast -- --include-ignored
-            cargo test "${build[@]}" --no-fail-fast --release -- --include-ignored
+            # Every run, also after a failure, as --no-fail-fast within one.
+            cargo test "${build[@]}" --no-fail-fast -- --include-ignored || failed=$((failed + 1))
+            cargo test "${build[@]}" --no-fail-fast --release -- --include-ignored || failed=$((failed + 1))
           done
           git diff --exit-code -- Cargo.lock
+          [[ $failed -eq 0 ]] || { echo "::error::$failed test runs failed"; exit 1; }

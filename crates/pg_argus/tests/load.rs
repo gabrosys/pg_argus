@@ -207,5 +207,6 @@ mod hooks {
             server.postmaster()
         );
         assert!(server.log().contains(&fatal), "{}", server.log());
+        server.expect_crash();
     }
 }
