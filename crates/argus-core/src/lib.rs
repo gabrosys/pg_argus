@@ -6,9 +6,11 @@
 
 #![forbid(unsafe_code)]
 
+pub mod clock;
 pub mod convert;
 pub mod definition;
 pub mod gotext;
+pub mod http;
 pub mod pattern;
 pub mod value;
 pub mod version;
