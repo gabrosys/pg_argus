@@ -1,4 +1,8 @@
 //! PostgreSQL array text (design section 6.3).
+//!
+//! The rules follow `parseArray` and `scanLinearArray` of lib/pq v1.12.3
+//! (MIT, `array.go`), which CNPG reads arrays with. The licence notice is in
+//! `THIRD-PARTY-NOTICES`.
 
 use std::borrow::Cow;
 use std::error::Error;
@@ -25,21 +29,14 @@ impl fmt::Display for ArrayError {
 
 impl Error for ArrayError {}
 
-/// Splits array text into its elements.
+/// Splits array text into its elements, refusing more than `max` of them.
+/// The count is checked before an element is read, so the memory held is at
+/// most that of `max` elements.
 ///
 /// # Errors
 ///
 /// Returns why the text is refused.
-pub fn parse_array(src: &str) -> Result<Vec<Option<Cow<'_, str>>>, ArrayError> {
-    parse_array_max(src, usize::MAX)
-}
-
-/// As [`parse_array`], refusing more than `max` elements.
-///
-/// # Errors
-///
-/// Returns why the text is refused.
-pub fn parse_array_max(src: &str, max: usize) -> Result<Vec<Option<Cow<'_, str>>>, ArrayError> {
+pub fn parse_array(src: &str, max: usize) -> Result<Vec<Option<Cow<'_, str>>>, ArrayError> {
     let mut out = Vec::new();
     scan(src, max, |e| {
         out.push(e);

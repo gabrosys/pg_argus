@@ -13,8 +13,10 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use argus_core::convert::array::{ArrayError, parse_array, parse_array_max};
-use argus_core::convert::histogram::{HistogramValue, MAX_BOUNDS, histogram, row_histograms};
+use argus_core::convert::array::{ArrayError, parse_array};
+use argus_core::convert::histogram::{
+    HistogramValue, MAX_BOUNDS, histogram, row_histograms, row_histograms_why,
+};
 use argus_core::convert::{SampleError, labels};
 use argus_core::definition::{CompileOptions, Compiled, Kind, compile, parse_file};
 use argus_core::value::Value;
@@ -25,7 +27,7 @@ const SAMPLES: &str = include_str!("fixtures/samples.json");
 // --- array text ----------------------------------------------------------
 
 fn elements(src: &str) -> Result<Vec<Option<String>>, ArrayError> {
-    parse_array(src).map(|v| v.into_iter().map(|e| e.map(Cow::into_owned)).collect())
+    parse_array(src, 1 << 20).map(|v| v.into_iter().map(|e| e.map(Cow::into_owned)).collect())
 }
 
 fn some(items: &[&str]) -> Result<Vec<Option<String>>, ArrayError> {
@@ -64,11 +66,11 @@ fn arrays_split_into_elements() {
 
 #[test]
 fn arrays_without_escapes_borrow() {
-    let got = parse_array(r#"{a,"b",c\d}"#).unwrap();
+    let got = parse_array(r#"{a,"b",c\d}"#, 8).unwrap();
     assert!(matches!(got[0], Some(Cow::Borrowed("a"))));
     assert!(matches!(got[1], Some(Cow::Borrowed("b"))));
     assert!(matches!(got[2], Some(Cow::Borrowed("c\\d"))));
-    let got = parse_array(r#"{"b\"c"}"#).unwrap();
+    let got = parse_array(r#"{"b\"c"}"#, 8).unwrap();
     assert!(matches!(got[0], Some(Cow::Owned(_))));
 }
 
@@ -118,13 +120,13 @@ fn arrays_of_several_dimensions_are_refused() {
 
 #[test]
 fn arrays_over_the_limit_are_refused() {
-    assert_eq!(parse_array_max("{1,2,3}", 3).unwrap().len(), 3);
+    assert_eq!(parse_array("{1,2,3}", 3).unwrap().len(), 3);
     assert_eq!(
-        parse_array_max("{1,2,3,4}", 3),
+        parse_array("{1,2,3,4}", 3),
         Err(ArrayError::TooManyElements)
     );
-    assert_eq!(parse_array_max("{}", 0).unwrap().len(), 0);
-    assert_eq!(parse_array_max("{1}", 0), Err(ArrayError::TooManyElements));
+    assert_eq!(parse_array("{}", 0).unwrap().len(), 0);
+    assert_eq!(parse_array("{1}", 0), Err(ArrayError::TooManyElements));
 }
 
 // --- histograms ----------------------------------------------------------
@@ -465,7 +467,7 @@ fn a_huge_bounds_array_is_refused_quickly() {
     }
     let big = huge("1", 16 << 20);
     assert_eq!(
-        quickly("parse_array_max", || parse_array_max(&big, MAX_BOUNDS)),
+        quickly("parse_array_max", || parse_array(&big, MAX_BOUNDS)),
         Err(ArrayError::TooManyElements)
     );
 }
@@ -579,7 +581,17 @@ fn a_missing_column_drops_the_histogram() {
         Value::Int(9),
     ];
     let names = ["h", "h_bucket", "h_sum", "h_count", "g"];
-    for missing in 0..4 {
+    // CNPG makes a histogram from the bounds column: without it there is
+    // none to drop. A missing counts, sum or count column drops it.
+    let mut n = names.to_vec();
+    n[0] = "x";
+    assert_eq!(row_of(&c, &n, &all), []);
+    assert!(row_histograms_why(&c, &n, &all).is_empty());
+    for (missing, reason) in [
+        (1, "missing_buckets"),
+        (2, "missing_sum"),
+        (3, "missing_count"),
+    ] {
         let mut n = names.to_vec();
         n[missing] = "x";
         assert_eq!(
@@ -588,9 +600,57 @@ fn a_missing_column_drops_the_histogram() {
             "without {}",
             names[missing]
         );
+        assert_eq!(
+            row_histograms_why(&c, &n, &all)[0].1.as_ref().unwrap_err(),
+            &reason
+        );
     }
     // A row shorter than the columns.
     assert_eq!(row_of(&c, &names, &all[..3]), [(0, None)]);
+}
+
+#[test]
+fn the_reason_of_a_drop_is_named() {
+    let c = built(ONE);
+    let names = ["h", "h_bucket", "h_sum", "h_count", "g"];
+    let why = |bounds: &str, counts: &str, sum: Value<'_>, count: Value<'_>| {
+        let row = [text(bounds), text(counts), sum, count, Value::Int(9)];
+        row_histograms_why(&c, &names, &row).remove(0).1.err()
+    };
+    let (f, i) = (Value::Float(1.5), Value::Int(7));
+    assert_eq!(why("{1,2}", "{1,5}", f, i), None);
+    let big = format!("{{{}1}}", "1,".repeat(512));
+    assert_eq!(why(&big, "{1}", f, i), Some("too_many_bounds"));
+    assert_eq!(why("{1,NaN}", "{1,5}", f, i), Some("nan_bound"));
+    assert_eq!(why("{1,NULL}", "{1,5}", f, i), Some("bounds"));
+    assert_eq!(why("{a}", "{1,5}", f, i), Some("bounds"));
+    assert_eq!(why("{{1}}", "{1}", f, i), Some("bounds"));
+    assert_eq!(why("{1}", "{1,x}", f, i), Some("counts"));
+    assert_eq!(why("{1}", "{1}", Value::Text("x"), i), Some("sum"));
+    assert_eq!(why("{1}", "{1}", f, Value::Text("x")), Some("count"));
+    assert_eq!(why("{1}", "{1}", f, Value::Int(-1)), Some("count_range"));
+    assert_eq!(
+        why("{1}", "{1}", f, Value::Float(-1.0)),
+        Some("count_range")
+    );
+    assert_eq!(
+        why("{1}", "{1}", f, Value::Float(f64::NAN)),
+        Some("count_range")
+    );
+    assert_eq!(
+        why("{1}", "{1}", f, Value::Float(1e20)),
+        Some("count_range")
+    );
+    assert_eq!(
+        why("{1}", "{1}", f, Value::UnixSeconds(-1)),
+        Some("count_range")
+    );
+    let g = i64::MAX.to_string();
+    let counts = format!("{{{g},0,{g},0,{g},0}}");
+    assert_eq!(
+        why("{1,2,3,4,5,6}", &counts, f, Value::Int(0)),
+        Some("bucket_overflow")
+    );
 }
 
 #[test]
@@ -824,10 +884,10 @@ const DIFFERENCES: &[(Why, usize)] = &[
 type Key = (String, Vec<(String, String)>);
 
 /// What a row gave for one metric, and the index of the row.
-type Given<'a> = (&'a Result<HistogramValue, SampleError>, usize);
+type Given<'a> = (&'a Result<HistogramValue, &'static str>, usize);
 
 struct Replay {
-    got: Vec<(Key, Result<HistogramValue, SampleError>, usize)>,
+    got: Vec<(Key, Result<HistogramValue, &'static str>, usize)>,
     rows: Vec<Vec<Owned>>,
     names: Vec<String>,
 }
@@ -853,7 +913,7 @@ fn replay(c: &Compiled, sample: &Json) -> Replay {
                 .map(|(n, v)| (n.clone(), v.to_owned()))
                 .collect();
             pairs.sort();
-            for (n, result) in row_histograms(c, &refs, &values) {
+            for (n, result) in row_histograms_why(c, &refs, &values) {
                 got.push((
                     (c.metrics[n as usize].name.clone(), pairs.clone()),
                     result,
@@ -962,35 +1022,45 @@ fn every_histogram_sample_matches_cnpg() {
                 continue;
             }
             // One row: it may differ for a stated reason.
+            // Each difference has the reason that pg_argus reports for the
+            // drop, and the CNPG side that explains it.
             let why = match (results.as_slice(), expected.as_slice()) {
-                ([(res, row)], [w]) if ok.is_empty() && res.is_err() => {
+                ([(Err(reason), row)], [w]) if ok.is_empty() => {
                     let cells = &r.rows[*row];
                     let count_cell = r
                         .names
                         .iter()
                         .position(|n| n.ends_with("_count"))
                         .map(|i| &cells[i]);
-                    if w.has_nan_bound {
-                        Some(Why::NanBound)
-                    } else if name.starts_with("histogram/length_513") {
-                        Some(Why::TooManyBounds)
-                    } else if count_cell.is_some_and(count_differs) {
-                        Some(Why::CountOutOfRange)
-                    } else if matches!(
-                        name,
-                        "histogram_columns/no_sum_column" | "histogram_columns/no_count_column"
-                    ) {
-                        Some(Why::MissingPart)
-                    } else {
-                        None
+                    match *reason {
+                        "nan_bound" if w.has_nan_bound => Some(Why::NanBound),
+                        "too_many_bounds" if name.starts_with("histogram/length_513") => {
+                            Some(Why::TooManyBounds)
+                        }
+                        "count_range" if count_cell.is_some_and(count_differs) => {
+                            Some(Why::CountOutOfRange)
+                        }
+                        "missing_sum" if name == "histogram_columns/no_sum_column" => {
+                            Some(Why::MissingPart)
+                        }
+                        "missing_count" if name == "histogram_columns/no_count_column" => {
+                            Some(Why::MissingPart)
+                        }
+                        _ => None,
                     }
                 }
-                ([(Ok(h), _)], [a, b])
+                ([(Ok(h), row)], [a, b])
                     if name == "histogram_columns/repeated_bounds"
                         && a.shape == b.shape
-                        && shape(h) != a.shape
-                        && h.bounds.len() == 2 =>
+                        && shape(h) != a.shape =>
                 {
+                    // The bounds are those of the first column `h`.
+                    let first = r.names.iter().position(|n| n == "h").unwrap();
+                    let Owned::Text(t) = &r.rows[*row][first] else {
+                        panic!("the first bounds are not text");
+                    };
+                    assert_eq!(t, "{1,2}");
+                    assert_eq!(&*h.bounds, &[1.0, 2.0]);
                     Some(Why::RepeatedColumn)
                 }
                 _ => None,

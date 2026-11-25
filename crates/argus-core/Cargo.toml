@@ -8,8 +8,13 @@ publish.workspace = true
 description = "PostgreSQL-independent core of pg_argus"
 
 [features]
-# Test helpers shared with integration tests and benches; no code yet.
+# Test helpers shared with integration tests and benches: the reasons of a
+# dropped histogram.
 test-support = []
+
+[[test]]
+name = "histogram"
+required-features = ["test-support"]
 
 [dependencies]
 granit-parser = { version = "=2.2.0", default-features = false, features = ["std", "error_messages"] }

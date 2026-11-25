@@ -7,7 +7,7 @@
 
 use std::cmp::Ordering;
 
-use super::array::scan;
+use super::array::{ArrayError, scan};
 use super::{SampleError, to_float};
 use crate::definition::{Compiled, Kind, Role};
 use crate::gotext;
@@ -29,6 +29,53 @@ pub struct HistogramValue {
     pub sum: f64,
     /// The number of observations: the sum of `buckets`.
     pub count: u64,
+}
+
+/// Why a histogram is dropped; the tests read the name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dropped {
+    /// The bounds column is no text, or its array cannot be read.
+    Bounds,
+    /// The bounds array has more than [`MAX_BOUNDS`] elements.
+    TooManyBounds,
+    /// A bound is NaN.
+    NanBound,
+    /// The counts column is no text, or its array cannot be read, or an
+    /// element is no integer.
+    Counts,
+    /// The sum cannot be converted.
+    Sum,
+    /// The count cannot be converted.
+    Count,
+    /// The count is NaN, infinite, negative or above 2^64 - 1.
+    CountRange,
+    /// The buckets add up to more than 2^64 - 1.
+    BucketOverflow,
+    /// The result has no counts column.
+    MissingBuckets,
+    /// The result has no sum column.
+    MissingSum,
+    /// The result has no count column.
+    MissingCount,
+}
+
+impl Dropped {
+    #[cfg(feature = "test-support")]
+    fn name(self) -> &'static str {
+        match self {
+            Self::Bounds => "bounds",
+            Self::TooManyBounds => "too_many_bounds",
+            Self::NanBound => "nan_bound",
+            Self::Counts => "counts",
+            Self::Sum => "sum",
+            Self::Count => "count",
+            Self::CountRange => "count_range",
+            Self::BucketOverflow => "bucket_overflow",
+            Self::MissingBuckets => "missing_buckets",
+            Self::MissingSum => "missing_sum",
+            Self::MissingCount => "missing_count",
+        }
+    }
 }
 
 /// Builds the histogram of the four columns that hold it: the bounds
@@ -59,11 +106,20 @@ pub fn histogram(
     sum: Value<'_>,
     count: Value<'_>,
 ) -> Result<HistogramValue, SampleError> {
+    build(bounds, counts, sum, count).map_err(|_| SampleError::Conversion)
+}
+
+fn build(
+    bounds: Value<'_>,
+    counts: Value<'_>,
+    sum: Value<'_>,
+    count: Value<'_>,
+) -> Result<HistogramValue, Dropped> {
     // The bounds come first: they are limited, so a huge array ends here
     // before anything else is read.
-    let bounds = read_bounds(array_text(&bounds)?)?;
-    let counts = read_counts(array_text(&counts)?, bounds.len())?;
-    let sum = to_float(&sum)?;
+    let bounds = read_bounds(array_text(&bounds).ok_or(Dropped::Bounds)?)?;
+    let counts = read_counts(array_text(&counts).ok_or(Dropped::Counts)?, bounds.len())?;
+    let sum = to_float(&sum).map_err(|_| Dropped::Sum)?;
     let count = to_count(&count)?;
 
     let mut pairs: Vec<(f64, u64)> = bounds.into_iter().zip(counts).collect();
@@ -91,7 +147,7 @@ pub fn histogram(
     let total = buckets
         .iter()
         .try_fold(0_u64, |acc, n| acc.checked_add(*n))
-        .ok_or(SampleError::Conversion)?;
+        .ok_or(Dropped::BucketOverflow)?;
     Ok(HistogramValue {
         bounds: merged.iter().map(|p| p.0).collect(),
         buckets: buckets.into_boxed_slice(),
@@ -106,14 +162,27 @@ pub fn histogram(
 /// A histogram `h` takes the columns named `h`, `h_bucket`, `h_sum` and
 /// `h_count`, found by name, whatever their definition and position; of a
 /// name that the result repeats, the first column counts. A histogram whose
-/// column is missing is dropped like one that cannot be converted. The other
-/// columns of the row do not depend on the result.
+/// column is missing is dropped like one that cannot be converted, except
+/// that a result with no bounds column gives no entry: CNPG makes a histogram
+/// from that column. The other columns of the row do not depend on the
+/// result.
 #[must_use]
 pub fn row_histograms(
     c: &Compiled,
     columns: &[&str],
     row: &[Value<'_>],
 ) -> Vec<(u32, Result<HistogramValue, SampleError>)> {
+    checked(c, columns, row)
+        .into_iter()
+        .map(|(n, r)| (n, r.map_err(|_| SampleError::Conversion)))
+        .collect()
+}
+
+fn checked(
+    c: &Compiled,
+    columns: &[&str],
+    row: &[Value<'_>],
+) -> Vec<(u32, Result<HistogramValue, Dropped>)> {
     let mut out = Vec::new();
     for (n, metric) in (0_u32..).zip(&c.metrics) {
         if metric.kind != Kind::Histogram {
@@ -127,18 +196,23 @@ pub fn row_histograms(
         else {
             continue;
         };
-        let part = |suffix: &str| {
-            let i = columns
+        // The first column of a name is the one that counts.
+        let find = |suffix: &str| {
+            columns
                 .iter()
-                .position(|name| name.strip_prefix(base) == Some(suffix))?;
-            row.get(i).copied()
+                .position(|name| name.strip_prefix(base) == Some(suffix))
         };
-        let result = match (part(""), part("_bucket"), part("_sum"), part("_count")) {
-            (Some(bounds), Some(counts), Some(sum), Some(count)) => {
-                histogram(bounds, counts, sum, count)
-            }
-            _ => Err(SampleError::Conversion),
-        };
+        let Some(bounds) = find("") else { continue };
+        let cell =
+            |i: Option<usize>, missing: Dropped| i.and_then(|i| row.get(i)).copied().ok_or(missing);
+        let result = (|| {
+            // A short row lacks the bounds like any other part.
+            let bounds = cell(Some(bounds), Dropped::Bounds)?;
+            let counts = cell(find("_bucket"), Dropped::MissingBuckets)?;
+            let sum = cell(find("_sum"), Dropped::MissingSum)?;
+            let count = cell(find("_count"), Dropped::MissingCount)?;
+            build(bounds, counts, sum, count)
+        })();
         out.push((n, result));
     }
     out
@@ -146,27 +220,36 @@ pub fn row_histograms(
 
 /// The text of an array column. pgx gives arrays as text; bytes are read as
 /// text when they are UTF-8, as CNPG reads them.
-fn array_text<'a>(v: &'a Value<'a>) -> Result<&'a str, SampleError> {
+fn array_text<'a>(v: &'a Value<'a>) -> Option<&'a str> {
     match v {
-        Value::Text(t) => Ok(t),
-        Value::Bytes(b) => std::str::from_utf8(b).map_err(|_| SampleError::Conversion),
-        _ => Err(SampleError::Conversion),
+        Value::Text(t) => Some(t),
+        Value::Bytes(b) => std::str::from_utf8(b).ok(),
+        _ => None,
     }
 }
 
 /// `Float64Array.Scan`, with at most [`MAX_BOUNDS`] elements and no NaN.
-fn read_bounds(text: &str) -> Result<Vec<f64>, SampleError> {
+fn read_bounds(text: &str) -> Result<Vec<f64>, Dropped> {
     let mut out = Vec::new();
+    let mut nan = false;
     scan(text, MAX_BOUNDS, |e| {
         match e.as_deref().and_then(gotext::parse_float) {
-            Some(f) if !f.is_nan() => {
+            Some(f) if f.is_nan() => {
+                nan = true;
+                false
+            }
+            Some(f) => {
                 out.push(f);
                 true
             }
-            _ => false,
+            None => false,
         }
     })
-    .map_err(|_| SampleError::Conversion)?;
+    .map_err(|e| match e {
+        ArrayError::TooManyElements => Dropped::TooManyBounds,
+        ArrayError::Rejected if nan => Dropped::NanBound,
+        _ => Dropped::Bounds,
+    })?;
     Ok(out)
 }
 
@@ -174,7 +257,7 @@ fn read_bounds(text: &str) -> Result<Vec<f64>, SampleError> {
 /// elements, with a negative one as 0. Every element is read, so that one that
 /// is no number drops the histogram as in CNPG, but the memory held is that
 /// of the bounds.
-fn read_counts(text: &str, keep: usize) -> Result<Vec<u64>, SampleError> {
+fn read_counts(text: &str, keep: usize) -> Result<Vec<u64>, Dropped> {
     let mut out = Vec::with_capacity(keep);
     scan(text, usize::MAX, |e| {
         // Rust's integer parser takes what Go's `ParseInt(s, 10, 64)` takes:
@@ -187,30 +270,28 @@ fn read_counts(text: &str, keep: usize) -> Result<Vec<u64>, SampleError> {
         }
         true
     })
-    .map_err(|_| SampleError::Conversion)?;
+    .map_err(|_| Dropped::Counts)?;
     Ok(out)
 }
 
 /// The count of a histogram, as `DBToUint64` converts it, except that what
 /// Go would wrap or leave undefined is refused.
-fn to_count(v: &Value<'_>) -> Result<u64, SampleError> {
+fn to_count(v: &Value<'_>) -> Result<u64, Dropped> {
     match v {
         Value::Null => Ok(0),
-        Value::Int(i) | Value::UnixSeconds(i) => {
-            u64::try_from(*i).map_err(|_| SampleError::Conversion)
-        }
+        Value::Int(i) | Value::UnixSeconds(i) => u64::try_from(*i).map_err(|_| Dropped::CountRange),
         Value::Bool(b) => Ok(u64::from(*b)),
         Value::Float(f) => float_count(*f),
-        Value::Text(t) => gotext::parse_uint(t).ok_or(SampleError::Conversion),
+        Value::Text(t) => gotext::parse_uint(t).ok_or(Dropped::Count),
         Value::Bytes(b) => std::str::from_utf8(b)
             .ok()
             .and_then(gotext::parse_uint)
-            .ok_or(SampleError::Conversion),
+            .ok_or(Dropped::Count),
     }
 }
 
 /// A float cut off toward zero, when that is a `u64`.
-fn float_count(f: f64) -> Result<u64, SampleError> {
+fn float_count(f: f64) -> Result<u64, Dropped> {
     /// 2^64, the first float that is no `u64`.
     const LIMIT: f64 = 18_446_744_073_709_551_616.0;
     let t = f.trunc();
@@ -223,5 +304,21 @@ fn float_count(f: f64) -> Result<u64, SampleError> {
         )]
         return Ok(t as u64);
     }
-    Err(SampleError::Conversion)
+    Err(Dropped::CountRange)
+}
+
+/// As [`row_histograms`], with the reason of each drop, for the tests of the
+/// crate.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+#[must_use]
+pub fn row_histograms_why(
+    c: &Compiled,
+    columns: &[&str],
+    row: &[Value<'_>],
+) -> Vec<(u32, Result<HistogramValue, &'static str>)> {
+    checked(c, columns, row)
+        .into_iter()
+        .map(|(n, r)| (n, r.map_err(Dropped::name)))
+        .collect()
 }
