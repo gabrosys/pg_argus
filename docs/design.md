@@ -652,7 +652,7 @@ Every attempt is bounded by `pg_argus.otlp_timeout` and by the time left to the 
 
 | Response | Metrics | Events and server logs |
 |---|---|---|
-| 2xx | Accepted. Points listed in `partial_success` are counted as rejected. A body that cannot be decoded counts as accepted. | Same. The window or file position advances. |
+| 2xx | Accepted. Points listed in `partial_success` are counted as rejected. A body that cannot be decoded counts as accepted. An answer that arrives before the whole request was sent is not accepted, even a 2xx: the request is retried. | Same. The window or file position advances. |
 | 429, 502, 503, 504, connection error, timeout | Retried with exponential backoff and jitter, honouring `Retry-After`, until the deadline in the hand-off slot: the export tick plus 0.9 times the export interval, the same for every request of that export. Then dropped: the next export carries newer cumulative values. | Retried with the same backoff, from 1 s up to 60 s, without a deadline. The window or position does not advance. |
 | 400, 413 | Not retried as such. The request is split in two and each half is sent, recursively, within the same deadline. A single point that is still refused is dropped and counted. | Same splitting. A single record that is still refused is dropped and counted as `rejected`, and the rest go through. |
 | A TLS error | Retried like a connection error, until the deadline. | The export is blocked, as for 401. |
