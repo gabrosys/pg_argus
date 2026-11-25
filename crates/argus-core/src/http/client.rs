@@ -1,6 +1,8 @@
 //! The OTLP HTTP client (design sections 4.6, 9.1, 9.3 and 9.4).
 //!
-//! [`Client::post`] sends one request and returns what the server answered.
+//! [`Client::prepare`] encodes a body once, and [`Client::post`] sends the
+//! result and returns what the server answered, as often as the retry code
+//! needs, without compressing it again.
 //! It is a ureq agent on the connectors of this crate: [`SocketConnector`]
 //! for the socket, [`TlsConnector`] over it for `https`, and the
 //! [`AddressCache`] as the resolver. Nothing in it starts a thread (S2), and
@@ -15,8 +17,11 @@
 //! - A 4xx or 5xx status is a response too: the caller decides (section 9.3).
 //! - `User-Agent: pg_argus/<version>` with the version of this crate, no
 //!   `Accept-Encoding`, and the response header is limited to 16 KiB.
-//! - One idle connection is kept, for the endpoint; one request is in
-//!   flight per process (section 9.1). The request has a `Content-Length`,
+//! - One idle connection is kept, for the endpoint, for [`MAX_IDLE_AGE`]
+//!   (ureq's default of 15 s is shorter than an export interval, which would
+//!   open a connection for every export); whether a kept connection is still
+//!   usable is decided by the connectors, which see a close by the peer,
+//!   and by the peer. One request is in flight per process (section 9.1). The request has a `Content-Length`,
 //!   never `Expect: 100-continue`, and the connection is kept alive.
 //! - The time limit is set on each request from the `timeout` argument and
 //!   covers the lookup, the connection, the handshake, the send and the
@@ -29,7 +34,10 @@
 //! and the OTLP data compresses well at any level. A body that does not
 //! shrink is sent as gzip all the same, which costs 18 bytes and five bytes
 //! per 16 KiB block; so the output never exceeds the input by more than 0.1%
-//! plus 64 bytes. The time compression takes counts against `timeout`.
+//! plus 64 bytes. [`Client::prepare`] does it once per request, outside the
+//! `timeout` of an attempt: the caller counts its time against the deadline.
+//! Should the encoder fail, which a write to memory does not, the request is
+//! sent plain, and its [`Prepared`] says so.
 //!
 //! # Response
 //!
@@ -62,6 +70,7 @@
 //! The text of a cause never holds the URL, its path or a header value, and
 //! has no control character.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::sync::Arc;
@@ -82,7 +91,6 @@ use super::lookup::{AddressCache, LookupError, SharedCache};
 use super::socket::{InterruptMode, SocketConnector, is_interrupted, is_interrupted_io};
 use super::tls::{TlsConnector, TlsError, TlsSettings, tls_error};
 use super::wait::{Interrupt, Wait};
-use crate::clock::Mono;
 
 /// The most bytes of a response body that are read (section 9.1).
 const MAX_BODY: usize = 64 * 1024;
@@ -90,6 +98,12 @@ const MAX_BODY: usize = 64 * 1024;
 const MAX_MESSAGE: usize = 256;
 /// The longest `Retry-After` text that is kept; a date is 29 bytes.
 const MAX_RETRY_AFTER: usize = 128;
+/// How long an idle connection is kept (ureq's default is 15 s). Metrics go
+/// out every export interval, which is longer than that, so the connection
+/// would be new for every export. Ten minutes covers the intervals that make
+/// sense; a peer that closes sooner is noticed when the connection is taken
+/// from the pool, and a new one is made.
+pub const MAX_IDLE_AGE: Duration = Duration::from_secs(600);
 /// The longest cause of a [`PostError`], in characters.
 const MAX_CAUSE: usize = 200;
 /// The most bytes of response header ureq accepts.
@@ -102,6 +116,37 @@ pub enum Compression {
     Gzip,
     /// The protobuf bytes as they are.
     None,
+}
+
+/// How a [`Prepared`] body is encoded, as the `Content-Encoding` says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Encoding {
+    /// `Content-Encoding: gzip`.
+    Gzip,
+    /// No `Content-Encoding`.
+    Identity,
+}
+
+/// A request body as it goes on the wire, made once by [`Client::prepare`]
+/// and sent as often as needed by [`Client::post`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prepared<'a> {
+    bytes: Cow<'a, [u8]>,
+    encoding: Encoding,
+}
+
+impl Prepared<'_> {
+    /// The bytes that are sent.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// How they are encoded.
+    #[must_use]
+    pub const fn encoding(&self) -> Encoding {
+        self.encoding
+    }
 }
 
 /// What a [`Client`] needs to know about its endpoint.
@@ -274,6 +319,7 @@ impl Client {
             .accept_encoding(AutoHeaderValue::None)
             .max_idle_connections(1)
             .max_idle_connections_per_host(1)
+            .max_idle_age(MAX_IDLE_AGE)
             .max_response_header_size(MAX_RESPONSE_HEADER)
             .build();
         let resolver = SharedCache::new(cache.clone());
@@ -294,6 +340,28 @@ impl Client {
         })
     }
 
+    /// Encodes `body` for [`post`](Self::post), once: the compression the
+    /// client was made with, or none.
+    #[must_use]
+    pub fn prepare<'a>(&self, body: &'a [u8]) -> Prepared<'a> {
+        match self.compression {
+            Compression::Gzip => match gzip(body) {
+                Ok(bytes) => Prepared {
+                    bytes: Cow::Owned(bytes),
+                    encoding: Encoding::Gzip,
+                },
+                Err(_) => Prepared {
+                    bytes: Cow::Borrowed(body),
+                    encoding: Encoding::Identity,
+                },
+            },
+            Compression::None => Prepared {
+                bytes: Cow::Borrowed(body),
+                encoding: Encoding::Identity,
+            },
+        }
+    }
+
     /// Sends `body` with `headers` and gives the response.
     ///
     /// `timeout` is the smaller of `pg_argus.otlp_timeout` and the time left
@@ -310,7 +378,7 @@ impl Client {
     pub fn post(
         &self,
         headers: &Headers,
-        body: &[u8],
+        body: &Prepared<'_>,
         timeout: Duration,
         mode: Interrupt,
     ) -> Result<Response, PostError> {
@@ -322,29 +390,14 @@ impl Client {
         if mode == Interrupt::OnShutdown && self.wait.shutdown_requested() {
             return Err(PostError::Shutdown);
         }
-        let start = Mono::now();
-        let compressed;
-        let payload: &[u8] = match self.compression {
-            Compression::Gzip => {
-                compressed = gzip(body).map_err(|_| {
-                    PostError::Protocol(Cause::new("the body cannot be compressed"))
-                })?;
-                &compressed
-            }
-            Compression::None => body,
-        };
-        let left = timeout.saturating_sub(Mono::now().saturating_since(start));
-        if left.is_zero() {
-            return Err(PostError::Timeout(Cause::new("compressing the body")));
-        }
-        self.exchange(headers, payload, left)
+        self.exchange(headers, body, timeout)
             .map_err(|e| classify(e, self.cache.last_error()))
     }
 
     fn exchange(
         &self,
         headers: &Headers,
-        payload: &[u8],
+        body: &Prepared<'_>,
         left: Duration,
     ) -> Result<Response, Error> {
         let mut request = self
@@ -354,13 +407,13 @@ impl Client {
             .timeout_global(Some(left))
             .build()
             .header("Content-Type", "application/x-protobuf");
-        if self.compression == Compression::Gzip {
+        if body.encoding == Encoding::Gzip {
             request = request.header("Content-Encoding", "gzip");
         }
         for (name, value) in headers.iter() {
             request = request.header(name, value);
         }
-        let (parts, mut body) = request.send(payload)?.into_parts();
+        let (parts, mut reply) = request.send(body.as_bytes())?.into_parts();
         let status = parts.status.as_u16();
         let retry_after = parts
             .headers
@@ -378,7 +431,7 @@ impl Client {
                     .next()
                     .is_some_and(|m| m.trim().eq_ignore_ascii_case("application/x-protobuf"))
             });
-        let (rejected, message) = match read_body(&mut body) {
+        let (rejected, message) = match read_body(&mut reply) {
             Some(bytes) if parts.status.is_success() && protobuf => {
                 decode(self.signal, &bytes).unwrap_or((0, None))
             }
@@ -543,6 +596,7 @@ fn classify(error: Error, last_lookup: Option<LookupError>) -> PostError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::Mono;
     use crate::http::socket::Interrupted;
 
     fn io_kind(kind: io::ErrorKind) -> Error {
@@ -750,47 +804,48 @@ mod tests {
         }
     }
 
+    #[derive(Debug)]
+    struct NoWait;
+    impl Wait for NoWait {
+        fn wait(
+            &self,
+            _: Option<std::os::fd::BorrowedFd<'_>>,
+            _: super::super::wait::Interest,
+            _: Duration,
+            _: Interrupt,
+        ) -> io::Result<super::super::wait::Woken> {
+            Ok(super::super::wait::Woken::TimedOut)
+        }
+        fn shutdown_requested(&self) -> bool {
+            true
+        }
+    }
+    #[derive(Debug)]
+    struct NoLookup;
+    impl super::super::lookup::Lookup for NoLookup {
+        fn lookup(
+            &self,
+            _: &super::super::lookup::HostName,
+            _: Duration,
+        ) -> Result<Vec<std::net::IpAddr>, LookupError> {
+            Err(LookupError::NotFound)
+        }
+    }
+    #[derive(Debug)]
+    struct FixedClock;
+    impl crate::clock::Clock for FixedClock {
+        fn now(&self) -> Mono {
+            Mono::from_nanos(1)
+        }
+    }
+
     #[test]
     fn the_mode_goes_back_when_a_call_ends_before_it_starts() {
-        #[derive(Debug)]
-        struct Pending;
-        impl Wait for Pending {
-            fn wait(
-                &self,
-                _: Option<std::os::fd::BorrowedFd<'_>>,
-                _: super::super::wait::Interest,
-                _: Duration,
-                _: Interrupt,
-            ) -> io::Result<super::super::wait::Woken> {
-                Ok(super::super::wait::Woken::TimedOut)
-            }
-            fn shutdown_requested(&self) -> bool {
-                true
-            }
-        }
-        #[derive(Debug)]
-        struct Nothing;
-        impl super::super::lookup::Lookup for Nothing {
-            fn lookup(
-                &self,
-                _: &super::super::lookup::HostName,
-                _: Duration,
-            ) -> Result<Vec<std::net::IpAddr>, LookupError> {
-                Err(LookupError::NotFound)
-            }
-        }
-        #[derive(Debug)]
-        struct Clock;
-        impl crate::clock::Clock for Clock {
-            fn now(&self) -> Mono {
-                Mono::from_nanos(1)
-            }
-        }
-        let wait: Arc<dyn Wait> = Arc::new(Pending);
+        let wait: Arc<dyn Wait> = Arc::new(NoWait);
         let cache = Arc::new(AddressCache::new(
-            Nothing,
-            Clock,
-            Pending,
+            NoLookup,
+            FixedClock,
+            NoWait,
             Duration::from_secs(1),
         ));
         let options = ClientOptions {
@@ -806,14 +861,44 @@ mod tests {
             (Duration::ZERO, Interrupt::Ignore),
             (Duration::from_secs(1), Interrupt::OnShutdown),
         ] {
-            let _ = client.post(&none, b"", timeout, mode);
+            let _ = client.post(&none, &client.prepare(b""), timeout, mode);
             assert_eq!(client.mode.get(), Interrupt::OnShutdown);
         }
         // A pending shutdown does not stop an Ignore call from trying.
         let e = client
-            .post(&none, b"", Duration::from_millis(50), Interrupt::Ignore)
+            .post(
+                &none,
+                &client.prepare(b""),
+                Duration::from_millis(50),
+                Interrupt::Ignore,
+            )
             .unwrap_err();
         assert!(!matches!(e, PostError::Shutdown), "{e:?}");
         assert_eq!(client.mode.get(), Interrupt::OnShutdown);
+    }
+
+    #[test]
+    fn idle_connections_are_kept_for_ten_minutes() {
+        // ureq's pool compares ages on its own clock, so a test cannot move
+        // it (and one that sleeps 16 s is not worth it); the age that the
+        // agent is built with is what is checked.
+        assert_eq!(MAX_IDLE_AGE, Duration::from_secs(600));
+        let wait: Arc<dyn Wait> = Arc::new(NoWait);
+        let cache = Arc::new(AddressCache::new(
+            NoLookup,
+            FixedClock,
+            NoWait,
+            Duration::from_secs(1),
+        ));
+        let options = ClientOptions {
+            endpoint: Endpoint::full("http://127.0.0.1:1/").unwrap(),
+            signal: Signal::Metrics,
+            compression: Compression::None,
+            tls: TlsSettings::default(),
+            otlp_timeout: Duration::from_secs(1),
+        };
+        let client = Client::new(options, wait, cache).unwrap();
+        assert_eq!(client.agent.config().max_idle_age(), MAX_IDLE_AGE);
+        assert!(MAX_IDLE_AGE > Duration::from_secs(16));
     }
 }

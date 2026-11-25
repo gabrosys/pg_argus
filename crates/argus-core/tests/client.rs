@@ -31,7 +31,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use argus_core::clock::{Mono, TestClock};
-use argus_core::http::client::{Client, ClientError, ClientOptions, Compression, PostError};
+use argus_core::http::client::{
+    Client, ClientError, ClientOptions, Compression, Encoding, PostError,
+};
 use argus_core::http::endpoint::{Endpoint, Headers, Signal};
 use argus_core::http::lookup::{AddressCache, HostName, Lookup, LookupError};
 use argus_core::http::tls::{TlsSettings, TlsVersion};
@@ -373,7 +375,12 @@ fn post(
     body: &[u8],
     timeout: Duration,
 ) -> Result<argus_core::http::client::Response, PostError> {
-    c.post(&Headers::default(), body, timeout, Interrupt::OnShutdown)
+    c.post(
+        &Headers::default(),
+        &c.prepare(body),
+        timeout,
+        Interrupt::OnShutdown,
+    )
 }
 
 fn body_of(n: usize) -> Vec<u8> {
@@ -390,7 +397,12 @@ fn the_request_has_the_headers_of_the_client_and_the_configured_ones() {
     let c = client(&f, &s.url("/v1/metrics"));
     let h = Headers::parse("Authorization=Bearer abc,x-team=core").unwrap();
     let r = c
-        .post(&h, &body_of(1000), 5 * SECOND, Interrupt::OnShutdown)
+        .post(
+            &h,
+            &c.prepare(&body_of(1000)),
+            5 * SECOND,
+            Interrupt::OnShutdown,
+        )
         .unwrap();
     assert_eq!(r.status, 200);
     let req = &s.reqs()[0];
@@ -1038,7 +1050,12 @@ fn after_a_shutdown_ignore_still_sends_and_on_shutdown_does_not() {
     f.wait.request_shutdown();
     let start = Instant::now();
     let r = c
-        .post(&Headers::default(), b"last", 2 * SECOND, Interrupt::Ignore)
+        .post(
+            &Headers::default(),
+            &c.prepare(b"last"),
+            2 * SECOND,
+            Interrupt::Ignore,
+        )
         .unwrap();
     assert_eq!(r.status, 200);
     assert!(start.elapsed() < 2 * SECOND);
@@ -1060,7 +1077,12 @@ fn ignore_is_bounded_by_its_timeout() {
     f.wait.request_shutdown();
     let start = Instant::now();
     let e = c
-        .post(&Headers::default(), b"x", ms(300), Interrupt::Ignore)
+        .post(
+            &Headers::default(),
+            &c.prepare(b"x"),
+            ms(300),
+            Interrupt::Ignore,
+        )
         .unwrap_err();
     assert!(matches!(e, PostError::Timeout(_)), "{e:?}");
     assert!(start.elapsed() < ms(900), "{:?}", start.elapsed());
@@ -1078,7 +1100,7 @@ fn shutdown_ends(f: &Fx, c: &Client, body: &[u8], after: Duration) {
     let e = c
         .post(
             &Headers::default(),
-            body,
+            &c.prepare(body),
             20 * SECOND,
             Interrupt::OnShutdown,
         )
@@ -1173,7 +1195,12 @@ fn the_mode_of_a_call_does_not_stay() {
     // An Ignore call that times out must leave the client in the mode that
     // ends a wait on shutdown.
     let e = c
-        .post(&Headers::default(), b"x", ms(100), Interrupt::Ignore)
+        .post(
+            &Headers::default(),
+            &c.prepare(b"x"),
+            ms(100),
+            Interrupt::Ignore,
+        )
         .unwrap_err();
     assert!(matches!(e, PostError::Timeout(_)), "{e:?}");
     shutdown_ends(&f, &c, b"x", ms(200));
@@ -1366,7 +1393,7 @@ fn nothing_secret_is_in_debug_or_errors() {
     let c = client_of(&f, o.clone());
     let h = Headers::parse("Authorization=Bearer s3cr3t-VALUE").unwrap();
     let e = c
-        .post(&h, b"x", 5 * SECOND, Interrupt::OnShutdown)
+        .post(&h, &c.prepare(b"x"), 5 * SECOND, Interrupt::OnShutdown)
         .unwrap_err();
     let shown = [
         format!("{o:?}"),
@@ -1395,4 +1422,40 @@ fn nothing_secret_is_in_debug_or_errors() {
     for text in [format!("{e:?}"), e.to_string()] {
         assert!(!text.contains("token-in-path"), "{text}");
     }
+}
+
+// ---- one compression per request ----
+
+#[test]
+fn a_prepared_body_is_compressed_once_and_sent_as_it_is_each_time() {
+    let _l = lock();
+    let s = Server::start(empty_ok());
+    let f = fx();
+    let body = body_of(50_000);
+    let c = client(&f, &s.url("/"));
+    let p = c.prepare(&body);
+    assert_eq!(p.encoding(), Encoding::Gzip);
+    assert!(p.as_bytes().len() < body.len() / 10);
+    for _ in 0..3 {
+        c.post(&Headers::default(), &p, 5 * SECOND, Interrupt::OnShutdown)
+            .unwrap();
+    }
+    let reqs = s.reqs();
+    assert_eq!(reqs.len(), 3);
+    for r in &reqs {
+        assert_eq!(r.header("content-encoding"), Some("gzip"));
+        assert_eq!(r.body, p.as_bytes(), "the bytes of the first compression");
+        assert_eq!(r.plain(), body);
+    }
+}
+
+#[test]
+fn a_body_without_compression_is_prepared_as_it_is() {
+    let f = fx();
+    let mut o = options("http://127.0.0.1:1/");
+    o.compression = Compression::None;
+    let c = client_of(&f, o);
+    let p = c.prepare(b"abc");
+    assert_eq!(p.encoding(), Encoding::Identity);
+    assert_eq!(p.as_bytes(), b"abc");
 }

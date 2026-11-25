@@ -152,7 +152,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     for _ in 0..2 {
         let line = match client.post(
             &Headers::default(),
-            &[7_u8; 4096],
+            &client.prepare(&[7_u8; 4096]),
             otlp_timeout,
             Interrupt::OnShutdown,
         ) {
