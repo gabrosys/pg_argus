@@ -1604,3 +1604,16 @@ fn end_to_end_a_shutdown_in_a_backoff_ends_it_within_20_ms() {
     }
     assert!(best < ms(20), "{best:?}");
 }
+
+// A clock far in the future must not overflow the date arithmetic: found by
+// fuzzing, which gives any u64 as the time.
+#[test]
+fn retry_after_with_a_two_digit_year_survives_a_far_clock() {
+    for now in [u64::MAX, u64::MAX / 2, 1 << 50, 400_000_000_000] {
+        let _ = parse_retry_after("Sunday, 06-Nov-94 08:49:37 GMT", now);
+    }
+    assert_eq!(
+        parse_retry_after("Sunday, 06-Nov-94 08:49:37 GMT", u64::MAX),
+        Some(Duration::ZERO)
+    );
+}

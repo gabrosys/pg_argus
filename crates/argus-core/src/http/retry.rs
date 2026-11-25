@@ -235,6 +235,9 @@ pub fn parse_retry_after(text: &str, now_unix: u64) -> Option<Duration> {
     Some(Duration::from_secs(u64::try_from(wait).unwrap_or(0)).min(MAX_RETRY_AFTER))
 }
 
+/// The latest year that a two-digit year is resolved against.
+const MAX_CLOCK_YEAR: i64 = 9900;
+
 const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const LONG_WEEKDAYS: [&str; 7] = [
     "Monday",
@@ -318,7 +321,9 @@ fn resolve_two_digit_year(yy: i64, now_unix: u64) -> i64 {
     // The mean year is 31 556 952 s; the error is a day over 50 years, which
     // matters for a date in the very week where the rule turns.
     let years = i64::try_from(now_unix / 31_556_952).unwrap_or(0);
-    let now_year = years.saturating_add(1970);
+    // A clock past the year 9900 is no clock: the date arithmetic below
+    // holds for years under 10 000.
+    let now_year = years.saturating_add(1970).min(MAX_CLOCK_YEAR);
     let century = now_year.saturating_sub(now_year.rem_euclid(100));
     let year = century.saturating_add(yy);
     if year > now_year.saturating_add(50) {
