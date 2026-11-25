@@ -10,7 +10,9 @@ publish.workspace = true
 description = "PostgreSQL metrics and logs export over OTLP"
 
 [lib]
-crate-type = ["cdylib"]
+# The tests load the cdylib. Cargo builds it for them only as a dependency of
+# theirs, which takes a library that can be linked, the rlib.
+crate-type = ["cdylib", "rlib"]
 # A unit-test executable would not link: the symbols of PostgreSQL exist only
 # in a server. Code that needs no PostgreSQL is tested in argus-core.
 test = false

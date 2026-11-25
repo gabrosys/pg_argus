@@ -334,7 +334,8 @@ jobs:
 
   # amd64: PostgreSQL built from source with assertions. `cargo pgrx init` would
   # take the newest minor release, unchecked, so the sources are pinned here and
-  # built with its flags. arm64: the PGDG packages, without assertions.
+  # built with its flags. arm64: the PGDG packages, without assertions, on
+  # a push only, like the job test.
   extension:
     name: extension (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
@@ -344,13 +345,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: amd64
-            os: ubuntu-24.04
-            assertions: "on"
-          - name: arm64
-            os: ubuntu-24.04-arm
-            assertions: "off"
+        include: >-
+          ${{ fromJSON(github.event_name == 'push'
+          && '[{"name":"amd64","os":"ubuntu-24.04","assertions":"on"},{"name":"arm64","os":"ubuntu-24.04-arm","assertions":"off"}]'
+          || '[{"name":"amd64","os":"ubuntu-24.04","assertions":"on"}]') }}
     env:
       CARGO_PGRX_VERSION: 0.20.1
       PG18_VERSION: "18.7"
@@ -473,15 +471,12 @@ jobs:
             cargo clippy -p pg_argus --all-targets --locked --features "pg$major" -- -D warnings
             cargo clippy "${build[@]}" --all-targets -- -D warnings
             cargo doc "${build[@]}" --no-deps
-            cargo build "${build[@]}"
-            cp "$CARGO_TARGET_DIR/debug/libpg_argus.so" "$RUNNER_TEMP/hooks-debug-$major.so"
-            cargo build "${build[@]}" --release
-            cp "$CARGO_TARGET_DIR/release/libpg_argus.so" "$RUNNER_TEMP/hooks-release-$major.so"
             cargo pgrx package -p pg_argus --pg-config "$PGRX_PG_CONFIG_PATH" --no-default-features \
-              --features "pg$major" --out-dir "$CARGO_TARGET_DIR/package"
-            for profile in debug release; do
-              tools/test-extension.sh "$PGRX_PG_CONFIG_PATH" "$CARGO_TARGET_DIR/package" \
-                "$RUNNER_TEMP/hooks-$profile-$major.so" "$CARGO_TARGET_DIR/servers-$profile" 56500
-            done
+              --features "pg$major" --out-dir "$CARGO_TARGET_DIR/package" --cargo=--locked
+            # The tests start servers with the library of their own profile,
+            # and with the package for those that are ignored without it.
+            export PG_ARGUS_PG_CONFIG=$PGRX_PG_CONFIG_PATH PG_ARGUS_PACKAGE=$CARGO_TARGET_DIR/package
+            cargo test "${build[@]}" --no-fail-fast -- --include-ignored
+            cargo test "${build[@]}" --no-fail-fast --release -- --include-ignored
           done
           git diff --exit-code -- Cargo.lock

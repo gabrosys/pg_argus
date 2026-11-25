@@ -28,7 +28,7 @@ pub extern "C-unwind" fn _PG_init() {
         ereport!(
             ERROR,
             PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
-            "pg_argus must be loaded via shared_preload_libraries"
+            "pg_argus must be loaded via \"shared_preload_libraries\""
         );
     }
     guc::register();

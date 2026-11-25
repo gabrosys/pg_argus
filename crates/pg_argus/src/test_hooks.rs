@@ -89,11 +89,28 @@ fn allocate(size: usize) {
     unsafe { dealloc(black_box(alloc(layout)), layout) };
 }
 
-/// Worker that allocates 2^46 bytes.
+/// Worker whose allocations fail, and that makes one.
 #[unsafe(no_mangle)]
 #[pg_guard]
 pub extern "C-unwind" fn pg_argus_test_alloc_main(_arg: pg_sys::Datum) {
-    allocate(1 << 46);
+    // SAFETY: see `allocation_fails`.
+    FAILING_PID.store(unsafe { pg_sys::MyProcPid }, Relaxed);
+    allocate(64);
+}
+
+/// Worker that allocates 2^62 bytes, more than any address space has.
+#[unsafe(no_mangle)]
+#[pg_guard]
+pub extern "C-unwind" fn pg_argus_test_huge_alloc_main(_arg: pg_sys::Datum) {
+    allocate(1 << 62);
+}
+
+/// Control of the crash checks: worker that ends with exit code 3.
+#[unsafe(no_mangle)]
+#[pg_guard]
+pub extern "C-unwind" fn pg_argus_test_exit_main(_arg: pg_sys::Datum) {
+    // SAFETY: on the single thread of a worker that holds nothing of Rust.
+    unsafe { pg_sys::proc_exit(3) };
 }
 
 /// Control of the crash checks: worker that ends by SIGABRT.
