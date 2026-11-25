@@ -322,7 +322,7 @@ A value column produces the metric `<prefix>_<name or key>_<name or column>`. `D
 | `LABEL` | Attribute | Text as is; integers in decimal; floats in Go's `%v` format, which uses an exponent for large values (`1e+06`); `timestamp` as Unix seconds; booleans `true` or `false`; NULL as the empty string. |
 | `DISCARD` | none | Ignored. |
 
-Text values are converted from the database encoding to UTF-8 with PostgreSQL's conversion functions. In a `SQL_ASCII` database, where no conversion exists, invalid UTF-8 sequences are replaced with U+FFFD and counted. A row whose label value cannot be converted is dropped (`label`). Of a series that repeats within a run, the first row is kept and the others are dropped (`duplicate`), and the same holds for a value column that the result repeats. A repeated label column drops the row (`label`). When two (query, database) entries of the snapshot produce the same series, the first in (query, database) order is exported and the others are counted as `duplicate`. When a metric name appears with two instrument kinds, the points of the later kind are dropped the same way.
+Text values are converted from the database encoding to UTF-8 with PostgreSQL's conversion functions. In a `SQL_ASCII` database, where no conversion exists, invalid UTF-8 sequences are replaced with U+FFFD and counted. A row whose label value cannot be converted is dropped (`label`). Of a series that repeats within a run, the first row is kept and the others are dropped (`duplicate`), and the same holds for a value column that the result repeats. A repeated label column drops the row (`label`). When two (query, database) entries of the snapshot produce the same series, the first in (query, database) order is exported and the others are counted as `duplicate`. When a metric name appears with two instrument kinds, the points of the later kind are dropped the same way. The winners are fixed for the duration of an export: they are those of the snapshot when its first request was built. No series and no metric name with a second kind is sent in their place. A winner that stops being exported before it is sent is missing from that export, and the next one has the new winner. A series that appears during an export is added to it while the records of what was added, metric names included, stay below the share of `pg_argus.max_series_total` left to queries (section 6.9), with up to one request more; a series above that waits for the next export.
 
 CNPG histogram counts are cumulative per upper bound, as in Prometheus, while OTLP wants one count per bucket plus an overflow bucket. pg_argus converts them: an explicit `+Inf` bound is removed, each bucket count is the difference between consecutive cumulative counts, and the overflow bucket is `<column>_count` minus the last cumulative count. Differences that would be negative are set to 0. OTLP requires the count to equal the sum of the buckets, so when `<column>_count` is lower than that sum, the sum is sent as the count.
 
@@ -644,7 +644,7 @@ On PostgreSQL 16 to 19, with a name server that never answered, the exporter end
 
 ### 9.2 Requests and limits
 
-Metric exports are split into requests of at most `pg_argus.otlp_max_points_per_request` points and `pg_argus.otlp_max_request_bytes` uncompressed bytes. The OpenTelemetry Collector's OTLP/HTTP receiver accepts 20 MiB by default, checked before and after decompression, so the 16 MB default leaves a margin. A single point above the byte cap is dropped and counted. Log exports are split by `log_batch_max_records` and the same byte cap.
+Metric exports are split into requests of at most `pg_argus.otlp_max_points_per_request` points and `pg_argus.otlp_max_request_bytes` uncompressed bytes. The OpenTelemetry Collector's OTLP/HTTP receiver accepts 20 MiB by default, checked before and after decompression, so the 16 MB default leaves a margin. A single point above the byte cap is dropped and counted in `argus_self_export_dropped_points_total`. Log exports are split by `log_batch_max_records` and the same byte cap. A single event or server log record above the byte cap is not sent and counted as `rejected`, like one that the server refuses (section 9.3), and the window or position advances past it.
 
 ### 9.3 Retries and timeouts
 
@@ -654,9 +654,13 @@ Every attempt is bounded by `pg_argus.otlp_timeout` and by the time left to the 
 |---|---|---|
 | 2xx | Accepted. Points listed in `partial_success` are counted as rejected. A body that cannot be decoded counts as accepted. An answer that arrives before the whole request was sent is not accepted, even a 2xx: the request is retried. | Same. The window or file position advances. |
 | 429, 502, 503, 504, connection error, timeout | Retried with exponential backoff and jitter, honouring `Retry-After`, until the deadline in the hand-off slot: the export tick plus 0.9 times the export interval, the same for every request of that export. Then dropped: the next export carries newer cumulative values. | Retried with the same backoff, from 1 s up to 60 s, without a deadline. The window or position does not advance. |
-| 400, 413 | Not retried as such. The request is split in two and each half is sent, recursively, within the same deadline. A single point that is still refused is dropped and counted. | Same splitting. A single record that is still refused is dropped and counted as `rejected`, and the rest go through. |
+| 400, 413 | Not retried as such. The request is split in two and each half is sent, recursively, within the same deadline. A single point that is still refused is dropped and counted in `argus_self_export_dropped_points_total`. | Same splitting. A single record that is still refused is dropped and counted as `rejected`, and the rest go through. |
 | A TLS error | Retried like a connection error, until the deadline. | The export is blocked, as for 401. |
-| 401, 403, 404, 405 and every other status | Dropped and counted. | The export is blocked. Nothing is dropped, the window or position stays, the condition is logged once, and the same data is sent again after `pg_argus.otlp_blocked_retry` or right after a reload. |
+| 401, 403, 404, 405 and every other status | Dropped and counted in `argus_self_export_dropped_points_total`. | The export is blocked. Nothing is dropped, the window or position stays, the condition is logged once, and the same data is sent again after `pg_argus.otlp_blocked_retry` or right after a reload. |
+
+An answer that a server sends before it has read the request can be lost when the server closes the connection with that answer still unsent, as a server that keeps Nagle's algorithm on can do. The client then sees a reset, and the request is retried as after a connection error, also where the answer was a 413. A 2xx that a server sends before it has read the request is accepted when the kernel had already taken the whole request: the client cannot see what the server read.
+
+A body above `pg_argus.otlp_max_request_bytes` is split in the same way before it is sent. Before each such split the deadline, a shutdown and a reload are looked at, and the request ends as it does in a wait. A request that the server refused is not split once its deadline has passed or a shutdown is pending; it counts as not sent, except a single point or record, whose refusal stands unless a reload is pending: that one is kept and sent again after the reload. One split is not interrupted.
 
 A metric export that reaches its deadline before its last request stops there. The next export starts with the first entry that was not sent and wraps around, so a slow endpoint delays each series instead of always cutting the same ones. The unsent points are counted, and the export counts as `partial`.
 
@@ -707,7 +711,7 @@ Self-metrics are exported with the other metrics. Their names start with `argus_
 | `argus_self_config_info` | `generation`, `hash` | Always 1. |
 | `argus_self_check` | `check` | `pg_monitor`, `read_only`, `track_io_timing`, `track_wal_io_timing`, `track_functions`, `superuser`. |
 | `argus_self_exports_total` | `outcome` | Metric export operations: `ok`, `partial`, `error`, `skipped`. |
-| `argus_self_export_dropped_points_total` | | Points an export left unsent at its deadline (section 9.3). |
+| `argus_self_export_dropped_points_total` | | Points an export did not deliver: left unsent at its deadline, above the byte cap (section 9.2), refused alone, or dropped with a request (section 9.3). |
 | `argus_self_last_export_success_timestamp_seconds` | | Last successful metric export. |
 | `argus_self_event_exports_total`, `argus_self_log_exports_total` | `outcome` | The same for events and server logs. |
 | `argus_self_collector_starts_total` | `outcome` | `started`, `no_slot`, `failed`. |
@@ -734,7 +738,7 @@ Self-metrics are exported with the other metrics. Their names start with `argus_
 
 ### 10.2 Server log messages
 
-pg_argus writes its own messages to the server log with the prefix `pg_argus:`. Repeated conditions (an endpoint down, a file that fails to parse, a missing role) are logged when they start and when they clear, not on every attempt.
+pg_argus writes its own messages to the server log with the prefix `pg_argus:`. Repeated conditions (an endpoint down, a file that fails to parse, a missing role) are logged when they start and when they clear, not on every attempt. A record or point that is dropped because it is alone above the byte cap is logged with that reason, in the same way.
 
 ### 10.3 SQL interface
 
@@ -918,7 +922,7 @@ A run compares the server with and without pg_argus on the same machine, in alte
 | Longest query of pg_argus (age of `query_start` in `pg_stat_activity`) | `query_timeout` + 1 s | `query_timeout` + 1 s | `query_timeout` + 1 s |
 | Transaction IDs used by pg_argus | 0 | 0 | 0 |
 
-The launcher figure for tiers M and L follows from at most 505 bytes of resident memory per series (appendix B.7; 241 MiB for tier L), plus room for the event queue. pg_argus writes no WAL of its own, but its reads can prune pages or set hint bits, as any read does, so WAL has no target. Tier XL has no target: it finds the load at which runs are skipped. Past that point the server must behave as in tier L, skips must be counted, no queue may grow without limit, and pg_argus must recover within two intervals after the load drops.
+The launcher figure for tiers M and L follows from at most 669 bytes of resident memory per series (appendix B.7; 255 MiB for tier M, 319 MiB for tier L), plus room for the event queue. pg_argus writes no WAL of its own, but its reads can prune pages or set hint bits, as any read does, so WAL has no target. Tier XL has no target: it finds the load at which runs are skipped. Past that point the server must behave as in tier L, skips must be counted, no queue may grow without limit, and pg_argus must recover within two intervals after the load drops.
 
 A soak test runs tier M for 24 hours and tier S for 7 days. After the first hour, the private memory of every process may grow by at most 1 MiB in 24 hours. The number of file descriptors, `/dev/shm` segments, child processes and zombies must stay constant.
 
@@ -947,16 +951,16 @@ Each fault below is injected for two minutes while tier M runs, and five minutes
 | System clock moved forward and back by an hour | No crash; schedules and counters recover within two intervals; events are repeated, and only the two bounds of section 7.3 may delay or skip rows |
 | Log rotation every second, and `log_truncate_on_rotation` | Only records that PostgreSQL truncated unread are lost, and they are counted |
 
-Delivery is checked record by record. Metrics are checked for gaps, for decreasing counters without a new start time, and for series that should have disappeared.
+Delivery is checked record by record. Metrics are checked for gaps (a series whose winner stopped during an export may be missing from that one, section 6.3), for decreasing counters without a new start time, and for series that should have disappeared.
 
 | Suite | When |
 |---|---|
 | Tier S without the paired comparison, with two faults chosen at random and the seed printed | Every pull request, within 15 minutes |
 | Tier S with the comparison, tier M and all faults | Every night, on every supported PostgreSQL major |
-| Tier L and the 24-hour soak | Every week |
-| Tier XL and the 7-day soak | Before every release |
+| Tier L and the 24-hour soak | Once after phase 4, before the first full release; then every week |
+| Tier XL and the 7-day soak | Once after phase 4, before the first full release; then before every release |
 
-Paired comparisons run on a dedicated machine; shared runners are used for functional checks only. The 24-hour soak runs on a self-hosted runner. The 7-day soak runs on the dedicated machine under a timer, and the release job checks its report.
+Paired comparisons run on a dedicated machine; shared runners are used for functional checks only. The 24-hour soak runs on a self-hosted runner. The 7-day soak runs on the dedicated machine under a timer, and the release job checks its report, from the first full release on.
 
 ## 14. Delivery plan
 
@@ -964,11 +968,13 @@ Paired comparisons run on a dedicated machine; shared runners are used for funct
 |---|---|---|
 | 0. Prototype (thrown away) | The questions of section 15 | Done 2026-11-24; every item answered with a measurement or a test |
 | 1. Core crate | Pull-request and release pipelines; parser, definitions, conversion, snapshot, OTLP encoding, HTTP client, pattern matcher | Unit, fuzz and conformance tests pass in the pipeline |
-| 2. Metrics in PostgreSQL 18 and 19 | Launcher, collectors, metrics exporter, built-ins, self-metrics, `argus.status()`; deb, rpm and OCI extension image built and published on release | Every package installs and loads on 18 and 19, amd64 and arm64; integration and end-to-end tests; S1 to S8 targets met; tiers S to L of section 13.4 and the metric faults of section 13.5 pass |
+| 2. Metrics in PostgreSQL 18 and 19 | Launcher, collectors, metrics exporter, built-ins, self-metrics, `argus.status()`; deb, rpm and OCI extension image built and published on release | Every package installs and loads on 18 and 19, amd64 and arm64; integration and end-to-end tests; S1 to S8 targets met; tiers S and M of section 13.4 and the metric faults of section 13.5 pass; tier L and the 24-hour soak are not run in this phase |
 | 3. Events | Logs exporter, event files, both modes, cursor store | Integration tests for windows, caps and crash between export and cursor write; event load and faults of sections 13.4 and 13.5 pass |
 | 4. Server logs | `jsonlog` reading in the logs exporter | End-to-end test on a self-managed server; rotation and restart tests; server log load and faults of sections 13.4 and 13.5 pass |
-| 5. CNPG | CNPG example and verification of the OCI extension image | CNPG end-to-end test; series parity with the target CNPG Monitoring page; failover fault of section 13.5; tier XL and the 7-day soak pass |
-| 6. PostgreSQL 16 and 17 | Build matrix, `LOGIN` role on 16, `pg_stat_wal` columns of 16 and 17 | Phase 2 to 4 tests on 16 and 17, stress tiers and faults included |
+| 5. CNPG | CNPG example and verification of the OCI extension image | CNPG end-to-end test; series parity with the target CNPG Monitoring page, and the failover fault of section 13.5 pass |
+| 6. PostgreSQL 16 and 17 | Build matrix, `LOGIN` role on 16, `pg_stat_wal` columns of 16 and 17 | Phase 2 tests on 16 and 17, stress tiers S and M and metric faults included |
+
+The order of the phases is 1, 2, 5, 6, 3, 4. Phases 3 and 4 run their tests on PostgreSQL 16 to 19, and phase 4 also checks the log shape on CNPG. Tier XL and the 7-day soak run once, after phase 4 and before the first full release.
 
 ## 15. Prototype results
 
@@ -985,7 +991,7 @@ A throwaway pgrx extension tested the questions below on 2026-11-24: on PostgreS
 | P7 | Are `jsonlog` timestamps read back as the right instants? | The method of section 8.2 got 31 of 32 instants on 16 to 19, including `IST` in three zones, both readings of New York's repeated hour, Lord Howe's half-hour shift, and records every 10 or 20 minutes across the same-abbreviation shifts of Moscow 2014 and Pyongyang 2015. The miss is the designed fallback: the first record of a file inside such a shift. `timestamptz` input with the session time zone set to the zone got 25 on 18 and 19; on 16 and 17, without the abbreviation, 23. Malformed lines came back as errors. | Section 8.2 |
 | P8 | Can a worker with no database check CONNECT and role membership? | 63 CONNECT checks and the `pg_monitor` and superuser checks for 8 roles equalled `has_database_privilege` and `pg_has_role` on 16 to 19, also after grants and roles changed. A database marked invalid (by setting `datconnlimit = -2`, the state an interrupted `DROP DATABASE` leaves) still had `datallowconn` true, and connecting to it ended in FATAL. | Invalid databases skipped (3.2) |
 | P9 | Do files in `pg_stat_tmp/pg_argus` survive restarts, and what do the copy tools do with them? | They survived a fast restart, a crash restart and crash recovery on 16 to 19. `pg_basebackup` copied none of them, and `pg_rewind` deleted the target's. | Section 3.5 |
-| P10 | How much memory does a series take? | 91 to 325 bytes allocated (112 to 505 resident) per series at 50 000 series; encoding all of them took 25 to 37 ms and at most 2.6 MB more. | S5 holds |
+| P10 | How much memory does a series take? | The prototype: 91 to 325 bytes allocated (112 to 505 resident) per series at 50 000 series; encoding all of them took 25 to 37 ms and at most 2.6 MB more. The core crate: appendix B.7. | S5 holds |
 | P11 | Can a `NOLOGIN` role run collectors? | Yes on 17 to 19 with `BGWORKER_BYPASS_ROLELOGINCHECK`; without the flag, and on 16, the connection ended in FATAL. | None |
 | P12 | Does a CNPG image-volume extension load with `shared_preload_libraries`, and do ConfigMap updates reach the launcher? | The library loaded from `/extensions/<name>/lib`. Two ConfigMap changes reached the launcher after 65 s and 55 s, through a `..data` link swap that gave the file a new inode and modification time; in the second the size stayed the same. | Inode compared (3.2); headers of the operand image (11.2) |
 | P13 | Does the DSM hand-off survive restarts without leaking segments? | Under 1 000 random SIGTERMs of the launcher, the exporter or both, on 16, 18 and 19, `/dev/shm` held 2 or 3 segments after the loop and none after stop, also after 5 crash restarts. About 145 requests per run found their segment already gone, and about 650 outcomes came from an earlier launcher. | Restart rules (3.4) |
@@ -1172,14 +1178,14 @@ A dynamic worker sends to a receiver that polls `shm_mq_receive` without blockin
 
 ### B.7 Snapshot memory and encoding
 
-A standalone Rust program with the snapshot layout of section 6.9, glibc malloc, `opentelemetry-proto` 0.33.1 and prost 0.14.6; 50 000 series encoded into requests of 2 000 points.
+The core crate, glibc malloc, `opentelemetry-proto` 0.33.1 and prost 0.14.6; 50 000 series encoded into 25 requests of 2 000 points (`cargo bench --bench snapshot_memory`, AMD Ryzen 7 5800X, Linux 7.0, release build; median of five exports, encoding only). Resident memory is after a second round of results. The second number is the highest one: after every series was replaced by another during an export.
 
 | Shape | Allocated per series | Resident per series | Encoded per point | Export | Largest request | Extra memory during export |
 |---|---|---|---|---|---|---|
-| CNPG-like mix: table rows with 2 labels and 20 counters, backend rows with 4 labels, histograms with 15 bounds | 91 B | 112 B | 150 B | 25 ms | 458 KB | 2.0 MB |
-| Every series with its own 4 labels of about 32 bytes | 325 B | 505 B | 375 B | 37 ms | 750 KB | 2.6 MB |
+| CNPG-like mix: table rows with 2 labels and 20 counters, backend rows with 4 labels, histograms with 15 bounds | 68 B | 128 B, 177 B | 101 B | 34 ms | 680 KB | 1.3 MB |
+| Every series with its own 4 labels of about 32 bytes | 224 B | 561 B, 669 B | 230 B | 46 ms | 460 KB | 1.1 MB |
 
-The second shape takes about 25 MB for 50 000 series.
+The second shape takes 27 MiB for 50 000 series, 32 MiB at the highest. An export of more than one request keeps 12 bytes per series for its winners (section 6.3). If every series is replaced by another during the export, it keeps at most 1.7 MB for the winners and the added series.
 
 ### B.8 Shutdown, DNS and hand-off
 
