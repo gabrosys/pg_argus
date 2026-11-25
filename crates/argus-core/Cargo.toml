@@ -31,6 +31,10 @@ required-features = ["test-support"]
 name = "transport"
 required-features = ["test-support"]
 
+[[test]]
+name = "socket"
+required-features = ["test-support"]
+
 # The program that tests/container.rs traces.
 [[example]]
 name = "lookup"

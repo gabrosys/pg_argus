@@ -1,0 +1,544 @@
+//! The socket transport of the HTTP client (design section 9.1).
+//!
+//! [`SocketConnector`] is a ureq [`Connector`] that opens a non-blocking
+//! TCP socket and [`SocketTransport`] is its [`Transport`]. Every wait goes
+//! through [`Wait`], so that a shutdown ends a connect, a send or a receive
+//! at once: PostgreSQL installs its signal handlers with `SA_RESTART`, and
+//! a blocking read would not return. The crate has no `unsafe` code, so the
+//! sockets are made with `rustix`.
+//!
+//! The transport never blocks in a system call: it sends and receives with
+//! `MSG_DONTWAIT`, waits when the call says `EAGAIN`, and sends with
+//! `MSG_NOSIGNAL`, so that a closed peer is an error and never a `SIGPIPE`
+//! for the exporter.
+//!
+//! # Interrupt mode
+//!
+//! A send normally stops on shutdown, but the last send of the logs
+//! exporter, made after SIGTERM, must not (section 9.1). ureq passes no
+//! such option to a transport, so the connector holds it in a cell shared
+//! with the client, [`InterruptMode`]. The client sets it before each call
+//! and a transport reads it at each wait, so that the mode of the request in
+//! flight applies. The process has one request in flight (section 9.1), so
+//! nothing races on it.
+//!
+//! # Errors
+//!
+//! A shutdown ends a call with an [`Error::Io`] whose source is
+//! [`Interrupted`]; [`is_interrupted`] and [`is_interrupted_io`] recognise
+//! it. After any error the transport is closed and [`Transport::is_open`]
+//! says no.
+
+use std::fmt;
+use std::io;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use rustix::io::Errno;
+use rustix::net::{
+    AddressFamily, RecvFlags, SendFlags, Shutdown, SocketFlags, SocketType, connect, recv, send,
+    socket_with, sockopt,
+};
+use ureq::config::Config;
+use ureq::unversioned::transport::time::{Duration as UDuration, Instant as UInstant};
+use ureq::unversioned::transport::{
+    Buffers, ConnectionDetails, Connector, LazyBuffers, NextTimeout, ShutdownHandle, Transport,
+};
+use ureq::{Error, Timeout};
+
+use super::wait::{Interest, Interrupt, Wait, Woken};
+use crate::clock::Mono;
+
+/// The least time one address gets, as in ureq's own TCP transport.
+const MIN_PER_ADDRESS: Duration = Duration::from_millis(10);
+
+const ON_SHUTDOWN: u8 = 0;
+const IGNORE: u8 = 1;
+
+/// The interrupt mode of the request in flight, shared between a
+/// [`SocketConnector`] and the client that drives it.
+///
+/// Cloning gives another handle to the same cell. The default is
+/// [`Interrupt::OnShutdown`]. The client sets the mode before each call
+/// and every wait of that call reads it; the process has one request in
+/// flight, so a set and a wait never race.
+#[derive(Debug, Clone, Default)]
+pub struct InterruptMode(Arc<AtomicU8>);
+
+impl InterruptMode {
+    /// Sets the mode for the calls that follow.
+    pub fn set(&self, mode: Interrupt) {
+        let v = match mode {
+            Interrupt::OnShutdown => ON_SHUTDOWN,
+            Interrupt::Ignore => IGNORE,
+        };
+        self.0.store(v, Ordering::SeqCst);
+    }
+
+    /// The mode now set.
+    #[must_use]
+    pub fn get(&self) -> Interrupt {
+        match self.0.load(Ordering::SeqCst) {
+            IGNORE => Interrupt::Ignore,
+            _ => Interrupt::OnShutdown,
+        }
+    }
+}
+
+/// The transport stopped because a shutdown is pending.
+///
+/// It is the source of the [`io::Error`] in an [`Error::Io`]; test for it
+/// with [`is_interrupted`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Interrupted;
+
+impl fmt::Display for Interrupted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("operation interrupted by a shutdown request")
+    }
+}
+
+impl std::error::Error for Interrupted {}
+
+fn interrupted() -> Error {
+    Error::Io(io::Error::other(Interrupted))
+}
+
+/// Whether `error` is the end of a call by a shutdown.
+#[must_use]
+pub fn is_interrupted(error: &Error) -> bool {
+    match error {
+        Error::Io(e) => is_interrupted_io(e),
+        Error::Other(e) => e.is::<Interrupted>(),
+        _ => false,
+    }
+}
+
+/// Whether `error` is the end of a call by a shutdown, as an [`io::Error`]:
+/// the form in which ureq returns a failure while a response body is read.
+#[must_use]
+pub fn is_interrupted_io(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|e| e.is::<Interrupted>())
+}
+
+/// A ureq [`Connector`] that opens non-blocking TCP sockets and waits through
+/// a [`Wait`].
+///
+/// It is the first connector of a chain: it ignores a connection that a
+/// previous connector made, and it never makes a TLS or proxy connection.
+#[derive(Debug)]
+pub struct SocketConnector<W: Wait> {
+    wait: Arc<W>,
+    interrupt: InterruptMode,
+}
+
+impl<W: Wait> SocketConnector<W> {
+    /// A connector that waits through `wait`, in mode
+    /// [`Interrupt::OnShutdown`] until the client says otherwise.
+    #[must_use]
+    pub fn new(wait: Arc<W>) -> Self {
+        Self {
+            wait,
+            interrupt: InterruptMode::default(),
+        }
+    }
+
+    /// The cell of the interrupt mode, to keep with the client.
+    #[must_use]
+    pub fn interrupt_mode(&self) -> InterruptMode {
+        self.interrupt.clone()
+    }
+}
+
+/// The descriptor, shared weakly with ureq so that it can shut the
+/// connection down from another handle.
+#[derive(Debug)]
+struct Sock(OwnedFd);
+
+impl ShutdownHandle for Sock {
+    fn shutdown(&self) {
+        // An error means that the connection is already down.
+        let _ = rustix::net::shutdown(&self.0, Shutdown::Both);
+    }
+}
+
+impl<W: Wait> Connector<()> for SocketConnector<W> {
+    type Out = SocketTransport<W>;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails,
+        _chained: Option<()>,
+    ) -> Result<Option<Self::Out>, Error> {
+        let mode = self.interrupt.get();
+        let fd = connect_any(&*self.wait, mode, details)?;
+        let sock = Arc::new(Sock(fd));
+        let shutdown: Weak<dyn ShutdownHandle> = Arc::downgrade(&sock) as Weak<dyn ShutdownHandle>;
+        (details.register_shutdown)(shutdown)?;
+        let config = details.config;
+        Ok(Some(SocketTransport {
+            sock,
+            buffers: LazyBuffers::new(config.input_buffer_size(), config.output_buffer_size()),
+            wait: self.wait.clone(),
+            interrupt: self.interrupt.clone(),
+            closed: false,
+        }))
+    }
+}
+
+/// The share of `total` for the address at `weight` of `total_weight`.
+///
+/// ureq gives each address a part of the time of the whole connect, in a
+/// geometric series that sums to the whole: for 10 s and 4 addresses, 5.33 s,
+/// 2.67 s, 1.33 s and 0.67 s, never less than 10 ms (`try_connect_with` in
+/// ureq 3.5.2, `src/unversioned/transport/tcp.rs`, after curl's design).
+fn share(total: Duration, weight: f64, total_weight: f64) -> Duration {
+    let secs = total.as_secs_f64() * weight / total_weight;
+    Duration::from_millis((secs * 1000.0) as u64).max(MIN_PER_ADDRESS)
+}
+
+/// Whether a failed connect concerns the address only, so that the next one
+/// may work: refused, or rejected by routing, as ureq's own transport
+/// decides (`is_addr_specific_error`, ureq 3.5.2).
+fn is_addr_specific(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::NetworkDown
+            | io::ErrorKind::AddrNotAvailable
+    )
+}
+
+fn elapsed(start: UInstant, now: UInstant) -> Duration {
+    match (start, now) {
+        (UInstant::Exact(a), UInstant::Exact(b)) => b.saturating_duration_since(a),
+        _ => Duration::ZERO,
+    }
+}
+
+/// Tries the addresses in order, as ureq's TCP transport does: the time is
+/// split in a geometric series, an address that was refused or is
+/// unreachable leaves its share to the next, and the last error is the one
+/// reported. A timeout reports the reason of `details.timeout` once its
+/// whole time has passed.
+fn connect_any<W: Wait>(
+    wait: &W,
+    mode: Interrupt,
+    details: &ConnectionDetails,
+) -> Result<OwnedFd, Error> {
+    let n = i32::try_from(details.addrs.len()).unwrap_or(i32::MAX);
+    let total_weight = 2.0 * (1.0 - 0.5_f64.powi(n));
+    let mut weight = 1.0_f64;
+    let mut last: Option<Error> = None;
+    for addr in details.addrs.iter() {
+        let per_addr = details
+            .timeout
+            .not_zero()
+            .map(|t| share(*t, weight, total_weight));
+        match connect_one(wait, mode, *addr, per_addr, details.config) {
+            Ok(fd) => return Ok(fd),
+            Err(Error::Io(e)) if is_addr_specific(&e) => {
+                last = Some(Error::Io(e));
+                // The weight stays: the address used no time (as ureq).
+                continue;
+            }
+            Err(e @ Error::Timeout(_)) => {
+                let now = (details.current_time)();
+                if elapsed(details.now, now) > *details.timeout.after {
+                    return Err(Error::Timeout(details.timeout.reason));
+                }
+                last = Some(e);
+            }
+            Err(e) => return Err(e),
+        }
+        weight /= 2.0;
+    }
+    Err(last.unwrap_or_else(|| {
+        Error::Io(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            "connection refused",
+        ))
+    }))
+}
+
+fn connect_one<W: Wait>(
+    wait: &W,
+    mode: Interrupt,
+    addr: std::net::SocketAddr,
+    limit: Option<Duration>,
+    config: &Config,
+) -> Result<OwnedFd, Error> {
+    if mode == Interrupt::OnShutdown && wait.shutdown_requested() {
+        return Err(interrupted());
+    }
+    let family = if addr.is_ipv4() {
+        AddressFamily::INET
+    } else {
+        AddressFamily::INET6
+    };
+    let fd = socket_with(
+        family,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+        None,
+    )
+    .map_err(io_error)?;
+    match connect(&fd, &addr) {
+        Ok(()) => {}
+        // A connect that a signal interrupted goes on in the background, as
+        // one in progress does.
+        Err(Errno::INPROGRESS | Errno::INTR) => {
+            let deadline = deadline(limit);
+            match wait_for(wait, &fd, Interest::Write, deadline, mode)? {
+                Step::Ready => {}
+                Step::TimedOut => return Err(Error::Timeout(Timeout::Connect)),
+            }
+            if let Err(e) = sockopt::socket_error(&fd).map_err(io_error)? {
+                return Err(io_error(e));
+            }
+        }
+        Err(e) => return Err(io_error(e)),
+    }
+    if config.no_delay() {
+        sockopt::set_tcp_nodelay(&fd, true).map_err(io_error)?;
+    }
+    Ok(fd)
+}
+
+fn io_error(e: Errno) -> Error {
+    Error::Io(io::Error::from(e))
+}
+
+/// The monotonic point `after` from now; none means as far as the clock
+/// goes.
+fn deadline(after: Option<Duration>) -> Mono {
+    Mono::now().saturating_add(after.unwrap_or(Duration::MAX))
+}
+
+enum Step {
+    Ready,
+    TimedOut,
+}
+
+/// Waits for `fd` until `deadline`. The caller has just seen `EAGAIN`, so a
+/// deadline that has passed is a timeout, without a wait.
+fn wait_for<W: Wait>(
+    wait: &W,
+    fd: &OwnedFd,
+    interest: Interest,
+    deadline: Mono,
+    mode: Interrupt,
+) -> Result<Step, Error> {
+    let left = deadline.saturating_since(Mono::now());
+    if left.is_zero() {
+        return Ok(Step::TimedOut);
+    }
+    match wait.wait(Some(fd.as_fd()), interest, left, mode) {
+        Ok(Woken::Ready) => Ok(Step::Ready),
+        Ok(Woken::TimedOut) => Ok(Step::TimedOut),
+        Ok(Woken::Shutdown) => Err(interrupted()),
+        Err(e) => Err(Error::Io(e)),
+    }
+}
+
+/// A connected, non-blocking TCP socket as a ureq [`Transport`].
+///
+/// It never blocks outside [`Wait`]. After an error it is closed for good.
+#[derive(Debug)]
+pub struct SocketTransport<W: Wait> {
+    sock: Arc<Sock>,
+    buffers: LazyBuffers,
+    wait: Arc<W>,
+    interrupt: InterruptMode,
+    closed: bool,
+}
+
+impl<W: Wait> SocketTransport<W> {
+    fn close(&mut self) {
+        self.closed = true;
+        self.sock.shutdown();
+    }
+
+    fn send_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), Error> {
+        let mode = self.interrupt.get();
+        let deadline = deadline(exact(timeout.after));
+        let out = self.buffers.output();
+        let Some(data) = out.get(..amount) else {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "more output than the buffer holds",
+            )));
+        };
+        let mut sent = 0;
+        while let Some(rest) = data.get(sent..).filter(|r| !r.is_empty()) {
+            if mode == Interrupt::OnShutdown && self.wait.shutdown_requested() {
+                return Err(interrupted());
+            }
+            match send(
+                &self.sock.0,
+                rest,
+                SendFlags::NOSIGNAL | SendFlags::DONTWAIT,
+            ) {
+                Ok(0) => return Err(Error::Io(io::ErrorKind::WriteZero.into())),
+                Ok(n) => sent = sent.saturating_add(n),
+                Err(Errno::INTR) => {}
+                Err(Errno::AGAIN) => {
+                    match wait_for(&*self.wait, &self.sock.0, Interest::Write, deadline, mode)? {
+                        Step::Ready => {}
+                        Step::TimedOut => return Err(Error::Timeout(timeout.reason)),
+                    }
+                }
+                Err(e) => return Err(io_error(e)),
+            }
+        }
+        Ok(())
+    }
+
+    fn fill_input(&mut self, timeout: NextTimeout) -> Result<bool, Error> {
+        let mode = self.interrupt.get();
+        let deadline = deadline(exact(timeout.after));
+        let buf = self.buffers.input_append_buf();
+        loop {
+            if mode == Interrupt::OnShutdown && self.wait.shutdown_requested() {
+                return Err(interrupted());
+            }
+            match recv(&self.sock.0, &mut *buf, RecvFlags::DONTWAIT) {
+                Ok((n, _)) => {
+                    self.buffers.input_appended(n);
+                    return Ok(n > 0);
+                }
+                Err(Errno::INTR) => {}
+                Err(Errno::AGAIN) => {
+                    match wait_for(&*self.wait, &self.sock.0, Interest::Read, deadline, mode)? {
+                        Step::Ready => {}
+                        Step::TimedOut => return Err(Error::Timeout(timeout.reason)),
+                    }
+                }
+                Err(e) => return Err(io_error(e)),
+            }
+        }
+    }
+}
+
+/// The time of `d`, or none when it never ends.
+fn exact(d: UDuration) -> Option<Duration> {
+    match d {
+        UDuration::Exact(d) => Some(d),
+        UDuration::NotHappening => None,
+    }
+}
+
+impl<W: Wait> AsFd for SocketTransport<W> {
+    /// The socket, to read its options. Reading from or writing to it
+    /// directly bypasses the waits of the transport.
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.sock.0.as_fd()
+    }
+}
+
+impl<W: Wait> Transport for SocketTransport<W> {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        &mut self.buffers
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), Error> {
+        let timeout = timeout.for_write();
+        if timeout.after.is_zero() {
+            self.close();
+            return Err(Error::Timeout(timeout.reason));
+        }
+        let result = self.send_output(amount, timeout);
+        if result.is_err() {
+            self.close();
+        }
+        result
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, Error> {
+        let timeout = timeout.for_read();
+        if timeout.after.is_zero() {
+            self.close();
+            return Err(Error::Timeout(timeout.reason));
+        }
+        let result = self.fill_input(timeout);
+        if result.is_err() {
+            self.close();
+        }
+        result
+    }
+
+    /// Open when the peer has not closed it and sent nothing: a byte
+    /// waiting on an idle connection is data that nobody asked for, so the
+    /// connection is not reused. The probe peeks without blocking and
+    /// consumes nothing.
+    fn is_open(&mut self) -> bool {
+        if self.closed {
+            return false;
+        }
+        let mut probe = [0_u8; 1];
+        let open = loop {
+            match recv(
+                &self.sock.0,
+                &mut probe,
+                RecvFlags::PEEK | RecvFlags::DONTWAIT,
+            ) {
+                Err(Errno::AGAIN) => break true,
+                Err(Errno::INTR) => {}
+                // Data, end of input or an error.
+                Ok(_) | Err(_) => break false,
+            }
+        };
+        if !open {
+            self.close();
+        }
+        open
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ms(d: Duration) -> u128 {
+        d.as_millis()
+    }
+
+    #[test]
+    fn four_addresses_share_ten_seconds_as_ureq_documents() {
+        let total = Duration::from_secs(10);
+        let total_weight = 2.0 * (1.0 - 0.5_f64.powi(4));
+        let shares: Vec<u128> = [1.0, 0.5, 0.25, 0.125]
+            .iter()
+            .map(|w| ms(share(total, *w, total_weight)))
+            .collect();
+        assert_eq!(shares, [5333, 2666, 1333, 666]);
+    }
+
+    #[test]
+    fn one_address_gets_the_whole_time() {
+        let total = Duration::from_secs(7);
+        assert_eq!(share(total, 1.0, 2.0 * (1.0 - 0.5)), total);
+    }
+
+    #[test]
+    fn a_share_is_not_below_10_ms() {
+        let total = Duration::from_millis(20);
+        let total_weight = 2.0 * (1.0 - 0.5_f64.powi(8));
+        assert_eq!(share(total, 1.0 / 128.0, total_weight), MIN_PER_ADDRESS);
+    }
+
+    #[test]
+    fn the_mode_cell_is_shared_by_its_clones() {
+        let a = InterruptMode::default();
+        let b = a.clone();
+        assert_eq!(b.get(), Interrupt::OnShutdown);
+        a.set(Interrupt::Ignore);
+        assert_eq!(b.get(), Interrupt::Ignore);
+        b.set(Interrupt::OnShutdown);
+        assert_eq!(a.get(), Interrupt::OnShutdown);
+    }
+}

@@ -2,4 +2,5 @@
 
 pub mod getent;
 pub mod lookup;
+pub mod socket;
 pub mod wait;
