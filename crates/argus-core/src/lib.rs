@@ -12,6 +12,7 @@ pub mod definition;
 pub mod gotext;
 pub mod http;
 pub mod pattern;
+pub mod result;
 pub mod value;
 pub mod version;
 pub mod yaml;

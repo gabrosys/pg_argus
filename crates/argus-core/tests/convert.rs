@@ -12,25 +12,13 @@
 use std::collections::BTreeMap;
 
 use argus_core::convert::{ResultPlan, RowError, SampleError, labels, number};
-use argus_core::definition::{CompileOptions, Compiled, Kind, Role, compile, parse_file};
+use argus_core::definition::{Compiled, Kind, Role};
 use argus_core::value::Value;
 use serde_json::Value as Json;
 
-const SAMPLES: &str = include_str!("fixtures/samples.json");
+mod common;
 
-fn options() -> CompileOptions {
-    CompileOptions {
-        prefix: "cnpg".to_owned(),
-        exclude_metrics: Vec::new(),
-        max_labels: 32,
-    }
-}
-
-fn built(yaml: &str) -> Compiled {
-    let file = parse_file(yaml.as_bytes()).unwrap();
-    let (key, q) = file.queries.into_iter().next().unwrap();
-    compile(&key, &q, &options()).unwrap()
-}
+use common::{Owned, bits, built, cnpg_labels, compiled, owned, query_runs, samples};
 
 fn column<'a>(c: &'a Compiled, name: &str) -> &'a argus_core::definition::CompiledColumn {
     c.columns.iter().find(|m| &*m.name == name).unwrap()
@@ -336,86 +324,6 @@ fn columns_without_a_number_give_no_sample() {
 
 // --- the samples of CNPG -------------------------------------------------
 
-/// A value of `samples.json`, owning its text.
-enum Owned {
-    Null,
-    Int(i64),
-    Float(f64),
-    Bool(bool),
-    Unix(i64),
-    Text(String),
-    Bytes(Vec<u8>),
-}
-
-impl Owned {
-    fn as_value(&self) -> Value<'_> {
-        match self {
-            Self::Null => Value::Null,
-            Self::Int(i) => Value::Int(*i),
-            Self::Float(f) => Value::Float(*f),
-            Self::Bool(b) => Value::Bool(*b),
-            Self::Unix(s) => Value::UnixSeconds(*s),
-            Self::Text(s) => Value::Text(s),
-            Self::Bytes(b) => Value::Bytes(b),
-        }
-    }
-}
-
-fn base64(text: &str) -> Vec<u8> {
-    let mut out = Vec::new();
-    let (mut acc, mut bits) = (0_u32, 0);
-    for b in text.bytes().filter(|b| *b != b'=') {
-        let d = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => panic!("not base64: {text}"),
-        };
-        acc = (acc << 6) | u32::from(d);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(u8::try_from((acc >> bits) & 0xff).unwrap());
-        }
-    }
-    out
-}
-
-/// The bytes of a string of `samples.json`: text, or `{"base64": ...}`.
-fn raw(v: &Json) -> Vec<u8> {
-    match v.as_str() {
-        Some(s) => s.as_bytes().to_vec(),
-        None => base64(v["base64"].as_str().unwrap()),
-    }
-}
-
-fn bits(hex: &Json) -> f64 {
-    f64::from_bits(u64::from_str_radix(hex.as_str().unwrap(), 16).unwrap())
-}
-
-/// A Go `string` that is not UTF-8 reaches the converters as bytes: the host
-/// checks the encoding before it makes a `Value::Text`.
-fn owned(v: &Json) -> Owned {
-    if v.is_null() {
-        return Owned::Null;
-    }
-    let (tag, inner) = v.as_object().unwrap().iter().next().unwrap();
-    match tag.as_str() {
-        "int64" => Owned::Int(inner.as_i64().unwrap()),
-        "float64" => Owned::Float(bits(inner)),
-        "bool" => Owned::Bool(inner.as_bool().unwrap()),
-        "time" => Owned::Unix(inner[0].as_i64().unwrap()),
-        "string" => match String::from_utf8(raw(inner)) {
-            Ok(s) => Owned::Text(s),
-            Err(e) => Owned::Bytes(e.into_bytes()),
-        },
-        "bytes" => Owned::Bytes(raw(inner)),
-        other => panic!("unknown Go type {other}"),
-    }
-}
-
 /// One exported sample: the metric, its instrument, its labels sorted by
 /// name, and the bits of its value.
 type Series = (String, &'static str, Vec<(String, String)>, u64);
@@ -428,18 +336,7 @@ fn expected(sample: &Json) -> Vec<Series> {
             "gauge" => "gauge",
             _ => continue,
         };
-        let mut l: Vec<(String, String)> = m["labels"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|p| {
-                (
-                    String::from_utf8(raw(&p[0])).unwrap(),
-                    String::from_utf8(raw(&p[1])).unwrap(),
-                )
-            })
-            .collect();
-        l.sort();
+        let l = cnpg_labels(m);
         out.push((
             m["name"].as_str().unwrap().to_owned(),
             kind,
@@ -581,47 +478,15 @@ fn explained(why: Why, got: &[Series], want: &[Series], drops: &Drops) -> bool {
 /// has another number of columns than the result.
 const COUNTS: (usize, usize, usize, usize) = (526, 69, 19, 3774);
 
-/// Whether CNPG runs the query: there is no predicate, or its first row has a
-/// true value (`sql.NullBool`, which converts as `driver.Bool`). A predicate
-/// that fails is an error of the run, and the sample is skipped before.
-fn query_runs(predicate: &Json) -> bool {
-    if predicate.is_null() {
-        return true;
-    }
-    let rows = predicate["rows"].as_array().unwrap();
-    if predicate["columns"].as_array().unwrap().len() != 1 {
-        return false;
-    }
-    let Some(first) = rows.first() else {
-        return false;
-    };
-    match owned(&first[0]) {
-        Owned::Bool(b) => b,
-        Owned::Int(i) => i == 1,
-        Owned::Text(t) => argus_core::gotext::parse_bool(&t) == Some(true),
-        Owned::Bytes(b) => {
-            std::str::from_utf8(&b)
-                .ok()
-                .and_then(argus_core::gotext::parse_bool)
-                == Some(true)
-        }
-        _ => false,
-    }
-}
-
 #[test]
 fn every_scalar_sample_matches_cnpg() {
-    let samples: Json = serde_json::from_str(SAMPLES).unwrap();
+    let samples = samples();
     let (mut compared, mut skipped, mut no_run, mut rows) = (0, 0, 0, 0);
     let mut problems = Vec::new();
     let mut seen_exceptions = BTreeMap::new();
     for sample in samples.as_array().unwrap() {
         let name = sample["name"].as_str().unwrap();
-        let (Some(yaml), true, true) = (
-            sample["yaml"].as_str(),
-            sample["decode_errors"].is_null(),
-            sample["error"].is_null(),
-        ) else {
+        let Some(c) = compiled(sample) else {
             skipped += 1;
             continue;
         };
@@ -629,18 +494,6 @@ fn every_scalar_sample_matches_cnpg() {
             no_run += 1;
             continue;
         }
-        let Ok(file) = parse_file(yaml.as_bytes()) else {
-            skipped += 1;
-            continue;
-        };
-        let Some((key, q)) = file.queries.into_iter().next() else {
-            skipped += 1;
-            continue;
-        };
-        let Ok(c) = compile(&key, &q, &options()) else {
-            skipped += 1;
-            continue;
-        };
         if sample["columns"].as_array().unwrap().len() != c.expected_columns {
             skipped += 1;
             continue;
