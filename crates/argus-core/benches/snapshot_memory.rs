@@ -7,7 +7,13 @@
 //! highest resident growth of the two rounds and their exports. Each one runs
 //! in a child process of its own, so that the resident figures of one do not
 //! carry the heap of another. With `--bench` and a scenario name only that
-//! scenario runs: `mix`, `own-labels`, `mix-500k`.
+//! scenario runs: `mix`, `own-labels`, `mix-500k`, `bytes`,
+//! `wide-histograms`.
+//!
+//! `bytes` asserts that `Snapshot::bytes_total` is what the snapshot has
+//! allocated, to the byte. `wide-histograms` offers 50 000 histograms of 512
+//! bounds and asserts that the snapshot stays within its byte limit (design
+//! section 4.3).
 //!
 //! The counting allocator below is the only `unsafe` code of the crate. It
 //! sits in this bench target and never in the library, which forbids it.
@@ -37,8 +43,8 @@ use std::time::{Duration, Instant};
 
 use argus_core::definition::{CompileOptions, Compiled, compile, parse_file};
 use argus_core::otlp::{Cursor, Encoder, Resource, ResourceInput};
-use argus_core::result::{Limits, RunBuilder};
-use argus_core::snapshot::{Applied, EntryKey, QueryDef, Snapshot};
+use argus_core::result::{Limits, RunBuilder, RunResult};
+use argus_core::snapshot::{Applied, EntryKey, QueryDef, RunFailure, Snapshot};
 use argus_core::value::Value;
 
 /// The system allocator, counting what is live, its peak and the calls.
@@ -126,7 +132,7 @@ fn resident() -> usize {
     pages * 4096
 }
 
-const FILE_KEYS: [&str; 4] = ["mix", "own-labels", "mix-500k", "all"];
+const SCENARIOS: [&str; 5] = ["mix", "own-labels", "mix-500k", "bytes", "wide-histograms"];
 
 /// The label names of [`Kind::Own`], 10 bytes each as in real queries.
 const OWN_LABELS: [&str; 4] = ["tablespace", "schemaname", "clientaddr", "backend_id"];
@@ -529,14 +535,242 @@ fn scenario(name: &str) {
     }
 }
 
+/// The result of a run that gave `rows`.
+fn result(c: &Compiled, names: &[&str], rows: &[Vec<Cell>]) -> RunResult {
+    let limits = Limits {
+        max_series: 1_000_000,
+        max_label_len: 1024,
+    };
+    let mut b = RunBuilder::new(c, limits);
+    b.columns(names).unwrap();
+    for cells in rows {
+        let values: Vec<Value<'_>> = cells
+            .iter()
+            .map(|c| match c {
+                Cell::Text(s) => Value::Text(s),
+                Cell::Int(i) => Value::Int(*i),
+                Cell::Float(f) => Value::Float(*f),
+            })
+            .collect();
+        assert!(b.row(&values).is_continue());
+    }
+    b.finish()
+}
+
+/// An array of `n` numbers, for the bounds and the cumulative counts of a
+/// histogram.
+fn array(n: usize) -> String {
+    let list: Vec<String> = (0..n).map(|i| i.to_string()).collect();
+    format!("{{{}}}", list.join(","))
+}
+
+/// Every kind of allocation that a series has.
+const BYTES_QUERIES: [(&str, &str); 3] = [
+    (
+        "shared",
+        "shared:\n  query: q\n  metrics:\n  - l: {usage: LABEL}\n  - m: {usage: LABEL}\n  - c: {usage: COUNTER}\n  - g: {usage: GAUGE}\n  - h: {usage: HISTOGRAM}\n",
+    ),
+    (
+        "single",
+        "single:\n  query: q\n  metrics:\n  - c: {usage: COUNTER}\n",
+    ),
+    (
+        "long",
+        "long:\n  query: q\n  metrics:\n  - l: {usage: LABEL}\n  - g: {usage: GAUGE}\n",
+    ),
+];
+
+/// The rows of a query of [`BYTES_QUERIES`].
+fn bytes_rows(query: &str, round: usize) -> (Vec<&'static str>, Vec<Vec<Cell>>) {
+    let text = |s: String| Cell::Text(s);
+    match query {
+        "shared" => {
+            let rows = (0..500).map(|i| {
+                let array = array((i * 7 + round) % 60);
+                // Some labels are empty, and some values are not a number.
+                let first = "x".repeat(i % 40);
+                let counter = if (i + round).is_multiple_of(3) {
+                    f64::NAN
+                } else {
+                    i as f64
+                };
+                vec![
+                    text(first),
+                    text(i.to_string()),
+                    Cell::Float(counter),
+                    Cell::Float(f64::NAN),
+                    text(array.clone()),
+                    text(array),
+                    Cell::Float(1.0),
+                    Cell::Int(1_000_000),
+                ]
+            });
+            (
+                vec!["l", "m", "c", "g", "h", "h_bucket", "h_sum", "h_count"],
+                rows.collect(),
+            )
+        }
+        "single" => (vec!["c"], vec![vec![Cell::Float(f64::NAN)]]),
+        _ => {
+            let rows = (0..300 - 100 * round).map(|i| {
+                let label = format!("{i:0width$}", width = 1024 - i % 5);
+                vec![text(label), Cell::Float(1.0)]
+            });
+            (vec!["l", "g"], rows.collect())
+        }
+    }
+}
+
+/// [`Snapshot::bytes_total`] is the allocated size, to the byte.
+fn bytes() {
+    println!("== bytes: the count of the snapshot and what it allocates");
+    let compiled: Vec<(EntryKey, Arc<QueryDef>, Compiled)> = BYTES_QUERIES
+        .iter()
+        .map(|(query, yaml)| {
+            let c = compiled(yaml);
+            (EntryKey::new(*query, "a"), Arc::new(QueryDef::new(&c)), c)
+        })
+        .collect();
+    let mut snapshot = Snapshot::new(100_000);
+    for (key, def, _) in &compiled {
+        snapshot.hold(key.clone(), Arc::clone(def));
+    }
+    let empty = live();
+    let check = |snapshot: &Snapshot, when: &str| {
+        let (counted, allocated) = (snapshot.bytes_total(), live() - empty);
+        println!(
+            "{when}: {counted} B counted, {allocated} B allocated, {} series",
+            snapshot.series_total()
+        );
+        assert_eq!(counted, allocated, "{when}");
+    };
+    // The texts are not made in the loop: they would be counted.
+    for (round, when) in ["first round", "second round", "third round"]
+        .into_iter()
+        .enumerate()
+    {
+        for (key, def, c) in &compiled {
+            let r = {
+                let (names, rows) = bytes_rows(&key.query, round);
+                result(c, &names, &rows)
+            };
+            let applied = snapshot.apply(key, &def.fingerprint, 1, r);
+            assert_eq!(applied, Applied::Replaced);
+        }
+        check(&snapshot, when);
+    }
+    let (key, def, c) = &compiled[0];
+    let _ = snapshot.fail(key, &def.fingerprint, RunFailure::Error);
+    check(&snapshot, "after a failure");
+    snapshot.set_max_bytes(1);
+    let r = {
+        let (names, rows) = bytes_rows("shared", 40);
+        result(c, &names, &rows)
+    };
+    let applied = snapshot.apply(key, &def.fingerprint, 1, r);
+    assert_eq!(applied, Applied::Capped);
+    check(&snapshot, "after a capped result");
+}
+
+/// 50 000 histograms of 512 bounds, 8.3 KB each, in 50 entries.
+fn wide_histograms() {
+    const ENTRIES: usize = 50;
+    const PER_ENTRY: usize = 1_000;
+    println!("== wide-histograms: {ENTRIES} entries of {PER_ENTRY} histograms of 512 bounds");
+    let c = compiled(&Kind::Histogram.yaml("hist"));
+    let def = Arc::new(QueryDef::new(&c));
+    let columns = Kind::Histogram.columns();
+    let names: Vec<&str> = columns.iter().map(String::as_str).collect();
+    let keys: Vec<EntryKey> = (0..ENTRIES)
+        .map(|i| EntryKey::new("hist", format!("db{i:02}")))
+        .collect();
+    let mut snapshot = Snapshot::new(50_000);
+    for key in &keys {
+        snapshot.hold(key.clone(), Arc::clone(&def));
+    }
+    let empty = live();
+    let mut memory = Resident {
+        start: resident(),
+        highest: 0,
+    };
+    reset_peak();
+    let mut largest_result = 0;
+    // The second round has all entries again, and the third one smaller
+    // results that all fit.
+    for (round, per_entry) in [PER_ENTRY, PER_ENTRY, 100].into_iter().enumerate() {
+        let (mut replaced, mut capped, mut time) = (0, 0, Duration::ZERO);
+        for key in &keys {
+            let before = live();
+            // The result row by row, as the launcher has it, so that the peak
+            // is the snapshot and one result.
+            let limits = Limits {
+                max_series: PER_ENTRY,
+                max_label_len: 1024,
+            };
+            let mut b = RunBuilder::new(&c, limits);
+            b.columns(&names).unwrap();
+            let array = array(512);
+            for i in 0..per_entry {
+                let name = format!("hist_{}_{i:06}", key.database);
+                let values = [
+                    Value::Text(&key.database),
+                    Value::Text(&name),
+                    Value::Text(&array),
+                    Value::Text(&array),
+                    Value::Float(1.0),
+                    Value::Int(1_000_000 + round as i64),
+                ];
+                assert!(b.row(&values).is_continue());
+            }
+            let r = b.finish();
+            drop(array);
+            largest_result = largest_result.max(live() - before);
+            let started = Instant::now();
+            match snapshot.apply(key, &def.fingerprint, 1, r) {
+                Applied::Replaced => replaced += 1,
+                Applied::Capped => capped += 1,
+                Applied::Outdated => panic!("outdated"),
+            }
+            time += started.elapsed();
+            assert!(snapshot.bytes_total() <= Snapshot::DEFAULT_MAX_BYTES);
+            assert_eq!(snapshot.bytes_total(), live() - empty);
+        }
+        println!(
+            "round {round}: {replaced} results of {per_entry} replaced, {capped} capped; \
+             {} series, {} B counted and allocated ({:.1} MiB); apply {:.1} ms in all",
+            snapshot.series_total(),
+            snapshot.bytes_total(),
+            mib(snapshot.bytes_total()),
+            ms(time)
+        );
+        memory.note("after the round", PER_ENTRY * ENTRIES);
+    }
+    let highest = peak() - empty;
+    println!(
+        "peak allocated: {highest} B ({:.1} MiB), with one result of {largest_result} B \
+         ({:.1} MiB); all 50 000 would take {:.1} MiB",
+        mib(highest),
+        mib(largest_result),
+        mib(largest_result * ENTRIES)
+    );
+    // One result is in memory besides the snapshot. Building it also takes the
+    // table that its series come from, and a row.
+    let slack = 1024 * 1024;
+    assert!(highest <= Snapshot::DEFAULT_MAX_BYTES + largest_result + slack);
+    let growth = memory.highest;
+    assert!(growth < S5_BYTES, "S5: {growth} B is not below 96 MiB");
+}
+
 fn main() {
     let arg = std::env::args().skip(1).find(|a| !a.starts_with("--"));
     match arg.as_deref() {
-        Some(name) if FILE_KEYS.contains(&name) && name != "all" => scenario(name),
+        Some("bytes") => bytes(),
+        Some("wide-histograms") => wide_histograms(),
+        Some(name) if SCENARIOS.contains(&name) => scenario(name),
         Some(other) if other != "all" => panic!("unknown scenario {other}"),
         _ => {
             let exe = std::env::current_exe().unwrap();
-            for name in ["mix", "own-labels", "mix-500k"] {
+            for name in SCENARIOS {
                 let status = Command::new(&exe).arg(name).status().unwrap();
                 assert!(status.success(), "scenario {name} failed: {status}");
                 println!();

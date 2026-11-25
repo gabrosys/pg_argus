@@ -136,6 +136,13 @@ impl LabelSet {
         self.text.get(start..end)
     }
 
+    /// The bytes that the set allocates.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.text
+            .len()
+            .saturating_add(size_of_val::<[u32]>(&self.ends))
+    }
+
     /// The values in YAML order.
     pub fn iter(&self) -> impl Iterator<Item = &str> + '_ {
         (0..self.len()).filter_map(|i| self.get(i))

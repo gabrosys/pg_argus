@@ -32,6 +32,13 @@ pub struct HistogramValue {
     pub count: u64,
 }
 
+impl HistogramValue {
+    /// The bytes that the bounds and buckets allocate.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        size_of_val::<[f64]>(&self.bounds).saturating_add(size_of_val::<[u64]>(&self.buckets))
+    }
+}
+
 /// Why a histogram is dropped; the tests read the name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Dropped {

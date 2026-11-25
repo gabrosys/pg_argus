@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use argus_core::convert::LabelSet;
+use argus_core::convert::histogram::HistogramValue;
 use argus_core::definition::{Compiled, Kind, MetricDef};
 use argus_core::result::{Dropped, Limits, RunBuilder, RunResult, SampleValue, Series};
 use argus_core::snapshot::{
@@ -1268,6 +1269,463 @@ fn an_entry_without_series_that_is_over_the_limit_gets_none() {
     }
     assert_eq!(o.s.series_total(), 0);
     assert_eq!(apply_first(&mut o, "0", 3, 1), Applied::Capped);
+}
+
+// --- bytes -------------------------------------------------------------------
+
+/// Two labels, and a counter, a gauge and a histogram for each row.
+const ROW: &str = "q:\n  query: q\n  metrics:\n  - l: {usage: LABEL}\n  - m: {usage: LABEL}\n  - c: {usage: COUNTER}\n  - g: {usage: GAUGE}\n  - h: {usage: HISTOGRAM}\n";
+
+/// What a series takes besides its labels and what hangs on its sample.
+const SERIES: usize = 32;
+/// What a set of labels takes besides its text and 4 bytes per label.
+const LABELS: usize = 48;
+/// What a histogram takes besides 8 bytes per bound and bucket.
+const HISTOGRAM: usize = 48;
+/// What a counter takes more when its value is NaN.
+const NAN_COUNTER: usize = 24;
+
+fn histogram_bytes(h: &HistogramValue) -> usize {
+    HISTOGRAM + 8 * (h.bounds.len() + h.buckets.len())
+}
+
+fn label_bytes(l: &LabelSet) -> usize {
+    LABELS + l.iter().map(str::len).sum::<usize>() + 4 * l.len()
+}
+
+/// The documented size of an entry that holds `series`.
+fn bytes_of(c: &Compiled, series: &[Series]) -> usize {
+    let mut sets = BTreeMap::new();
+    let mut bytes = 0;
+    for s in series {
+        sets.insert(Arc::as_ptr(&s.labels), label_bytes(&s.labels));
+        bytes += SERIES;
+        bytes += match &s.value {
+            SampleValue::Histogram(h) => histogram_bytes(h),
+            SampleValue::Number(v)
+                if v.is_nan() && c.metrics[s.metric as usize].kind == Kind::Counter =>
+            {
+                NAN_COUNTER
+            }
+            SampleValue::Number(_) => 0,
+        };
+    }
+    bytes + sets.values().sum::<usize>()
+}
+
+/// The size of what the snapshot exports of each entry, counted afresh.
+fn exported_bytes(s: &Snapshot) -> BTreeMap<EntryKey, usize> {
+    let mut entries: BTreeMap<EntryKey, usize> = BTreeMap::new();
+    let mut sets = BTreeMap::new();
+    for e in s.iter() {
+        let bytes = entries.entry(e.key.clone()).or_default();
+        *bytes += SERIES;
+        *bytes += match e.value {
+            SampleRef::Histogram(h) => histogram_bytes(h),
+            SampleRef::Number(v) if v.is_nan() && e.metric.kind == Kind::Counter => NAN_COUNTER,
+            SampleRef::Number(_) => 0,
+        };
+        let labels = e.position().labels;
+        if sets
+            .insert((e.key.clone(), Arc::as_ptr(&labels)), ())
+            .is_none()
+        {
+            *bytes += label_bytes(&labels);
+        }
+    }
+    entries
+}
+
+/// A run of [`ROW`] with a row for each of `labels`, a histogram of `bounds`
+/// bounds in each.
+fn row_run(c: &Compiled, labels: &[[String; 2]], counter: f64, bounds: usize) -> RunResult {
+    let list = |f: &dyn Fn(usize) -> usize| {
+        let items: Vec<String> = (0..bounds).map(|i| f(i).to_string()).collect();
+        format!("{{{}}}", items.join(","))
+    };
+    let (edges, counts) = (list(&|i| i), list(&|i| i));
+    let rows: Vec<Vec<Value<'_>>> = labels
+        .iter()
+        .map(|[l, m]| {
+            vec![
+                Value::Text(l),
+                Value::Text(m),
+                Value::Float(counter),
+                Value::Float(f64::NAN),
+                Value::Text(&edges),
+                Value::Text(&counts),
+                Value::Float(1.0),
+                Value::Int(1000),
+            ]
+        })
+        .collect();
+    run(
+        c,
+        &["l", "m", "c", "g", "h", "h_bucket", "h_sum", "h_count"],
+        &rows,
+    )
+}
+
+/// `n` rows of labels that begin with `prefix`.
+fn labels(prefix: &str, n: usize) -> Vec<[String; 2]> {
+    (0..n)
+        .map(|i| [format!("{prefix}{i}"), "m".to_owned()])
+        .collect()
+}
+
+#[test]
+fn the_default_limit_is_64_mib() {
+    assert_eq!(Snapshot::DEFAULT_MAX_BYTES, 64 * 1024 * 1024);
+    let c = built(COUNTER);
+    let text = "x".repeat(1024);
+    let rows: Vec<String> = (0..65_000).map(|i| format!("{i:08}{text}")).collect();
+    let rows: Vec<(&str, f64)> = rows.iter().map(|l| (l.as_str(), 1.0)).collect();
+    let mut b = RunBuilder::new(
+        &c,
+        Limits {
+            max_series: 100_000,
+            max_label_len: 2048,
+        },
+    );
+    b.columns(&["l", "c"]).unwrap();
+    for (l, v) in &rows {
+        assert!(b.row(&[Value::Text(l), Value::Float(*v)]).is_continue());
+    }
+    let r = b.finish();
+    assert!(bytes_of(&c, &r.series) > Snapshot::DEFAULT_MAX_BYTES);
+    let mut s = Snapshot::new(1_000_000);
+    assert_eq!(
+        s.hold_and_apply(key("q", "a"), def(&c), 1, r.clone()),
+        Applied::Capped
+    );
+    s.set_max_bytes(bytes_of(&c, &r.series));
+    assert_eq!(
+        s.hold_and_apply(key("q", "a"), def(&c), 1, r),
+        Applied::Replaced
+    );
+}
+
+#[test]
+fn the_bytes_are_those_of_what_is_stored() {
+    let c = built(ROW);
+    let d = def(&c);
+    let mut s = Snapshot::new(1000);
+    assert_eq!(s.bytes_total(), 0);
+    // Three series of one row share a set of 2 labels of 6 bytes together;
+    // the histogram has 3 bounds (and 4 buckets).
+    let r = row_run(&c, &labels("row_", 1), 1.0, 3);
+    s.hold_and_apply(key("q", "a"), Arc::clone(&d), 1, r);
+    let row = 3 * 32 + (48 + 6 + 8) + (48 + 24 + 32);
+    assert_eq!(s.bytes_total(), row);
+    // A NaN counter has a state of its own, a NaN gauge has none.
+    let r = row_run(&c, &labels("row_", 1), f64::NAN, 3);
+    s.hold_and_apply(key("q", "a"), Arc::clone(&d), 2, r);
+    assert_eq!(s.bytes_total(), row + 24);
+    // An entry that is not exported keeps its bytes.
+    s.fail(&key("q", "a"), &c.fingerprint, RunFailure::Error);
+    assert_eq!(s.bytes_total(), row + 24);
+    // Ten rows elsewhere, then nothing.
+    let r = row_run(&c, &labels("row_", 10), 1.0, 0);
+    s.hold_and_apply(key("q", "b"), Arc::clone(&d), 2, r);
+    let no_bounds = 3 * 32 + (48 + 6 + 8) + (48 + 8);
+    assert_eq!(s.bytes_total(), row + 24 + 10 * no_bounds);
+    let r = row_run(&c, &[], 1.0, 0);
+    s.hold_and_apply(key("q", "b"), Arc::clone(&d), 3, r);
+    assert_eq!(s.bytes_total(), row + 24);
+    s.retain(&|k, _| &*k.database != "a");
+    assert_eq!(s.bytes_total(), 0);
+}
+
+#[test]
+fn a_label_set_is_counted_once_however_it_is_shared() {
+    let c = built(ROW);
+    let mut s = Snapshot::new(1000);
+    let r = row_run(&c, &labels("row_", 100), 1.0, 1);
+    // Each set is that of three series that are not next to each other.
+    assert!(!Arc::ptr_eq(&r.series[0].labels, &r.series[1].labels));
+    let want = bytes_of(&c, &r.series);
+    s.hold_and_apply(key("q", "a"), def(&c), 1, r.clone());
+    assert_eq!(s.bytes_total(), want);
+    // Each series with a set of its own.
+    let mut own = r;
+    for series in &mut own.series {
+        series.labels = Arc::new(LabelSet::clone(&series.labels));
+    }
+    let sets: usize = own.series.iter().map(|s| label_bytes(&s.labels)).sum();
+    s.hold_and_apply(key("q", "a"), def(&c), 2, own.clone());
+    assert_eq!(s.bytes_total(), want - sets / 3 + sets);
+    // That the caller has them too makes no difference.
+    drop(own);
+    // A row with a series missing: its set is shared by two.
+    let mut r = row_run(&c, &labels("row_", 100), 1.0, 1);
+    let want = bytes_of(&c, &r.series);
+    r.series.swap_remove(0);
+    s.hold_and_apply(key("q", "a"), def(&c), 3, r);
+    assert_eq!(s.bytes_total(), want - SERIES);
+}
+
+#[test]
+fn long_labels_are_limited_by_bytes() {
+    let c = built(COUNTER);
+    let d = def(&c);
+    let text = "x".repeat(1022);
+    let of = |from: usize, n: usize| {
+        let rows: Vec<String> = (from..from + n).map(|i| format!("{i:02}{text}")).collect();
+        let rows: Vec<(&str, f64)> = rows.iter().map(|l| (l.as_str(), 1.0)).collect();
+        counters(&c, &rows)
+    };
+    let one = 32 + 48 + 4 + 1024;
+    let mut s = Snapshot::new(1000);
+    s.set_max_bytes(10 * one);
+    let (a, b) = (key("q", "a"), key("q", "b"));
+    assert_eq!(
+        s.hold_and_apply(a.clone(), Arc::clone(&d), 1, of(0, 6)),
+        Applied::Replaced
+    );
+    assert_eq!(
+        s.hold_and_apply(b.clone(), Arc::clone(&d), 1, of(20, 5)),
+        Applied::Capped
+    );
+    assert_eq!((s.bytes_total(), s.iter().count()), (6 * one, 6));
+    assert_eq!(
+        s.hold_and_apply(b.clone(), Arc::clone(&d), 2, of(20, 4)),
+        Applied::Replaced
+    );
+    assert_eq!((s.bytes_total(), s.iter().count()), (10 * one, 10));
+    // Capped, and it keeps its share and its starts.
+    assert_eq!(
+        s.hold_and_apply(b.clone(), Arc::clone(&d), 3, of(20, 5)),
+        Applied::Capped
+    );
+    assert_eq!((s.bytes_total(), s.iter().count()), (10 * one, 6));
+    assert_eq!(
+        s.hold_and_apply(b, Arc::clone(&d), 4, of(20, 4)),
+        Applied::Replaced
+    );
+    assert_eq!(starts(&s)[9].1, 2);
+    // A lower limit: what is no larger goes on, what is smaller shrinks.
+    s.set_max_bytes(0);
+    assert_eq!((s.bytes_total(), s.iter().count()), (10 * one, 10));
+    assert_eq!(
+        s.hold_and_apply(a.clone(), Arc::clone(&d), 5, of(0, 6)),
+        Applied::Replaced
+    );
+    assert_eq!(
+        s.hold_and_apply(a.clone(), Arc::clone(&d), 6, of(0, 2)),
+        Applied::Replaced
+    );
+    assert_eq!(s.bytes_total(), 6 * one);
+    assert_eq!(s.hold_and_apply(a, d, 7, of(0, 3)), Applied::Capped);
+    assert_eq!(s.bytes_total(), 6 * one);
+}
+
+#[test]
+fn each_limit_has_its_own_measure_of_larger() {
+    // More series in fewer bytes: the byte limit that is passed does not cap
+    // it, the series limit does, and the other way round.
+    let c = built(COUNTER);
+    let d = def(&c);
+    let long = "x".repeat(1000);
+    let few = || counters(&c, &[(&*long, 1.0)]);
+    let many = || counters(&c, &[("a", 1.0), ("b", 1.0)]);
+    let k = key("q", "a");
+    let mut s = Snapshot::new(10);
+    s.hold_and_apply(k.clone(), Arc::clone(&d), 1, few());
+    s.set_max_bytes(1);
+    assert_eq!(s.apply(&k, &d.fingerprint, 2, many()), Applied::Replaced);
+    assert_eq!(s.apply(&k, &d.fingerprint, 3, few()), Applied::Capped);
+    s.set_max_bytes(usize::MAX);
+    s.set_max_series_total(1);
+    assert_eq!(s.apply(&k, &d.fingerprint, 4, few()), Applied::Replaced);
+    s.set_max_series_total(0);
+    assert_eq!(s.apply(&k, &d.fingerprint, 5, few()), Applied::Replaced);
+    assert_eq!(s.apply(&k, &d.fingerprint, 6, many()), Applied::Capped);
+}
+
+#[test]
+fn self_metrics_have_no_bytes() {
+    let mut o = One::new();
+    o.s.set_max_bytes(0);
+    let d = self_def(&[(RUNS, Kind::Counter)], &["query"]);
+    let k = key("argus_self", "");
+    let r = self_result(&[(0, &["q"], f64::NAN)]);
+    assert_eq!(
+        o.s.hold_and_apply(k.clone(), Arc::clone(&d), 1, r),
+        Applied::Replaced
+    );
+    assert_eq!((o.s.bytes_total(), o.s.self_metrics_total()), (0, 1));
+    // An entry that changes its class changes what it counts.
+    o.s.set_max_bytes(1000);
+    assert_eq!(
+        o.s.hold_and_apply(
+            k.clone(),
+            Arc::clone(&o.d),
+            2,
+            counters(&o.c, &[("x", 1.0)])
+        ),
+        Applied::Replaced
+    );
+    assert_eq!(o.s.bytes_total(), 32 + 48 + 4 + 1);
+    o.s.hold(k, d);
+    assert_eq!(o.s.bytes_total(), 0);
+}
+
+struct Held {
+    fingerprint: [u8; 32],
+    class: EntryClass,
+    series: usize,
+    bytes: usize,
+    exported: bool,
+}
+
+#[test]
+#[allow(clippy::too_many_lines, reason = "one random walk")]
+fn the_bytes_equal_a_fresh_count_after_any_change() {
+    let queries: Vec<Compiled> = [
+        ROW.to_owned(),
+        ROW.replace("query: q", "query: changed"),
+        ROW.replace("q:\n", "r:\n"),
+    ]
+    .iter()
+    .map(|y| built(y))
+    .collect();
+    let names = ["q", "q", "r"];
+    let self_d = self_def(&[(RUNS, Kind::Counter)], &["query"]);
+    let mut rng = Lcg(11);
+    let mut pick = |n: usize| usize::try_from(rng.below(n as u64)).unwrap();
+    let mut s = Snapshot::new(60);
+    let (mut max_bytes, mut max_series, mut reserved) = (20_000, 60, 0);
+    s.set_max_bytes(max_bytes);
+    let mut model: BTreeMap<EntryKey, Held> = BTreeMap::new();
+    let (mut by_bytes, mut by_series, mut shrunk, mut outdated, mut replaced) = (0, 0, 0, 0, 0);
+    for step in 1..=20_000_u64 {
+        let which = pick(3);
+        let c = &queries[which];
+        let k = key(names[which], ["x", "y", "z"][pick(3)]);
+        let held_series = |m: &BTreeMap<EntryKey, Held>, class| -> usize {
+            m.values()
+                .filter(|e| e.class == class)
+                .map(|e| e.series)
+                .sum()
+        };
+        let held_bytes =
+            |m: &BTreeMap<EntryKey, Held>| -> usize { m.values().map(|e| e.bytes).sum() };
+        let hold = |s: &mut Snapshot, m: &mut BTreeMap<EntryKey, Held>, d: Arc<QueryDef>| {
+            let fresh = Held {
+                fingerprint: d.fingerprint,
+                class: d.class,
+                series: 0,
+                bytes: 0,
+                exported: false,
+            };
+            if m.get(&k).is_none_or(|e| e.fingerprint != d.fingerprint) {
+                m.insert(k.clone(), fresh);
+            }
+            s.hold(k.clone(), d);
+        };
+        match pick(20) {
+            0 | 1 => {
+                s.fail(&k, &c.fingerprint, RunFailure::Timeout);
+                if let Some(e) = model.get_mut(&k)
+                    && e.fingerprint == c.fingerprint
+                {
+                    e.exported = false;
+                }
+            }
+            2 => hold(&mut s, &mut model, def(c)),
+            3 => {
+                s.retain(&|key, _| *key != k);
+                model.retain(|key, e| *key != k || e.class == EntryClass::SelfMetrics);
+            }
+            4 => {
+                max_bytes = pick(30_000);
+                s.set_max_bytes(max_bytes);
+            }
+            5 => {
+                max_series = 20 + pick(60);
+                s.set_max_series_total(max_series);
+            }
+            6 => {
+                reserved = pick(10);
+                s.set_reserved(reserved);
+            }
+            7 => {
+                hold(&mut s, &mut model, Arc::clone(&self_d));
+                let n = pick(3);
+                let rows = [(0, &["a"][..], f64::NAN), (0, &["b"][..], 1.0)];
+                let r = self_result(&rows[..n]);
+                let done = s.apply(&k, &self_d.fingerprint, step, r);
+                assert_eq!(done, Applied::Replaced, "step {step}");
+                let e = model.get_mut(&k).unwrap();
+                (e.series, e.exported) = (n, true);
+            }
+            _ => {
+                // Labels of the entry alone, so that no series is dropped as
+                // a duplicate.
+                let pad = "p".repeat(pick(60));
+                let labels = labels(&format!("{}{}{pad}", k.query, k.database), pick(8));
+                let counter = [1.0, f64::NAN][pick(2)];
+                let mut r = row_run(c, &labels, counter, pick(30));
+                if pick(20) == 0 {
+                    r.series.reverse();
+                }
+                if pick(4) == 0 && !r.series.is_empty() {
+                    r.series.remove(pick(r.series.len()));
+                }
+                if pick(30) == 0 {
+                    r.capped_series = Some(9);
+                    r.series.clear();
+                }
+                if pick(10) != 0 {
+                    hold(&mut s, &mut model, def(c));
+                }
+                let (series, bytes) = (r.series.len(), bytes_of(c, &r.series));
+                let self_total = held_series(&model, EntryClass::SelfMetrics);
+                let series_limit = max_series - reserved.max(self_total).min(max_series);
+                let others = held_series(&model, EntryClass::Query);
+                let total_bytes = held_bytes(&model);
+                let want = match model.get_mut(&k) {
+                    Some(e) if e.fingerprint == c.fingerprint => {
+                        let over_series =
+                            series > e.series && others - e.series + series > series_limit;
+                        let over_bytes =
+                            bytes > e.bytes && total_bytes - e.bytes + bytes > max_bytes;
+                        by_series += usize::from(over_series && !over_bytes);
+                        by_bytes += usize::from(over_bytes && !over_series);
+                        e.exported = r.capped_series.is_none() && !over_series && !over_bytes;
+                        if e.exported {
+                            shrunk += usize::from(bytes < e.bytes && total_bytes > max_bytes);
+                            (e.series, e.bytes) = (series, bytes);
+                            replaced += 1;
+                            Applied::Replaced
+                        } else {
+                            Applied::Capped
+                        }
+                    }
+                    _ => {
+                        outdated += 1;
+                        Applied::Outdated
+                    }
+                };
+                let done = s.apply(&k, &c.fingerprint, step, r);
+                assert_eq!(done, want, "step {step}");
+            }
+        }
+        assert_eq!(s.bytes_total(), held_bytes(&model), "step {step}");
+        let series = held_series(&model, EntryClass::Query);
+        assert_eq!(s.series_total(), series, "step {step}");
+        let mut fresh = exported_bytes(&s);
+        for (k, e) in &model {
+            if e.class == EntryClass::Query && e.exported {
+                assert_eq!(fresh.remove(k).unwrap_or(0), e.bytes, "step {step} {k:?}");
+            }
+        }
+    }
+    // The walk reached what it is for.
+    for n in [by_bytes, by_series, shrunk, outdated] {
+        assert!(n > 100, "{by_bytes} {by_series} {shrunk} {outdated}");
+    }
+    assert!(replaced > 5000, "{replaced}");
 }
 
 // --- definitions -------------------------------------------------------------

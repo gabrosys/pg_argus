@@ -3,7 +3,8 @@
 //!
 //! A [`Snapshot`] keeps one entry per (query, database): the samples of its
 //! last successful run, their start times, and their share of
-//! `pg_argus.max_series_total`. [`Snapshot::hold`] says what an entry
+//! `pg_argus.max_series_total` and `pg_argus.max_snapshot_bytes`.
+//! [`Snapshot::hold`] says what an entry
 //! is for, [`Snapshot::apply`] takes the result of a run,
 //! [`Snapshot::fail`] a run without one, and [`Snapshot::iter`] gives what is
 //! exported.
@@ -23,8 +24,24 @@
 //! - A counter whose last value is NaN: 24 bytes more.
 //!
 //! An entry that is not exported keeps all of this. The entry itself takes
-//! 72 bytes in a tree node, and its definition is shared by the databases of a
+//! 80 bytes in a tree node, and its definition is shared by the databases of a
 //! query.
+//!
+//! [`Snapshot::bytes_total`] is the sum of these sizes over the series of the
+//! queries, exactly as asked of the allocator (`cargo bench` checks that). It
+//! leaves out:
+//!
+//! - What the allocator adds: at most 31 bytes for each allocation with
+//!   glibc, so it is bounded by the series. A series has at most 4
+//!   allocations of its own: the text and the ends of its labels, the set of
+//!   them, and the state of a counter; or 6 with a histogram instead of a
+//!   counter.
+//! - The entries and their definitions. The plan decides how many there are,
+//!   and no result of a query adds to them.
+//! - The self-metrics.
+//!
+//! The series of a result that share a label set count it once. Were it
+//! shared by two entries, each would count it: results do not share them.
 //!
 //! Which series are dropped as duplicates is one bit per exported series. It
 //! is computed by the first reader after a change of the exported series, and
@@ -34,8 +51,8 @@
 //! that has series, so at most 16 per series, freed at once.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
 use std::collections::hash_map::RandomState;
+use std::collections::{BTreeMap, HashSet};
 use std::hash::BuildHasher;
 use std::mem;
 use std::ops::Bound;
@@ -233,6 +250,18 @@ impl Sample {
         }
     }
 
+    /// The bytes that the sample of a metric of `kind` takes besides
+    /// [`Stored`], as [`new`](Self::new) stores it.
+    fn heap_bytes(kind: Option<Kind>, value: &SampleValue) -> usize {
+        match value {
+            SampleValue::Histogram(h) => size_of::<HistogramValue>().saturating_add(h.heap_bytes()),
+            SampleValue::Number(value) if kind == Some(Kind::Counter) && value.is_nan() => {
+                size_of::<NanCounter>()
+            }
+            SampleValue::Number(_) => 0,
+        }
+    }
+
     /// The last value of a counter that is not NaN.
     fn last(&self) -> Option<f64> {
         match self {
@@ -315,6 +344,8 @@ struct Entry {
     /// The series of the last successful run. Their number is the share of
     /// the entry.
     series: Box<[Stored]>,
+    /// [`stored_bytes`] of `series`, zero for self-metrics.
+    bytes: usize,
     /// The observation of that run. It is the observation before for all of
     /// `series`, because a series that a run does not give starts again.
     observed: u64,
@@ -331,9 +362,17 @@ impl Entry {
         Self {
             def,
             series: Box::default(),
+            bytes: 0,
             observed: 0,
             exported: false,
             place: AtomicU32::new(0),
+        }
+    }
+
+    fn share(&self) -> Share {
+        Share {
+            series: self.series.len(),
+            bytes: self.bytes,
         }
     }
 
@@ -478,6 +517,7 @@ pub struct Position {
 #[derive(Debug)]
 pub struct Snapshot {
     max_series_total: usize,
+    max_bytes: usize,
     /// The room kept for self-metrics.
     reserved: usize,
     entries: BTreeMap<EntryKey, Entry>,
@@ -486,31 +526,65 @@ pub struct Snapshot {
     view: OnceLock<View>,
 }
 
-/// The series of the entries of each class.
+/// What an entry, or a result in its place, counts against the limits.
+#[derive(Debug, Clone, Copy, Default)]
+struct Share {
+    series: usize,
+    bytes: usize,
+}
+
+impl Share {
+    /// The total of which `before` is replaced by `after`.
+    const fn replace(self, before: Self, after: Self) -> Self {
+        Self {
+            series: replace(self.series, before.series, after.series),
+            bytes: replace(self.bytes, before.bytes, after.bytes),
+        }
+    }
+}
+
+const fn replace(total: usize, before: usize, after: usize) -> usize {
+    total.saturating_sub(before).saturating_add(after)
+}
+
+/// Whether a result that takes `new` where the entry holds `held` pushes
+/// `total` over `limit` (design section 6.9). One that takes no more than the
+/// entry holds does not, wherever the total is.
+const fn pushes_over(total: usize, held: usize, new: usize, limit: usize) -> bool {
+    new > held && replace(total, held, new) > limit
+}
+
+/// What the entries of each class hold.
 #[derive(Debug, Clone, Copy, Default)]
 struct Totals {
-    queries: usize,
-    self_metrics: usize,
+    queries: Share,
+    self_metrics: Share,
 }
 
 impl Totals {
-    /// Counts an entry that had `before` series and has `after`.
-    const fn change(&mut self, class: EntryClass, before: usize, after: usize) {
+    /// Counts an entry that had `before` and has `after`.
+    const fn change(&mut self, class: EntryClass, before: Share, after: Share) {
         let total = match class {
             EntryClass::Query => &mut self.queries,
             EntryClass::SelfMetrics => &mut self.self_metrics,
         };
-        *total = total.saturating_sub(before).saturating_add(after);
+        *total = total.replace(before, after);
     }
 }
 
 impl Snapshot {
+    /// The default of `pg_argus.max_snapshot_bytes` (design section 4.3).
+    pub const DEFAULT_MAX_BYTES: usize = 64 * 1024 * 1024;
+
     /// An empty snapshot that holds at most `max_series_total` series, and
-    /// never more than [`u32::MAX`], with nothing reserved.
+    /// never more than [`u32::MAX`], with nothing reserved. They take at most
+    /// [`DEFAULT_MAX_BYTES`](Self::DEFAULT_MAX_BYTES) until
+    /// [`set_max_bytes`](Self::set_max_bytes) says otherwise.
     #[must_use]
     pub fn new(max_series_total: usize) -> Self {
         let mut snapshot = Self {
             max_series_total: 0,
+            max_bytes: Self::DEFAULT_MAX_BYTES,
             reserved: 0,
             entries: BTreeMap::new(),
             totals: Totals::default(),
@@ -531,6 +605,13 @@ impl Snapshot {
         self.max_series_total = max_series_total.min(most);
     }
 
+    /// Changes `pg_argus.max_snapshot_bytes`, the limit of
+    /// [`bytes_total`](Self::bytes_total). A lower limit has the effect of
+    /// [`set_max_series_total`](Self::set_max_series_total).
+    pub const fn set_max_bytes(&mut self, max_bytes: usize) {
+        self.max_bytes = max_bytes;
+    }
+
     /// Keeps room for `series` series of self-metrics (design section 6.9).
     /// Planning sets it to what the jobs of the plan need. A larger reserve
     /// lowers the limit of the queries, with the effect of
@@ -545,7 +626,7 @@ impl Snapshot {
     #[must_use]
     pub fn query_series_limit(&self) -> usize {
         self.max_series_total
-            .saturating_sub(self.reserved.max(self.totals.self_metrics))
+            .saturating_sub(self.reserved.max(self.totals.self_metrics.series))
     }
 
     /// Tells the entry of `key` to hold `def`, and makes the entry when there
@@ -565,7 +646,8 @@ impl Snapshot {
             entry.def = def;
             return;
         }
-        self.totals.change(entry.def.class, entry.series.len(), 0);
+        self.totals
+            .change(entry.def.class, entry.share(), Share::default());
         if entry.exported {
             self.view.take();
         }
@@ -590,16 +672,19 @@ impl Snapshot {
     /// observation. It then becomes that observation, also when the value is
     /// lower, and stays there when the clock returns.
     ///
-    /// The result is capped when it says so, or when it would push the series
-    /// of all queries over [`query_series_limit`](Self::query_series_limit):
-    /// when it has more series than the entry holds now, and the total with
-    /// them in place of those is over the limit. A result no larger than what
-    /// the entry holds pushes nothing over, also when a lowered limit or a
-    /// grown reserve has left the total above it. This is decided before
-    /// anything is allocated. The entry then stops being exported and keeps
-    /// its series, start times and share until its next successful run.
-    /// Self-metrics are not held against the limit: what is beyond their
-    /// reserve takes room from the queries.
+    /// The result is capped when it says so, or when it would push the
+    /// queries over a limit: their series over
+    /// [`query_series_limit`](Self::query_series_limit), or their
+    /// [bytes](Self::bytes_total) over
+    /// [`set_max_bytes`](Self::set_max_bytes). It does when it has more than
+    /// the entry holds now, and the total with it in place of that is over
+    /// the limit. A result no larger than what the entry holds pushes nothing
+    /// over, also when a lowered limit or a grown reserve has left the total
+    /// above it. This is decided before anything is copied. The entry then
+    /// stops being exported and keeps its series, start times and share until
+    /// its next successful run.
+    /// Self-metrics are not held against the limits: what is beyond their
+    /// reserve takes room from the series of the queries.
     ///
     /// [`RunBuilder::finish`]: crate::result::RunBuilder::finish
     pub fn apply(
@@ -616,11 +701,19 @@ impl Snapshot {
         if entry.def.fingerprint != *fingerprint {
             return Applied::Outdated;
         }
-        let (share, len) = (entry.series.len(), result.series.len());
-        let others = self.totals.queries.saturating_sub(share);
-        let over = entry.def.class == EntryClass::Query
-            && len > share
-            && others.saturating_add(len) > limit;
+        let (total, held) = (self.totals.queries, entry.share());
+        let mut new = Share {
+            series: result.series.len(),
+            bytes: 0,
+        };
+        let mut over = false;
+        if entry.def.class == EntryClass::Query && result.capped_series.is_none() {
+            over = pushes_over(total.series, held.series, new.series, limit);
+            if !over {
+                new.bytes = stored_bytes(&entry.def, &result.series);
+                over = pushes_over(total.bytes, held.bytes, new.bytes, self.max_bytes);
+            }
+        }
         if result.capped_series.is_some() || over {
             self.stop(key);
             return Applied::Capped;
@@ -628,11 +721,12 @@ impl Snapshot {
         let mut matched = 0_usize;
         let series = merge(entry, observed_unix_nanos, result, &mut matched);
         // The same series as before: what is dropped is the same too.
-        let unchanged = entry.exported && share == len && matched == len;
+        let unchanged = entry.exported && held.series == new.series && matched == new.series;
         entry.series = series;
+        entry.bytes = new.bytes;
         entry.observed = observed_unix_nanos;
         entry.exported = true;
-        self.totals.change(entry.def.class, share, len);
+        self.totals.change(entry.def.class, held, new);
         if !unchanged {
             self.view.take();
         }
@@ -675,7 +769,7 @@ impl Snapshot {
                 entry.def.class == EntryClass::SelfMetrics || keep(key, &entry.def.fingerprint);
             if !kept {
                 exported |= entry.exported;
-                totals.change(entry.def.class, entry.series.len(), 0);
+                totals.change(entry.def.class, entry.share(), Share::default());
             }
             kept
         });
@@ -688,13 +782,20 @@ impl Snapshot {
     /// the entries that are not exported, and also the duplicates.
     #[must_use]
     pub const fn series_total(&self) -> usize {
-        self.totals.queries
+        self.totals.queries.series
+    }
+
+    /// The bytes that the series of [`series_total`](Self::series_total)
+    /// take. The [module](self) says what is counted.
+    #[must_use]
+    pub const fn bytes_total(&self) -> usize {
+        self.totals.queries.bytes
     }
 
     /// The series of the self-metrics.
     #[must_use]
     pub const fn self_metrics_total(&self) -> usize {
-        self.totals.self_metrics
+        self.totals.self_metrics.series
     }
 
     /// How many series of an entry [`iter`](Self::iter) leaves out now,
@@ -803,6 +904,27 @@ fn exported<'a>(
 const fn order(series: &Series) -> (u32, &Arc<LabelSet>) {
     (series.metric, &series.labels)
 }
+
+/// The bytes that `series` take once stored in an entry that holds `def`.
+fn stored_bytes(def: &QueryDef, series: &[Series]) -> usize {
+    let mut shared = HashSet::new();
+    let mut bytes = size_of::<Stored>().saturating_mul(series.len());
+    for s in series {
+        let kind = def.metric(s.metric).map(|m| m.kind);
+        bytes = bytes.saturating_add(Sample::heap_bytes(kind, &s.value));
+        // The series of a row share their set, and are not next to each
+        // other. A set that nothing else holds needs no look.
+        if Arc::strong_count(&s.labels) == 1 || shared.insert(Arc::as_ptr(&s.labels)) {
+            bytes = bytes
+                .saturating_add(ARC_LABELS)
+                .saturating_add(s.labels.heap_bytes());
+        }
+    }
+    bytes
+}
+
+/// An `Arc<LabelSet>` allocates its two counts with the set.
+const ARC_LABELS: usize = 2 * size_of::<usize>() + size_of::<LabelSet>();
 
 /// The series of `result`, with the start times of those that `entry` has.
 /// Both are sorted the same way, so they are read side by side. `matched`
