@@ -1,6 +1,9 @@
 //! Labels and sample values from a result row (design sections 6.2, 6.3 and
 //! 4.3).
 
+pub mod array;
+pub mod histogram;
+
 use std::error::Error;
 use std::fmt::{self, Write};
 
