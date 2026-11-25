@@ -6,8 +6,10 @@
 
 #![forbid(unsafe_code)]
 
+pub mod convert;
 pub mod definition;
 pub mod gotext;
 pub mod pattern;
+pub mod value;
 pub mod version;
 pub mod yaml;
