@@ -221,7 +221,7 @@ For the exporter, a GUC that is set wins over the matching standard `OTEL_*` env
 | `pg_argus.max_bytes_per_query` | `16MB` | Bytes of result data read per run, counted from the raw size of each value before it is detoasted or copied. More give outcome `capped`. |
 | `pg_argus.max_series_per_query` | `10000` | Series per (query, database). More give outcome `capped`. |
 | `pg_argus.max_series_total` | `50000` | Series held across all queries. A result that would exceed it is rejected and counted. |
-| `pg_argus.max_snapshot_bytes` | `64MB` | Bytes of series data held across all queries: label values, sample values and histograms, as the snapshot stores them. A result that would push the total over it is `capped` (section 6.9). Self-metrics are not counted. |
+| `pg_argus.max_snapshot_bytes` | `32MB` | Bytes of series data held across all queries: label values, sample values and histograms, as the snapshot stores them. A result that would push the total over it is `capped` (section 6.9). Self-metrics are not counted. |
 | `pg_argus.max_databases` | `50` | Databases a single query may target after pattern expansion. |
 | `pg_argus.max_label_value_length` | `1024` | Bytes. Longer label values drop the row (`label_too_long`). |
 | `pg_argus.max_labels_per_series` | `32` | Queries with more label columns are disabled. |
