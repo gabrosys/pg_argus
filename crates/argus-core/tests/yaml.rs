@@ -801,6 +801,15 @@ fn only_the_first_document_is_read() {
         "a: b\n---\n? &é c\n",
         "a: b\n---\nc: &é d\n",
         "a: b\n---\n- &é d\n",
+        "a: b\n...\n---\n&a &é c: d\n",
+        "a: b\n...\n---\n? &é c\n",
+        "a: b\n--- [a, &é c: d]\n",
+        "a: b\n--- [? &é c]\n",
+        "a: b\n--- [: &é c]\n",
+        "a: b\n--- [[&é c]: d]\n",
+        "a: b\n---\n[[&é c]]: d\n",
+        "a: b\n...\n---\n[&é c]: d\n",
+        "a: b\n...\n---\n{&é c: d}\n",
         "a: b\n---\nc: d\n...\n%FOO\n---\ne: f\n",
     ] {
         assert_eq!(root(input), first, "{input:?}");
@@ -814,6 +823,9 @@ fn only_the_first_document_is_read() {
         "a: b\n---\n\"\\ud83d\\ude00\"\n",
         "a: b\n---\n\"x\" \"\\uD83D\"\n",
         "a: b\n---\n\"\\ud83d\\ude00\": c\n",
+        "a: b\n---\n...\n\"\\ud83d\\ude00\": c\n",
+        "a: b\n...\n---\n\"\\ud83d\\ude00\": c\n",
+        "a: b\n--- [\"\\ud83d\\ude00\": c]\n",
     ] {
         error_text(input.as_bytes());
     }
@@ -1013,6 +1025,10 @@ fn anchor_names_are_those_of_go() {
         "a: b\n---\n*aé : d\n",
         "a: b\n---\n&a\u{feff}: d\n",
         "a: b\n---\n!t &é c: d\n",
+        "a: b\n---\n[&é c]: d\n",
+        "a: b\n--- {&é c: d}\n",
+        "a: b\n--- [&é c: d]\n",
+        "a: b\n...\n---\n&é c: d\n",
     ] {
         let text = error_text(input.as_bytes());
         assert!(text.ends_with(error), "{input:?}: {text}");
@@ -1124,6 +1140,78 @@ fn a_colon_after_a_property_in_a_flow_collection_is_refused() {
         "{!!str : x}",
     ] {
         assert!(parse(input.as_bytes()).is_ok(), "{input:?}");
+    }
+}
+
+#[test]
+fn a_comment_inside_plain_text_is_refused() {
+    for (input, line) in [
+        ("a: x\n\t# c\n  y", 2),
+        ("a: x\n\t#\n  y", 2),
+        ("a: x\n\t \t# c\n  y", 2),
+        ("a: x\n\n\t# c\n\n  y", 3),
+        ("a: x\n\t# c\n\t# d\n  y", 2),
+        ("a: x\n  y\n\t# c\n  z", 3),
+        ("a: x\n\t# - y\n  - z", 2),
+        ("a: x\r\t# c\r  y", 2),
+        ("a: x\r\n\t# c\r\n  y", 2),
+        ("- x\n\t# c\n  y", 2),
+        ("a:\n- x\n\t# c\n  y", 3),
+        ("a:\n  b: x\n \t# c\n     y", 3),
+        ("? x\n\t# c\n  y\n: z", 2),
+        ("a: &b !t x\n\t# c\n  y", 2),
+        ("a: [x\n\t# c\n  y]", 2),
+        ("a: [x\n\t# c\n :y]", 2),
+        ("a: {x: y\n\t# c\n z}", 2),
+        ("a: {x y\n\t# c\n  z: w}", 2),
+        // The parser refuses these itself.
+        ("a: x # c\n  y", 1),
+        ("a: x\t# c\n  y", 1),
+    ] {
+        let text = error_text(input.as_bytes());
+        assert_eq!(
+            text,
+            format!("line {line}: comment inside a scalar"),
+            "{input:?}"
+        );
+    }
+    // The text ends before the comment, and more text cannot follow.
+    for input in [
+        "a: x\n  # c\n  y",
+        "a: x\n \t# c\n  y",
+        "a: x\n# c\n  y",
+        "a: x\n\t# c\n  # d\n  y",
+        "a: [x # c\n  y]",
+        "x\n\t# c\n y",
+    ] {
+        error_text(input.as_bytes());
+    }
+    // A comment after the text, and a `#` that is text.
+    for (input, text) in [
+        ("a: x\n\t# c\n", "x"),
+        ("a: x\n\t# c", "x"),
+        ("a: x\n\t# c\nb: y", "x"),
+        ("a: x\n\t# c\n...\n", "x"),
+        ("a: x\n  y\n\t# c\n\t# d\n\nb: z", "x y"),
+        ("a:\n\t# c\n  x", "x"),
+        ("a: !t\n\t# c\n  x", "x"),
+        ("a: x#c\n  y#d\n  -#z", "x#c y#d -#z"),
+        ("a: x\n\t\n  y#", "x\ny#"),
+        ("a: \"x\n\t# c\n  y\"", "x # c y"),
+        ("a: 'x\n  # c\n  y'", "x # c y"),
+        ("a: |\n  x\n  \t# c\n  y", "x\n\t# c\ny"),
+        ("a: >\n  x\n  # c\n  y", "x # c y"),
+    ] {
+        assert_eq!(scalar(&entries(&root(input))[0].1), text, "{input:?}");
+    }
+    for input in [
+        "a: [x\n\t# c\n ]",
+        "a: [x\n\t# c\n , y]",
+        "a: {x\n\t# c\n : y}",
+        "a:\n- x\n\t# c\n- y",
+    ] {
+        let tree = root(input);
+        assert_eq!(entries(&tree).len(), 1, "{input:?}");
     }
 }
 

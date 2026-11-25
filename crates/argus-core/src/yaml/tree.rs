@@ -136,8 +136,9 @@ struct Cursor {
 
 /// Builds the tree, replaying the events of an anchor for each of its aliases.
 ///
-/// An anchor that contains its own alias never ends; the limits stop it. Each cursor but the first stands inside a collection that the
-/// one before it opened, so the cursors are no more than the open collections.
+/// An anchor that contains its own alias never ends; the limits stop it. Each
+/// cursor but the first stands inside a collection that the one before it
+/// opened, so the cursors are no more than the open collections.
 fn build(events: &[Event]) -> Result<Option<Node>, YamlError> {
     let mut cursors = vec![Cursor {
         next: 0,

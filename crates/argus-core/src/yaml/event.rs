@@ -25,8 +25,8 @@ const TOKENS_AFTER_FIRST_DOCUMENT: usize = 2;
 ///
 /// The line of a node is that of its first property (anchor or tag), or else
 /// of its text; a node that the document leaves out has the line of what is
-/// before or after it. A tag is there when the document states it, in the short form
-/// (`!!int`) where there is one.
+/// before or after it. A tag is there when the document states it, in the
+/// short form (`!!int`) where there is one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     /// A scalar.
@@ -309,6 +309,7 @@ impl<'a> Reader<'a> {
                 self.define(id);
                 check_escapes(self.text, style, span)?;
                 if style == ScalarStyle::Plain {
+                    check_comments(self.text, span)?;
                     let property = id != 0 || tag.is_some();
                     if property && self.flow_depth > 0 && value.starts_with(':') {
                         return Err(YamlError::at(line_of(&span.start), Reason::Colon));
@@ -529,21 +530,26 @@ fn check_tokens(rest: &str, followed: bool) -> Result<(), YamlError> {
     let tokens = Scanner::with_options(StrInput::new(rest), parser_options(rest));
     // The start of the stream and the marker come first.
     let mut left = TOKENS_AFTER_FIRST_DOCUMENT.saturating_add(2);
-    // The tokens of an implicit key are scanned before the one of the key,
-    // which the parser gives first, with an empty position.
-    let mut implicit_key = false;
+    // Go scans an implicit key before it knows that it is one. The parser
+    // gives the tokens that start the mapping and the key first, with an empty
+    // position, so they do not count. A start of a mapping counts until the
+    // next token is that of an implicit key.
+    let mut mapping = false;
     for token in tokens {
-        if left == 0 && !implicit_key {
+        if left == 0 && !mapping {
             break;
         }
-        left = left.saturating_sub(1);
         let token = token.map_err(|e| YamlError::from_scan(&e))?;
         let (span, token) = token.into_parts();
-        match token {
-            TokenType::Key => implicit_key = span.is_empty(),
-            TokenType::Value => implicit_key = false,
-            _ => {}
-        }
+        left = match token {
+            TokenType::Key if span.is_empty() => left.saturating_add(usize::from(mapping)),
+            _ => left.saturating_sub(1),
+        };
+        mapping = span.is_empty()
+            && matches!(
+                token,
+                TokenType::BlockMappingStart | TokenType::FlowMappingStart
+            );
         let reason = match token {
             TokenType::BlockSequenceStart | TokenType::BlockMappingStart
                 if last_line(part(rest, 0..offset(&span.start)?)?).contains('\t') =>
@@ -575,9 +581,9 @@ fn check_tokens(rest: &str, followed: bool) -> Result<(), YamlError> {
 /// `name`, with `after` behind it. `None` when Go refuses it.
 ///
 /// The parser ends a name at a blank, a line break or a flow indicator. Go
-/// refuses one at an opening bracket or a byte order mark. It also ends a name at a character that
-/// is not ASCII, and before the colons that it then would end with; what
-/// follows has to be one of those colons.
+/// refuses one at an opening bracket or a byte order mark. It also ends a name
+/// at a character that is not ASCII, and before the colons that it then would
+/// end with; what follows has to be one of those colons.
 fn go_name<'n>(name: &'n str, after: &str) -> Option<&'n str> {
     let ascii = name.split(|c: char| !c.is_ascii()).next()?;
     let read = ascii.trim_end_matches(':');
@@ -587,6 +593,24 @@ fn go_name<'n>(name: &'n str, after: &str) -> Option<&'n str> {
         read.len() < ascii.len()
     };
     (followed && !read.is_empty()).then_some(read)
+}
+
+/// Refuses a comment between the lines of the plain scalar at `span`.
+///
+/// Go ends the text before a comment. The parser reads over one whose line has
+/// a tab in the indentation of the text, and goes on with the next line.
+fn check_comments(text: &str, span: &Span) -> Result<(), YamlError> {
+    let scalar = written(text, span)?;
+    for (at, _) in scalar.match_indices(['\n', '\r']) {
+        let end = at.saturating_add(1);
+        let rest = part(scalar, end..scalar.len())?;
+        if rest.trim_start_matches([' ', '\t']).starts_with('#') {
+            let start = offset(&span.start)?;
+            let before = part(text, 0..start.saturating_add(end))?;
+            return Err(YamlError::at(next_line(before), Reason::Comment));
+        }
+    }
+    Ok(())
 }
 
 /// Refuses an escape of half a surrogate pair in a double-quoted scalar.

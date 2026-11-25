@@ -29,6 +29,8 @@ pub(super) enum Reason {
     Colon,
     Binary,
     Tab,
+    /// A comment between the lines of plain text.
+    Comment,
     Surrogate,
     /// The name of an anchor or an alias.
     Name,
@@ -87,6 +89,7 @@ fn reason_of(kind: &ErrorKind) -> Reason {
         K::RecursionLimitExceeded => return Reason::Depth,
         K::UnsupportedYamlMajorVersion => return Reason::Version,
         K::BomInsideDocument => return Reason::ByteOrderMark,
+        K::CommentInterceptedScalar => return Reason::Comment,
         K::TooManyReservedDirectiveParams { .. } => return Reason::UnknownDirective,
         K::UnexpectedCharacter { character } => return Reason::Unexpected(*character),
         K::InvalidLowSurrogateHexEscape
@@ -158,7 +161,6 @@ fn reason_of(kind: &ErrorKind) -> Reason {
         | K::InvalidBlockEntryWhitespace
         | K::InvalidMappingValueWhitespace => "tab is not allowed here",
         K::CommentNotSeparated => "comment does not follow a space",
-        K::CommentInterceptedScalar => "comment inside a scalar",
         K::InvalidDocumentEnd => "unexpected text after \"...\"",
 
         K::ZeroBlockScalarIndent | K::InvalidBlockScalarHeader => "invalid block scalar header",
@@ -203,6 +205,7 @@ impl fmt::Display for YamlError {
             ),
             Reason::Binary => f.write_str("!!binary text is not valid UTF-8"),
             Reason::Tab => f.write_str("block collection is indented with a tab"),
+            Reason::Comment => f.write_str("comment inside a scalar"),
             Reason::Surrogate => f.write_str("escape of a surrogate code point"),
             Reason::Name => f.write_str("invalid anchor or alias name"),
             Reason::Depth => write!(f, "collections are nested deeper than {MAX_DEPTH} levels"),
