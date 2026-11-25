@@ -299,7 +299,7 @@ Files are decoded as CNPG's Go decoder (`go.yaml.in/yaml/v4`) does, with unknown
 
 | Key | Meaning |
 |---|---|
-| `usage` | One of `LABEL`, `COUNTER`, `GAUGE`, `HISTOGRAM`, `MAPPEDMETRIC`, `DURATION`, `DISCARD`. Case sensitive. An unknown usage leaves the column unmapped, with a warning. |
+| `usage` | One of `LABEL`, `COUNTER`, `GAUGE`, `HISTOGRAM`, `MAPPEDMETRIC`, `DURATION`, `DISCARD`. Case sensitive. An unknown or missing usage leaves the column unmapped, with a warning. |
 | `description` | Metric description. |
 | `metric_mapping`, `metrics_mapping` | Text-to-number map for `MAPPEDMETRIC`. CNPG's code reads `metric_mapping` and its documentation names `metrics_mapping`; both are accepted, and `metric_mapping` wins when both are set. A `metrics_mapping` that cannot be read as a map of numbers is ignored with a warning, since CNPG does not read the key. Numbers are correctly rounded, as in section 6.3. |
 | `pg_version` | Ignored, as in CNPG, which parses the key and never uses it: the column is mapped on every server. |
