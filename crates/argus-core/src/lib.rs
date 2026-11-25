@@ -10,6 +10,7 @@ pub mod clock;
 pub mod convert;
 pub mod definition;
 pub mod gotext;
+pub mod handoff;
 pub mod http;
 pub mod otlp;
 pub mod pattern;
