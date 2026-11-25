@@ -355,9 +355,11 @@ impl Headers {
     /// An element that is empty (also after a trailing comma), has no `=`,
     /// has an empty name or one that is not an HTTP token, or a bad escape,
     /// a decoded value that is not UTF-8 or holds a control character
-    /// refuses the whole list, and so does a name that the client sets:
-    /// `Content-Type`, `Content-Encoding`, `Content-Length`, `Host`,
-    /// `Transfer-Encoding`, `Connection` and `User-Agent`, in any case.
+    /// refuses the whole list, and so does a name that the client sets, in
+    /// any case: `Content-Type`, `Content-Encoding`, `Content-Length`,
+    /// `Host`, `Transfer-Encoding`, `Connection`, `User-Agent`, `Expect`,
+    /// `Accept-Encoding`, `TE`, `Trailer`, `Upgrade`, `Keep-Alive` and
+    /// `Proxy-Connection`.
     ///
     /// # Errors
     ///

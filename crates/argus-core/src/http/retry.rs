@@ -46,8 +46,8 @@
 //! formats of RFC 9110, is cut to one hour, and is zero for a date in the
 //! past. Text that is neither is ignored. The wait is the larger of it and the
 //! backoff, which advances either way, so a `Retry-After` of zero never
-//! causes a retry without a wait. The backoff starts at 1 s, doubles up to 60 s and is multiplied by a factor from 0.5
-//! (included) to 1 (excluded).
+//! causes a retry without a wait. The backoff starts at 1 s, doubles up to
+//! 60 s and is multiplied by a factor from 0.5 (included) to 1 (excluded).
 //!
 //! The factor only spreads the retries of many servers, so it needs no
 //! strong randomness. The crate links no source of it, and the production

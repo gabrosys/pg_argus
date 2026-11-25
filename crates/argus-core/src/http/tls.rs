@@ -38,7 +38,7 @@
 //! handshake is bounded by the time the connection has left. Errors pass
 //! through unchanged, so that a shutdown is still recognised by
 //! [`is_interrupted`](super::socket::is_interrupted) and a timeout is still
-//! [`Timeout`](ureq::Timeout). A TLS failure is an [`Error::Other`] that
+//! [`Timeout`]. A TLS failure is an [`Error::Other`] that
 //! holds the [`rustls::Error`], or an [`Error::Io`] that does when the
 //! failure came with a read; [`tls_error`] finds it in either form. A peer
 //! that closes the connection without `close_notify` is an
@@ -793,6 +793,7 @@ impl<In: SendSome> Transport for TlsTransport<In> {
         true
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;

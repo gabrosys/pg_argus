@@ -21,8 +21,9 @@
 //!   (ureq's default of 15 s is shorter than an export interval, which would
 //!   open a connection for every export); whether a kept connection is still
 //!   usable is decided by the connectors, which see a close by the peer,
-//!   and by the peer. One request is in flight per process (section 9.1). The request has a `Content-Length`,
-//!   never `Expect: 100-continue`, and the connection is kept alive.
+//!   and by the peer. One request is in flight per process (section 9.1).
+//!   The request has a `Content-Length`, never `Expect: 100-continue`, and
+//!   the connection is kept alive.
 //! - The time limit is set on each request from the `timeout` argument and
 //!   covers the lookup, the connection, the handshake, the send and the
 //!   whole response, including its body.
@@ -72,7 +73,7 @@
 //! | a rustls failure, `Tls`, `TlsRequired`, an invalid server name | `Tls` |
 //! | `HostNotFound`, a lookup that failed | `Lookup` |
 //! | a lookup that cannot run here (no `getent`, postmaster PID 1) | `LookupUnavailable` |
-//! | `Io` (refused, unreachable, reset or closed with no answer), `ConnectionFailed`, other | `Connect` |
+//! | `Io` (refused, unreachable, reset, closed unanswered), `ConnectionFailed`, other | `Connect` |
 //! | `Protocol`, `Http`, `LargeResponseHeader`, `BadUri`, and the rest | `Protocol` |
 //! | a 2xx status before the whole request was sent | `Protocol` |
 //!
