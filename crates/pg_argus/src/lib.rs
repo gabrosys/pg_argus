@@ -32,6 +32,7 @@ pub extern "C-unwind" fn _PG_init() {
         );
     }
     guc::register();
+    shmem::init();
     register_workers();
 }
 
