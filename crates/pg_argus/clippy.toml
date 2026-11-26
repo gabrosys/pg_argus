@@ -1,8 +1,22 @@
-# What must not run while an LWLock is held (design S1): an allocation, which
-# can fail with FATAL under the lock, formatting, logging and panics. The
-# crate root allows these lints and the modules that take a lock deny them:
-# `shmem` and the lock of the test collector. A call to a function that does
-# one of these is not seen.
+# What must not run while an LWLock is held: an allocation, formatting,
+# logging and panics. The crate root allows these lints and the modules that
+# take a lock deny them: `shmem` and the lock of the test collector. A call to
+# a function that does one of these is not seen.
+#
+# Why, from the source of 18.7 and 19.0:
+# - The holder runs with interrupts held (HOLD_INTERRUPTS in LWLockAcquire,
+#   lwlock.c:1219 on 18.7, :1189 on 19.0), so its SIGTERM waits for the
+#   release.
+# - Every other process that wants the lock sleeps on its semaphore with no
+#   interrupt check (PGSemaphoreLock, lwlock.c:1299 on 18.7, :1269 on 19.0):
+#   the launcher and the exporters then hold up their SIGTERM too (S3).
+# - So nothing under the lock may wait: an allocation can wait in reclaim, a
+#   log line or a panic's report on storage that stalls (3.1).
+# - An ERROR raised under the lock and caught outside a transaction leaves
+#   the lock held (see the module comment of shmem).
+# Not a reason: a FATAL under the lock does not block the exit callbacks that
+# take it again. shmem_exit releases every LWLock before the
+# before_shmem_exit callbacks run (ipc.c:238 on 18.7 and 19.0).
 disallowed-types = [
     { path = "alloc::string::String", reason = "allocates" },
     { path = "alloc::ffi::CString", reason = "allocates" },
