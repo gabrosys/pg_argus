@@ -18,6 +18,10 @@
     clippy::disallowed_types,
     reason = "a test reports a failure by panicking"
 )]
+#![allow(
+    unsafe_code,
+    reason = "clock_gettime, to compare with the monotonic times of the hooks"
+)]
 
 mod harness;
 
@@ -31,6 +35,18 @@ use std::time::{Duration, Instant};
 use harness::{Options, Server, kill, runs_in, wait_log, wait_until};
 
 const SIGTERM: i32 = 15;
+
+/// CLOCK_MONOTONIC in nanoseconds, the clock of the hooks.
+fn monotonic_ns() -> u64 {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `now` is a valid timespec for the call to write.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut now) };
+    assert_eq!(rc, 0);
+    u64::try_from(now.tv_sec).unwrap() * 1_000_000_000 + u64::try_from(now.tv_nsec).unwrap()
+}
 
 /// One job of a run.
 #[derive(Clone)]
@@ -289,6 +305,8 @@ CREATE FUNCTION public.become() RETURNS text LANGUAGE plpgsql
 CREATE DATABASE hang;
 CREATE FUNCTION collect(text, text, text, int, int, int, int) RETURNS int
     LANGUAGE c STRICT AS 'pg_argus', 'pg_argus_test_collect_wrapper';
+CREATE FUNCTION collector_times() RETURNS text
+    LANGUAGE c STRICT AS 'pg_argus', 'pg_argus_test_collector_times_wrapper';
 ";
 
 /// Lines of every test server. No autovacuum, whose transactions would
@@ -637,7 +655,11 @@ fn rows_are_converted_in_bounded_memory() {
 }
 
 /// Design 3.3: SIGTERM while the row loop runs Rust code that checks
-/// nothing itself ends the collector at the loop's own check.
+/// nothing itself ends the collector at the loop's own check. The bound is
+/// on what S3 bounds: from the signal to the row whose callback sees it
+/// pending, at most one row of 20 ms later, and no row is converted after
+/// that one. The exit itself writes the FATAL line, which a stalled disk
+/// holds (3.1).
 #[test]
 fn sigterm_in_the_row_loop_ends_the_collector() {
     let server = &primary(&options(&[]));
@@ -653,13 +675,17 @@ fn sigterm_in_the_row_loop_ends_the_collector() {
     let pid = server
         .worker_pid("pg_argus collector")
         .expect("the collector");
-    let sent = Instant::now();
+    let sent = monotonic_ns();
     kill(pid, SIGTERM);
     wait_until("the collector ends", || !runs_in(pid, &server.data()));
-    let took = sent.elapsed();
     let run = finished(server, run);
     let context = run.lines.join("\n");
+    let times = harness::State::parse(&server.psql("SELECT collector_times()").unwrap());
+    let seen = times.n("die_seen_at");
+    assert!(seen != 0, "no row saw the signal: {times:?}\n{context}");
+    let took = Duration::from_nanos(seen.saturating_sub(sent));
     assert!(took < Duration::from_millis(500), "{took:?}\n{context}");
+    assert_eq!(times.n("rows_after_die"), 0, "{times:?}");
     assert!(!run.ran("never"), "{context}");
     assert_eq!(run.exit_code(), 1, "{context}");
     server.assert_no_crash_restart();
@@ -688,6 +714,16 @@ fn assert_ended_at(run: &Run, phase: &str, limit_ms: u64) {
     );
     assert!(run.has("collector stopped"), "{context}");
     assert_eq!(run.exit_code(), 1, "{context}");
+    // S3: from the collector's receipt of SIGTERM to its exit. The
+    // postmaster's share before the receipt, and what each process waited in
+    // after a slow end, are in the launcher's lines.
+    let exit_ms: i64 = run
+        .lines
+        .iter()
+        .find_map(|line| line.split_once(" ms after it"))
+        .and_then(|(head, _)| head.rsplit(' ').next()?.parse().ok())
+        .unwrap_or_else(|| panic!("no receipt time:\n{context}"));
+    assert!((0..1_000).contains(&exit_ms), "{exit_ms} ms\n{context}");
 }
 
 fn sleeping_job() -> Vec<Job> {

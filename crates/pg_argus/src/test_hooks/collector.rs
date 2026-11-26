@@ -18,7 +18,7 @@
 //! between the start of the job's transaction and step 2: a wait, without
 //! an interrupt check, until the transaction timer has fired.
 
-use std::ffi::{CStr, CString, c_void};
+use std::ffi::{CStr, CString, c_int, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
@@ -27,7 +27,7 @@ use argus_core::collector::{Deadlines, Phase};
 use pgrx::bgworkers::{BackgroundWorkerBuilder, BgWorkerStartTime};
 use pgrx::lwlock::PgLwLock;
 use pgrx::prelude::*;
-use pgrx::{PGRXSharedMemory, pg_shmem_init};
+use pgrx::{PGRXSharedMemory, PgAtomic, pg_shmem_init};
 
 use crate::collector;
 use crate::job::{Flow, JobSpec, Outcome, RowSink};
@@ -121,6 +121,82 @@ mod locked {
     }
 }
 
+/// Times that the test reads without the lock, on CLOCK_MONOTONIC in
+/// nanoseconds as `Mono`, 0 before.
+#[derive(Debug, Default)]
+struct Times {
+    /// The collector's receipt of SIGTERM, from its handler.
+    sigterm_at: AtomicU64,
+    /// The first row callback that saw `ProcDiePending`, and its row.
+    die_seen_at: AtomicU64,
+    die_seen_row: AtomicU64,
+    /// Rows converted after that one.
+    rows_after_die: AtomicU64,
+}
+
+// SAFETY: atomics only, which work across processes that map the same memory.
+unsafe impl PGRXSharedMemory for Times {}
+
+// SAFETY: no other structure of the server has this name.
+static TIMES: PgAtomic<Times> = unsafe { PgAtomic::new(c"pg_argus test collector times") };
+
+/// The time on CLOCK_MONOTONIC in nanoseconds, async-signal-safe.
+fn monotonic_ns() -> u64 {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes the structure, which lives for the call.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut now) } != 0 {
+        return 0;
+    }
+    u64::try_from(now.tv_sec)
+        .unwrap_or(0)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(u64::try_from(now.tv_nsec).unwrap_or(0))
+}
+
+#[cfg(feature = "pg18")]
+unsafe extern "C-unwind" fn timed_die(signal: c_int) {
+    let _ = TIMES
+        .get()
+        .sigterm_at
+        .compare_exchange(0, monotonic_ns(), Relaxed, Relaxed);
+    // SAFETY: PostgreSQL's handler, with the arguments of this one.
+    unsafe { crate::signals::die(signal) }
+}
+
+#[cfg(feature = "pg19")]
+unsafe extern "C-unwind" fn timed_die(signal: c_int, info: *const pg_sys::pg_signal_info) {
+    let _ = TIMES
+        .get()
+        .sigterm_at
+        .compare_exchange(0, monotonic_ns(), Relaxed, Relaxed);
+    // SAFETY: PostgreSQL's handler, with the arguments of this one.
+    unsafe { crate::signals::die(signal, info) }
+}
+
+/// The collector's signals: `die` after its receipt time is recorded.
+fn prepare_timed_signals() {
+    // SAFETY: first in the worker's main function, signals still blocked;
+    // the handler only stores an atomic and calls `die`.
+    unsafe {
+        pg_sys::pqsignal_be(crate::signals::SIGTERM, Some(timed_die));
+        pg_sys::BackgroundWorkerUnblockSignals();
+    }
+}
+
+/// The state and wait channel of `pid`.
+fn wait_of(pid: i32) -> String {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    let state = stat
+        .rsplit_once(')')
+        .and_then(|(_, rest)| rest.split_whitespace().next().map(str::to_owned))
+        .unwrap_or_else(|| "gone".to_owned());
+    let wchan = std::fs::read_to_string(format!("/proc/{pid}/wchan")).unwrap_or_default();
+    format!("{pid} {state} {wchan}")
+}
+
 /// Number of interrupt checks of the job runner.
 static INTERRUPT_CHECKS: AtomicU64 = AtomicU64::new(0);
 
@@ -169,6 +245,7 @@ thread_local! {
 /// Requests the shared memory. Called from `_PG_init`.
 pub(crate) fn register() {
     pg_shmem_init!(REQUEST = Request::EMPTY);
+    pg_shmem_init!(TIMES);
 }
 
 fn fixed(text: &str) -> [u8; NAME_BYTES] {
@@ -218,6 +295,15 @@ fn pg_argus_test_collect(
     target.copy_from_slice(script.as_bytes());
     request.script_len = u32::try_from(script.len()).unwrap_or(0);
     let run = locked::store(request);
+    let times = TIMES.get();
+    for cell in [
+        &times.sigterm_at,
+        &times.die_seen_at,
+        &times.die_seen_row,
+        &times.rows_after_die,
+    ] {
+        cell.store(0, Relaxed);
+    }
     let started = BackgroundWorkerBuilder::new("pg_argus test launcher")
         .set_library("pg_argus")
         .set_function("pg_argus_test_collector_launcher_main")
@@ -273,6 +359,9 @@ pub extern "C-unwind" fn pg_argus_test_collector_launcher_main(_arg: pg_sys::Dat
     }
     let mut started: Option<Mono> = None;
     let mut terminated: Option<Mono> = None;
+    // While a deadline's end is pending: what the postmaster, the collector
+    // and this process wait in, each change once.
+    let mut samples: Vec<String> = Vec::new();
     loop {
         let mut pid: pg_sys::pid_t = 0;
         // SAFETY: `handle` came from the registration above.
@@ -285,10 +374,27 @@ pub extern "C-unwind" fn pg_argus_test_collector_launcher_main(_arg: pg_sys::Dat
             || status == pg_sys::BgwHandleStatus::BGWH_POSTMASTER_DIED
         {
             match terminated {
-                Some(at) => log!(
-                    "pg_argus test: run {run} collector stopped {} ms after the deadline",
-                    millis(now.saturating_since(at))
-                ),
+                Some(at) => {
+                    let total = now.saturating_since(at);
+                    let raw = TIMES.get().sigterm_at.load(Relaxed);
+                    let received = (raw != 0).then(|| Mono::from_nanos(raw));
+                    let to_receipt = received.map_or(-1, |r| {
+                        i128::try_from(millis(r.saturating_since(at))).unwrap_or(-1)
+                    });
+                    let to_exit = received.map_or(-1, |r| {
+                        i128::try_from(millis(now.saturating_since(r))).unwrap_or(-1)
+                    });
+                    log!(
+                        "pg_argus test: run {run} collector stopped {} ms after the deadline: SIGTERM received after {to_receipt} ms, exit {to_exit} ms after it",
+                        millis(total)
+                    );
+                    if total > Duration::from_secs(1) {
+                        log!(
+                            "pg_argus test: run {run} waits after the deadline: {}",
+                            samples.join("; ")
+                        );
+                    }
+                }
                 None => log!("pg_argus test: run {run} collector stopped"),
             }
             break;
@@ -305,6 +411,12 @@ pub extern "C-unwind" fn pg_argus_test_collector_launcher_main(_arg: pg_sys::Dat
                 Phase::Run => ("run", connected),
             };
             let since = from.map_or(Duration::ZERO, |from| now.saturating_since(from));
+            // SAFETY: `handle` came from the registration; the call only
+            // marks the slot, and does nothing once the worker has ended.
+            unsafe { pg_sys::TerminateBackgroundWorker(handle) };
+            // After the call, and the line after it: the launcher's own log
+            // write is not in the window that ends at the collector's exit.
+            terminated = Some(Mono::now());
             log!(
                 "pg_argus test: run {run} deadline {what} passed {} ms after the {}",
                 millis(since),
@@ -314,14 +426,27 @@ pub extern "C-unwind" fn pg_argus_test_collector_launcher_main(_arg: pg_sys::Dat
                     "connection"
                 }
             );
-            // SAFETY: `handle` came from the registration; the call only
-            // marks the slot, and does nothing once the worker has ended.
-            unsafe { pg_sys::TerminateBackgroundWorker(handle) };
-            terminated = Some(now);
+        }
+        if terminated.is_some() {
+            // SAFETY: a plain read, written before any child starts.
+            let postmaster = unsafe { pg_sys::PostmasterPid };
+            // SAFETY: as above.
+            let me = unsafe { pg_sys::MyProcPid };
+            let now = format!(
+                "{} | {} | {}",
+                wait_of(postmaster),
+                wait_of(pid),
+                wait_of(me)
+            );
+            if samples.last() != Some(&now) {
+                samples.push(now);
+            }
         }
         let wait = match (terminated, next) {
             (None, Some((_, at))) => at.saturating_since(now),
-            _ => Duration::from_secs(1),
+            // Every 10 ms while the end of a deadline is pending.
+            (Some(_), _) => Duration::from_millis(10),
+            (None, None) => Duration::from_secs(1),
         };
         // The postmaster sets the latch when the collector starts or ends,
         // the collector when it connects.
@@ -455,6 +580,17 @@ fn memory() -> usize {
 impl RowSink for TestSink {
     fn row(&mut self, values: &[Option<&[u8]>]) -> Flow {
         self.rows = self.rows.saturating_add(1);
+        let times = TIMES.get();
+        if times.die_seen_at.load(Relaxed) != 0 {
+            times.rows_after_die.fetch_add(1, Relaxed);
+        } else {
+            // SAFETY: a sig_atomic_t of this process that `die` sets.
+            let dying = unsafe { (&raw const pg_sys::ProcDiePending).read_volatile() != 0 };
+            if dying {
+                times.die_seen_row.store(self.rows, Relaxed);
+                times.die_seen_at.store(monotonic_ns(), Relaxed);
+            }
+        }
         if self.rows == 1 && self.mark {
             log!(
                 "pg_argus test: run {} job {}: first row",
@@ -526,6 +662,19 @@ fn report(sink: &TestSink, outcome: Option<Outcome>) {
     );
 }
 
+/// The times of the current run, as `name=value` lines.
+#[pg_extern(sql = false)]
+fn pg_argus_test_collector_times() -> String {
+    let t = TIMES.get();
+    format!(
+        "sigterm_at={}\ndie_seen_at={}\ndie_seen_row={}\nrows_after_die={}\n",
+        t.sigterm_at.load(Relaxed),
+        t.die_seen_at.load(Relaxed),
+        t.die_seen_row.load(Relaxed),
+        t.rows_after_die.load(Relaxed)
+    )
+}
+
 /// Raises an ERROR before the commit of a job with `fail6`.
 #[pg_guard]
 unsafe extern "C-unwind" fn fail_at_commit(event: pg_sys::XactEvent::Type, _arg: *mut c_void) {
@@ -548,7 +697,7 @@ fn hold(ms: u32) {
 #[unsafe(no_mangle)]
 #[pg_guard]
 pub extern "C-unwind" fn pg_argus_test_collector_main(_arg: pg_sys::Datum) {
-    collector::prepare_signals();
+    prepare_timed_signals();
     let request = locked::read();
     let run = request.run;
     // SAFETY: a plain read, written at the start of the process.
