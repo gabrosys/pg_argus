@@ -17,8 +17,8 @@ mod common;
 
 use argus_core::yaml::{Event, Node, events, parse};
 use common::{
-    ABSENT, AFTER_END, ANCHOR_COLON, BINARY, BLOCK_SCALAR, DEPTH, KEY, READER_REFUSES, TAB,
-    VERSION, group_refusal, input, on_small_stack, reader_group, thread_cpu, within,
+    ABSENT, AFTER_END, ANCHOR_COLON, BINARY, BLOCK_SCALAR, CONTROL, DEPTH, KEY, READER_REFUSES,
+    TAB, VERSION, group_refusal, input, on_small_stack, reader_group, thread_cpu, within,
     yaml_documents,
 };
 
@@ -56,6 +56,11 @@ const KNOWN_DIFFERENCES: &[(&str, Difference, &str)] = &[
         "edge/directive_34",
         Refused("line 4: expected the start of a document"),
         AFTER_END,
+    ),
+    (
+        "edge/encoding_far_02",
+        Refused("line 5004: control character U+0001 is not allowed"),
+        CONTROL,
     ),
     (
         "edge/deep_block_and_flow",
@@ -1027,7 +1032,7 @@ fn every_document_parses_or_fails_as_its_events() {
             "edge/merge_self",
         ]
     );
-    assert_eq!((none, some), (23, 3258));
+    assert_eq!((none, some), (21, 3260));
 }
 
 #[test]

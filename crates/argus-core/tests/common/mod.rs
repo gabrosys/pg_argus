@@ -439,7 +439,6 @@ pub const READER_REFUSES_GROUPS: &[(&str, &str, &str)] = &[
     ),
     ("edge/bom_misplaced_", "", MARK),
     ("edge/encoding_", "", ENCODING),
-    ("edge/encoding_far_", "", CONTROL),
     (
         "edge/property_colon_",
         "plain scalar after an anchor or tag starts with \":\" in a flow collection",
