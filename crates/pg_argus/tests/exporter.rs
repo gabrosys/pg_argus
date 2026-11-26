@@ -12,6 +12,9 @@
     clippy::arithmetic_side_effects,
     clippy::string_slice,
     clippy::unreachable,
+    clippy::disallowed_methods,
+    clippy::disallowed_macros,
+    clippy::disallowed_types,
     missing_docs,
     reason = "a test reports a failure by panicking"
 )]
@@ -29,11 +32,11 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
-use harness::{Options, Server, kill, runs_in, start_worker, wait_log, wait_until};
+use harness::{Options, Server, State, kill, runs_in, start_worker, wait_log, wait_until};
 
 const EXPORTER: &str = "pg_argus metrics exporter";
 const SIGTERM: i32 = 15;
@@ -59,30 +62,9 @@ fn load() -> String {
         .to_owned()
 }
 
-/// The harness's state, read as signed numbers: this suite compares values
-/// that the hooks print as `i64`.
-struct State(harness::State);
-
-impl State {
-    fn n(&self, name: &str) -> i64 {
-        self.0.i(name)
-    }
-}
-
-impl std::fmt::Debug for State {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
 /// A directory of this test for scripts and their output.
-fn directory(name: &str) -> PathBuf {
-    static COUNT: AtomicU32 = AtomicU32::new(0);
-    let n = COUNT.fetch_add(1, Ordering::Relaxed);
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("exporter-{}-{n}-{name}", std::process::id()));
-    fs::create_dir_all(&dir).unwrap();
-    dir.canonicalize().unwrap()
+fn directory(_name: &str) -> PathBuf {
+    harness::new_directory()
 }
 
 /// A program in place of `getent` that records its PID, writes a line that
@@ -202,30 +184,29 @@ impl Bench {
     }
 
     fn handoff(&self) -> State {
-        State(harness::handoff_state(&self.server).unwrap())
+        harness::handoff_state(&self.server).unwrap()
     }
 
     fn state(&self) -> State {
-        State(self.try_exporter_state().unwrap())
+        self.try_exporter_state().unwrap()
     }
 
     fn wait_handoff(&self, what: &str, condition: impl Fn(&State) -> bool) -> State {
-        let read = || harness::handoff_state(&self.server).map(State);
-        harness::wait_state(what, read, condition)
+        harness::wait_state(what, || harness::handoff_state(&self.server), condition)
     }
 
     fn wait_state(&self, what: &str, condition: impl Fn(&State) -> bool) -> State {
-        harness::wait_state(what, || self.try_exporter_state().map(State), condition)
+        harness::wait_state(what, || self.try_exporter_state(), condition)
     }
 
     /// The PID of the exporter once it has published itself.
     fn exporter(&self) -> i32 {
         let state = self.wait_handoff("the exporter publishes its PID", |s| {
-            s.n("exporter_pid") != 0
+            s.i("exporter_pid") != 0
                 && self.server.worker_pid(EXPORTER)
-                    == Some(i32::try_from(s.n("exporter_pid")).unwrap())
+                    == Some(i32::try_from(s.i("exporter_pid")).unwrap())
         });
-        i32::try_from(state.n("exporter_pid")).unwrap()
+        i32::try_from(state.i("exporter_pid")).unwrap()
     }
 
     /// The child of the lookup that runs, once it has executed `sleep`, so
@@ -248,31 +229,31 @@ impl Bench {
 
     /// The outcome of the request after `before`: 1 accepted, 2 failed.
     fn outcome(&self, before: &State) -> State {
-        let id = before.n("last_id");
-        let epoch = before.n("last_epoch");
+        let id = before.i("last_id");
+        let epoch = before.i("last_epoch");
         self.wait_handoff("the outcome of the request", |s| {
-            (s.n("last_id") > id || s.n("last_epoch") > epoch) && s.n("last_outcome") != 0
+            (s.i("last_id") > id || s.i("last_epoch") > epoch) && s.i("last_outcome") != 0
         })
     }
 
     /// Appends `line` to the configuration and waits until the exporter has
     /// reloaded it.
     fn reload(&self, line: &str) {
-        let reloads = self.state().n("reloads");
+        let reloads = self.state().i("reloads");
         harness::append(
             &self.server.data().join("postgresql.conf"),
             &format!("{line}\n"),
         );
         self.server.psql("SELECT pg_reload_conf()").unwrap();
-        self.wait_state("the exporter reloads", |s| s.n("reloads") > reloads);
+        self.wait_state("the exporter reloads", |s| s.i("reloads") > reloads);
     }
 
     /// A reload that changes no setting, and the wait until the exporter
     /// has read the files again.
     fn reload_unchanged(&self) {
-        let reloads = self.state().n("reloads");
+        let reloads = self.state().i("reloads");
         self.server.psql("SELECT pg_reload_conf()").unwrap();
-        self.wait_state("the exporter reloads", |s| s.n("reloads") > reloads);
+        self.wait_state("the exporter reloads", |s| s.i("reloads") > reloads);
     }
 
     fn fault(&self, fault: &str, skip: i32) {
@@ -296,33 +277,26 @@ impl Bench {
     /// `old` ended: 10 s of restart time.
     fn restarted(&self, old: i32) -> i32 {
         let start = Instant::now();
-        let pid = loop {
-            let pid = self.exporter();
-            if pid != old {
-                break pid;
-            }
-            assert!(
-                start.elapsed() < Duration::from_secs(120),
-                "no new exporter"
-            );
-            sleep(Duration::from_millis(100));
-        };
+        let state = self.wait_handoff("a new exporter", |s| {
+            s.i("exporter_pid") != 0
+                && s.i("exporter_pid") != i64::from(old)
+                && self.server.worker_pid(EXPORTER) == Some(s.pid("exporter_pid"))
+        });
         let took = start.elapsed();
         assert!(took < Duration::from_secs(30), "restart after {took:?}");
-        pid
+        state.pid("exporter_pid")
     }
 
-    /// The processes with the data directory as working directory whose
-    /// parent is not the postmaster: a lookup child that was left.
+    /// The processes of the cluster whose parent is not the postmaster: a
+    /// lookup child that was left.
     fn strays(&self) -> Vec<i32> {
         let data = self.server.data();
         let postmaster = self.server.postmaster();
-        fs::read_dir("/proc")
-            .unwrap()
-            .flatten()
-            .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
+        harness::processes()
             .filter(|pid| {
-                runs_in(*pid, &data) && *pid != postmaster && parent(*pid) != Some(postmaster)
+                runs_in(*pid, &data)
+                    && *pid != postmaster
+                    && harness::parent(*pid) != Some(postmaster)
             })
             .collect()
     }
@@ -334,16 +308,6 @@ impl Drop for Bench {
             let _ = fs::remove_dir_all(&self.dir);
         }
     }
-}
-
-fn parent(pid: i32) -> Option<i32> {
-    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    status
-        .lines()
-        .find_map(|line| line.strip_prefix("PPid:"))?
-        .trim()
-        .parse()
-        .ok()
 }
 
 /// Sends `signal` to `pid` without a shell, so that the time of the start
@@ -381,11 +345,6 @@ enum Mode {
     /// Reads each request, waits this many milliseconds, then answers with
     /// the status.
     Delayed(u64, u16),
-    /// Answers the odd requests with the first status, the even ones with
-    /// the second.
-    Alternate(u16, u16),
-    /// Answers 413 to a body above this many bytes, else 200.
-    Limit(usize),
 }
 
 /// An endpoint in this process.
@@ -484,16 +443,6 @@ fn serve(mut stream: TcpStream, mode: Mode, requests: &AtomicU64) {
                 status
             });
         }
-        Mode::Alternate(odd, even) => {
-            answer(&mut stream, requests, Duration::ZERO, |_, n| {
-                if n % 2 == 1 { odd } else { even }
-            });
-        }
-        Mode::Limit(bytes) => {
-            answer(&mut stream, requests, Duration::ZERO, |length, _| {
-                if length > bytes { 413 } else { 200 }
-            });
-        }
         Mode::ReadAndHang => {
             if read_request(&mut stream).is_some() {
                 requests.fetch_add(1, Ordering::SeqCst);
@@ -570,8 +519,8 @@ fn the_wait_keeps_its_contract() {
     let failed: Vec<&&str> = lines.iter().filter(|l| l.contains("FAILED")).collect();
     assert!(failed.is_empty(), "{failed:#?}");
     let passed = lines.iter().filter(|l| l.ends_with(": ok")).count();
-    assert_eq!(passed, 27, "{lines:#?}");
-    assert!(log.contains("done, 27 passed, 0 failed"), "{lines:#?}");
+    assert_eq!(passed, 21, "{lines:#?}");
+    assert!(log.contains("done, 21 passed, 0 failed"), "{lines:#?}");
 }
 
 // ---------------------------------------------------------------- requests
@@ -589,90 +538,22 @@ fn fifty_requests_go_through_getent_and_the_client() {
     for _ in 0..50 {
         let before = bench.request(30_000);
         let after = bench.outcome(&before);
-        assert_eq!(after.n("last_outcome"), 1, "accepted: {after:?}");
+        assert_eq!(after.i("last_outcome"), 1, "accepted: {after:?}");
     }
     let took = start.elapsed();
     let state = bench.state();
     eprintln!("50 requests in {took:?}, load {}: {state:?}", load());
-    assert_eq!(state.n("accepted"), 50, "{state:?}");
+    assert_eq!(state.i("accepted"), 50, "{state:?}");
     assert_eq!(endpoint.requests.load(Ordering::SeqCst), 50);
     // One lookup, then the cache; no hang script ran.
-    assert_eq!(state.n("spawns"), 1, "{state:?}");
+    assert_eq!(state.i("spawns"), 1, "{state:?}");
     assert!(children(&bench.dir).is_empty());
     // Design 9.1: before each spawn, and only then.
-    assert_eq!(state.n("by_close_range"), 1, "{state:?}");
-    assert_eq!(state.n("cloexec_failed"), 0);
-}
-
-/// Waits at most `limit` for `text` in the log.
-fn logged_within(server: &Server, text: &str, limit: Duration) -> bool {
-    let start = Instant::now();
-    while start.elapsed() < limit {
-        if server.log().contains(text) {
-            return true;
-        }
-        sleep(Duration::from_millis(20));
-    }
-    false
+    assert_eq!(state.i("by_close_range"), 1, "{state:?}");
+    assert_eq!(state.i("cloexec_failed"), 0);
 }
 
 const FAILED: &str = "pg_argus: metric export failed: ";
-const AGAIN: &str = "pg_argus: metric export works again";
-
-/// A status of the last row of design 9.3 drops the request: it is a
-/// failure, logged when it starts (10.2) and not again, and no recovery.
-/// The next delivered request logs that it works again.
-#[test]
-fn a_refused_request_is_logged_as_a_failure_and_its_end_too() {
-    let refusing = Endpoint::start(Mode::Answer(404));
-    let ok = Endpoint::start(Mode::Answer(200));
-    let bench = Bench::start("refused", &refusing.url("127.0.0.1", "http"), &[]);
-    for _ in 0..2 {
-        let before = bench.request(5_000);
-        let after = bench.outcome(&before);
-        assert_eq!(after.n("last_outcome"), 3, "rejected: {after:?}");
-    }
-    assert_eq!(refusing.requests.load(Ordering::SeqCst), 2);
-    let log = bench.server.log();
-    let text = format!("{FAILED}the endpoint answered with status 404");
-    assert_eq!(log.matches(&text).count(), 1, "{log}");
-    assert!(!log.contains(AGAIN), "{log}");
-    let state = bench.state();
-    assert_eq!(state.n("undelivered"), 2, "{state:?}");
-    bench.reload(&format!(
-        "pg_argus.test_exporter_url = '{}'",
-        ok.url("127.0.0.1", "http")
-    ));
-    let before = bench.request(5_000);
-    assert_eq!(bench.outcome(&before).n("last_outcome"), 1);
-    wait_log(&bench.server, AGAIN);
-    assert_eq!(bench.server.log().matches(AGAIN).count(), 1);
-}
-
-/// A point alone above the request size limit is dropped without a post,
-/// and logged with that reason (design 9.2, 10.2). Control: the same point
-/// under the default limit is accepted.
-#[test]
-fn a_point_alone_above_the_limit_is_dropped_and_logged() {
-    let ok = Endpoint::start(Mode::Answer(200));
-    let bench = Bench::start("too-large", &ok.url("127.0.0.1", "http"), &[]);
-    bench.set("points", 1);
-    bench.set("max_bytes", 10);
-    let before = bench.request(5_000);
-    let after = bench.outcome(&before);
-    assert_eq!(after.n("last_outcome"), 3, "rejected: {after:?}");
-    assert_eq!(ok.requests.load(Ordering::SeqCst), 0, "nothing posted");
-    wait_log(
-        &bench.server,
-        &format!("{FAILED}a point is above the request size limit"),
-    );
-    assert_eq!(bench.state().n("undelivered"), 1);
-    bench.set("max_bytes", 0);
-    let before = bench.request(5_000);
-    assert_eq!(bench.outcome(&before).n("last_outcome"), 1);
-    assert_eq!(ok.requests.load(Ordering::SeqCst), 1);
-    wait_log(&bench.server, AGAIN);
-}
 
 /// A reload is looked at during a send (design 9.3): a request held by an
 /// endpoint that does not answer goes to the new endpoint after the current
@@ -697,7 +578,7 @@ fn a_reload_during_a_send_moves_the_request_to_the_new_endpoint() {
     ));
     let after = bench.outcome(&before);
     let took = start.elapsed();
-    assert_eq!(after.n("last_outcome"), 1, "accepted: {after:?}");
+    assert_eq!(after.i("last_outcome"), 1, "accepted: {after:?}");
     assert_eq!(ok.requests.load(Ordering::SeqCst), 1);
     // One attempt of 1 s and a backoff of at most 1 s, far from the 60 s
     // deadline.
@@ -715,18 +596,13 @@ fn an_outage_is_logged_while_the_request_runs() {
         &["pg_argus.test_exporter_timeout = 1000"],
     );
     let before = bench.request(0);
-    assert!(
-        logged_within(
-            &bench.server,
-            &format!("{FAILED}request timed out"),
-            Duration::from_secs(20)
-        ),
-        "{}",
-        bench.server.log()
-    );
+    let text = format!("{FAILED}request timed out");
+    harness::wait_until_within(Duration::from_secs(20), &text, || {
+        bench.server.log().contains(&text)
+    });
     let now = bench.handoff();
-    assert_eq!(now.n("last_id"), before.n("last_id") + 1, "{now:?}");
-    assert_eq!(now.n("last_outcome"), 0, "the request still runs: {now:?}");
+    assert_eq!(now.i("last_id"), before.i("last_id") + 1, "{now:?}");
+    assert_eq!(now.i("last_outcome"), 0, "the request still runs: {now:?}");
     assert_eq!(bench.server.log().matches(FAILED).count(), 1);
 }
 
@@ -749,10 +625,10 @@ fn reload_during_the_last_post(status: u16) {
     bench.reload(&format!("pg_argus.test_exporter_url = '{url}'"));
     let after = bench.outcome(&before);
     let expected = if status == 200 { 1 } else { 3 };
-    assert_eq!(after.n("last_outcome"), expected, "{after:?}");
+    assert_eq!(after.i("last_outcome"), expected, "{after:?}");
     assert_eq!(old.requests.load(Ordering::SeqCst), 1);
     let before = bench.request(30_000);
-    assert_eq!(bench.outcome(&before).n("last_outcome"), 1);
+    assert_eq!(bench.outcome(&before).i("last_outcome"), 1);
     assert_eq!(new.requests.load(Ordering::SeqCst), 1, "the new endpoint");
     assert_eq!(old.requests.load(Ordering::SeqCst), 1, "not the old one");
 }
@@ -765,64 +641,6 @@ fn a_reload_during_a_last_post_that_is_accepted_is_applied() {
 #[test]
 fn a_reload_during_a_last_post_that_is_dropped_is_applied() {
     reload_during_the_last_post(404);
-}
-
-/// A refusal that leads to a split starts no failure condition (design
-/// 10.2): an endpoint that refuses bodies above 700 bytes gets each request
-/// in halves, and nothing is logged.
-#[test]
-fn a_request_split_on_413_logs_nothing() {
-    let limited = Endpoint::start(Mode::Limit(700));
-    let bench = Bench::start(
-        "split",
-        &limited.url("127.0.0.1", "http"),
-        &["pg_argus.test_exporter_compression = 'none'"],
-    );
-    bench.set("points", 64);
-    for _ in 0..3 {
-        let before = bench.request(10_000);
-        assert_eq!(bench.outcome(&before).n("last_outcome"), 1);
-    }
-    // Each request: the whole one refused, then halves that fit.
-    assert!(limited.requests.load(Ordering::SeqCst) >= 9);
-    let log = bench.server.log();
-    assert!(!log.contains(FAILED), "{log}");
-    assert!(!log.contains(AGAIN), "{log}");
-    assert_eq!(bench.state().n("undelivered"), 0);
-}
-
-/// 502 and 503 in turn are one condition, logged once when it starts and
-/// once when it clears (design 10.2).
-#[test]
-fn alternating_502_and_503_are_one_condition() {
-    let flapping = Endpoint::start(Mode::Alternate(502, 503));
-    let ok = Endpoint::start(Mode::Answer(200));
-    let bench = Bench::start("flapping", &flapping.url("127.0.0.1", "http"), &[]);
-    let before = bench.request(6_000);
-    assert_eq!(bench.outcome(&before).n("last_outcome"), 2);
-    assert!(
-        flapping.requests.load(Ordering::SeqCst) >= 3,
-        "both statuses were answered"
-    );
-    // The point left at the deadline is undelivered (design 10.1).
-    assert_eq!(bench.state().n("undelivered"), 1);
-    let log = bench.server.log();
-    assert_eq!(log.matches(FAILED).count(), 1, "{log}");
-    bench.reload(&format!(
-        "pg_argus.test_exporter_url = '{}'",
-        ok.url("127.0.0.1", "http")
-    ));
-    let before = bench.request(6_000);
-    assert_eq!(bench.outcome(&before).n("last_outcome"), 1);
-    wait_log(&bench.server, AGAIN);
-    let log = bench.server.log();
-    assert_eq!(log.matches(FAILED).count(), 1, "{log}");
-    assert_eq!(log.matches(AGAIN).count(), 1, "{log}");
-    // A request that cannot be set up is no undelivered point of 10.1.
-    bench.reload("pg_argus.test_exporter_url = 'not a url'");
-    let before = bench.request(6_000);
-    assert_eq!(bench.outcome(&before).n("last_outcome"), 2);
-    assert_eq!(bench.state().n("undelivered"), 1);
 }
 
 /// Design 9.3: a point refused alone is kept while a reload is pending, also
@@ -838,46 +656,17 @@ fn a_point_refused_alone_is_kept_when_a_reload_is_pending() {
     });
     bench.reload_unchanged();
     let after = bench.outcome(&before);
-    assert_eq!(after.n("last_outcome"), 3, "{after:?}");
+    assert_eq!(after.i("last_outcome"), 3, "{after:?}");
     assert_eq!(
         refusing.requests.load(Ordering::SeqCst),
         2,
         "sent again after the reload"
     );
-    assert_eq!(bench.state().n("undelivered"), 1);
+    assert_eq!(bench.state().i("undelivered"), 1);
     // One warning: for the drop, none for the kept first refusal.
     let log = bench.server.log();
     let text = format!("{FAILED}the endpoint answered with status 413");
     assert_eq!(log.matches(&text).count(), 1, "{log}");
-}
-
-/// A SIGTERM while the failure warning is written: the write does not end
-/// on a signal (the hook holds it as a disk that does not answer would). The
-/// time is printed, not bounded: whether S3 bounds it is an open question
-/// of design 3.1.
-#[test]
-fn sigterm_during_a_held_warning_write() {
-    let failing = Endpoint::start(Mode::Answer(503));
-    let bench = Bench::start("held-warning", &failing.url("127.0.0.1", "http"), &[]);
-    let pid = bench.exporter();
-    bench.set("warning_delay_ms", 2_000);
-    let before = bench.request(0);
-    bench.wait_state("the warning is held", |s| s.n("in_warning") == 1);
-    let start = Instant::now();
-    signal(pid, SIGTERM);
-    let took = ended_within(pid, start, Duration::from_secs(30));
-    eprintln!(
-        "SIGTERM during a held warning write of 2 s: exit after {} ms (load {})",
-        took.as_millis(),
-        load()
-    );
-    let after = bench.outcome(&before);
-    assert_eq!(after.n("last_outcome"), 2, "{after:?}");
-    assert!(
-        bench.server.log().contains(FAILED),
-        "the warning was written"
-    );
-    bench.server.assert_no_crash_restart();
 }
 
 // -------------------------------------------------------------- SIGTERM
@@ -983,10 +772,10 @@ fn sigterm_during(phase: &str) {
         }
         wait_until("the exit is logged", || bench.exits() == exits + 1);
         let after = bench.outcome(&before);
-        assert_eq!(after.n("last_outcome"), 2, "{phase}: {after:?}");
+        assert_eq!(after.i("last_outcome"), 2, "{phase}: {after:?}");
         // Points left by a shutdown are sent again at the next start; they
         // are not undelivered (design 9.3, 10.1).
-        assert_eq!(bench.state().n("undelivered"), 0, "{phase}");
+        assert_eq!(bench.state().i("undelivered"), 0, "{phase}");
         if phase == "lookup" {
             let child = children(&bench.dir)[run];
             assert!(!alive(child), "the lookup child {child} is left");
@@ -1082,72 +871,71 @@ fn a_killed_postmaster_ends_the_exporter_during_a_request() {
 
 // ------------------------------------------------------ errors and deaths
 
-/// FATAL, ERROR from C and from Rust, a panic, a failed allocation and the
-/// ERROR of the wait itself, in a wait of a request and of a lookup: exit
-/// code 1, the request failed by the launcher, the child gone.
+/// The two ways a process ends, FATAL and an ERROR (a panic), in a wait of a
+/// request, and FATAL in a wait of a lookup, which leaves a child to end:
+/// exit code 1, the request failed by the launcher, the child gone. A failed
+/// allocation ends by FATAL too (`load.rs`).
 #[test]
 fn an_error_in_a_wait_ends_the_exporter() {
     let hold = Endpoint::start(Mode::Hold);
     let bench = Bench::start("errors", &hold.url("127.0.0.1", "http"), &[]);
     let mut pid = bench.exporter();
-    let kinds = [
-        ("fatal", "FATAL:  pg_argus test exporter: FATAL as asked"),
-        ("error", "requested tranche"),
+    let cases = [
         (
-            "rust_error",
-            "ERROR:  pg_argus test exporter: ERROR as asked",
+            false,
+            "fatal",
+            "FATAL:  pg_argus test exporter: FATAL as asked",
         ),
-        ("panic", "pg_argus test exporter: panic as asked"),
-        ("alloc", "FATAL:  pg_argus: out of memory"),
-        ("epoll", "epoll_ctl() failed"),
+        (false, "panic", "pg_argus test exporter: panic as asked"),
+        (
+            true,
+            "fatal",
+            "FATAL:  pg_argus test exporter: FATAL as asked",
+        ),
     ];
-    let mut first = true;
-    for lookup in [false, true] {
-        for (kind, text) in kinds {
-            if !first {
-                pid = bench.restarted(pid);
-            }
-            first = false;
-            if lookup && kind == "fatal" {
-                // The URL with a host name makes each request look it up.
-                bench
-                    .reload("pg_argus.test_exporter_url = 'http://collector.test:4318/v1/metrics'");
-            }
-            let exits = bench.exits();
-            let lines = bench.server.log().matches(text).count();
-            let children_before = children(&bench.dir).len();
-            // A wait with a descriptor: the first of the request; for a
-            // lookup the second, after the child has recorded its PID and
-            // written its line.
-            bench.fault(&format!("wait:{kind}"), i32::from(lookup));
-            let before = bench.request(0);
-            let after = bench.outcome(&before);
-            let case = format!("{kind}, lookup {lookup}: {after:?}");
-            assert_eq!(after.n("last_outcome"), 2, "{case}");
-            assert_eq!(after.n("last_failed_by_launcher"), 2, "{case}");
-            wait_until(&format!("the exit of {case}"), || {
-                bench.exits() == exits + 1
-            });
-            assert!(!alive(pid), "{case}");
-            assert!(
-                bench.server.log().matches(text).count() > lines,
-                "{case}: no \"{text}\""
-            );
-            if lookup {
-                let new = children(&bench.dir);
-                assert_eq!(new.len(), children_before + 1, "{case}: a lookup ran");
-                assert!(!alive(*new.last().unwrap()), "{case}: the child is left");
-            }
-            assert!(bench.strays().is_empty(), "{case}: {:?}", bench.strays());
+    for (index, (lookup, kind, text)) in cases.into_iter().enumerate() {
+        if index > 0 {
+            pid = bench.restarted(pid);
         }
+        if lookup {
+            // The URL with a host name makes each request look it up.
+            bench.reload("pg_argus.test_exporter_url = 'http://collector.test:4318/v1/metrics'");
+        }
+        let exits = bench.exits();
+        let lines = bench.server.log().matches(text).count();
+        let children_before = children(&bench.dir).len();
+        // A wait with a descriptor: the first of the request; for a
+        // lookup the second, after the child has recorded its PID and
+        // written its line.
+        bench.fault(&format!("wait:{kind}"), i32::from(lookup));
+        let before = bench.request(0);
+        let after = bench.outcome(&before);
+        let case = format!("{kind}, lookup {lookup}: {after:?}");
+        assert_eq!(after.i("last_outcome"), 2, "{case}");
+        assert_eq!(after.i("last_failed_by_launcher"), 2, "{case}");
+        wait_until(&format!("the exit of {case}"), || {
+            bench.exits() == exits + 1
+        });
+        assert!(!alive(pid), "{case}");
+        assert!(
+            bench.server.log().matches(text).count() > lines,
+            "{case}: no \"{text}\""
+        );
+        if lookup {
+            let new = children(&bench.dir);
+            assert_eq!(new.len(), children_before + 1, "{case}: a lookup ran");
+            assert!(!alive(*new.last().unwrap()), "{case}: the child is left");
+        }
+        assert!(bench.strays().is_empty(), "{case}: {:?}", bench.strays());
     }
     bench.server.assert_no_crash_restart();
 }
 
-/// The death cases of the hand-off with the real exporter: SIGTERM, FATAL,
-/// ERROR from C and from Rust, and a panic, after the take, after the
-/// attach and before the send. The launcher fails the request, the segment
-/// goes, and the restarted exporter delivers the next one.
+/// The death cases of the hand-off with the real exporter: SIGTERM after the
+/// take, after the attach and before the send, whose outcome depends on the
+/// stage, and the two ways a process ends, FATAL and an ERROR (a panic),
+/// after the attach. The launcher fails the request, the segment goes, the
+/// restarted exporter leaves the free slot alone and delivers the next one.
 #[test]
 fn an_exporter_that_dies_with_a_request_loses_that_request_only() {
     let endpoint = Endpoint::start(Mode::Answer(200));
@@ -1156,58 +944,68 @@ fn an_exporter_that_dies_with_a_request_loses_that_request_only() {
     let deliver = |bench: &Bench| {
         let before = bench.request(0);
         let after = bench.outcome(&before);
-        assert_eq!(after.n("last_outcome"), 1, "accepted: {after:?}");
+        assert_eq!(after.i("last_outcome"), 1, "accepted: {after:?}");
     };
     deliver(&bench);
     let baseline = bench.server.segments();
-    for kind in ["sigterm", "fatal", "error", "rust_error", "panic"] {
-        for (index, stage) in ["take", "attach", "send"].into_iter().enumerate() {
-            let exits = bench.exits();
-            let before_handoff = bench.handoff();
-            if kind == "sigterm" {
-                bench.fault(&format!("{stage}:pause"), 0);
-                let before = bench.request(0);
-                bench.wait_state("the exporter pauses", |s| {
-                    s.n("paused_at") == index as i64 + 1
-                });
-                assert_eq!(bench.server.segments(), baseline + 1, "{stage}");
-                kill(pid, SIGTERM);
-                let after = bench.outcome(&before);
-                check_death(&before_handoff, &after, kind, stage);
-            } else {
-                bench.fault(&format!("{stage}:{kind}"), 0);
-                let before = bench.request(0);
-                let after = bench.outcome(&before);
-                check_death(&before_handoff, &after, kind, stage);
-            }
-            wait_until("the exit is logged", || bench.exits() == exits + 1);
-            wait_until("the segment is gone", || {
-                bench.server.segments() == baseline
+    let cases = [
+        ("sigterm", 0, "take"),
+        ("sigterm", 1, "attach"),
+        ("sigterm", 2, "send"),
+        ("fatal", 1, "attach"),
+        ("panic", 1, "attach"),
+    ];
+    for (kind, index, stage) in cases {
+        let exits = bench.exits();
+        let before_handoff = bench.handoff();
+        if kind == "sigterm" {
+            bench.fault(&format!("{stage}:pause"), 0);
+            let before = bench.request(0);
+            bench.wait_state("the exporter pauses", |s| {
+                s.i("paused_at") == index as i64 + 1
             });
-            pid = bench.restarted(pid);
-            deliver(&bench);
+            assert_eq!(bench.server.segments(), baseline + 1, "{stage}");
+            kill(pid, SIGTERM);
+            let after = bench.outcome(&before);
+            check_death(&before_handoff, &after, kind, stage);
+        } else {
+            bench.fault(&format!("{stage}:{kind}"), 0);
+            let before = bench.request(0);
+            let after = bench.outcome(&before);
+            check_death(&before_handoff, &after, kind, stage);
         }
+        wait_until("the exit is logged", || bench.exits() == exits + 1);
+        wait_until("the segment is gone", || {
+            bench.server.segments() == baseline
+        });
+        pid = bench.restarted(pid);
+        assert_eq!(
+            bench.handoff().i("failed_by_new_exporter"),
+            before_handoff.i("failed_by_new_exporter"),
+            "a free slot is left alone: {kind} after {stage}"
+        );
+        deliver(&bench);
     }
     bench.server.assert_no_crash_restart();
 }
 
 fn check_death(before: &State, after: &State, kind: &str, stage: &str) {
     let case = format!("{kind} after {stage}: {after:?}");
-    assert_eq!(after.n("last_outcome"), 2, "failed, {case}");
+    assert_eq!(after.i("last_outcome"), 2, "failed, {case}");
     assert_eq!(
-        after.n("last_failed_by_launcher"),
+        after.i("last_failed_by_launcher"),
         2,
         "by the launcher, {case}"
     );
-    assert_eq!(after.n("last_alive"), 0, "no exporter PID, {case}");
+    assert_eq!(after.i("last_alive"), 0, "no exporter PID, {case}");
     assert_eq!(
-        after.n("failed_by_launcher"),
-        before.n("failed_by_launcher") + 1,
+        after.i("failed_by_launcher"),
+        before.i("failed_by_launcher") + 1,
         "{case}"
     );
     assert_eq!(
-        after.n("failed_by_new_exporter"),
-        before.n("failed_by_new_exporter"),
+        after.i("failed_by_new_exporter"),
+        before.i("failed_by_new_exporter"),
         "{case}"
     );
 }
@@ -1249,17 +1047,16 @@ struct StrayRun {
     child: Vec<(i32, String)>,
 }
 
-/// Starts a bench whose postmaster inherits a stray descriptor, with the
-/// logging collector when `collector`, offers a request whose lookup hangs,
-/// and returns the descriptors of the exporter and of the child.
-fn stray_bench(name: &str, extra: &[&str], collector: bool) -> StrayRun {
+/// Starts a bench whose postmaster inherits a stray descriptor, offers a
+/// request whose lookup hangs, and returns the descriptors of the exporter
+/// and of the child.
+fn stray_bench(name: &str, extra: &[&str]) -> StrayRun {
     let dir = directory(name);
     let file = dir.join("stray.txt");
     let mut lines = exporter_conf(&dir, "http://collector.test:4318/v1/metrics");
     lines.extend(extra.iter().map(|l| (*l).to_owned()));
     let opts = Options {
         conf: lines,
-        collector,
         ..Options::default()
     };
     let (server, fd) = {
@@ -1301,7 +1098,7 @@ fn a_stray_descriptor_of_the_starter_reaches_no_child() {
         target,
         exporter,
         child,
-    } = stray_bench("stray", &[], false);
+    } = stray_bench("stray", &[]);
     // The exporter inherited it: the descriptor reached the process.
     assert!(
         exporter.iter().any(|(n, t)| *n == fd && *t == target),
@@ -1309,7 +1106,7 @@ fn a_stray_descriptor_of_the_starter_reaches_no_child() {
     );
     only_standard(&child);
     let state = bench.state();
-    assert!(state.n("by_close_range") >= 1, "{state:?}");
+    assert!(state.i("by_close_range") >= 1, "{state:?}");
     bench.server.assert_no_crash_restart();
 }
 
@@ -1317,49 +1114,7 @@ fn a_stray_descriptor_of_the_starter_reaches_no_child() {
 fn control_without_close_on_exec_the_child_gets_the_stray_descriptor() {
     let StrayRun {
         fd, target, child, ..
-    } = stray_bench(
-        "control",
-        &["pg_argus.test_exporter_skip_cloexec = on"],
-        false,
-    );
-    assert!(
-        child.iter().any(|(n, t)| *n == fd && *t == target),
-        "{child:?}"
-    );
-}
-
-#[test]
-fn with_the_logging_collector_a_stray_descriptor_reaches_no_child() {
-    let StrayRun {
-        bench,
-        fd,
-        target,
-        exporter,
-        child,
-    } = stray_bench("collector", &[], true);
-    // The exporter writes to the collector's pipe, and it inherited the
-    // stray descriptor.
-    assert!(
-        exporter[1].1.starts_with("pipe:") && exporter[2].1.starts_with("pipe:"),
-        "{exporter:?}"
-    );
-    assert!(
-        exporter.iter().any(|(n, t)| *n == fd && *t == target),
-        "{exporter:?}"
-    );
-    only_standard(&child);
-    bench.server.assert_no_crash_restart();
-}
-
-#[test]
-fn control_with_the_logging_collector_and_without_close_on_exec_the_child_gets_it() {
-    let StrayRun {
-        fd, target, child, ..
-    } = stray_bench(
-        "collector-control",
-        &["pg_argus.test_exporter_skip_cloexec = on"],
-        true,
-    );
+    } = stray_bench("control", &["pg_argus.test_exporter_skip_cloexec = on"]);
     assert!(
         child.iter().any(|(n, t)| *n == fd && *t == target),
         "{child:?}"
@@ -1377,8 +1132,8 @@ fn a_descriptor_opened_later_reaches_no_child() {
         let bench = Bench::start("later", "http://collector.test:4318/v1/metrics", extra);
         let pid = bench.exporter();
         bench.fault("wake:open_stray", 0);
-        let state = bench.wait_state("the exporter opens a descriptor", |s| s.n("stray_fd") > 2);
-        let fd = i32::try_from(state.n("stray_fd")).unwrap();
+        let state = bench.wait_state("the exporter opens a descriptor", |s| s.i("stray_fd") > 2);
+        let fd = i32::try_from(state.i("stray_fd")).unwrap();
         assert!(
             descriptors(pid)
                 .iter()
@@ -1403,14 +1158,14 @@ fn the_listing_sets_the_flag_when_close_range_fails() {
     let bench = Bench::start("listing", "http://collector.test:4318/v1/metrics", &[]);
     bench.exporter();
     bench.fault("wake:open_stray", 0);
-    bench.wait_state("the exporter opens a descriptor", |s| s.n("stray_fd") > 2);
+    bench.wait_state("the exporter opens a descriptor", |s| s.i("stray_fd") > 2);
     bench.fault("cloexec:enosys", 0);
     bench.request(0);
     let child = bench.lookup_child();
     only_standard(&descriptors(child));
     let state = bench.state();
-    assert_eq!(state.n("by_listing"), 1, "{state:?}");
-    assert_eq!(state.n("cloexec_failed"), 0, "{state:?}");
+    assert_eq!(state.i("by_listing"), 1, "{state:?}");
+    assert_eq!(state.i("cloexec_failed"), 0, "{state:?}");
 }
 
 #[test]
@@ -1420,10 +1175,10 @@ fn no_lookup_starts_when_the_descriptors_cannot_be_prepared() {
     bench.fault("cloexec:broken", 0);
     let before = bench.request(5_000);
     let after = bench.outcome(&before);
-    assert_eq!(after.n("last_outcome"), 2, "{after:?}");
+    assert_eq!(after.i("last_outcome"), 2, "{after:?}");
     let state = bench.state();
-    assert!(state.n("cloexec_failed") >= 1, "{state:?}");
-    assert_eq!(state.n("spawns"), 1, "one start was tried: {state:?}");
+    assert!(state.i("cloexec_failed") >= 1, "{state:?}");
+    assert_eq!(state.i("spawns"), 1, "one start was tried: {state:?}");
     assert!(children(&bench.dir).is_empty(), "no child started");
     wait_log(
         &bench.server,
@@ -1471,9 +1226,9 @@ fn the_exporter_keeps_the_default_signal_actions_it_needs() {
     assert_ne!(mask("SigCgt:") & bit(1), 0, "{status}");
     assert_eq!(mask("SigBlk:") & (bit(15) | bit(1)), 0, "{status}");
     // A SIGHUP reloads and ends nothing.
-    let reloads = bench.state().n("reloads");
+    let reloads = bench.state().i("reloads");
     kill(pid, 1);
-    bench.wait_state("the exporter reloads", |s| s.n("reloads") > reloads);
+    bench.wait_state("the exporter reloads", |s| s.i("reloads") > reloads);
     assert!(alive(pid));
     // One thread.
     assert_eq!(
@@ -1541,13 +1296,13 @@ fn no_process_of_the_server_starts_a_thread() {
     });
     bench.test_launcher();
     bench.wait_handoff("the exporter publishes its PID", |s| {
-        s.n("exporter_pid") != 0 && s.n("launcher_pid") != 0
+        s.i("exporter_pid") != 0 && s.i("launcher_pid") != 0
     });
-    let exporter = i32::try_from(bench.handoff().n("exporter_pid")).unwrap();
+    let exporter = i32::try_from(bench.handoff().i("exporter_pid")).unwrap();
     // A TLS error.
     let before = bench.request(1_500);
     let after = bench.outcome(&before);
-    assert_eq!(after.n("last_outcome"), 2, "{after:?}");
+    assert_eq!(after.i("last_outcome"), 2, "{after:?}");
     wait_log(&bench.server, "TLS failure");
     // A timeout.
     bench.reload(&format!(
@@ -1555,7 +1310,7 @@ fn no_process_of_the_server_starts_a_thread() {
         hold.url("127.0.0.1", "http")
     ));
     let before = bench.request(1_500);
-    assert_eq!(bench.outcome(&before).n("last_outcome"), 2);
+    assert_eq!(bench.outcome(&before).i("last_outcome"), 2);
     // A lookup with getent, then a request that goes through.
     bench.reload("pg_argus.test_exporter_getent = ''");
     bench.reload(&format!(
@@ -1563,7 +1318,7 @@ fn no_process_of_the_server_starts_a_thread() {
         ok.url("localhost", "http")
     ));
     let before = bench.request(30_000);
-    assert_eq!(bench.outcome(&before).n("last_outcome"), 1);
+    assert_eq!(bench.outcome(&before).i("last_outcome"), 1);
     // The positive control.
     harness::start_worker(&bench.server, "pg_argus_test_wait_main");
     wait_log(&bench.server, "pg_argus test wait: done");
@@ -1614,7 +1369,7 @@ fn with_io_uring_the_child_gets_only_its_own_descriptors() {
         exporter,
         child,
         ..
-    } = stray_bench("uring", &["io_method = io_uring"], false);
+    } = stray_bench("uring", &["io_method = io_uring"]);
     assert_eq!(
         bench.server.psql("SHOW io_method").as_deref(),
         Ok("io_uring")

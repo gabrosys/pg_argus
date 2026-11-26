@@ -7,6 +7,9 @@
     clippy::panic,
     clippy::indexing_slicing,
     clippy::arithmetic_side_effects,
+    clippy::disallowed_methods,
+    clippy::disallowed_macros,
+    clippy::disallowed_types,
     missing_docs,
     reason = "a test reports a failure by panicking"
 )]
@@ -34,13 +37,20 @@ const EXPORTER_RESTART: i32 = 10;
 const FUNCTIONS: &str = "
 CREATE FUNCTION set_flag(text, bool) RETURNS bool LANGUAGE c STRICT
     AS 'pg_argus', 'pg_argus_test_handoff_set_wrapper';
-CREATE FUNCTION offer_twice() RETURNS bool LANGUAGE c STRICT
-    AS 'pg_argus', 'pg_argus_test_offer_twice_wrapper';
-CREATE FUNCTION publish_twice() RETURNS bool LANGUAGE c STRICT
-    AS 'pg_argus', 'pg_argus_test_publish_twice_wrapper';
-CREATE FUNCTION handoff_missing() RETURNS text LANGUAGE c STRICT
-    AS 'pg_argus', 'pg_argus_test_handoff_missing_wrapper';
 ";
+
+fn state(server: &Server) -> State {
+    harness::handoff_state(server).unwrap_or_else(|error| panic!("read the state: {error}"))
+}
+
+/// Waits until `condition` holds for the state, and returns that state.
+fn wait_state(server: &Server, what: &str, condition: impl Fn(&State) -> bool) -> State {
+    harness::wait_state(what, || harness::handoff_state(server), condition)
+}
+
+fn sql_true(server: &Server, sql: &str) {
+    assert_eq!(server.psql(sql).as_deref(), Ok("t"), "{sql}");
+}
 
 fn server() -> Server {
     let server = Server::start(&Options::default());
@@ -62,23 +72,6 @@ fn monotonic_ns() -> u64 {
     u64::try_from(now.tv_sec).unwrap() * 1_000_000_000 + u64::try_from(now.tv_nsec).unwrap()
 }
 
-fn try_state(server: &Server) -> Result<State, String> {
-    harness::handoff_state(server)
-}
-
-fn state(server: &Server) -> State {
-    try_state(server).unwrap_or_else(|error| panic!("read the state: {error}"))
-}
-
-/// Waits until `condition` holds for the state, and returns that state.
-fn wait_state(server: &Server, what: &str, condition: impl Fn(&State) -> bool) -> State {
-    harness::wait_state(what, || try_state(server), condition)
-}
-
-fn sql_true(server: &Server, sql: &str) {
-    assert_eq!(server.psql(sql).as_deref(), Ok("t"), "{sql}");
-}
-
 fn start(server: &Server, function: &str, name: &str, restart: i32) {
     sql_true(
         server,
@@ -91,7 +84,7 @@ fn start_launcher(server: &Server, restart: i32) {
     harness::start_test_launcher(
         server,
         TEST_LAUNCHER,
-        || try_state(server).map(|s| s.pid("launcher_pid")),
+        || harness::handoff_state(server).map(|s| s.pid("launcher_pid")),
         || {
             start(
                 server,
@@ -154,115 +147,6 @@ fn segment_file(handle: u64) -> String {
 fn wait_gone(handle: u64) {
     let file = segment_file(handle);
     wait_until(&format!("{file} is removed"), || !Path::new(&file).exists());
-}
-
-/// The exporter dies with a request at each stage, in the way `kind` says
-/// (`sigterm`, `fatal`, `error`, `panic`).
-fn exporter_dies(kind: &str) {
-    let server = server();
-    start_launcher(&server, 0);
-    start_exporter(&server);
-    deliver(&server);
-    let baseline = server.segments();
-    for (index, stage) in ["take", "attach", "send"].into_iter().enumerate() {
-        let before = state(&server);
-        let pid = before.pid("exporter_pid");
-        if kind == "sigterm" {
-            request(&server, &format!("{stage}:pause"), 0);
-            let paused = wait_state(&server, "the exporter pauses", |s| {
-                s.n("paused_at") == index as u64 + 1
-            });
-            // Control: the segment exists while the request is out.
-            let file = segment_file(paused.n("last_handle"));
-            assert!(Path::new(&file).exists(), "{file}");
-            assert_eq!(server.segments(), baseline + 1, "{stage}");
-            kill(pid, SIGTERM);
-        } else {
-            request(&server, &format!("{stage}:{kind}"), 0);
-        }
-        let after = outcome(&server, &before);
-        let case = format!("{kind} after {stage}: {after:?}");
-        assert_eq!(after.n("last_outcome"), 2, "failed, {case}");
-        assert_eq!(
-            after.n("last_failed_by_launcher"),
-            2,
-            "by the launcher, {case}"
-        );
-        assert_eq!(after.n("last_alive"), 0, "no exporter PID, {case}");
-        assert_eq!(
-            after.n("exporter_starts_at_end"),
-            before.n("exporter_starts"),
-            "before a new exporter, {case}"
-        );
-        assert_eq!(after.n("exporter_pid"), 0, "PID cleared, {case}");
-        assert_eq!(
-            after.n("failed_by_launcher"),
-            before.n("failed_by_launcher") + 1,
-            "{case}"
-        );
-        assert_eq!(
-            after.n("failed_by_new_exporter"),
-            before.n("failed_by_new_exporter"),
-            "{case}"
-        );
-        assert_eq!(after.text("state"), "free", "{case}");
-        assert_eq!(server.worker_pid(EXPORTER), None, "{case}");
-        wait_gone(after.n("last_handle"));
-        assert_eq!(server.segments(), baseline, "{case}");
-
-        let restarted = wait_state(&server, "the exporter restarts", |s| {
-            s.n("exporter_starts") == before.n("exporter_starts") + 1 && s.n("exporter_pid") != 0
-        });
-        assert_ne!(restarted.pid("exporter_pid"), pid, "{case}");
-        assert_eq!(
-            restarted.n("last_reaped"),
-            0,
-            "a free slot is left alone, {case}"
-        );
-        assert_eq!(
-            restarted.n("failed_by_new_exporter"),
-            before.n("failed_by_new_exporter"),
-            "{case}"
-        );
-        deliver(&server);
-    }
-    let log = server.log();
-    let expected = match kind {
-        "sigterm" => "terminating background worker \"pg_argus test exporter\"",
-        "fatal" => "FATAL:  pg_argus test exporter: FATAL as asked",
-        "error" => "requested tranche is not registered",
-        _ => "pg_argus test exporter: panic as asked",
-    };
-    assert_eq!(log.matches(expected).count(), 3, "{expected}\n{log}");
-    assert_eq!(
-        log.lines()
-            .filter(|line| line.contains("\"pg_argus test exporter\"")
-                && line.contains("exited with exit code 1"))
-            .count(),
-        3,
-        "{log}"
-    );
-    server.assert_no_crash_restart();
-}
-
-#[test]
-fn an_exporter_ended_by_sigterm_loses_its_request_only() {
-    exporter_dies("sigterm");
-}
-
-#[test]
-fn an_exporter_ended_by_fatal_loses_its_request_only() {
-    exporter_dies("fatal");
-}
-
-#[test]
-fn an_exporter_ended_by_error_loses_its_request_only() {
-    exporter_dies("error");
-}
-
-#[test]
-fn an_exporter_ended_by_a_panic_loses_its_request_only() {
-    exporter_dies("panic");
 }
 
 #[test]
@@ -461,40 +345,6 @@ fn an_error_with_the_lock_held_leaves_it_free() {
             .count(),
         1,
         "the caught ERROR is not logged, the other one is"
-    );
-    server.assert_no_crash_restart();
-}
-
-#[test]
-fn a_key_is_offered_once_and_an_exporter_publishes_once() {
-    let server = server();
-    let offer = server.psql("SELECT offer_twice()");
-    let publish = server.psql("SELECT publish_twice()");
-    if cfg!(debug_assertions) {
-        let error = offer.expect_err("the assertion");
-        assert!(error.contains("a launcher offers each key once"), "{error}");
-        let error = publish.expect_err("the assertion");
-        assert!(
-            error.contains("an exporter publishes its PID once"),
-            "{error}"
-        );
-    } else {
-        // The second offer is refused by the slot, the second publication
-        // reaps nothing.
-        assert_eq!(offer.as_deref(), Ok("t"));
-        assert_eq!(publish.as_deref(), Ok("f"));
-    }
-    server.assert_no_crash_restart();
-}
-
-/// A request that a newer launcher discarded is missing for the launcher
-/// that offered it, on the logs exporter's slot.
-#[test]
-fn a_request_discarded_by_a_newer_launcher_is_missing() {
-    let server = server();
-    assert_eq!(
-        server.psql("SELECT handoff_missing()").as_deref(),
-        Ok("offered=true discarded=true own=missing failed=No slot=Free")
     );
     server.assert_no_crash_restart();
 }

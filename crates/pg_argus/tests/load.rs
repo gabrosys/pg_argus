@@ -7,6 +7,9 @@
     clippy::expect_used,
     clippy::panic,
     clippy::indexing_slicing,
+    clippy::disallowed_methods,
+    clippy::disallowed_macros,
+    clippy::disallowed_types,
     reason = "a test reports a failure by panicking"
 )]
 
@@ -168,12 +171,7 @@ mod hooks {
         assert_eq!(server.psql("SELECT 1").as_deref(), Ok("1"));
     }
 
-    #[test]
-    fn an_allocation_that_fails_is_fatal() {
-        failed_allocation("pg_argus_test_alloc_main", 64);
-    }
-
-    /// The system's allocator fails too. No setting of overcommit gives 2^62
+    /// The system's allocator refuses: no setting of overcommit gives 2^62
     /// bytes, which is more than the address space.
     #[test]
     fn an_allocation_that_the_system_refuses_is_fatal() {

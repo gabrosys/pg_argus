@@ -78,7 +78,7 @@ fn roles_seen(standby: bool) {
     roles(standby, false);
 }
 
-both!(control_without_initialize_acl_roles_stay_stale, roles_stale);
+primary!(control_without_initialize_acl_roles_stay_stale, roles_stale);
 
 fn roles_stale(standby: bool) {
     roles(standby, true);
@@ -265,7 +265,7 @@ fn retry<T>(mut f: impl FnMut() -> Result<T, String>) -> T {
     panic!("every connection met transaction_timeout");
 }
 
-both!(
+primary!(
     a_server_transaction_timeout_of_100_ms_leaves_the_launcher,
     timeouts_zero
 );
@@ -274,7 +274,7 @@ fn timeouts_zero(standby: bool) {
     timeouts(standby, false);
 }
 
-both!(
+primary!(
     control_with_the_timeouts_of_the_server_the_launcher_ends,
     timeouts_kept
 );

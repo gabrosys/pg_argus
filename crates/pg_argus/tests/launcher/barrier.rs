@@ -30,6 +30,10 @@ struct Barrier<'a> {
     setup: &'a str,
     command: &'a str,
     cleanup: &'a str,
+    /// The controls, launchers that never check: they prove that the check
+    /// sees a barrier that waits, which is one mechanism for every command,
+    /// so one command runs them.
+    controls: bool,
 }
 
 fn barrier(case: &Barrier<'_>) {
@@ -72,7 +76,24 @@ fn barrier(case: &Barrier<'_>) {
     assert!(!standby.log().contains(&still_waiting(standby_pid)));
     sql(primary, case.cleanup);
     cluster.replayed();
+    if case.controls {
+        controls(&cluster, case, [primary_pid, standby_pid]);
+    }
 
+    for log in [primary.log(), standby.log()] {
+        for pid in exporters {
+            assert!(!log.contains(&still_waiting(pid)), "{log}");
+        }
+    }
+    assert_eq!(primary.worker_pid(EXPORTER), Some(exporters[0]));
+    assert_eq!(standby.worker_pid(EXPORTER), Some(exporters[1]));
+}
+
+/// The launcher of the primary, then of the standby, never checks: the
+/// command, or its replay, waits until it does.
+fn controls(cluster: &Cluster, case: &Barrier<'_>, [primary_pid, standby_pid]: [i32; 2]) {
+    let primary = &cluster.primary;
+    let standby = cluster.standby.as_ref().unwrap();
     // Control: the primary's launcher never checks.
     sql(primary, case.setup);
     cluster.replayed();
@@ -106,14 +127,6 @@ fn barrier(case: &Barrier<'_>) {
     harness::wait_for("the replay", || try_replayed(standby, &lsn));
     sql(primary, case.cleanup);
     cluster.replayed();
-
-    for log in [primary.log(), standby.log()] {
-        for pid in exporters {
-            assert!(!log.contains(&still_waiting(pid)), "{log}");
-        }
-    }
-    assert_eq!(primary.worker_pid(EXPORTER), Some(exporters[0]));
-    assert_eq!(standby.worker_pid(EXPORTER), Some(exporters[1]));
 }
 
 mod barriers {
@@ -125,6 +138,7 @@ mod barriers {
             setup: "CREATE DATABASE db1",
             command: "DROP DATABASE db1",
             cleanup: "SELECT 1",
+            controls: true,
         });
     }
 
@@ -134,6 +148,7 @@ mod barriers {
             setup: "CREATE TABLESPACE ts1 LOCATION ''; CREATE DATABASE db1",
             command: "ALTER DATABASE db1 SET TABLESPACE ts1",
             cleanup: "DROP DATABASE db1; DROP TABLESPACE ts1",
+            controls: false,
         });
     }
 
@@ -146,6 +161,7 @@ mod barriers {
                     INSERT INTO t2 VALUES (1); DROP TABLE t2",
             command: "DROP TABLESPACE ts2",
             cleanup: "SELECT 1",
+            controls: false,
         });
     }
 
@@ -161,6 +177,7 @@ mod barriers {
                           PERFORM pg_sleep(0.05);
                         END LOOP;
                       END $$",
+            controls: false,
         });
     }
 }

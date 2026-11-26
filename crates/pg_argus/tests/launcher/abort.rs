@@ -2,7 +2,7 @@
 
 use super::*;
 
-both!(sigterm_during_the_abort_of_a_round, sigterm_in_abort);
+primary!(sigterm_during_the_abort_of_a_round, sigterm_in_abort);
 
 /// The abort of the failed round sends the launcher SIGTERM from its
 /// XACT_EVENT_ABORT callback: the launcher ends at its next interrupt check

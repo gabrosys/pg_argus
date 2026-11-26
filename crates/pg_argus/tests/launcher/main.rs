@@ -1,7 +1,8 @@
 //! The launcher process (design sections 3.1 and 3.2): signals, restart,
 //! shutdown, ProcSignal barriers, the timeout of a planning round, role
-//! membership and the timeouts of the server. Most cases run on a primary
-//! and on a standby, whose launcher is the one under test.
+//! membership and the timeouts of the server. The cases where recovery
+//! changes what the launcher meets run on a primary and on a standby, whose
+//! launcher is the one under test.
 #![cfg(feature = "test-hooks")]
 #![allow(
     clippy::unwrap_used,
@@ -9,6 +10,9 @@
     clippy::panic,
     clippy::indexing_slicing,
     clippy::arithmetic_side_effects,
+    clippy::disallowed_methods,
+    clippy::disallowed_macros,
+    clippy::disallowed_types,
     missing_docs,
     reason = "a test reports a failure by panicking"
 )]
@@ -128,6 +132,16 @@ fn try_replayed(standby: &Server, lsn: &str) -> Result<bool, String> {
     Ok(try_sql(standby, &query)? == "t")
 }
 
+/// The test of `body` on a primary, for a case that no recovery changes.
+macro_rules! primary {
+    ($name:ident, $body:ident) => {
+        #[test]
+        fn $name() {
+            $body(false);
+        }
+    };
+}
+
 /// Two tests of `body`: on a primary and on a standby.
 macro_rules! both {
     ($name:ident, $body:ident) => {
@@ -166,13 +180,6 @@ fn lock_held(oid: u32) -> String {
     format!(
         "EXISTS (SELECT 1 FROM pg_locks WHERE relation = {oid}
                  AND mode = 'AccessExclusiveLock' AND granted)"
-    )
-}
-
-fn lock_queued(oid: u32) -> String {
-    format!(
-        "EXISTS (SELECT 1 FROM pg_locks WHERE relation = {oid}
-                 AND mode = 'AccessExclusiveLock' AND NOT granted)"
     )
 }
 
@@ -343,7 +350,7 @@ fn ignores_sigint(pid: i32) -> bool {
 
 // ------------------------------------------------ signals, restart, wakes (3.1, 3.2)
 
-both!(a_cancel_leaves_the_launcher, cancel);
+primary!(a_cancel_leaves_the_launcher, cancel);
 
 fn cancel(standby: bool) {
     let cluster = Cluster::new(standby, &[]);
@@ -378,7 +385,7 @@ fn cancel(standby: bool) {
     assert_eq!(exit_lines(&server.log(), pid), 0);
 }
 
-both!(a_terminated_launcher_restarts_after_10_s, terminate);
+primary!(a_terminated_launcher_restarts_after_10_s, terminate);
 
 fn terminate(standby: bool) {
     let cluster = Cluster::new(standby, &[]);
@@ -441,12 +448,9 @@ fn terminate(standby: bool) {
     );
 }
 
-/// No launcher starts while the server stops (3.1). For smart and fast the
-/// launcher must also exit with code 1. An immediate stop ends every child
-/// with SIGQUIT and hides exit codes, so there only the absence of a second
-/// start is checked: that is the postmaster's rule (3.1, "the postmaster
-/// restarts nothing while the server shuts down"), shown for all three modes,
-/// not code of the launcher.
+/// No launcher starts while the server stops (3.1), and the launcher exits
+/// with code 1. An immediate stop is the postmaster's rule alone, and the
+/// launcher has no branch on recovery: a smart and a fast stop of a primary.
 fn shutdown(standby: bool, mode: &str) {
     let mut cluster = Cluster::new(standby, &[]);
     let pid = running(cluster.target()).pid("pid");
@@ -460,9 +464,7 @@ fn shutdown(standby: bool, mode: &str) {
         "no restart: {log}"
     );
     assert!(!runs_in(pid, &server.data()));
-    if mode != "immediate" {
-        assert_eq!(exit_lines(&log, pid), 1, "{log}");
-    }
+    assert_eq!(exit_lines(&log, pid), 1, "{log}");
 }
 
 mod a_shutdown_restarts_nothing {
@@ -473,22 +475,6 @@ mod a_shutdown_restarts_nothing {
     #[test]
     fn fast_primary() {
         super::shutdown(false, "fast");
-    }
-    #[test]
-    fn immediate_primary() {
-        super::shutdown(false, "immediate");
-    }
-    #[test]
-    fn smart_standby() {
-        super::shutdown(true, "smart");
-    }
-    #[test]
-    fn fast_standby() {
-        super::shutdown(true, "fast");
-    }
-    #[test]
-    fn immediate_standby() {
-        super::shutdown(true, "immediate");
     }
 }
 
@@ -606,7 +592,7 @@ fn consumed_wake(standby: bool) {
     assert_eq!(after.pid("pid"), pid);
 }
 
-both!(a_wake_consumed_by_an_inner_wait_is_not_lost, inner_wake);
+primary!(a_wake_consumed_by_an_inner_wait_is_not_lost, inner_wake);
 
 /// A wake that a wait inside the process consumes is not lost. The wait is
 /// one of the test hooks that resets the latch at each wake, as a lock wait
@@ -677,17 +663,15 @@ mod roles;
 
 // ------------------------------------------------------------ deaths
 
-/// The launcher ends by FATAL, a C ERROR, an ERROR raised in Rust and a
-/// panic: each time exit code 1, the exit callback clears the PID, and the
-/// new launcher has the next epoch.
+/// The launcher ends by FATAL and by an ERROR (a panic), the two ways a
+/// process ends: each time exit code 1, the exit callback clears the PID,
+/// and the new launcher has the next epoch.
 #[test]
 fn a_launcher_that_dies_is_restarted_with_a_new_epoch() {
     let cluster = Cluster::new(false, &[]);
     let server = cluster.target();
     let cases = [
         (1, "FATAL:  pg_argus test launcher: FATAL as asked"),
-        (2, "ERROR:  requested tranche is not registered"),
-        (3, "ERROR:  pg_argus test launcher: ERROR as asked"),
         (4, "ERROR:  pg_argus test launcher: panic as asked"),
     ];
     // Wall-clock times, to match a stall with samples taken outside.

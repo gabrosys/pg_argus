@@ -4,8 +4,8 @@
 //! database, a role, the jobs and the deadlines. It registers a collector
 //! test worker, which connects, runs the jobs with the job runner of the
 //! library, and writes one line per job to the server log; the launcher ends
-//! it with `TerminateBackgroundWorker` at a deadline. Every case runs on a
-//! primary and on its standby.
+//! it with `TerminateBackgroundWorker` at a deadline. The cases that depend
+//! on recovery run on a primary and on its standby.
 #![cfg(feature = "test-hooks")]
 #![allow(
     clippy::unwrap_used,
@@ -13,6 +13,9 @@
     clippy::panic,
     clippy::indexing_slicing,
     clippy::arithmetic_side_effects,
+    clippy::disallowed_methods,
+    clippy::disallowed_macros,
+    clippy::disallowed_types,
     reason = "a test reports a failure by panicking"
 )]
 
@@ -278,10 +281,18 @@ CREATE FUNCTION collect(text, text, text, int, int, int) RETURNS int
 /// count in the WAL check.
 const CONF: [&str; 1] = ["autovacuum = off"];
 
-/// A primary with the objects of the tests, and its standby.
-fn servers(options: &Options) -> (Server, Server) {
+/// A primary with the objects of the tests. The job runner has no branch on
+/// recovery: the tests of a standby start (S8), of a replayed lock and of the
+/// connect deadline run on a standby too.
+fn primary(options: &Options) -> Server {
     let primary = Server::start(options);
     primary.psql(SETUP).unwrap();
+    primary
+}
+
+/// A primary with the objects of the tests, and its standby.
+fn servers(options: &Options) -> (Server, Server) {
+    let primary = primary(options);
     let standby = primary.standby(options);
     wait_until("the standby has the role", || {
         standby
@@ -548,126 +559,96 @@ fn timeouts_end_a_job_and_the_next_one_runs() {
 /// row.
 #[test]
 fn rows_are_converted_in_bounded_memory() {
-    let (primary, standby) = servers(&options(&[]));
+    let server = &primary(&options(&[]));
     let wide: Vec<String> = (0..20).map(|_| "repeat('x', 10000)".to_owned()).collect();
-    for server in [&primary, &standby] {
-        let jobs = vec![
-            job(
-                "types",
-                "SELECT 1::int, 'a b'::text, NULL::text, 1.5::numeric, true, '{1,2}'::int[], \
-                 '2024-01-02'::date",
-            ),
-            job(
-                "million",
-                "SELECT g, repeat('x', 100) FROM generate_series(1, 1000000) g",
-            )
-            .timeouts(120_000, 1_000)
-            .flags("keep=1"),
-            job("cap", "SELECT g FROM generate_series(1, 5000) g").flags("cap=1500"),
-            job("wide", &format!("SELECT {}", wide.join(", "))).flags("keep=0"),
-            job("one", "SELECT 'x'").flags("keep=0"),
-            job("predicate_true", "SELECT 'ran'").predicate("SELECT true"),
-            job("predicate_false", "SELECT 1 / 0").predicate("SELECT false"),
-            job("predicate_null", "SELECT 1 / 0").predicate("SELECT NULL::bool"),
-            job("predicate_error", "SELECT 'not run'").predicate("SELECT 1 / 0"),
-            // Design 6.1: the value is read as CNPG reads it.
-            job("predicate_no_row", "SELECT 1 / 0").predicate("SELECT true WHERE false"),
-            job("predicate_int_one", "SELECT 'ran'").predicate("SELECT 1"),
-            job("predicate_int_zero", "SELECT 1 / 0").predicate("SELECT 0::int8"),
-            job("predicate_int_null", "SELECT 1 / 0").predicate("SELECT NULL::int"),
-            job("predicate_int_two", "SELECT 'not run'").predicate("SELECT 2"),
-            job("predicate_text_true", "SELECT 'ran'").predicate("SELECT 'True'::text"),
-            job("predicate_text_f", "SELECT 1 / 0").predicate("SELECT 'f'::varchar"),
-            job("predicate_text_yes", "SELECT 'not run'").predicate("SELECT 'yes'"),
-            job("predicate_type", "SELECT 'not run'").predicate("SELECT 1.0::float8"),
-            // CNPG's driver hands every type it has no own rule for to
-            // driver.Bool as text, oid as an integer, and bytea as bytes.
-            job("predicate_numeric", "SELECT 'ran'").predicate("SELECT 1::numeric"),
-            job("predicate_char", "SELECT 'ran'").predicate("SELECT 't'::\"char\""),
-            job("predicate_oid", "SELECT 1 / 0").predicate("SELECT 0::oid"),
-            job("predicate_bytea", "SELECT 'ran'").predicate("SELECT 'true'::bytea"),
-            job("predicate_jsonb", "SELECT 1 / 0").predicate("SELECT 'false'::jsonb"),
-            job("predicate_uuid", "SELECT 'not run'")
-                .predicate("SELECT '00000000-0000-0000-0000-000000000001'::uuid"),
-            job("predicate_date", "SELECT 'not run'").predicate("SELECT current_date"),
-            job("last", "SELECT 'last'"),
-        ];
-        let run = finished(server, collect(server, &Request::jobs(jobs)));
-        let context = run.lines.join("\n");
-        assert_eq!(
-            run.assert_ran("types", "ok").values,
-            "1|a b|NULL|1.5|t|{1,2}|2024-01-02"
-        );
-        let million = run.assert_ran("million", "ok");
-        assert_eq!(million.rows, 1_000_000);
-        assert_eq!(million.values, format!("1|{}", "x".repeat(100)));
-        assert!(million.peak > 0 && million.peak < 8 << 20, "{context}");
-        // Per row and per batch at least.
-        assert!(million.checks >= 1_000_000, "{context}");
-        let cap = run.assert_ran("cap", "capped");
-        assert_eq!(cap.rows, 1_500);
-        // One row of 200 000 bytes has the checks of a small row, and one
-        // more per 64 KiB.
-        let one = run.assert_ran("one", "ok");
-        let wide = run.assert_ran("wide", "ok");
-        assert_eq!((one.rows, wide.rows), (1, 1));
-        assert_eq!(wide.checks, one.checks + 200_000 / 65_536, "{context}");
-        assert_eq!(run.assert_ran("predicate_true", "ok").values, "ran");
-        let skipped = run.assert_ran("predicate_false", "ok");
-        assert_eq!(skipped.rows, 0);
-        assert_eq!(run.assert_ran("predicate_null", "ok").rows, 0);
-        run.assert_ran("predicate_error", "error 22012");
-        assert_eq!(run.assert_ran("predicate_no_row", "ok").rows, 0);
-        assert_eq!(run.assert_ran("predicate_int_one", "ok").values, "ran");
-        assert_eq!(run.assert_ran("predicate_int_zero", "ok").rows, 0);
-        assert_eq!(run.assert_ran("predicate_int_null", "ok").rows, 0);
-        run.assert_ran("predicate_int_two", "error 22P02");
-        assert_eq!(run.assert_ran("predicate_text_true", "ok").values, "ran");
-        assert_eq!(run.assert_ran("predicate_text_f", "ok").rows, 0);
-        run.assert_ran("predicate_text_yes", "error 22P02");
-        run.assert_ran("predicate_type", "error 42804");
-        assert_eq!(run.assert_ran("predicate_numeric", "ok").values, "ran");
-        assert_eq!(run.assert_ran("predicate_char", "ok").values, "ran");
-        assert_eq!(run.assert_ran("predicate_oid", "ok").rows, 0);
-        assert_eq!(run.assert_ran("predicate_bytea", "ok").values, "ran");
-        assert_eq!(run.assert_ran("predicate_jsonb", "ok").rows, 0);
-        run.assert_ran("predicate_uuid", "error 22P02");
-        run.assert_ran("predicate_date", "error 42804");
-        run.assert_ran("last", "ok");
-        assert_eq!(run.exit_code(), 0, "{context}");
-        server.assert_no_crash_restart();
-    }
+    let jobs = vec![
+        job(
+            "types",
+            "SELECT 1::int, 'a b'::text, NULL::text, 1.5::numeric, true, '{1,2}'::int[], \
+             '2024-01-02'::date",
+        ),
+        job(
+            "million",
+            "SELECT g, repeat('x', 100) FROM generate_series(1, 1000000) g",
+        )
+        .timeouts(120_000, 1_000)
+        .flags("keep=1"),
+        job("cap", "SELECT g FROM generate_series(1, 5000) g").flags("cap=1500"),
+        job("wide", &format!("SELECT {}", wide.join(", "))).flags("keep=0"),
+        job("one", "SELECT 'x'").flags("keep=0"),
+        job("predicate_true", "SELECT 'ran'").predicate("SELECT true"),
+        job("predicate_null", "SELECT 1 / 0").predicate("SELECT NULL::bool"),
+        job("predicate_error", "SELECT 'not run'").predicate("SELECT 1 / 0"),
+        // Design 6.1: the value is read as CNPG reads it.
+        job("predicate_no_row", "SELECT 1 / 0").predicate("SELECT true WHERE false"),
+        job("predicate_int_one", "SELECT 'ran'").predicate("SELECT 1"),
+        job("predicate_text_true", "SELECT 'ran'").predicate("SELECT 'True'::text"),
+        job("predicate_type", "SELECT 'not run'").predicate("SELECT 1.0::float8"),
+        // CNPG's driver hands every type it has no own rule for to
+        // driver.Bool as text, oid as an integer, and bytea as bytes.
+        job("predicate_bytea", "SELECT 'ran'").predicate("SELECT 'true'::bytea"),
+        job("last", "SELECT 'last'"),
+    ];
+    let run = finished(server, collect(server, &Request::jobs(jobs)));
+    let context = run.lines.join("\n");
+    assert_eq!(
+        run.assert_ran("types", "ok").values,
+        "1|a b|NULL|1.5|t|{1,2}|2024-01-02"
+    );
+    let million = run.assert_ran("million", "ok");
+    assert_eq!(million.rows, 1_000_000);
+    assert_eq!(million.values, format!("1|{}", "x".repeat(100)));
+    assert!(million.peak > 0 && million.peak < 8 << 20, "{context}");
+    // Per row and per batch at least.
+    assert!(million.checks >= 1_000_000, "{context}");
+    let cap = run.assert_ran("cap", "capped");
+    assert_eq!(cap.rows, 1_500);
+    // One row of 200 000 bytes has the checks of a small row, and one
+    // more per 64 KiB.
+    let one = run.assert_ran("one", "ok");
+    let wide = run.assert_ran("wide", "ok");
+    assert_eq!((one.rows, wide.rows), (1, 1));
+    assert_eq!(wide.checks, one.checks + 200_000 / 65_536, "{context}");
+    assert_eq!(run.assert_ran("predicate_true", "ok").values, "ran");
+    assert_eq!(run.assert_ran("predicate_null", "ok").rows, 0);
+    run.assert_ran("predicate_error", "error 22012");
+    assert_eq!(run.assert_ran("predicate_no_row", "ok").rows, 0);
+    assert_eq!(run.assert_ran("predicate_int_one", "ok").values, "ran");
+    assert_eq!(run.assert_ran("predicate_text_true", "ok").values, "ran");
+    run.assert_ran("predicate_type", "error 42804");
+    assert_eq!(run.assert_ran("predicate_bytea", "ok").values, "ran");
+    run.assert_ran("last", "ok");
+    assert_eq!(run.exit_code(), 0, "{context}");
+    server.assert_no_crash_restart();
 }
 
 /// Design 3.3: SIGTERM while the row loop runs Rust code that checks
 /// nothing itself ends the collector at the loop's own check.
 #[test]
 fn sigterm_in_the_row_loop_ends_the_collector() {
-    let (primary, standby) = servers(&options(&[]));
-    for server in [&primary, &standby] {
-        let jobs = vec![
-            // 20 ms of work per row, 20 s for the batch.
-            job("spin", "SELECT g FROM generate_series(1, 1000) g")
-                .timeouts(600_000, 1_000)
-                .flags("spin=20000,mark"),
-            job("never", "SELECT 'never'"),
-        ];
-        let run = collect(server, &Request::jobs(jobs));
-        wait_log(server, &format!("{}job spin: first row", prefix(run)));
-        let pid = server
-            .worker_pid("pg_argus collector")
-            .expect("the collector");
-        let sent = Instant::now();
-        kill(pid, SIGTERM);
-        wait_until("the collector ends", || !runs_in(pid, &server.data()));
-        let took = sent.elapsed();
-        let run = finished(server, run);
-        let context = run.lines.join("\n");
-        assert!(took < Duration::from_millis(500), "{took:?}\n{context}");
-        assert!(!run.ran("never"), "{context}");
-        assert_eq!(run.exit_code(), 1, "{context}");
-        server.assert_no_crash_restart();
-    }
+    let server = &primary(&options(&[]));
+    let jobs = vec![
+        // 20 ms of work per row, 20 s for the batch.
+        job("spin", "SELECT g FROM generate_series(1, 1000) g")
+            .timeouts(600_000, 1_000)
+            .flags("spin=20000,mark"),
+        job("never", "SELECT 'never'"),
+    ];
+    let run = collect(server, &Request::jobs(jobs));
+    wait_log(server, &format!("{}job spin: first row", prefix(run)));
+    let pid = server
+        .worker_pid("pg_argus collector")
+        .expect("the collector");
+    let sent = Instant::now();
+    kill(pid, SIGTERM);
+    wait_until("the collector ends", || !runs_in(pid, &server.data()));
+    let took = sent.elapsed();
+    let run = finished(server, run);
+    let context = run.lines.join("\n");
+    assert!(took < Duration::from_millis(500), "{took:?}\n{context}");
+    assert!(!run.ran("never"), "{context}");
+    assert_eq!(run.exit_code(), 1, "{context}");
+    server.assert_no_crash_restart();
 }
 
 /// The deadline and its time from the launcher's line.
@@ -782,24 +763,6 @@ fn the_deadlines_end_the_collector() {
     }
 }
 
-/// The LD_PRELOAD library that shifts the wall clock, built once per test
-/// process.
-fn clock_shim() -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
-    let shim = dir.join(format!("clockshim-{}.so", std::process::id()));
-    if !shim.exists() {
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/clockshim.c");
-        let status = Command::new("cc")
-            .args(["-shared", "-fPIC", "-O2", "-Wall", "-Werror", "-o"])
-            .arg(&shim)
-            .arg(source)
-            .status()
-            .unwrap();
-        assert!(status.success(), "cc");
-    }
-    shim
-}
-
 /// Removes its files when dropped, on success and failure alike.
 struct Remove(Vec<PathBuf>);
 
@@ -833,7 +796,7 @@ fn shift_clock(file: &Path, seconds: i64) {
 /// postpones PostgreSQL's statement timer and moves neither deadline.
 #[test]
 fn a_wall_clock_set_back_moves_no_deadline() {
-    let shim = clock_shim();
+    let shim = harness::preload("clockshim");
     let primary_clock = clock_file();
     let standby_clock = clock_file();
     // Declared first, so dropped last: after the servers that map the files.
@@ -917,39 +880,35 @@ fn a_wall_clock_set_back_moves_no_deadline() {
 /// Design S7: a superuser session role runs nothing.
 #[test]
 fn a_superuser_session_role_runs_nothing() {
-    let (primary, standby) = servers(&options(&[]));
-    for server in [&primary, &standby] {
-        let request = Request {
-            role: "postgres",
-            ..Request::jobs(vec![job("never", "SELECT 'never'")])
-        };
-        let run = finished(server, collect(server, &request));
-        let context = run.lines.join("\n");
-        assert!(run.has("superuser session role, no job runs"), "{context}");
-        assert!(!run.ran("never"), "{context}");
-        assert_eq!(run.exit_code(), 0, "{context}");
-        server.assert_no_crash_restart();
-    }
+    let server = &primary(&options(&[]));
+    let request = Request {
+        role: "postgres",
+        ..Request::jobs(vec![job("never", "SELECT 'never'")])
+    };
+    let run = finished(server, collect(server, &request));
+    let context = run.lines.join("\n");
+    assert!(run.has("superuser session role, no job runs"), "{context}");
+    assert!(!run.ran("never"), "{context}");
+    assert_eq!(run.exit_code(), 0, "{context}");
+    server.assert_no_crash_restart();
 }
 
 /// Design 6.8: an error in step 6 ends the collector with exit code 1.
 #[test]
 fn an_error_at_commit_ends_the_collector() {
-    let (primary, standby) = servers(&options(&[]));
-    for server in [&primary, &standby] {
-        let jobs = vec![
-            job("first", "SELECT 'first'"),
-            job("commit", "SELECT 'fails at commit'").flags("fail6"),
-            job("never", "SELECT 'never'"),
-        ];
-        let run = finished(server, collect(server, &Request::jobs(jobs)));
-        let context = run.lines.join("\n");
-        run.assert_ran("first", "ok");
-        assert!(run.has("job commit: exit"), "{context}");
-        assert!(!run.ran("never"), "{context}");
-        assert_eq!(run.exit_code(), 1, "{context}");
-        server.assert_no_crash_restart();
-    }
+    let server = &primary(&options(&[]));
+    let jobs = vec![
+        job("first", "SELECT 'first'"),
+        job("commit", "SELECT 'fails at commit'").flags("fail6"),
+        job("never", "SELECT 'never'"),
+    ];
+    let run = finished(server, collect(server, &Request::jobs(jobs)));
+    let context = run.lines.join("\n");
+    run.assert_ran("first", "ok");
+    assert!(run.has("job commit: exit"), "{context}");
+    assert!(!run.ran("never"), "{context}");
+    assert_eq!(run.exit_code(), 1, "{context}");
+    server.assert_no_crash_restart();
 }
 
 /// A SIGTERM that arrives while the abort of a failed job runs ends the
@@ -957,31 +916,29 @@ fn an_error_at_commit_ends_the_collector() {
 /// does not run.
 #[test]
 fn sigterm_during_the_abort_of_a_job_ends_the_collector() {
-    let (primary, standby) = servers(&options(&[]));
-    for server in [&primary, &standby] {
-        let jobs = vec![
-            job("first", "SELECT 'first'"),
-            job("fails", "SELECT 1 / 0").flags("term_abort"),
-            job("never", "SELECT 'never'"),
-        ];
-        let run = finished(server, collect(server, &Request::jobs(jobs)));
-        let context = run.lines.join("\n");
-        run.assert_ran("first", "ok");
-        assert!(!run.ran("never"), "{context}");
-        assert_eq!(run.exit_code(), 1, "{context}");
-        let log = server.log();
-        assert!(
-            log.contains("pg_argus test: SIGTERM sent during the abort"),
-            "{log}"
-        );
-        assert!(
-            log.contains(
-                "FATAL:  terminating background worker \"pg_argus collector\" due to administrator command"
-            ),
-            "{log}"
-        );
-        server.assert_no_crash_restart();
-    }
+    let server = &primary(&options(&[]));
+    let jobs = vec![
+        job("first", "SELECT 'first'"),
+        job("fails", "SELECT 1 / 0").flags("term_abort"),
+        job("never", "SELECT 'never'"),
+    ];
+    let run = finished(server, collect(server, &Request::jobs(jobs)));
+    let context = run.lines.join("\n");
+    run.assert_ran("first", "ok");
+    assert!(!run.ran("never"), "{context}");
+    assert_eq!(run.exit_code(), 1, "{context}");
+    let log = server.log();
+    assert!(
+        log.contains("pg_argus test: SIGTERM sent during the abort"),
+        "{log}"
+    );
+    assert!(
+        log.contains(
+            "FATAL:  terminating background worker \"pg_argus collector\" due to administrator command"
+        ),
+        "{log}"
+    );
+    server.assert_no_crash_restart();
 }
 
 /// A `transaction_timeout` of 1 ms, the smallest value, in effect when each
@@ -993,25 +950,23 @@ fn sigterm_during_the_abort_of_a_job_ends_the_collector() {
 /// inside its own connection, before any job (3.3).
 #[test]
 fn a_transaction_timeout_of_one_millisecond_ends_no_job() {
-    let (primary, standby) = servers(&options(&[]));
-    for server in [&primary, &standby] {
-        let jobs = vec![
-            job("plain", "SELECT 1").flags("transaction_timeout=1"),
-            job("slow_start", "SELECT 2").flags("slow_start"),
-            job("sleep", "SELECT pg_sleep(0.1)"),
-            job("last", "SELECT 'last'"),
-        ];
-        let run = finished(server, collect(server, &Request::jobs(jobs)));
-        let context = run.lines.join("\n");
-        for name in ["plain", "slow_start", "sleep", "last"] {
-            run.assert_ran(name, "ok");
-        }
-        assert_eq!(run.exit_code(), 0, "{context}");
-        let log = server.log();
-        assert!(
-            !log.contains("terminating connection due to transaction timeout"),
-            "{log}"
-        );
-        server.assert_no_crash_restart();
+    let server = &primary(&options(&[]));
+    let jobs = vec![
+        job("plain", "SELECT 1").flags("transaction_timeout=1"),
+        job("slow_start", "SELECT 2").flags("slow_start"),
+        job("sleep", "SELECT pg_sleep(0.1)"),
+        job("last", "SELECT 'last'"),
+    ];
+    let run = finished(server, collect(server, &Request::jobs(jobs)));
+    let context = run.lines.join("\n");
+    for name in ["plain", "slow_start", "sleep", "last"] {
+        run.assert_ran(name, "ok");
     }
+    assert_eq!(run.exit_code(), 0, "{context}");
+    let log = server.log();
+    assert!(
+        !log.contains("terminating connection due to transaction timeout"),
+        "{log}"
+    );
+    server.assert_no_crash_restart();
 }

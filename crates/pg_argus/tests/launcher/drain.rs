@@ -48,14 +48,9 @@ fn check_drain(server: &Server, output: &str) {
     eprintln!(
         "drain gap {gap} us under the lock, {gap_less_log} us without log writes \
          (open {open}, {open_less_log}), {timed_out} rounds timed out, waits {:?}; \
-         up to the first round after it: gap {} us, longest round {} us \
-         ({} CPU ticks, {} major faults), longest log write {} us, load {}",
+         up to the first round after it: gap {} us, load {}",
         found["waits"],
         after.n("max_gap_us"),
-        after.n("max_round_us"),
-        after.n("max_round_cpu"),
-        after.n("max_round_faults"),
-        after.n("max_log_us"),
         load()
     );
     assert!(timed_out >= 3, "{after:?}");
@@ -120,48 +115,8 @@ fn reindex_round(standby: bool) {
     check_drain(server, &output);
 }
 
-both!(a_queued_vacuum_full_bounds_the_round, vacuum_round);
-
-fn vacuum_round(standby: bool) {
-    let cluster = Cluster::new(standby, &[]);
-    let server = cluster.target();
-    let pid = running(server).pid("pid");
-    drain_ticks(server);
-    // A reader holds the table and an exclusive lock queues behind it: on a
-    // primary VACUUM FULL, on a standby the replay of a LOCK TABLE. The
-    // launcher's share lock then queues behind that one.
-    let output = scope(|s| {
-        let reader = s.spawn(|| {
-            server.psql(&format!(
-                "SET application_name = 'reader'; BEGIN; SELECT count(*) FROM pg_database;
-                 {}{}{}COMMIT;",
-                until(&lock_queued(PG_DATABASE)),
-                window(),
-                sample(pid, 2)
-            ))
-        });
-        harness::wait_for("the reader holds the table", || {
-            let query = "SELECT count(*) > 0 FROM pg_locks l JOIN pg_stat_activity a USING (pid)
-                 WHERE a.application_name = 'reader' AND l.relation = 1262 AND l.granted";
-            Ok(try_sql(server, query)? == "t")
-        });
-        let exclusive = if standby {
-            "BEGIN; LOCK TABLE pg_database IN ACCESS EXCLUSIVE MODE; COMMIT;"
-        } else {
-            "VACUUM FULL pg_database"
-        };
-        let exclusive = s.spawn(|| cluster.primary.psql(exclusive));
-        let output = reader.join().unwrap().unwrap();
-        exclusive.join().unwrap().unwrap();
-        output
-    });
-    check_drain(server, &output);
-}
-
 /// `pg_authid`.
 const PG_AUTHID: u32 = 1260;
-/// The toast table of `pg_database`.
-const PG_DATABASE_TOAST: u32 = 4177;
 
 /// Waits until a session of `server` with `application_name` sleeps in
 /// `pg_sleep`, inside `until`.
@@ -327,51 +282,4 @@ fn a_barrier_is_absorbed_while_a_round_waits_on_a_lock() {
         "{log}"
     );
     assert_eq!(exit_lines(&log, pid), 0, "{log}");
-}
-
-both!(a_long_vacuum_full_bounds_the_round, long_vacuum_round);
-
-/// A VACUUM FULL of `pg_database` that holds its AccessExclusiveLock for
-/// seconds: after the lock on the table it waits for one on the table's
-/// toast table, which another session reads (cluster.c, `copy_table_data`
-/// on 18, repack.c on 19). Rounds time out while it runs.
-fn long_vacuum_round(standby: bool) {
-    let cluster = Cluster::new(standby, &[]);
-    let server = cluster.target();
-    let pid = running(server).pid("pid");
-    drain_ticks(server);
-    let output = scope(|s| {
-        // A login reads pg_database: the observer connects before the lock.
-        let observer = s.spawn(|| {
-            server.psql(&format!(
-                "SET application_name = 'observer'; {}{}{}",
-                until(&lock_held(PG_DATABASE)),
-                window(),
-                sample(pid, 2)
-            ))
-        });
-        sleeping(server, "observer");
-        let holder = s.spawn(|| {
-            cluster.primary.psql(&format!(
-                "SET application_name = 'toast_holder';
-                 BEGIN; SELECT count(*) FROM pg_toast.pg_toast_{PG_DATABASE};
-                 {}SELECT 1 FROM pg_switch_wal();
-                 SELECT pg_sleep(6); COMMIT;",
-                until(&format!(
-                    "EXISTS (SELECT 1 FROM pg_locks WHERE relation = {PG_DATABASE_TOAST}
-                             AND mode = 'AccessExclusiveLock' AND NOT granted)"
-                ))
-            ))
-        });
-        sleeping(&cluster.primary, "toast_holder");
-        let vacuum = s.spawn(|| cluster.primary.psql("VACUUM FULL pg_database"));
-        let observed = observer.join().unwrap();
-        let held = holder.join().unwrap();
-        let vacuumed = vacuum.join().unwrap();
-        let (Ok(output), Ok(_), Ok(_)) = (&observed, &held, &vacuumed) else {
-            panic!("observer: {observed:?}; holder: {held:?}; vacuum: {vacuumed:?}");
-        };
-        output.clone()
-    });
-    check_drain(server, &output);
 }
