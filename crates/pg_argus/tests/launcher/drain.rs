@@ -208,13 +208,14 @@ fn a_barrier_is_absorbed_while_a_round_waits_on_a_lock() {
         // A login reads pg_authid, so every session connects before the lock.
         let observer = s.spawn(|| {
             standby.psql(&format!(
-                "SET application_name = 'observer'; {}{}{}{}{}SELECT {};\nCOPY (SELECT 1) TO '{}';",
+                "SET application_name = 'observer'; {}{}{}{}{}SELECT {};\n{}SELECT launcher_value('rounds_ok');\nCOPY (SELECT 1) TO '{}';",
                 until(&lock_held(PG_AUTHID)),
                 until(&waits_on_lock(pid)),
                 sample(pid, 1),
                 until("NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'victim')"),
                 mark("dropped"),
                 lock_held(PG_AUTHID),
+                mark("ok_under_lock"),
                 release.display()
             ))
         });
@@ -264,7 +265,16 @@ fn a_barrier_is_absorbed_while_a_round_waits_on_a_lock() {
         "{output}"
     );
     // The observer's wait for `waits_on_lock` showed the lock wait.
-    let after = wait_state(standby, "a round after the lock", |s| s.n("rounds_ok") >= 1);
+    // Counted while the lock was held: rounds that ended before it do not count.
+    let under_lock: u64 = found["ok_under_lock"]
+        .first()
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let after = wait_state(standby, "a round after the lock", |s| {
+        s.n("rounds_ok") > under_lock
+    });
     assert_eq!(after.pid("pid"), pid, "{after:?}");
     let log = standby.log();
     assert!(
