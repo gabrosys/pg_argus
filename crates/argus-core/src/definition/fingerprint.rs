@@ -58,18 +58,6 @@ fn field(hash: &mut Sha256, tag: u8, bytes: &[u8]) {
     hash.update(bytes);
 }
 
-const fn usage_text(usage: Usage) -> &'static str {
-    match usage {
-        Usage::Label => "LABEL",
-        Usage::Counter => "COUNTER",
-        Usage::Gauge => "GAUGE",
-        Usage::Histogram => "HISTOGRAM",
-        Usage::MappedMetric => "MAPPEDMETRIC",
-        Usage::Duration => "DURATION",
-        Usage::Discard => "DISCARD",
-    }
-}
-
 /// The fingerprint of a query. `columns` is in the order of the definition,
 /// and a mapping is sorted by key because it is a [`BTreeMap`].
 pub(super) fn compute(
@@ -91,7 +79,7 @@ pub(super) fn compute(
     );
     for column in columns {
         field(&mut hash, COLUMN, column.name.as_bytes());
-        field(&mut hash, USAGE, usage_text(column.usage).as_bytes());
+        field(&mut hash, USAGE, column.usage.text().as_bytes());
         field(&mut hash, RENAME, column.rename.as_bytes());
         field(&mut hash, DESCRIPTION, column.description.as_bytes());
         // Only a MAPPEDMETRIC reads its mapping.

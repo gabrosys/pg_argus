@@ -24,7 +24,7 @@ mod decode;
 mod error;
 mod fingerprint;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub use compile::{
@@ -113,17 +113,29 @@ pub enum Usage {
 }
 
 impl Usage {
+    /// Each usage with its text in a file.
+    const TEXTS: [(Self, &'static str); 7] = [
+        (Self::Label, "LABEL"),
+        (Self::Counter, "COUNTER"),
+        (Self::Gauge, "GAUGE"),
+        (Self::Histogram, "HISTOGRAM"),
+        (Self::MappedMetric, "MAPPEDMETRIC"),
+        (Self::Duration, "DURATION"),
+        (Self::Discard, "DISCARD"),
+    ];
+
     fn from_text(text: &str) -> Option<Self> {
-        Some(match text {
-            "LABEL" => Self::Label,
-            "COUNTER" => Self::Counter,
-            "GAUGE" => Self::Gauge,
-            "HISTOGRAM" => Self::Histogram,
-            "MAPPEDMETRIC" => Self::MappedMetric,
-            "DURATION" => Self::Duration,
-            "DISCARD" => Self::Discard,
-            _ => return None,
-        })
+        Self::TEXTS
+            .iter()
+            .find(|(_, t)| *t == text)
+            .map(|(u, _)| *u)
+    }
+
+    fn text(self) -> &'static str {
+        Self::TEXTS
+            .iter()
+            .find(|(u, _)| *u == self)
+            .map_or("", |(_, t)| t)
     }
 }
 
@@ -136,31 +148,4 @@ impl Usage {
 /// section 5). No query of such a file is used, as in CNPG.
 pub fn parse_file(input: &[u8]) -> Result<QueryFile, DefinitionError> {
     decode::file(yaml::parse(input)?.as_ref())
-}
-
-/// The queries of all files.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Merged {
-    /// The queries by key.
-    pub queries: BTreeMap<String, Query>,
-    /// The keys that more than one file has, sorted.
-    pub overridden: Vec<String>,
-}
-
-/// Puts the queries of `files` together. A query replaces the one that an
-/// earlier file has under the same key. The warnings of the files are left out.
-#[must_use]
-pub fn merge(files: Vec<QueryFile>) -> Merged {
-    let mut queries = BTreeMap::new();
-    let mut overridden = BTreeSet::new();
-    for (key, query) in files.into_iter().flat_map(|file| file.queries) {
-        if queries.contains_key(&key) {
-            overridden.insert(key.clone());
-        }
-        queries.insert(key, query);
-    }
-    Merged {
-        queries,
-        overridden: overridden.into_iter().collect(),
-    }
 }
