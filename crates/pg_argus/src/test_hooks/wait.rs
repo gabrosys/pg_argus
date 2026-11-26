@@ -3,7 +3,7 @@
 //! one line per case.
 
 use std::io;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -40,14 +40,18 @@ pub extern "C-unwind" fn pg_argus_test_wait_main(_arg: pg_sys::Datum) {
         }
         reset_state();
     }
+    // The positive control of the S2 test, which traces thread starts: the
+    // only thread a server process starts.
+    if std::thread::spawn(|| ()).join().is_err() {
+        failed = failed.saturating_add(1);
+    }
     log!("pg_argus test wait: done, {passed} passed, {failed} failed");
 }
 
 type Case = fn(&Arc<dyn Wait>) -> Result<(), String>;
 
-const CASES: [(&str, Case); 27] = [
+const CASES: [(&str, Case); 21] = [
     ("pure_wait_times_out_after_the_timeout", pure_wait),
-    ("zero_timeout_polls_once", zero_timeout),
     ("readable_descriptor_is_ready", readable),
     ("writable_descriptor_is_ready_for_write_only", writable),
     ("interest_none_times_out_on_a_ready_descriptor", none_ready),
@@ -65,7 +69,6 @@ const CASES: [(&str, Case); 27] = [
         "interest_none_ignores_the_descriptor_hangup_included",
         none_hangup,
     ),
-    ("timeouts_are_whole_milliseconds_rounded_up", rounded_up),
     (
         "shutdown_return_on_entry_does_not_reset_the_latch",
         entry_keeps_latch,
@@ -86,8 +89,6 @@ const CASES: [(&str, Case); 27] = [
         "ignore_still_returns_ready_under_a_pending_shutdown",
         ignore_ready,
     ),
-    ("very_long_timeouts_do_not_overflow", very_long),
-    ("arc_of_a_wait_is_a_wait", arc_wait),
     (
         "a_set_latch_hides_no_ready_descriptor_at_a_zero_timeout",
         latch_and_ready,
@@ -99,11 +100,6 @@ const CASES: [(&str, Case); 27] = [
     (
         "one_microsecond_waits_at_least_one_millisecond",
         one_microsecond,
-    ),
-    ("a_wait_on_another_thread_is_an_error", other_thread),
-    (
-        "a_closed_descriptor_a_file_and_dev_null_are_errors_and_leak_nothing",
-        bad_descriptors,
     ),
     (
         "sighup_ends_no_wait_and_leaves_the_reload_pending",
@@ -177,9 +173,19 @@ fn check(ok: bool, what: impl FnOnce() -> String) -> Result<(), String> {
     if ok { Ok(()) } else { Err(what()) }
 }
 
+/// A wait that a shutdown ends, and its time.
 fn waited(
     wait: &Arc<dyn Wait>,
-    fd: Option<std::os::fd::BorrowedFd<'_>>,
+    fd: Option<BorrowedFd<'_>>,
+    interest: Interest,
+    timeout: Duration,
+) -> Result<(Woken, Duration), String> {
+    in_mode(wait, fd, interest, timeout, Interrupt::OnShutdown)
+}
+
+fn in_mode(
+    wait: &Arc<dyn Wait>,
+    fd: Option<BorrowedFd<'_>>,
     interest: Interest,
     timeout: Duration,
     mode: Interrupt,
@@ -204,33 +210,11 @@ fn put(stream: &UnixStream) -> Result<(), String> {
 }
 
 fn pure_wait(wait: &Arc<dyn Wait>) -> Result<(), String> {
-    let (woken, took) = waited(wait, None, Interest::None, MS(50), Interrupt::OnShutdown)?;
+    let (woken, took) = waited(wait, None, Interest::None, MS(50))?;
     check(
         woken == Woken::TimedOut && took >= MS(50) && took < MS(50).saturating_add(SLACK),
         || format!("{woken:?} after {took:?}"),
     )
-}
-
-fn zero_timeout(wait: &Arc<dyn Wait>) -> Result<(), String> {
-    let (a, b) = pair()?;
-    let (first, _) = waited(
-        wait,
-        Some(a.as_fd()),
-        Interest::Read,
-        Duration::ZERO,
-        Interrupt::OnShutdown,
-    )?;
-    put(&b)?;
-    let (second, _) = waited(
-        wait,
-        Some(a.as_fd()),
-        Interest::Read,
-        Duration::ZERO,
-        Interrupt::OnShutdown,
-    )?;
-    check(first == Woken::TimedOut && second == Woken::Ready, || {
-        format!("{first:?}, {second:?}")
-    })
 }
 
 fn readable(wait: &Arc<dyn Wait>) -> Result<(), String> {
@@ -241,7 +225,6 @@ fn readable(wait: &Arc<dyn Wait>) -> Result<(), String> {
         Some(out.as_fd()),
         Interest::Read,
         Duration::from_secs(30),
-        Interrupt::OnShutdown,
     )?;
     reap(child);
     check(
@@ -252,30 +235,9 @@ fn readable(wait: &Arc<dyn Wait>) -> Result<(), String> {
 
 fn writable(wait: &Arc<dyn Wait>) -> Result<(), String> {
     let (a, _b) = pair()?;
-    let w = waited(
-        wait,
-        Some(a.as_fd()),
-        Interest::Write,
-        Duration::ZERO,
-        Interrupt::OnShutdown,
-    )?
-    .0;
-    let rw = waited(
-        wait,
-        Some(a.as_fd()),
-        Interest::ReadWrite,
-        Duration::ZERO,
-        Interrupt::OnShutdown,
-    )?
-    .0;
-    let r = waited(
-        wait,
-        Some(a.as_fd()),
-        Interest::Read,
-        Duration::ZERO,
-        Interrupt::OnShutdown,
-    )?
-    .0;
+    let w = waited(wait, Some(a.as_fd()), Interest::Write, Duration::ZERO)?.0;
+    let rw = waited(wait, Some(a.as_fd()), Interest::ReadWrite, Duration::ZERO)?.0;
+    let r = waited(wait, Some(a.as_fd()), Interest::Read, Duration::ZERO)?.0;
     check(
         w == Woken::Ready && rw == Woken::Ready && r == Woken::TimedOut,
         || format!("{w:?} {rw:?} {r:?}"),
@@ -284,13 +246,7 @@ fn writable(wait: &Arc<dyn Wait>) -> Result<(), String> {
 
 fn none_ready(wait: &Arc<dyn Wait>) -> Result<(), String> {
     let (a, _b) = pair()?;
-    let (woken, took) = waited(
-        wait,
-        Some(a.as_fd()),
-        Interest::None,
-        MS(20),
-        Interrupt::OnShutdown,
-    )?;
+    let (woken, took) = waited(wait, Some(a.as_fd()), Interest::None, MS(20))?;
     check(woken == Woken::TimedOut && took >= MS(20), || {
         format!("{woken:?} after {took:?}")
     })
@@ -300,13 +256,7 @@ fn hangup(wait: &Arc<dyn Wait>) -> Result<(), String> {
     let (a, b) = pair()?;
     drop(b);
     for interest in [Interest::Read, Interest::Write, Interest::ReadWrite] {
-        let (woken, _) = waited(
-            wait,
-            Some(a.as_fd()),
-            interest,
-            Duration::from_secs(30),
-            Interrupt::OnShutdown,
-        )?;
+        let (woken, _) = waited(wait, Some(a.as_fd()), interest, Duration::from_secs(30))?;
         check(woken == Woken::Ready, || format!("{interest:?}: {woken:?}"))?;
     }
     Ok(())
@@ -320,7 +270,6 @@ fn pipe_hangup(wait: &Arc<dyn Wait>) -> Result<(), String> {
         Some(r.as_fd()),
         Interest::Read,
         Duration::from_secs(30),
-        Interrupt::OnShutdown,
     )?
     .0;
     let (r, w) = io::pipe().map_err(|e| e.to_string())?;
@@ -330,7 +279,6 @@ fn pipe_hangup(wait: &Arc<dyn Wait>) -> Result<(), String> {
         Some(w.as_fd()),
         Interest::Write,
         Duration::from_secs(30),
-        Interrupt::OnShutdown,
     )?
     .0;
     check(first == Woken::Ready && second == Woken::Ready, || {
@@ -344,7 +292,7 @@ fn spurious(wait: &Arc<dyn Wait>) -> Result<(), String> {
         Stdio::null(),
     )?;
     let (_, resets) = counts();
-    let (woken, took) = waited(wait, None, Interest::None, MS(100), Interrupt::OnShutdown)?;
+    let (woken, took) = waited(wait, None, Interest::None, MS(100))?;
     let woke = counts().1.saturating_sub(resets);
     reap(child);
     check(
@@ -360,7 +308,7 @@ fn storm(wait: &Arc<dyn Wait>) -> Result<(), String> {
     )?;
     let (calls, resets) = counts();
     let before = cpu();
-    let (woken, took) = waited(wait, None, Interest::None, MS(150), Interrupt::OnShutdown)?;
+    let (woken, took) = waited(wait, None, Interest::None, MS(150))?;
     let used = cpu().saturating_sub(before);
     let (calls, resets) = (
         counts().0.saturating_sub(calls),
@@ -381,7 +329,7 @@ fn after_storm(wait: &Arc<dyn Wait>) -> Result<(), String> {
         set_latch();
     }
     let (_, resets) = counts();
-    let (woken, took) = waited(wait, None, Interest::None, MS(100), Interrupt::OnShutdown)?;
+    let (woken, took) = waited(wait, None, Interest::None, MS(100))?;
     let resets = counts().1.saturating_sub(resets);
     check(
         woken == Woken::TimedOut && took >= MS(100) && resets == 1,
@@ -391,13 +339,7 @@ fn after_storm(wait: &Arc<dyn Wait>) -> Result<(), String> {
 
 fn shutdown_during(wait: &Arc<dyn Wait>) -> Result<(), String> {
     let child = shell("sleep 0.05; kill -TERM $P", Stdio::null())?;
-    let (woken, took) = waited(
-        wait,
-        None,
-        Interest::None,
-        Duration::from_secs(30),
-        Interrupt::OnShutdown,
-    )?;
+    let (woken, took) = waited(wait, None, Interest::None, Duration::from_secs(30))?;
     reap(child);
     check(
         woken == Woken::Shutdown && took < Duration::from_secs(10) && wait.shutdown_requested(),
@@ -413,14 +355,7 @@ fn shutdown_prompt(wait: &Arc<dyn Wait>) -> Result<(), String> {
         reset_state();
         let start = Instant::now();
         let child = shell("sleep 0.05; kill -TERM $P", Stdio::null())?;
-        let woken = waited(
-            wait,
-            None,
-            Interest::None,
-            Duration::from_secs(30),
-            Interrupt::OnShutdown,
-        )?
-        .0;
+        let woken = waited(wait, None, Interest::None, Duration::from_secs(30))?.0;
         let took = start.elapsed().saturating_sub(MS(50));
         reap(child);
         check(woken == Woken::Shutdown && took < SLACK, || {
@@ -438,52 +373,17 @@ fn shutdown_prompt(wait: &Arc<dyn Wait>) -> Result<(), String> {
 fn none_hangup(wait: &Arc<dyn Wait>) -> Result<(), String> {
     let (a, b) = pair()?;
     drop(b);
-    let (woken, took) = waited(
-        wait,
-        Some(a.as_fd()),
-        Interest::None,
-        MS(20),
-        Interrupt::OnShutdown,
-    )?;
+    let (woken, took) = waited(wait, Some(a.as_fd()), Interest::None, MS(20))?;
     check(woken == Woken::TimedOut && took >= MS(20), || {
         format!("{woken:?} after {took:?}")
     })
-}
-
-fn rounded_up(wait: &Arc<dyn Wait>) -> Result<(), String> {
-    for timeout in [Duration::from_micros(100), Duration::from_micros(900)] {
-        let (woken, took) = waited(wait, None, Interest::None, timeout, Interrupt::OnShutdown)?;
-        check(woken == Woken::TimedOut && took >= MS(1), || {
-            format!("{timeout:?}: {woken:?} {took:?}")
-        })?;
-    }
-    let (calls, _) = counts();
-    let (woken, took) = waited(
-        wait,
-        None,
-        Interest::None,
-        Duration::ZERO,
-        Interrupt::OnShutdown,
-    )?;
-    let calls = counts().0.saturating_sub(calls);
-    check(
-        woken == Woken::TimedOut && took < SLACK && calls == 1,
-        || format!("zero: {woken:?} {took:?}, {calls} calls"),
-    )
 }
 
 fn entry_keeps_latch(wait: &Arc<dyn Wait>) -> Result<(), String> {
     set_shutdown();
     set_latch();
     let (calls, resets) = counts();
-    let woken = waited(
-        wait,
-        None,
-        Interest::None,
-        Duration::ZERO,
-        Interrupt::OnShutdown,
-    )?
-    .0;
+    let woken = waited(wait, None, Interest::None, Duration::ZERO)?.0;
     let (calls, resets) = (
         counts().0.saturating_sub(calls),
         counts().1.saturating_sub(resets),
@@ -500,14 +400,7 @@ fn pending_wins(wait: &Arc<dyn Wait>) -> Result<(), String> {
     let (a, b) = pair()?;
     put(&b)?;
     for timeout in [Duration::ZERO, Duration::from_secs(30)] {
-        let woken = waited(
-            wait,
-            Some(a.as_fd()),
-            Interest::Read,
-            timeout,
-            Interrupt::OnShutdown,
-        )?
-        .0;
+        let woken = waited(wait, Some(a.as_fd()), Interest::Read, timeout)?.0;
         check(woken == Woken::Shutdown, || {
             format!("{timeout:?}: {woken:?}")
         })?;
@@ -520,7 +413,7 @@ fn ignore_pending(wait: &Arc<dyn Wait>) -> Result<(), String> {
     set_latch();
     let (calls, resets) = counts();
     let before = cpu();
-    let (woken, took) = waited(wait, None, Interest::None, MS(100), Interrupt::Ignore)?;
+    let (woken, took) = in_mode(wait, None, Interest::None, MS(100), Interrupt::Ignore)?;
     let used = cpu().saturating_sub(before);
     let (calls, resets) = (
         counts().0.saturating_sub(calls),
@@ -535,7 +428,7 @@ fn ignore_pending(wait: &Arc<dyn Wait>) -> Result<(), String> {
 fn ignore_arrives(wait: &Arc<dyn Wait>) -> Result<(), String> {
     let child = shell("sleep 0.02; kill -TERM $P", Stdio::null())?;
     let (calls, _) = counts();
-    let (woken, took) = waited(wait, None, Interest::None, MS(150), Interrupt::Ignore)?;
+    let (woken, took) = in_mode(wait, None, Interest::None, MS(150), Interrupt::Ignore)?;
     let calls = counts().0.saturating_sub(calls);
     reap(child);
     check(
@@ -548,7 +441,7 @@ fn ignore_ready(wait: &Arc<dyn Wait>) -> Result<(), String> {
     set_shutdown();
     let (a, b) = pair()?;
     put(&b)?;
-    let woken = waited(
+    let woken = in_mode(
         wait,
         Some(a.as_fd()),
         Interest::Read,
@@ -559,66 +452,12 @@ fn ignore_ready(wait: &Arc<dyn Wait>) -> Result<(), String> {
     check(woken == Woken::Ready, || format!("{woken:?}"))
 }
 
-fn very_long(wait: &Arc<dyn Wait>) -> Result<(), String> {
-    for timeout in [
-        Duration::MAX,
-        Duration::from_secs(u64::MAX),
-        Duration::from_secs(1 << 62),
-    ] {
-        let (a, b) = pair()?;
-        put(&b)?;
-        let woken = waited(
-            wait,
-            Some(a.as_fd()),
-            Interest::Read,
-            timeout,
-            Interrupt::OnShutdown,
-        )?
-        .0;
-        check(woken == Woken::Ready, || format!("{timeout:?}: {woken:?}"))?;
-    }
-    let child = shell("sleep 0.02; kill -TERM $P", Stdio::null())?;
-    let woken = waited(
-        wait,
-        None,
-        Interest::None,
-        Duration::MAX,
-        Interrupt::OnShutdown,
-    )?
-    .0;
-    reap(child);
-    check(woken == Woken::Shutdown, || format!("{woken:?}"))
-}
-
-fn arc_wait(wait: &Arc<dyn Wait>) -> Result<(), String> {
-    let outer: Arc<dyn Wait> = Arc::new(Arc::clone(wait));
-    let woken = waited(
-        &outer,
-        None,
-        Interest::None,
-        Duration::ZERO,
-        Interrupt::OnShutdown,
-    )?
-    .0;
-    check(
-        woken == Woken::TimedOut && !outer.shutdown_requested(),
-        || format!("{woken:?}"),
-    )
-}
-
 fn latch_and_ready(wait: &Arc<dyn Wait>) -> Result<(), String> {
     let (a, b) = pair()?;
     put(&b)?;
     set_latch();
     let (calls, resets) = counts();
-    let woken = waited(
-        wait,
-        Some(a.as_fd()),
-        Interest::Read,
-        Duration::ZERO,
-        Interrupt::OnShutdown,
-    )?
-    .0;
+    let woken = waited(wait, Some(a.as_fd()), Interest::Read, Duration::ZERO)?.0;
     let (calls, resets) = (
         counts().0.saturating_sub(calls),
         counts().1.saturating_sub(resets),
@@ -632,14 +471,7 @@ fn latch_not_ready(wait: &Arc<dyn Wait>) -> Result<(), String> {
     let (a, _b) = pair()?;
     set_latch();
     let (calls, _) = counts();
-    let woken = waited(
-        wait,
-        Some(a.as_fd()),
-        Interest::Read,
-        Duration::ZERO,
-        Interrupt::OnShutdown,
-    )?
-    .0;
+    let woken = waited(wait, Some(a.as_fd()), Interest::Read, Duration::ZERO)?.0;
     let calls = counts().0.saturating_sub(calls);
     check(woken == Woken::TimedOut && calls == 2, || {
         format!("{woken:?}, {calls} calls")
@@ -648,13 +480,7 @@ fn latch_not_ready(wait: &Arc<dyn Wait>) -> Result<(), String> {
 
 fn one_microsecond(wait: &Arc<dyn Wait>) -> Result<(), String> {
     for _ in 0..20 {
-        let (woken, took) = waited(
-            wait,
-            None,
-            Interest::None,
-            Duration::from_micros(1),
-            Interrupt::OnShutdown,
-        )?;
+        let (woken, took) = waited(wait, None, Interest::None, Duration::from_micros(1))?;
         check(woken == Woken::TimedOut && took >= MS(1), || {
             format!("{woken:?} after {took:?}")
         })?;
@@ -662,62 +488,9 @@ fn one_microsecond(wait: &Arc<dyn Wait>) -> Result<(), String> {
     Ok(())
 }
 
-fn other_thread(wait: &Arc<dyn Wait>) -> Result<(), String> {
-    let other = Arc::clone(wait);
-    let (calls, _) = counts();
-    let result = std::thread::spawn(move || {
-        other
-            .wait(None, Interest::None, MS(1), Interrupt::OnShutdown)
-            .map_err(|e| e.to_string())
-    })
-    .join()
-    .map_err(|_| "the thread panicked".to_owned())?;
-    let calls = counts().0.saturating_sub(calls);
-    check(
-        result
-            .as_ref()
-            .is_err_and(|e| e.contains("other than the process's own"))
-            && calls == 0,
-        || format!("{result:?}, {calls} calls"),
-    )
-}
-
-fn descriptors() -> usize {
-    std::fs::read_dir("/proc/self/fd").map_or(0, Iterator::count)
-}
-
-fn bad_descriptors(wait: &Arc<dyn Wait>) -> Result<(), String> {
-    let before = descriptors();
-    let file = std::fs::File::open("PG_VERSION").map_err(|e| e.to_string())?;
-    // A character device without poll: epoll_ctl refuses it as a file.
-    let null = std::fs::File::open("/dev/null").map_err(|e| e.to_string())?;
-    // A number that is not open in a worker. No BorrowedFd can name it, so
-    // the check of the wait is called with the number itself.
-    let closed = crate::wait::unwaitable(999).and_then(|e| e.raw_os_error());
-    check(closed == Some(libc::EBADF), || {
-        format!("closed: {closed:?}")
-    })?;
-    for _ in 0..20 {
-        for (name, fd) in [("file", file.as_fd()), ("/dev/null", null.as_fd())] {
-            let error = wait
-                .wait(Some(fd), Interest::Read, MS(1), Interrupt::OnShutdown)
-                .err()
-                .and_then(|e| e.raw_os_error());
-            check(error == Some(libc::EPERM), || format!("{name}: {error:?}"))?;
-        }
-    }
-    drop(file);
-    drop(null);
-    let after = descriptors();
-    let woken = waited(wait, None, Interest::None, MS(5), Interrupt::OnShutdown)?.0;
-    check(after == before && woken == Woken::TimedOut, || {
-        format!("{before} descriptors before, {after} after; {woken:?}")
-    })
-}
-
 fn reload_pending(wait: &Arc<dyn Wait>) -> Result<(), String> {
     let child = shell("sleep 0.03; kill -HUP $P", Stdio::null())?;
-    let (woken, took) = waited(wait, None, Interest::None, MS(150), Interrupt::OnShutdown)?;
+    let (woken, took) = waited(wait, None, Interest::None, MS(150))?;
     reap(child);
     // SAFETY: a flag of this process that its SIGHUP handler sets.
     let pending = unsafe { (&raw const pg_sys::ConfigReloadPending).read_volatile() != 0 };

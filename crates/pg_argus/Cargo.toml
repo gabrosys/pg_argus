@@ -27,7 +27,7 @@ pg18 = ["pgrx/pg18"]
 pg19 = ["pgrx/pg19"]
 # Worker functions and fault injection of the server tests. A package never
 # enables it.
-test-hooks = []
+test-hooks = ["dep:opentelemetry-proto", "dep:prost"]
 
 [dependencies]
 # The hand-off slot, the monotonic clock and the collector deadlines.
@@ -36,6 +36,9 @@ argus-core = { path = "../argus-core" }
 # known by number.
 libc = "=0.2.191"
 pgrx = { version = "=0.20.1", default-features = false, features = ["cshim"] }
+# The test hooks encode a gauge request: argus-core's versions and features.
+opentelemetry-proto = { version = "=0.33.1", default-features = false, features = ["gen-tonic-messages", "metrics"], optional = true }
+prost = { version = "=0.14.6", default-features = false, features = ["std"], optional = true }
 
 [lints]
 workspace = true

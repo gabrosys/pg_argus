@@ -24,7 +24,8 @@ use pgrx::bgworkers::{BackgroundWorkerBuilder, BgWorkerStartTime};
 use pgrx::pg_sys::panic::CaughtError;
 use pgrx::prelude::*;
 
-use crate::shmem;
+use crate::hooks::launcher as hooks;
+use crate::{shmem, signals};
 
 /// `bgw_name` and `bgw_type` of the launcher.
 pub(crate) const NAME: &str = "pg_argus launcher";
@@ -45,8 +46,7 @@ const ROLE: &CStr = c"argus_monitor";
 
 /// Registers the launcher. Called from `_PG_init`.
 pub(crate) fn register_launcher() {
-    #[cfg(feature = "test-hooks")]
-    crate::test_hooks::launcher::init();
+    hooks::init();
     BackgroundWorkerBuilder::new(NAME)
         .set_library("pg_argus")
         .set_function("pg_argus_launcher_main")
@@ -60,36 +60,6 @@ pub(crate) fn register_launcher() {
 
 // ------------------------------------------------------------------ signals
 
-#[cfg(feature = "pg18")]
-unsafe extern "C-unwind" {
-    /// PostgreSQL's handler itself, not the guarded wrapper of pgrx.
-    #[link_name = "die"]
-    fn c_die(signal: c_int);
-    /// PostgreSQL's handler itself, not the guarded wrapper of pgrx.
-    #[link_name = "SignalHandlerForConfigReload"]
-    fn c_reload(signal: c_int);
-}
-
-#[cfg(feature = "pg19")]
-unsafe extern "C-unwind" {
-    /// PostgreSQL's handler itself, not the guarded wrapper of pgrx.
-    #[link_name = "die"]
-    fn c_die(signal: c_int, info: *const pg_sys::pg_signal_info);
-    /// PostgreSQL's handler itself, not the guarded wrapper of pgrx.
-    #[link_name = "SignalHandlerForConfigReload"]
-    fn c_reload(signal: c_int, info: *const pg_sys::pg_signal_info);
-}
-
-unsafe extern "C-unwind" {
-    /// `SetLatch` itself: the wrapper of pgrx sets a jump point, which a
-    /// signal handler must not do.
-    #[link_name = "SetLatch"]
-    fn c_set_latch(latch: *mut pg_sys::Latch);
-}
-
-const SIGHUP: c_int = 1;
-const SIGINT: c_int = 2;
-const SIGTERM: c_int = 15;
 /// `SIG_IGN` on Linux.
 const SIG_IGN: usize = 1;
 
@@ -105,23 +75,10 @@ fn install_signals() {
     // signals are still blocked. Both handlers have the signature of
     // pqsigfunc for this major.
     unsafe {
-        pg_sys::pqsignal_be(SIGTERM, Some(c_die));
-        pg_sys::pqsignal_be(SIGHUP, Some(c_reload));
-        pg_sys::pqsignal_be(SIGINT, ignore);
+        pg_sys::pqsignal_be(signals::SIGTERM, Some(signals::die));
+        pg_sys::pqsignal_be(signals::SIGHUP, Some(signals::on_config_reload));
+        pg_sys::pqsignal_be(signals::SIGINT, ignore);
         pg_sys::BackgroundWorkerUnblockSignals();
-    }
-}
-
-/// Takes a pending reload request.
-fn take_reload() -> bool {
-    // SAFETY: a sig_atomic_t that the SIGHUP handler sets and only this
-    // thread clears.
-    unsafe {
-        let pending = (&raw const pg_sys::ConfigReloadPending).read_volatile() != 0;
-        if pending {
-            (&raw mut pg_sys::ConfigReloadPending).write_volatile(0);
-        }
-        pending
     }
 }
 
@@ -134,8 +91,7 @@ fn connect() {
     unsafe {
         pg_sys::BackgroundWorkerInitializeConnection(std::ptr::null(), std::ptr::null(), 0);
     }
-    #[cfg(feature = "test-hooks")]
-    if crate::test_hooks::launcher::keep_timeouts() {
+    if hooks::keep_timeouts() {
         return;
     }
     for name in [
@@ -172,7 +128,7 @@ unsafe extern "C-unwind" fn round_timed_out() {
             (&raw mut pg_sys::InterruptPending).write_volatile(1);
             (&raw mut pg_sys::QueryCancelPending).write_volatile(1);
         }
-        c_set_latch(pg_sys::MyLatch);
+        signals::set_latch(pg_sys::MyLatch);
     }
 }
 
@@ -190,13 +146,7 @@ pub(crate) struct Failure {
 
 impl Failure {
     fn from_caught(caught: &CaughtError) -> Failure {
-        let report = match caught {
-            CaughtError::PostgresError(report)
-            | CaughtError::ErrorReport(report)
-            | CaughtError::RustPanic {
-                ereport: report, ..
-            } => report,
-        };
+        let report = crate::caught_report(caught);
         Failure {
             code: report.sql_error_code(),
             message: report.message().to_owned(),
@@ -349,14 +299,12 @@ unsafe fn scan(relation: pg_sys::Oid, mut f: impl FnMut(pg_sys::HeapTuple)) {
 /// transaction.
 fn read_catalogs() -> Catalogs {
     let mut databases: u32 = 0;
-    #[cfg(feature = "test-hooks")]
     let mut first = true;
     // SAFETY: in the round's transaction; the tuple is a pg_database row.
     unsafe {
         scan(pg_sys::DatabaseRelationId, |tuple| {
-            #[cfg(feature = "test-hooks")]
             if std::mem::take(&mut first) {
-                crate::test_hooks::launcher::in_scan();
+                hooks::in_scan();
             }
             let form = pg_sys::GETSTRUCT(tuple).cast::<pg_sys::FormData_pg_database>();
             if (*form).datallowconn
@@ -434,30 +382,14 @@ impl Loop {
     /// wait; when something is pending, the wait does not sleep.
     pub(crate) fn wait(&mut self, timeout: Duration) -> Wake {
         let pending = pending();
-        let millis = if pending {
-            0
-        } else {
-            crate::wait::whole_ms(timeout)
-        };
-        let events = pg_sys::WL_LATCH_SET | pg_sys::WL_TIMEOUT | pg_sys::WL_EXIT_ON_PM_DEATH;
-        // SAFETY: MyLatch is this process's latch; the wait watches it and
-        // the postmaster, and ends the process when the postmaster dies.
-        let rc = unsafe {
-            let rc = pg_sys::WaitLatch(
-                pg_sys::MyLatch,
-                events as c_int,
-                millis,
-                pg_sys::PG_WAIT_EXTENSION,
-            );
-            pg_sys::ResetLatch(pg_sys::MyLatch);
-            rc
-        };
-        if checks_interrupts() {
+        let timeout = if pending { Duration::ZERO } else { timeout };
+        let latch = crate::wait::latch_wait(Some(timeout), pg_sys::PG_WAIT_EXTENSION);
+        if hooks::checks_interrupts() {
             pgrx::check_for_interrupts();
         }
         if pending {
             Wake::Pending
-        } else if rc & pg_sys::WL_LATCH_SET as c_int != 0 {
+        } else if latch {
             Wake::Latch
         } else {
             Wake::Timeout
@@ -476,26 +408,7 @@ fn pending() -> bool {
             (&raw const pg_sys::InterruptPending).read_volatile() != 0,
         )
     };
-    #[cfg(feature = "test-hooks")]
-    {
-        let interrupt = interrupt && crate::test_hooks::launcher::checks_interrupts();
-        reload || interrupt || crate::test_hooks::launcher::pending()
-    }
-    #[cfg(not(feature = "test-hooks"))]
-    {
-        reload || interrupt
-    }
-}
-
-fn checks_interrupts() -> bool {
-    #[cfg(feature = "test-hooks")]
-    {
-        crate::test_hooks::launcher::checks_interrupts()
-    }
-    #[cfg(not(feature = "test-hooks"))]
-    {
-        true
-    }
+    reload || (interrupt && hooks::checks_interrupts()) || hooks::pending()
 }
 
 // --------------------------------------------------------------- launcher
@@ -538,8 +451,7 @@ impl Launcher {
     fn round(&mut self) -> Result<Catalogs, Failure> {
         let acl_ready = Cell::new(self.acl_ready);
         let result = self.timer.run(|| {
-            #[cfg(feature = "test-hooks")]
-            crate::test_hooks::launcher::in_round();
+            hooks::in_round();
             if !acl_ready.get() {
                 init_acl();
                 acl_ready.set(true);
@@ -586,83 +498,49 @@ impl Launcher {
         let mut wait = Loop::new();
         let mut next_round = Mono::now();
         loop {
-            if take_reload() {
+            if signals::take_reload() {
                 // SAFETY: on the process's only thread, outside a
                 // transaction, as every backend does after SIGHUP.
                 unsafe { pg_sys::ProcessConfigFile(pg_sys::GucContext::PGC_SIGHUP) };
-                #[cfg(feature = "test-hooks")]
-                crate::test_hooks::launcher::reloaded();
+                hooks::reloaded();
                 next_round = Mono::now();
             }
             if Mono::now() >= next_round {
                 // Disabled, the round is skipped but rescheduled, so that
                 // the wait does not spin; a reload that enables it runs one
                 // at once.
-                if rounds_run() {
+                if crate::guc::ENABLED.get() && hooks::rounds_run() {
                     let result = self.round();
-                    #[cfg(feature = "test-hooks")]
-                    crate::test_hooks::launcher::round_ended(self, &result);
-                    #[cfg(not(feature = "test-hooks"))]
-                    let _ = result;
+                    hooks::round_ended(self, &result);
                 }
-                next_round = Mono::now().saturating_add(plan_interval());
+                let interval = hooks::plan_interval().unwrap_or(PLAN_INTERVAL);
+                next_round = Mono::now().saturating_add(interval);
             }
-            #[cfg(feature = "test-hooks")]
-            crate::test_hooks::launcher::on_wake();
-            let timeout = next_round.saturating_since(Mono::now());
-            #[cfg(feature = "test-hooks")]
-            let timeout = crate::test_hooks::launcher::tick(timeout);
-            wait.wait(timeout);
+            hooks::on_wake();
+            wait.wait(hooks::tick(next_round.saturating_since(Mono::now())));
         }
     }
 }
 
 /// Writes a line of the server log. A write can wait for the storage like
-/// any other (section 3.1); the test hooks time it.
+/// any other (section 3.1); the test hooks take its time out of the gaps
+/// between two wakes that they bound.
 fn logged(write: impl FnOnce()) {
-    #[cfg(feature = "test-hooks")]
     let start = Mono::now();
     write();
-    #[cfg(feature = "test-hooks")]
-    crate::test_hooks::launcher::logged(Mono::now().saturating_since(start));
+    hooks::logged(Mono::now().saturating_since(start));
 }
 
 /// Registers the callbacks that keep role membership current; opens
 /// `pg_database`, so it runs under the round timeout.
 fn init_acl() {
-    #[cfg(feature = "test-hooks")]
-    if crate::test_hooks::launcher::skip_acl() {
+    if hooks::skip_acl() {
         return;
     }
-    #[cfg(feature = "test-hooks")]
-    crate::test_hooks::launcher::acl_called();
+    hooks::acl_called();
     // SAFETY: in a transaction, after InitPostgres; the caller runs it until
     // it succeeds once, and no more, so each callback is registered once.
     unsafe { pg_sys::initialize_acl() };
-}
-
-/// Whether rounds run: `pg_argus.enabled` is on.
-fn rounds_run() -> bool {
-    let enabled = crate::guc::ENABLED.get();
-    #[cfg(feature = "test-hooks")]
-    {
-        enabled && crate::test_hooks::launcher::rounds_run()
-    }
-    #[cfg(not(feature = "test-hooks"))]
-    {
-        enabled
-    }
-}
-
-fn plan_interval() -> Duration {
-    #[cfg(feature = "test-hooks")]
-    {
-        crate::test_hooks::launcher::plan_interval().unwrap_or(PLAN_INTERVAL)
-    }
-    #[cfg(not(feature = "test-hooks"))]
-    {
-        PLAN_INTERVAL
-    }
 }
 
 /// Entry point of the launcher.
@@ -672,10 +550,6 @@ pub extern "C-unwind" fn pg_argus_launcher_main(_arg: pg_sys::Datum) {
     install_signals();
     connect();
     let timer = RoundTimer::register();
-    let epoch = shmem::launcher_start();
-    #[cfg(feature = "test-hooks")]
-    crate::test_hooks::launcher::started(epoch);
-    #[cfg(not(feature = "test-hooks"))]
-    let _ = epoch;
+    hooks::started(shmem::launcher_start());
     Launcher::new(timer).run()
 }

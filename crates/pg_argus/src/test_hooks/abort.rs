@@ -6,18 +6,13 @@
 //! interrupts, and the process must end at its next interrupt check with
 //! exit code 1.
 
-use std::ffi::{c_int, c_void};
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
 use pgrx::prelude::*;
 
 /// The next abort of this process sends the signal.
 static ARMED: AtomicBool = AtomicBool::new(false);
-
-// pgrx binds neither; signal.h, pid_t is an int on the supported systems.
-unsafe extern "C" {
-    fn kill(pid: c_int, signal: c_int) -> c_int;
-}
 
 /// Registers the callback in this process.
 pub(crate) fn register() {
@@ -37,7 +32,7 @@ unsafe extern "C-unwind" fn term_at_abort(event: pg_sys::XactEvent::Type, _arg: 
         // SAFETY: a signal to this process. Its handler, `die`, only sets
         // flags and the latch; kill returns after the handler has run.
         unsafe {
-            kill(pg_sys::MyProcPid, pg_sys::SIGTERM.cast_signed());
+            libc::kill(pg_sys::MyProcPid, libc::SIGTERM);
         }
         // The abort holds interrupts, so this line cannot act on the signal.
         log!("pg_argus test: SIGTERM sent during the abort");

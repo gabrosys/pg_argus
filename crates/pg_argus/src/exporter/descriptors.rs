@@ -31,8 +31,7 @@ const FIRST: u32 = 3;
 /// The text for the log when both ways failed: the listing could not be
 /// read or one `fcntl` failed. No lookup child starts then.
 pub(crate) fn close_on_exec() -> Result<Method, String> {
-    #[cfg(feature = "test-hooks")]
-    if let Some(result) = crate::test_hooks::exporter::close_on_exec() {
+    if let Some(result) = crate::hooks::exporter::close_on_exec() {
         return result;
     }
     close_on_exec_with(close_range, Path::new("/proc/self/fd"))

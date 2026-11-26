@@ -23,10 +23,8 @@ pub(crate) fn register() {
         GucContext::Sighup,
         GucFlags::empty(),
     );
-    #[cfg(feature = "test-hooks")]
-    crate::test_hooks::register_gucs();
-    #[cfg(feature = "test-hooks")]
-    crate::test_hooks::exporter::register_gucs();
+    crate::hooks::register_gucs();
+    crate::hooks::exporter::register_gucs();
 
     // SAFETY: called from _PG_init, in the only thread of the process, with a
     // static NUL-terminated string. An ERROR becomes a panic in pgrx's

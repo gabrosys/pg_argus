@@ -26,19 +26,6 @@ use crate::job::{JobResult, JobSpec, Outcome, RowSink, run_job};
 /// `bgw_name` and `bgw_type` of a collector, and so its process title.
 pub(crate) const NAME: &CStr = c"pg_argus collector";
 
-// The C function: the binding of the same name is a Rust wrapper, which
-// cannot be a signal handler. Signature: tcop/tcopprot.h.
-#[cfg(feature = "pg18")]
-unsafe extern "C-unwind" {
-    #[link_name = "die"]
-    fn die(signal: c_int);
-}
-#[cfg(feature = "pg19")]
-unsafe extern "C-unwind" {
-    #[link_name = "die"]
-    fn die(signal: c_int, info: *const pg_sys::pg_signal_info);
-}
-
 /// SIGTERM to `die`, as in a regular backend, then the signals unblocked.
 /// Before the connection: a worker starts with every signal blocked, and
 /// SIGALRM would stay pending, so no timer would fire.
@@ -46,7 +33,7 @@ pub(crate) fn prepare_signals() {
     // SAFETY: in the main thread of the worker, before any Rust code that a
     // signal could interrupt. `die` only sets flags and the latch.
     unsafe {
-        pg_sys::pqsignal_be(pg_sys::SIGTERM.cast_signed(), Some(die));
+        pg_sys::pqsignal_be(crate::signals::SIGTERM, Some(crate::signals::die));
         pg_sys::BackgroundWorkerUnblockSignals();
     }
 }

@@ -1,18 +1,19 @@
 //! Shared memory block and the hand-off slots (design section 3.4).
 //!
-//! [`BLOCK`] is one structure under one LWLock of the tranche `pg_argus`: the
-//! PIDs and latches of the launcher and the exporters, the launcher epoch,
-//! and one [`Slot`] per exporter. [`COUNTERS`] holds atomics that are read
-//! without the lock. pgrx keeps each in a shared structure of its own.
-//!
-//! Every function here that takes the lock holds it for a few loads and
-//! stores: it allocates nothing, raises nothing and waits for nothing else
-//! under it. Latches are set after the release.
+//! [`BLOCK`] is the structure under the LWLock of the tranche `pg_argus`;
+//! [`COUNTERS`] holds atomics read without it. Only this module takes the
+//! lock, and nothing here allocates, formats, logs or panics: the lints of
+//! `clippy.toml` are denied below. Latches are set after the release.
 //!
 //! A process that catches an ERROR outside a transaction may still hold the
 //! lock: PostgreSQL's error recovery resets the interrupt holdoff, after
 //! which the guard of pgrx skips its release. Such a process calls
 //! [`release_after_caught_error`], or ends.
+#![deny(
+    clippy::disallowed_methods,
+    clippy::disallowed_macros,
+    clippy::disallowed_types
+)]
 #![expect(
     unsafe_code,
     reason = "shared memory, latches, exit callbacks and segments of PostgreSQL"
@@ -26,7 +27,7 @@
 )]
 
 use std::ffi::c_int;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use argus_core::clock::{Deadline, Mono};
 use argus_core::handoff::{Failed, Outcome, RequestKey, Slot, SlotState};
@@ -90,7 +91,7 @@ struct ExporterEntry {
 /// The structure under the LWLock.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Block {
-    /// Incremented by each launcher start; the first launcher has epoch 1.
+    /// The epoch of the newest launcher; the first has epoch 1.
     epoch: u64,
     launcher: Process,
     exporters: [ExporterEntry; 2],
@@ -115,26 +116,6 @@ impl Block {
             Exporter::Metrics => metrics,
             Exporter::Logs => logs,
         }
-    }
-
-    /// The state of `exporter`'s slot.
-    pub(crate) fn slot(&mut self, exporter: Exporter) -> Slot {
-        self.entry(exporter).slot
-    }
-
-    /// The published PID of `exporter`, 0 for none.
-    pub(crate) fn exporter_pid(&mut self, exporter: Exporter) -> i32 {
-        self.entry(exporter).process.pid
-    }
-
-    /// The published PID of the launcher, 0 for none.
-    pub(crate) fn launcher_pid(&self) -> i32 {
-        self.launcher.pid
-    }
-
-    /// The epoch of the newest launcher.
-    pub(crate) fn epoch(&self) -> u64 {
-        self.epoch
     }
 }
 
@@ -199,14 +180,46 @@ pub(crate) static COUNTERS: PgAtomic<Counters> = unsafe { PgAtomic::new(c"pg_arg
 pub(crate) fn init() {
     pg_shmem_init!(BLOCK = Block::new());
     pg_shmem_init!(COUNTERS);
-    #[cfg(feature = "test-hooks")]
-    crate::test_hooks::handoff::init_shmem();
+    crate::hooks::handoff::init_shmem();
 }
 
 /// Runs `f` under the lock in exclusive mode. `f` must not allocate, raise or
 /// wait.
-pub(crate) fn with_block<R>(f: impl FnOnce(&mut Block) -> R) -> R {
+fn with_block<R>(f: impl FnOnce(&mut Block) -> R) -> R {
     f(&mut BLOCK.exclusive())
+}
+
+/// What the test hooks read of the block, in one hold of the lock.
+#[cfg(feature = "test-hooks")]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Snapshot {
+    pub(crate) slot: Slot,
+    pub(crate) exporter_pid: i32,
+    pub(crate) launcher_pid: i32,
+    pub(crate) epoch: u64,
+}
+
+/// The block as the test hooks see it, for `exporter`.
+#[cfg(feature = "test-hooks")]
+pub(crate) fn snapshot(exporter: Exporter) -> Snapshot {
+    with_block(|block| {
+        let launcher_pid = block.launcher.pid;
+        let epoch = block.epoch;
+        let entry = block.entry(exporter);
+        Snapshot {
+            slot: entry.slot,
+            exporter_pid: entry.process.pid,
+            launcher_pid,
+            epoch,
+        }
+    })
+}
+
+/// Runs `f` while this process holds the lock, for the test of an ERROR
+/// raised under it.
+#[cfg(feature = "test-hooks")]
+pub(crate) fn under_lock(f: fn()) {
+    with_block(|_| f());
 }
 
 /// Whether this process holds the lock.
@@ -254,25 +267,16 @@ pub(crate) fn wake_exporter(exporter: Exporter) {
 
 // ---------------------------------------------------------------- launcher
 
-/// The epoch of this process, 0 before `launcher_start`.
-static MY_EPOCH: AtomicU64 = AtomicU64::new(0);
-
-/// The last request ID that this launcher offered, per exporter.
-static LAST_OFFERED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-
 /// Starts a launcher: registers the exit callback, then, in one hold of the
 /// lock, increments the epoch and publishes the PID and latch. Returns the
 /// new epoch. Requests of older epochs are left to [`launcher_check`].
 pub(crate) fn launcher_start() -> u64 {
-    debug_assert_eq!(MY_EPOCH.load(Relaxed), 0, "a launcher starts once");
     register_exit(launcher_exit, 0);
-    let epoch = with_block(|block| {
+    with_block(|block| {
         block.epoch = block.epoch.saturating_add(1);
         block.launcher = Process::me();
         block.epoch
-    });
-    MY_EPOCH.store(epoch, Relaxed);
-    epoch
+    })
 }
 
 /// Clears the launcher's PID and latch, when they are still this process's.
@@ -288,23 +292,13 @@ unsafe extern "C-unwind" fn launcher_exit(_code: c_int, _arg: pg_sys::Datum) {
 
 /// The launcher offers a request to `exporter` and wakes it. False when the
 /// slot is not free; the launcher still owns the segment then.
-///
-/// The launcher never offers a key twice: its IDs increase within its epoch.
 #[must_use = "the launcher still owns the segment of a refused request"]
 pub(crate) fn offer(exporter: Exporter, key: RequestKey, handle: u32, deadline: Deadline) -> bool {
-    let last = LAST_OFFERED.get(exporter as usize);
-    debug_assert!(
-        key.epoch == MY_EPOCH.load(Relaxed) && last.is_some_and(|last| key.id > last.load(Relaxed)),
-        "a launcher offers each key once, with increasing IDs of its own epoch"
-    );
     let (offered, latch) = with_block(|block| {
         let entry = block.entry(exporter);
         (entry.slot.offer(key, handle, deadline), entry.process.latch)
     });
     if offered {
-        if let Some(last) = last {
-            last.store(key.id, Relaxed);
-        }
         set_latch(latch);
     }
     offered
@@ -387,19 +381,6 @@ pub(crate) fn launcher_check(
 
 // ---------------------------------------------------------------- exporter
 
-/// Whether this process registered the exporter exit callback.
-static EXIT_ATTACHED: AtomicBool = AtomicBool::new(false);
-/// Whether this process published itself as an exporter.
-static PUBLISHED: AtomicBool = AtomicBool::new(false);
-
-/// Registers the exporter's `before_shmem_exit` callback, once per process.
-/// [`exporter_start`] calls it before it publishes the PID.
-pub(crate) fn attach_exit_callback(exporter: Exporter) {
-    if !EXIT_ATTACHED.swap(true, Relaxed) {
-        register_exit(exporter_exit, exporter as usize);
-    }
-}
-
 /// Clears the exporter's PID and latch, when they are still this process's,
 /// and wakes the launcher. It reads nothing but the block and the process's
 /// PID, so a FATAL anywhere before it leaves it nothing half written.
@@ -424,18 +405,13 @@ unsafe extern "C-unwind" fn exporter_exit(_code: c_int, arg: pg_sys::Datum) {
 /// had taken. True when it failed one; it then wakes the launcher.
 ///
 /// This is the only hold in which a taken request can be a predecessor's, so
-/// it looks there and only there, once per process.
+/// it looks there and only there. Called once, by the main function.
 pub(crate) fn exporter_start(exporter: Exporter) -> bool {
-    attach_exit_callback(exporter);
-    let again = PUBLISHED.swap(true, Relaxed);
-    debug_assert!(!again, "an exporter publishes its PID once");
+    register_exit(exporter_exit, exporter as usize);
     let (reaped, latch) = with_block(|block| {
         let entry = block.entry(exporter);
         entry.process = Process::me();
-        (
-            !again && entry.slot.reap_by_new_exporter(),
-            block.launcher.latch,
-        )
+        (entry.slot.reap_by_new_exporter(), block.launcher.latch)
     });
     if reaped {
         Counters::add(&COUNTERS.get().failed_by_new_exporter, exporter);

@@ -98,15 +98,6 @@ fn allocate(size: usize) {
     unsafe { dealloc(black_box(alloc(layout)), layout) };
 }
 
-/// Worker whose allocations fail, and that makes one.
-#[unsafe(no_mangle)]
-#[pg_guard]
-pub extern "C-unwind" fn pg_argus_test_alloc_main(_arg: pg_sys::Datum) {
-    // SAFETY: see `allocation_fails`.
-    FAILING_PID.store(unsafe { pg_sys::MyProcPid }, Relaxed);
-    allocate(64);
-}
-
 /// Worker that allocates 2^62 bytes, more than any address space has.
 #[unsafe(no_mangle)]
 #[pg_guard]
@@ -134,19 +125,10 @@ pub extern "C-unwind" fn pg_argus_test_abort_at_exit_main(_arg: pg_sys::Datum) {
         pg_sys::BackgroundWorkerUnblockSignals();
     }
     loop {
-        // SAFETY: MyLatch is the latch of this process, set before any code
-        // of this library runs. The wait ends on the latch, on a timeout or
-        // with the postmaster; SIGTERM sets the latch.
-        unsafe {
-            pg_sys::WaitLatch(
-                pg_sys::MyLatch,
-                (pg_sys::WL_LATCH_SET | pg_sys::WL_TIMEOUT | pg_sys::WL_EXIT_ON_PM_DEATH)
-                    .cast_signed(),
-                1000,
-                0,
-            );
-            pg_sys::ResetLatch(pg_sys::MyLatch);
-        }
+        crate::wait::latch_wait(
+            Some(std::time::Duration::from_secs(1)),
+            pg_sys::PG_WAIT_EXTENSION,
+        );
         // SIGTERM ends the worker with FATAL here on 19, in the handler on 18.
         check_for_interrupts();
     }

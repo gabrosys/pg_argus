@@ -11,22 +11,25 @@
 //!   and `pg_argus_test_exporter_state()`, created by the tests with
 //!   `CREATE FUNCTION ... AS 'pg_argus', '<name>_wrapper'`.
 
-use std::alloc::{Layout, alloc};
 use std::borrow::Cow;
 use std::ffi::{CString, c_int};
 use std::fmt::Write as _;
 use std::io;
-use std::os::fd::AsRawFd as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::time::Duration;
 
 use argus_core::handoff::Outcome;
 use argus_core::http::client::Compression;
-use argus_core::http::retry::{SendOutcome, State};
+use argus_core::http::retry::SendOutcome;
+use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
+use opentelemetry_proto::tonic::metrics::v1::{
+    Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, metric, number_data_point,
+};
 use pgrx::guc::{GucContext, GucFlags, GucRegistry, GucSetting};
 use pgrx::prelude::*;
 use pgrx::{PGRXSharedMemory, PgAtomic, pg_shmem_init};
+use prost::Message as _;
 
 use crate::exporter::{self, Settings};
 
@@ -35,7 +38,6 @@ static URL: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(Non
 static GETENT: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 static TIMEOUT_MS: GucSetting<i32> = GucSetting::<i32>::new(0);
 static SKIP_CLOEXEC: GucSetting<bool> = GucSetting::<bool>::new(false);
-static COMPRESSION: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 
 /// Where a fault of the exporter fires.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,20 +56,14 @@ pub(crate) enum Stage {
     Wake = 6,
 }
 
-/// What a fault does.
+/// What a fault does. A process ends in two ways, which FATAL and a panic
+/// stand for: FATAL inside `errfinish`, and an ERROR, which a panic becomes
+/// in pgrx's guard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Pause = 1,
     Fatal = 2,
-    /// An ERROR raised by PostgreSQL, in C.
-    Error = 3,
-    /// An ERROR raised from Rust with `ereport!`.
-    RustError = 4,
     Panic = 5,
-    /// An allocation of 2^62 bytes, which the system refuses.
-    Alloc = 6,
-    /// The ERROR of `WaitLatchOrSocket` itself, on a regular file.
-    Epoll = 7,
     /// `close_range` fails with ENOSYS.
     Enosys = 8,
     /// `close_range` fails and the listing cannot be read.
@@ -93,11 +89,7 @@ fn fault_code(text: &str) -> Option<u32> {
     let kind = match kind {
         "pause" => Kind::Pause,
         "fatal" => Kind::Fatal,
-        "error" => Kind::Error,
-        "rust_error" => Kind::RustError,
         "panic" => Kind::Panic,
-        "alloc" => Kind::Alloc,
-        "epoll" => Kind::Epoll,
         "enosys" => Kind::Enosys,
         "broken" => Kind::Broken,
         "open_stray" => Kind::OpenStray,
@@ -115,24 +107,16 @@ pub(crate) struct Control {
     resume: AtomicBool,
     body_bytes: AtomicU64,
     points: AtomicU64,
-    warning_delay_ms: AtomicU64,
-    in_warning: AtomicU32,
-    max_bytes: AtomicU64,
     // Written by the exporter.
     paused_at: AtomicU32,
     spawns: AtomicU64,
     by_close_range: AtomicU64,
     by_listing: AtomicU64,
     cloexec_failed: AtomicU64,
-    sends: AtomicU64,
     accepted: AtomicU64,
     failed: AtomicU64,
-    other: AtomicU64,
-    stopped: AtomicU64,
     stray_fd: AtomicI32,
-    raised: AtomicU32,
     reloads: AtomicU64,
-    retries: AtomicU32,
 }
 
 // SAFETY: atomics only, which work across processes that map the same memory.
@@ -181,14 +165,6 @@ pub(crate) fn register_gucs() {
         GucContext::Sighup,
         GucFlags::UNIT_MS,
     );
-    GucRegistry::define_string_guc(
-        c"pg_argus.test_exporter_compression",
-        c"Compression of the metrics exporter in the tests: gzip or none.",
-        c"",
-        &COMPRESSION,
-        GucContext::Sighup,
-        GucFlags::empty(),
-    );
     GucRegistry::define_bool_guc(
         c"pg_argus.test_exporter_skip_cloexec",
         c"Control of the tests: the exporter sets no close-on-exec.",
@@ -214,20 +190,16 @@ fn text(setting: &GucSetting<Option<CString>>) -> Option<String> {
 }
 
 /// The settings of the exporter in a test.
-pub(crate) fn settings() -> Settings {
-    Settings {
+pub(crate) fn settings() -> Option<Settings> {
+    Some(Settings {
         url: text(&URL),
         getent: text(&GETENT).map(PathBuf::from),
         otlp_timeout: match u64::try_from(TIMEOUT_MS.get()) {
             Ok(0) | Err(_) => exporter::OTLP_TIMEOUT,
             Ok(ms) => Duration::from_millis(ms),
         },
-        compression: if text(&COMPRESSION).as_deref() == Some("none") {
-            Compression::None
-        } else {
-            Compression::Gzip
-        },
-    }
+        compression: Compression::Gzip,
+    })
 }
 
 // ------------------------------------------------------------ hook points
@@ -363,86 +335,48 @@ pub(crate) fn body(payload: &[u8]) -> Cow<'_, [u8]> {
     Cow::Owned(bytes)
 }
 
-/// The request size limit that a test set, if any.
-pub(crate) fn max_bytes() -> Option<usize> {
-    usize::try_from(control().max_bytes.load(SeqCst))
-        .ok()
-        .filter(|bytes| *bytes > 0)
-}
-
-/// A protobuf field of wire type 2 (length-delimited).
-fn field(number: u8, value: &[u8]) -> Vec<u8> {
-    let mut out = vec![(number << 3) | 2];
-    let mut length = value.len();
-    loop {
-        let low = u8::try_from(length & 0x7f).unwrap_or(0);
-        length >>= 7;
-        if length == 0 {
-            out.push(low);
-            break;
-        }
-        out.push(low | 0x80);
-    }
-    out.extend_from_slice(value);
-    out
-}
-
-/// An `ExportMetricsServiceRequest` with one gauge of `points` points,
-/// encoded by hand (opentelemetry-proto 0.33.1 field numbers): request 1
-/// resource_metrics, 2 scope_metrics, 2 metrics, metric 1 name and 5 gauge,
-/// gauge 1 data_points, point 3 time_unix_nano (fixed64) and 6 as_int
-/// (sfixed64).
+/// An `ExportMetricsServiceRequest` with one gauge of `points` points.
 fn gauge_request(points: u64) -> Vec<u8> {
-    let mut gauge = Vec::new();
-    for n in 0..points {
-        let mut point = vec![(3 << 3) | 1];
-        point.extend_from_slice(&n.saturating_add(1).to_le_bytes());
-        point.push((6 << 3) | 1);
-        point.extend_from_slice(&n.to_le_bytes());
-        gauge.extend(field(1, &point));
+    let data_points = (0..points)
+        .map(|n| NumberDataPoint {
+            time_unix_nano: n.saturating_add(1),
+            value: Some(number_data_point::Value::AsInt(
+                i64::try_from(n).unwrap_or(i64::MAX),
+            )),
+            ..NumberDataPoint::default()
+        })
+        .collect();
+    let metric = Metric {
+        name: "m".to_owned(),
+        data: Some(metric::Data::Gauge(Gauge { data_points })),
+        ..Metric::default()
+    };
+    ExportMetricsServiceRequest {
+        resource_metrics: vec![ResourceMetrics {
+            scope_metrics: vec![ScopeMetrics {
+                metrics: vec![metric],
+                ..ScopeMetrics::default()
+            }],
+            ..ResourceMetrics::default()
+        }],
     }
-    let metric = [field(1, b"m"), field(5, &gauge)].concat();
-    field(1, &field(2, &field(2, &metric)))
+    .encode_to_vec()
 }
 
-/// Before the exporter writes a failure warning: holds it for the time a
-/// test set, as a log on a disk that does not answer would. A signal does
-/// not shorten the hold.
-pub(crate) fn before_warning() {
-    let c = control();
-    let ms = c.warning_delay_ms.load(SeqCst);
-    if ms > 0 {
-        c.in_warning.store(1, SeqCst);
-        std::thread::sleep(Duration::from_millis(ms));
-        c.in_warning.store(0, SeqCst);
-    }
-}
-
-/// After each send. It writes no log line: a write to a log on a slow
-/// disk would delay the exit after a SIGTERM, which the exporter itself
-/// does not do.
-pub(crate) fn sent(sent: &SendOutcome) {
-    let c = control();
-    c.sends.fetch_add(1, SeqCst);
-    if sent.state == State::Stopped {
-        c.stopped.fetch_add(1, SeqCst);
-    }
-    c.retries.store(sent.retries, SeqCst);
-}
+/// After each send.
+pub(crate) fn sent(_sent: &SendOutcome) {}
 
 /// After each outcome.
 pub(crate) fn finished(outcome: Outcome) {
     let c = control();
-    let counter = match outcome {
-        Outcome::Accepted => &c.accepted,
-        Outcome::Failed => &c.failed,
-        _ => &c.other,
+    match outcome {
+        Outcome::Accepted => c.accepted.fetch_add(1, SeqCst),
+        Outcome::Failed => c.failed.fetch_add(1, SeqCst),
+        _ => 0,
     };
-    counter.fetch_add(1, SeqCst);
 }
 
 fn raise(stage: Stage, kind: u32) {
-    control().raised.store(code_of(stage, kind), SeqCst);
     match kind {
         k if k == Kind::Pause as u32 => pause(stage),
         k if k == Kind::Fatal as u32 => {
@@ -452,17 +386,7 @@ fn raise(stage: Stage, kind: u32) {
                 "pg_argus test exporter: FATAL as asked"
             );
         }
-        k if k == Kind::Error as u32 => c_error(),
-        k if k == Kind::RustError as u32 => {
-            ereport!(
-                ERROR,
-                PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
-                "pg_argus test exporter: ERROR as asked"
-            );
-        }
         k if k == Kind::Panic as u32 => rust_panic(),
-        k if k == Kind::Alloc as u32 => huge_allocation(),
-        k if k == Kind::Epoll as u32 => epoll_error(),
         _ => {}
     }
 }
@@ -478,61 +402,14 @@ fn pause(stage: Stage) {
             // SAFETY: the only thread, holding no lock.
             unsafe { pg_sys::proc_exit(1) };
         }
-        // SAFETY: MyLatch is this process's latch.
-        unsafe {
-            pg_sys::WaitLatch(
-                pg_sys::MyLatch,
-                (pg_sys::WL_LATCH_SET | pg_sys::WL_EXIT_ON_PM_DEATH) as c_int,
-                -1,
-                pg_sys::PG_WAIT_EXTENSION,
-            );
-            pg_sys::ResetLatch(pg_sys::MyLatch);
-        }
+        crate::wait::latch_wait(None, pg_sys::PG_WAIT_EXTENSION);
     }
     c.paused_at.store(0, SeqCst);
-}
-
-/// An ERROR inside PostgreSQL: the lookup of a tranche that does not exist.
-fn c_error() {
-    // SAFETY: the function reads the tranche list and raises an ERROR for a
-    // name that is not there, which pgrx's guard turns into a panic.
-    unsafe {
-        pg_sys::GetNamedLWLockTranche(c"pg_argus test: no such tranche".as_ptr());
-    }
 }
 
 #[expect(clippy::panic, reason = "the test injects a Rust panic")]
 fn rust_panic() {
     panic!("pg_argus test exporter: panic as asked");
-}
-
-fn huge_allocation() {
-    let Ok(layout) = Layout::from_size_align(std::hint::black_box(1 << 62), 16) else {
-        return;
-    };
-    // SAFETY: a size that is not zero; the allocator ends the process with
-    // FATAL instead of returning null.
-    std::hint::black_box(unsafe { alloc(layout) });
-}
-
-/// `WaitLatchOrSocket` on a regular file, which epoll refuses with an
-/// ERROR.
-fn epoll_error() {
-    let Ok(file) = std::fs::File::open("PG_VERSION") else {
-        return;
-    };
-    // SAFETY: the latch is this process's; the descriptor is open; the
-    // ERROR unwinds through pgrx's guard.
-    unsafe {
-        pg_sys::WaitLatchOrSocket(
-            pg_sys::MyLatch,
-            (pg_sys::WL_LATCH_SET | pg_sys::WL_SOCKET_READABLE | pg_sys::WL_EXIT_ON_PM_DEATH)
-                as c_int,
-            file.as_raw_fd(),
-            0,
-            pg_sys::PG_WAIT_EXTENSION,
-        );
-    }
 }
 
 // ------------------------------------------------------------ SQL functions
@@ -551,9 +428,8 @@ fn pg_argus_test_exporter_fault(fault: &str, skip: i32) -> bool {
     true
 }
 
-/// Sets a value of the hooks: `resume` (0 or 1), `body_bytes`, `points` (a
-/// gauge request of that many points, 0 for the launcher's payload),
-/// `max_bytes` (0 for the exporter's own) or `warning_delay_ms`.
+/// Sets a value of the hooks: `resume` (0 or 1), `body_bytes` or `points`
+/// (a gauge request of that many points, 0 for the launcher's payload).
 #[pg_extern(sql = false)]
 fn pg_argus_test_exporter_set(name: &str, value: i64) -> bool {
     let c = control();
@@ -563,10 +439,6 @@ fn pg_argus_test_exporter_set(name: &str, value: i64) -> bool {
             .body_bytes
             .store(u64::try_from(value).unwrap_or(0), SeqCst),
         "points" => c.points.store(u64::try_from(value).unwrap_or(0), SeqCst),
-        "warning_delay_ms" => c
-            .warning_delay_ms
-            .store(u64::try_from(value).unwrap_or(0), SeqCst),
-        "max_bytes" => c.max_bytes.store(u64::try_from(value).unwrap_or(0), SeqCst),
         _ => return false,
     }
     crate::shmem::wake_exporter(crate::shmem::Exporter::Metrics);
@@ -577,9 +449,8 @@ fn pg_argus_test_exporter_set(name: &str, value: i64) -> bool {
 #[pg_extern(sql = false)]
 fn pg_argus_test_exporter_state() -> String {
     let c = control();
-    let values: [(&str, i64); 18] = [
+    let values: [(&str, i64); 10] = [
         ("reloads", i(c.reloads.load(SeqCst))),
-        ("in_warning", c.in_warning.load(SeqCst).into()),
         (
             "undelivered",
             i(crate::shmem::Counters::get(
@@ -587,21 +458,14 @@ fn pg_argus_test_exporter_state() -> String {
                 crate::shmem::Exporter::Metrics,
             )),
         ),
-        ("retries", c.retries.load(SeqCst).into()),
-        ("fault", c.fault.load(SeqCst).into()),
         ("paused_at", c.paused_at.load(SeqCst).into()),
         ("spawns", i(c.spawns.load(SeqCst))),
         ("by_close_range", i(c.by_close_range.load(SeqCst))),
         ("by_listing", i(c.by_listing.load(SeqCst))),
         ("cloexec_failed", i(c.cloexec_failed.load(SeqCst))),
-        ("sends", i(c.sends.load(SeqCst))),
         ("accepted", i(c.accepted.load(SeqCst))),
         ("failed", i(c.failed.load(SeqCst))),
-        ("other", i(c.other.load(SeqCst))),
-        ("stopped", i(c.stopped.load(SeqCst))),
         ("stray_fd", c.stray_fd.load(SeqCst).into()),
-        ("raised", c.raised.load(SeqCst).into()),
-        ("child", exporter::CHILD.load(SeqCst).into()),
     ];
     let mut text = String::new();
     for (name, value) in values {

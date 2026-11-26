@@ -25,7 +25,7 @@ use std::ffi::{CStr, CString, c_int};
 use std::panic::AssertUnwindSafe;
 use std::time::Duration;
 
-use pgrx::pg_sys::panic::CaughtError;
+use argus_core::predicate::{Refusal, oid};
 use pgrx::{PgTryBuilder, check_for_interrupts, pg_sys};
 
 /// Rows fetched from the cursor at a time.
@@ -92,14 +92,8 @@ pub(crate) trait RowSink {
     fn row(&mut self, values: &[Option<&[u8]>]) -> Flow;
 }
 
-/// Number of interrupt checks of the job runner, for the tests.
-#[cfg(feature = "test-hooks")]
-pub(crate) static INTERRUPT_CHECKS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
 fn interrupt_check() {
-    #[cfg(feature = "test-hooks")]
-    INTERRUPT_CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    crate::hooks::collector::interrupt_checked();
     check_for_interrupts();
 }
 
@@ -117,7 +111,7 @@ pub(crate) fn run_job(job: &JobSpec<'_>, sink: &mut dyn RowSink) -> JobResult {
     let result = PgTryBuilder::new(AssertUnwindSafe(|| Ok(body(job, sink, &in_step_6))))
         .catch_others(|error| {
             abort();
-            Err(sqlstate(&error))
+            Err(crate::caught_report(&error).sql_error_code() as i32)
         })
         .execute();
     // SAFETY: `context` is the caller's context, which outlives the job: a
@@ -144,8 +138,7 @@ fn body(job: &JobSpec<'_>, sink: &mut dyn RowSink, in_step_6: &Cell<bool>) -> Ou
         pg_sys::pgstat_report_activity(pg_sys::BackendState::STATE_RUNNING, job.name.as_ptr());
         pg_sys::StartTransactionCommand();
     }
-    #[cfg(feature = "test-hooks")]
-    crate::test_hooks::collector::after_start();
+    crate::hooks::collector::after_start();
     set_local(c"transaction_read_only", c"on");
     // SAFETY: inside the transaction just started.
     let level = unsafe { pg_sys::NewGUCNestLevel() };
@@ -211,19 +204,9 @@ fn body(job: &JobSpec<'_>, sink: &mut dyn RowSink, in_step_6: &Cell<bool>) -> Ou
     outcome
 }
 
-/// Whether the predicate holds, read as CNPG reads it (design 6.1): the
-/// first column of the first row scanned into Go's `sql.NullBool`
-/// (`isCollectable`, `pkg/management/postgres/metrics/parser.go`). pgx v5.13.0
-/// `stdlib` hands the value to `driver.Bool` as Go `bool` for boolean, as an
-/// integer for int2, int4, int8, oid, xid and cid, as `float64` or
-/// `time.Time` for float4, float8, date and the timestamps, as bytes for
-/// bytea (and json, jsonb, xml, whose bytes are their text), and as the text
-/// of the value for every other type (`initValueFuncs` in `stdlib/sql.go`).
-/// `driver.Bool` then takes a bool, an integer 1 or 0, and text or bytes
-/// through `strconv.ParseBool`: `1 t T TRUE true True` and `0 f F FALSE false
-/// False`. No row and NULL are false. A float, a date or a timestamp is an
-/// ERROR of the type, as CNPG fails the query then; any other value that no
-/// rule reads is an ERROR of the value.
+/// Whether the predicate holds: the first column of its first row, read as
+/// CNPG reads it ([`argus_core::predicate`], design 6.1). No row and NULL
+/// are false; a value that CNPG would fail on is an ERROR.
 fn predicate_holds(predicate: &CStr) -> bool {
     let mut holds = false;
     with_cursor(predicate, |tuples, tupdesc, _count| {
@@ -237,59 +220,52 @@ fn predicate_holds(predicate: &CStr) -> bool {
         // SAFETY: `batch` is called with one row at least, and column 1
         // exists.
         let datum = unsafe { pg_sys::SPI_getbinval(*tuples, tupdesc, 1, &mut null) };
-        holds = if null {
-            false
-        } else if column_type == pg_sys::BOOLOID {
-            datum.value() != 0
+        if null {
+            return Flow::Cap;
+        }
+        let value = if column_type == pg_sys::BYTEAOID {
+            // SAFETY: a bytea datum that is not NULL, of the fetched row,
+            // read while the row's memory lives.
+            unsafe { <Vec<u8> as pgrx::FromDatum>::from_datum(datum, false) }
+                .unwrap_or_else(|| predicate_value_error())
         } else {
-            let refused = [
-                pg_sys::FLOAT4OID,
-                pg_sys::FLOAT8OID,
-                pg_sys::DATEOID,
-                pg_sys::TIMESTAMPOID,
-                pg_sys::TIMESTAMPTZOID,
-            ];
-            if refused.contains(&column_type) {
-                predicate_type_error();
-            }
-            let integer = [
-                pg_sys::INT2OID,
-                pg_sys::INT4OID,
-                pg_sys::INT8OID,
-                pg_sys::OIDOID,
-                pg_sys::XIDOID,
-                pg_sys::CIDOID,
-            ]
-            .contains(&column_type);
-            let value = if column_type == pg_sys::BYTEAOID {
-                // SAFETY: a bytea datum that is not NULL, of the fetched row,
-                // read while the row's memory lives.
-                unsafe { <Vec<u8> as pgrx::FromDatum>::from_datum(datum, false) }
-                    .unwrap_or_else(|| predicate_value_error())
-            } else {
-                // SAFETY: the same row and column; SPI_getvalue returns the
-                // output of the type's output function in the current
-                // context, and a value that is not NULL gives a string.
-                unsafe {
-                    let value = pg_sys::SPI_getvalue(*tuples, tupdesc, 1);
-                    if value.is_null() {
-                        predicate_value_error();
-                    }
-                    CStr::from_ptr(value).to_bytes().to_vec()
+            // SAFETY: the same row and column; SPI_getvalue returns the
+            // output of the type's output function in the current context,
+            // and a value that is not NULL gives a string.
+            unsafe {
+                let value = pg_sys::SPI_getvalue(*tuples, tupdesc, 1);
+                if value.is_null() {
+                    predicate_value_error();
                 }
-            };
-            match (integer, value.as_slice()) {
-                (true, b"1") => true,
-                (true, b"0") => false,
-                (false, b"1" | b"t" | b"T" | b"TRUE" | b"true" | b"True") => true,
-                (false, b"0" | b"f" | b"F" | b"FALSE" | b"false" | b"False") => false,
-                _ => predicate_value_error(),
+                CStr::from_ptr(value).to_bytes().to_vec()
             }
+        };
+        holds = match argus_core::predicate::holds(column_type.to_u32(), &value) {
+            Ok(holds) => holds,
+            Err(Refusal::Type) => predicate_type_error(),
+            Err(Refusal::Value) => predicate_value_error(),
         };
         Flow::Cap
     });
     holds
 }
+
+// The OIDs of argus-core are those of the catalog.
+const _: () = assert!(
+    pg_sys::BYTEAOID.to_u32() == oid::BYTEA
+        && pg_sys::BOOLOID.to_u32() == oid::BOOL
+        && pg_sys::INT2OID.to_u32() == oid::INT2
+        && pg_sys::INT4OID.to_u32() == oid::INT4
+        && pg_sys::INT8OID.to_u32() == oid::INT8
+        && pg_sys::OIDOID.to_u32() == oid::OID
+        && pg_sys::XIDOID.to_u32() == oid::XID
+        && pg_sys::CIDOID.to_u32() == oid::CID
+        && pg_sys::FLOAT4OID.to_u32() == oid::FLOAT4
+        && pg_sys::FLOAT8OID.to_u32() == oid::FLOAT8
+        && pg_sys::DATEOID.to_u32() == oid::DATE
+        && pg_sys::TIMESTAMPOID.to_u32() == oid::TIMESTAMP
+        && pg_sys::TIMESTAMPTZOID.to_u32() == oid::TIMESTAMPTZ
+);
 
 /// The ERROR of a predicate whose column has a type that CNPG cannot read
 /// as a boolean.
@@ -541,17 +517,6 @@ fn abort() {
 fn release_advisory_locks() {
     // SAFETY: the process has a PGPROC; USER_LOCKMETHOD is a valid method.
     unsafe { pg_sys::LockReleaseAll(pg_sys::USER_LOCKMETHOD as pg_sys::LOCKMETHODID, true) };
-}
-
-/// The SQLSTATE of a caught error.
-fn sqlstate(error: &CaughtError) -> i32 {
-    match error {
-        CaughtError::PostgresError(report)
-        | CaughtError::ErrorReport(report)
-        | CaughtError::RustPanic {
-            ereport: report, ..
-        } => report.sql_error_code() as i32,
-    }
 }
 
 fn classify(sqlstate: i32) -> Outcome {

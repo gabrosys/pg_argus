@@ -1,16 +1,33 @@
 //! pg_argus: exports PostgreSQL metrics and logs over OTLP.
 
 #![deny(clippy::undocumented_unsafe_blocks)]
+// The lints of `clippy.toml`, which forbid what allocates, formats, logs or
+// panics, apply only to the code that runs under an LWLock: `shmem` and the
+// lock of the test collector deny them.
+#![allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_macros,
+    clippy::disallowed_types
+)]
+
+// A panic must unwind: an abort is a crash for the postmaster (design S1).
+#[cfg(panic = "abort")]
+compile_error!("pg_argus must be built with panic = \"unwind\" (design S1)");
 
 mod alloc;
 mod collector;
 mod exporter;
 mod guc;
+#[cfg(not(feature = "test-hooks"))]
+mod hooks;
 mod job;
 mod launcher;
 mod shmem;
+mod signals;
 #[cfg(feature = "test-hooks")]
 mod test_hooks;
+#[cfg(feature = "test-hooks")]
+use test_hooks as hooks;
 mod wait;
 
 use pgrx::prelude::*;
@@ -41,12 +58,21 @@ pub(crate) fn register_workers() {
     launcher::register_launcher();
     // A build with the test hooks registers the exporter only when a test
     // asks for it.
-    #[cfg(feature = "test-hooks")]
-    let exporter = test_hooks::exporter::register();
-    #[cfg(not(feature = "test-hooks"))]
-    let exporter = true;
-    if exporter {
+    if hooks::exporter::register() {
         exporter::register();
+    }
+}
+
+/// The report of a caught ERROR, of PostgreSQL or of a panic.
+pub(crate) fn caught_report(
+    caught: &pg_sys::panic::CaughtError,
+) -> &pg_sys::panic::ErrorReportWithLevel {
+    match caught {
+        pg_sys::panic::CaughtError::PostgresError(report)
+        | pg_sys::panic::CaughtError::ErrorReport(report)
+        | pg_sys::panic::CaughtError::RustPanic {
+            ereport: report, ..
+        } => report,
     }
 }
 

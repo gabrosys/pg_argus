@@ -19,8 +19,8 @@
 //! `transaction_timeout=MS` the session's `transaction_timeout` before the
 //! job.
 
-use std::ffi::{CStr, CString, c_long, c_void};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::ffi::{CStr, CString, c_void};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use argus_core::clock::Mono;
@@ -31,7 +31,8 @@ use pgrx::prelude::*;
 use pgrx::{PGRXSharedMemory, pg_shmem_init};
 
 use crate::collector;
-use crate::job::{Flow, INTERRUPT_CHECKS, JobSpec, Outcome, RowSink};
+use crate::job::{Flow, JobSpec, Outcome, RowSink};
+use crate::wait::latch_wait;
 
 const NAME_BYTES: usize = 64;
 const SCRIPT_BYTES: usize = 16 * 1024;
@@ -80,6 +81,51 @@ unsafe impl PGRXSharedMemory for Request {}
 
 // SAFETY: the name is used by no other shared memory of the library.
 static REQUEST: PgLwLock<Request> = unsafe { PgLwLock::new(c"pg_argus_test_collector") };
+
+/// Every hold of the lock of [`REQUEST`]: none allocates, formats, logs or
+/// panics.
+mod locked {
+    #![deny(
+        clippy::disallowed_methods,
+        clippy::disallowed_macros,
+        clippy::disallowed_types
+    )]
+
+    use super::{REQUEST, Request};
+
+    /// Stores `request` as the next run, and returns its number.
+    pub(super) fn store(mut request: Request) -> u32 {
+        let mut shared = REQUEST.exclusive();
+        request.run = shared.run.wrapping_add(1);
+        *shared = request;
+        request.run
+    }
+
+    /// Records the launcher's PID; the request.
+    pub(super) fn launcher_takes(pid: i32) -> Request {
+        let mut shared = REQUEST.exclusive();
+        shared.launcher = pid;
+        *shared
+    }
+
+    /// The request.
+    pub(super) fn read() -> Request {
+        *REQUEST.share()
+    }
+
+    /// Records the time of the connection.
+    pub(super) fn connected(nanos: u64) {
+        REQUEST.exclusive().connected = nanos;
+    }
+}
+
+/// Number of interrupt checks of the job runner.
+static INTERRUPT_CHECKS: AtomicU64 = AtomicU64::new(0);
+
+/// At each interrupt check of the job runner.
+pub(crate) fn interrupt_checked() {
+    INTERRUPT_CHECKS.fetch_add(1, Relaxed);
+}
 
 /// The job of the current job's commit to fail.
 static FAIL_AT_COMMIT: AtomicBool = AtomicBool::new(false);
@@ -149,12 +195,7 @@ fn pg_argus_test_collect(
     };
     target.copy_from_slice(script.as_bytes());
     request.script_len = u32::try_from(script.len()).unwrap_or(0);
-    let run = {
-        let mut shared = REQUEST.exclusive();
-        request.run = shared.run.wrapping_add(1);
-        *shared = request;
-        request.run
-    };
+    let run = locked::store(request);
     let started = BackgroundWorkerBuilder::new("pg_argus test launcher")
         .set_library("pg_argus")
         .set_function("pg_argus_test_collector_launcher_main")
@@ -186,15 +227,12 @@ pub extern "C-unwind" fn pg_argus_test_collector_launcher_main(_arg: pg_sys::Dat
     unsafe {
         pg_sys::BackgroundWorkerInitializeConnection(std::ptr::null(), std::ptr::null(), 0);
     }
-    let (run, deadlines) = {
-        let mut shared = REQUEST.exclusive();
-        // SAFETY: a plain read, written at the start of the process.
-        shared.launcher = unsafe { pg_sys::MyProcPid };
-        let deadlines = Deadlines {
-            connect: duration_ms(shared.connect_ms),
-            run: duration_ms(shared.run_ms),
-        };
-        (shared.run, deadlines)
+    // SAFETY: a plain read, written at the start of the process.
+    let request = locked::launcher_takes(unsafe { pg_sys::MyProcPid });
+    let run = request.run;
+    let deadlines = Deadlines {
+        connect: duration_ms(request.connect_ms),
+        run: duration_ms(request.run_ms),
     };
     let mut worker = collector::worker(c"pg_argus_test_collector_main", pg_sys::Datum::from(0));
     let mut handle: *mut pg_sys::BackgroundWorkerHandle = std::ptr::null_mut();
@@ -233,7 +271,7 @@ pub extern "C-unwind" fn pg_argus_test_collector_launcher_main(_arg: pg_sys::Dat
             }
             break;
         }
-        let raw = REQUEST.share().connected;
+        let raw = locked::read().connected;
         let connected = (raw != 0).then(|| Mono::from_nanos(raw));
         let next = deadlines.next(started, connected);
         if terminated.is_none()
@@ -263,20 +301,10 @@ pub extern "C-unwind" fn pg_argus_test_collector_launcher_main(_arg: pg_sys::Dat
             (None, Some((_, at))) => at.saturating_since(now),
             _ => Duration::from_secs(1),
         };
-        let timeout = c_long::try_from(millis(wait).clamp(1, 1_000)).unwrap_or(1_000);
-        // SAFETY: MyLatch is the latch of this process; the postmaster sets
-        // it when the collector starts or ends, the collector when it
-        // connects.
-        unsafe {
-            pg_sys::WaitLatch(
-                pg_sys::MyLatch,
-                (pg_sys::WL_LATCH_SET | pg_sys::WL_TIMEOUT | pg_sys::WL_EXIT_ON_PM_DEATH)
-                    .cast_signed(),
-                timeout,
-                pg_sys::PG_WAIT_EXTENSION,
-            );
-            pg_sys::ResetLatch(pg_sys::MyLatch);
-        }
+        // The postmaster sets the latch when the collector starts or ends,
+        // the collector when it connects.
+        let wait = wait.clamp(Duration::from_millis(1), Duration::from_secs(1));
+        latch_wait(Some(wait), pg_sys::PG_WAIT_EXTENSION);
         pgrx::check_for_interrupts();
     }
     log!("pg_argus test: run {run} launcher done");
@@ -491,17 +519,7 @@ unsafe extern "C-unwind" fn fail_at_commit(event: pg_sys::XactEvent::Type, _arg:
 fn hold(ms: u32) {
     let start = Instant::now();
     while start.elapsed() < duration_ms(ms) {
-        // SAFETY: MyLatch is the latch of this process.
-        unsafe {
-            pg_sys::WaitLatch(
-                pg_sys::MyLatch,
-                (pg_sys::WL_LATCH_SET | pg_sys::WL_TIMEOUT | pg_sys::WL_EXIT_ON_PM_DEATH)
-                    .cast_signed(),
-                100,
-                pg_sys::PG_WAIT_EXTENSION,
-            );
-            pg_sys::ResetLatch(pg_sys::MyLatch);
-        }
+        latch_wait(Some(Duration::from_millis(100)), pg_sys::PG_WAIT_EXTENSION);
         pgrx::check_for_interrupts();
     }
 }
@@ -511,7 +529,7 @@ fn hold(ms: u32) {
 #[pg_guard]
 pub extern "C-unwind" fn pg_argus_test_collector_main(_arg: pg_sys::Datum) {
     collector::prepare_signals();
-    let request = *REQUEST.share();
+    let request = locked::read();
     let run = request.run;
     // SAFETY: a plain read, written at the start of the process.
     log!("pg_argus test: run {run} collector pid {}", unsafe {
@@ -519,7 +537,7 @@ pub extern "C-unwind" fn pg_argus_test_collector_main(_arg: pg_sys::Datum) {
     });
     hold(request.hold_ms);
     collector::connect(&name(&request.database), &name(&request.role));
-    REQUEST.exclusive().connected = Mono::now().as_nanos();
+    locked::connected(Mono::now().as_nanos());
     // SAFETY: BackendPidGetProc returns null or the PGPROC of a live
     // process, whose latch is in shared memory.
     unsafe {

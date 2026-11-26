@@ -16,6 +16,7 @@ use pgrx::{PGRXSharedMemory, PgAtomic, pg_shmem_init};
 
 use crate::launcher::{Catalogs, Failure, Launcher};
 use crate::shmem;
+use crate::wait::latch_wait;
 
 /// Shared state of the hooks. Each field is written by one side.
 #[derive(Debug, Default)]
@@ -34,8 +35,8 @@ pub(crate) struct Control {
     /// Length in ms of an inner wait that the test asks for: a latch wait
     /// that resets the latch at each wake and ends at its timeout only.
     inner_ms: AtomicU64,
-    /// How the launcher dies at its next wake: 1 FATAL, 2 C ERROR, 3 ERROR
-    /// from Rust, 4 panic.
+    /// How the launcher dies at its next wake: 1 FATAL, 4 panic, the two
+    /// ways a process ends: FATAL, and an ERROR, which a panic becomes.
     die: AtomicU32,
     /// Each change restarts the measure of the largest gap.
     gap_reset: AtomicU64,
@@ -84,25 +85,11 @@ pub(crate) struct Control {
     inner_active: AtomicBool,
     inner_end: AtomicU64,
     max_gap_us: AtomicU64,
-    /// When the largest gap ended, on the monotonic clock.
-    max_gap_end: AtomicU64,
-    /// When the current round started.
-    round_start: AtomicU64,
-    /// The longest round since the gap reset, when it ended, its CPU time in
-    /// clock ticks and its major page faults.
-    max_round_us: AtomicU64,
-    max_round_end: AtomicU64,
-    max_round_cpu: AtomicU64,
-    max_round_faults: AtomicU64,
-    round_cpu: AtomicU64,
-    /// The longest write of a log line by the launcher, in us.
-    max_log_us: AtomicU64,
     /// Time spent writing log lines since the last wake, in us.
     log_since_wake: AtomicU64,
     /// The largest gap between two wakes less the log writes inside it,
     /// since the gap reset, in us.
     max_gap_less_log_us: AtomicU64,
-    round_faults: AtomicU64,
     gap_reset_seen: AtomicU64,
     last_wake: AtomicU64,
 }
@@ -204,29 +191,9 @@ pub(crate) fn reloaded() {
     c.reloads.fetch_add(1, SeqCst);
 }
 
-/// CPU time of this process in clock ticks, user and system, and its major
-/// page faults, from `/proc/self/stat`; zeros when it cannot be read.
-fn usage() -> (u64, u64) {
-    let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
-    // The fields after the command name, which ends with the last ')'.
-    let fields: Vec<u64> = stat
-        .rsplit_once(')')
-        .map(|(_, rest)| {
-            rest.split_whitespace()
-                .map(|f| f.parse().unwrap_or(0))
-                .collect()
-        })
-        .unwrap_or_default();
-    // Fields 12, 14 and 15 of proc(5), counted from the state, field 3.
-    let at = |n: usize| fields.get(n.wrapping_sub(3)).copied().unwrap_or(0);
-    (at(14).saturating_add(at(15)), at(12))
-}
-
 pub(crate) fn logged(took: Duration) {
     let us = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
-    let c = control();
-    c.max_log_us.fetch_max(us, SeqCst);
-    c.log_since_wake.fetch_add(us, SeqCst);
+    control().log_since_wake.fetch_add(us, SeqCst);
 }
 
 pub(crate) fn acl_called() {
@@ -235,10 +202,6 @@ pub(crate) fn acl_called() {
 
 pub(crate) fn in_round() {
     let c = control();
-    c.round_start.store(Mono::now().as_nanos(), SeqCst);
-    let (cpu, faults) = usage();
-    c.round_cpu.store(cpu, SeqCst);
-    c.round_faults.store(faults, SeqCst);
     c.rounds_started.fetch_add(1, SeqCst);
     if c.term_on_abort.swap(false, SeqCst) {
         super::abort::arm();
@@ -273,33 +236,13 @@ pub(crate) fn in_scan() {
     c.scans_held.fetch_add(1, SeqCst);
     let start = Mono::now();
     while Mono::now().saturating_since(start) < Duration::from_millis(ms) {
-        // SAFETY: MyLatch is this process's latch.
-        unsafe {
-            pg_sys::WaitLatch(
-                pg_sys::MyLatch,
-                (pg_sys::WL_LATCH_SET | pg_sys::WL_TIMEOUT | pg_sys::WL_EXIT_ON_PM_DEATH)
-                    .cast_signed(),
-                5,
-                pg_sys::PG_WAIT_EXTENSION,
-            );
-            pg_sys::ResetLatch(pg_sys::MyLatch);
-        }
+        latch_wait(Some(Duration::from_millis(5)), pg_sys::PG_WAIT_EXTENSION);
         pgrx::check_for_interrupts();
     }
 }
 
 pub(crate) fn round_ended(launcher: &Launcher, result: &Result<Catalogs, Failure>) {
     let c = control();
-    let now = Mono::now().as_nanos();
-    let took = now.saturating_sub(c.round_start.load(SeqCst)) / 1000;
-    if c.max_round_us.fetch_max(took, SeqCst) < took {
-        c.max_round_end.store(now, SeqCst);
-        let (cpu, faults) = usage();
-        c.max_round_cpu
-            .store(cpu.saturating_sub(c.round_cpu.load(SeqCst)), SeqCst);
-        c.max_round_faults
-            .store(faults.saturating_sub(c.round_faults.load(SeqCst)), SeqCst);
-    }
     match result {
         Ok(catalogs) => {
             c.acl_ready.store(true, SeqCst);
@@ -338,12 +281,9 @@ pub(crate) fn on_wake() {
     if c.gap_reset_seen.swap(reset, SeqCst) != reset {
         c.max_gap_us.store(0, SeqCst);
         c.max_gap_less_log_us.store(0, SeqCst);
-        c.max_round_us.store(0, SeqCst);
     } else if last != 0 {
         let gap = now.saturating_sub(last) / 1000;
-        if c.max_gap_us.fetch_max(gap, SeqCst) < gap {
-            c.max_gap_end.store(now, SeqCst);
-        }
+        c.max_gap_us.fetch_max(gap, SeqCst);
         c.max_gap_less_log_us
             .fetch_max(gap.saturating_sub(logged), SeqCst);
     }
@@ -371,18 +311,6 @@ pub(crate) fn on_wake() {
                 "pg_argus test launcher: FATAL as asked"
             );
         }
-        // SAFETY: the lookup of a tranche that does not exist raises an
-        // ERROR (lwlock.c, the same on 18 and 19), outside a transaction.
-        2 => unsafe {
-            pg_sys::GetNamedLWLockTranche(c"pg_argus test: no such tranche".as_ptr());
-        },
-        3 => {
-            ereport!(
-                ERROR,
-                PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
-                "pg_argus test launcher: ERROR as asked"
-            );
-        }
         4 => rust_panic(),
         _ => {}
     }
@@ -405,20 +333,7 @@ fn inner_wait(length: Duration) {
         if left.is_zero() {
             break;
         }
-        let ms = std::ffi::c_long::try_from(left.as_millis())
-            .unwrap_or(std::ffi::c_long::MAX)
-            .max(1);
-        let events = pg_sys::WL_LATCH_SET | pg_sys::WL_TIMEOUT | pg_sys::WL_EXIT_ON_PM_DEATH;
-        // SAFETY: the process's own latch, watched with the postmaster.
-        unsafe {
-            pg_sys::WaitLatch(
-                pg_sys::MyLatch,
-                events as std::ffi::c_int,
-                ms,
-                pg_sys::PG_WAIT_TIMEOUT,
-            );
-            pg_sys::ResetLatch(pg_sys::MyLatch);
-        }
+        latch_wait(Some(left), pg_sys::PG_WAIT_TIMEOUT);
         pgrx::check_for_interrupts();
     }
     c.inner_active.store(false, SeqCst);
@@ -474,8 +389,9 @@ fn pg_argus_test_launcher_set(name: &str, value: i64) -> bool {
 }
 
 /// The values of the state.
-fn values() -> [(&'static str, u64); 46] {
-    let (block_pid, block_epoch) = shmem::with_block(|block| (block.launcher_pid(), block.epoch()));
+fn values() -> [(&'static str, u64); 39] {
+    let block = shmem::snapshot(shmem::Exporter::Metrics);
+    let (block_pid, block_epoch) = (block.launcher_pid, block.epoch);
     let c = control();
     [
         ("block_pid", u64::try_from(block_pid).unwrap_or(0)),
@@ -500,17 +416,10 @@ fn values() -> [(&'static str, u64); 46] {
         ),
         ("role_monitor", c.role_monitor.load(SeqCst).into()),
         ("reloads", c.reloads.load(SeqCst)),
-        ("probes", c.probes.load(SeqCst)),
         ("probes_done", c.probes_done.load(SeqCst)),
         ("probe_end", c.probe_end.load(SeqCst)),
         ("max_gap_us", c.max_gap_us.load(SeqCst)),
         ("last_wake", c.last_wake.load(SeqCst)),
-        ("max_gap_end", c.max_gap_end.load(SeqCst)),
-        ("max_round_us", c.max_round_us.load(SeqCst)),
-        ("max_round_end", c.max_round_end.load(SeqCst)),
-        ("max_round_cpu", c.max_round_cpu.load(SeqCst)),
-        ("max_round_faults", c.max_round_faults.load(SeqCst)),
-        ("max_log_us", c.max_log_us.load(SeqCst)),
         ("max_gap_less_log_us", c.max_gap_less_log_us.load(SeqCst)),
         ("fail_rounds_left", c.fail_rounds.load(SeqCst)),
         ("scans_held", c.scans_held.load(SeqCst)),

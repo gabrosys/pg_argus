@@ -30,26 +30,26 @@ use std::sync::atomic::AtomicI32;
 use std::time::Duration;
 
 use argus_core::clock::{Deadline, SystemClock};
+use argus_core::export::{Condition, Log, Totals};
 use argus_core::handoff::Outcome;
-use argus_core::http::client::PostError;
 use argus_core::http::client::{Client, ClientOptions, Compression};
 use argus_core::http::endpoint::{Endpoint, Headers, Signal};
 use argus_core::http::getent::{Getent, Options, kill_and_reap};
 use argus_core::http::lookup::AddressCache;
-use argus_core::http::retry::{
-    Action, Class, Failure, Leftover, Request, SendOutcome, Sender, State, Watch,
-};
+use argus_core::http::retry::{Action, Class, Failure, Leftover, Request, Sender, State, Watch};
 use argus_core::http::tls::TlsSettings;
 use argus_core::http::wait::{Interrupt, Wait};
 use pgrx::bgworkers::{BackgroundWorkerBuilder, BgWorkerStartTime};
 use pgrx::prelude::*;
 
+use crate::hooks::exporter as hooks;
 use crate::shmem::{self, Attached, Exporter, Taken};
+use crate::signals;
 use crate::wait::{PgWait, shutdown_pending};
 
-pub(crate) use descriptors::close_on_exec;
+pub(crate) use descriptors::{Method, close_on_exec};
 #[cfg(feature = "test-hooks")]
-pub(crate) use descriptors::{Method, close_on_exec_with, close_range};
+pub(crate) use descriptors::{close_on_exec_with, close_range};
 
 /// The PID of the lookup child that is not reaped yet, else 0.
 pub(crate) static CHILD: AtomicI32 = AtomicI32::new(0);
@@ -80,27 +80,6 @@ pub(crate) fn register() {
         .load();
 }
 
-#[cfg(feature = "pg18")]
-unsafe extern "C-unwind" {
-    /// PostgreSQL's handlers themselves, not the guarded wrappers of pgrx.
-    #[link_name = "SignalHandlerForShutdownRequest"]
-    fn on_shutdown_request(signal: c_int);
-    #[link_name = "SignalHandlerForConfigReload"]
-    fn on_config_reload(signal: c_int);
-}
-
-#[cfg(feature = "pg19")]
-unsafe extern "C-unwind" {
-    /// PostgreSQL's handlers themselves, not the guarded wrappers of pgrx.
-    #[link_name = "SignalHandlerForShutdownRequest"]
-    fn on_shutdown_request(signal: c_int, info: *const pg_sys::pg_signal_info);
-    #[link_name = "SignalHandlerForConfigReload"]
-    fn on_config_reload(signal: c_int, info: *const pg_sys::pg_signal_info);
-}
-
-const SIGHUP: c_int = 1;
-const SIGTERM: c_int = 15;
-
 /// Installs the handlers of SIGTERM and SIGHUP, then unblocks the signals.
 /// Called first by the main function of the exporter and of its test
 /// workers.
@@ -114,8 +93,8 @@ pub(crate) unsafe fn install_handlers() {
     // SAFETY: the caller's guarantee. Both handlers have the signature of
     // pqsigfunc on this major and only set a flag and the latch.
     unsafe {
-        pg_sys::pqsignal_be(SIGTERM, Some(on_shutdown_request));
-        pg_sys::pqsignal_be(SIGHUP, Some(on_config_reload));
+        pg_sys::pqsignal_be(signals::SIGTERM, Some(signals::on_shutdown_request));
+        pg_sys::pqsignal_be(signals::SIGHUP, Some(signals::on_config_reload));
         pg_sys::BackgroundWorkerUnblockSignals();
     }
 }
@@ -144,19 +123,12 @@ impl Settings {
     /// The settings of this server. The settings of section 4.6 are not
     /// defined yet, so export is off unless a test sets an endpoint.
     fn current() -> Settings {
-        #[cfg(feature = "test-hooks")]
-        {
-            crate::test_hooks::exporter::settings()
-        }
-        #[cfg(not(feature = "test-hooks"))]
-        {
-            Settings {
-                url: None,
-                getent: None,
-                otlp_timeout: OTLP_TIMEOUT,
-                compression: Compression::Gzip,
-            }
-        }
+        hooks::settings().unwrap_or(Settings {
+            url: None,
+            getent: None,
+            otlp_timeout: OTLP_TIMEOUT,
+            compression: Compression::Gzip,
+        })
     }
 }
 
@@ -177,8 +149,7 @@ fn postmaster_is_init() -> bool {
 
 /// Runs before each start of a lookup child.
 fn before_spawn() -> Result<(), String> {
-    #[cfg(feature = "test-hooks")]
-    crate::test_hooks::exporter::before_spawn();
+    hooks::before_spawn();
     close_on_exec().map(|_| ())
 }
 
@@ -240,63 +211,12 @@ impl Transport {
     }
 }
 
-/// The text of a failure, for the log.
-fn describe(failure: &Failure) -> String {
-    match failure {
-        Failure::Status(status) => format!("the endpoint answered with status {status}"),
-        Failure::Error(error) => error.to_string(),
-        Failure::TooLarge => "a point is above the request size limit".to_owned(),
-        Failure::Undecodable => "the request cannot be split".to_owned(),
-        _ => "no reason was given".to_owned(),
-    }
-}
-
-/// The condition of design 10.2 that a failure belongs to. Failures of one
-/// condition, such as 502 and 503 in turn, or a refused connection and a
-/// timeout, are logged once, when the condition starts.
-fn kind(failure: &Failure) -> &'static str {
-    match failure {
-        // The endpoint cannot be reached or does not take data now: the
-        // statuses that 9.3 retries, and the errors of the connection.
-        Failure::Status(429 | 502 | 503 | 504)
-        | Failure::Error(PostError::Connect(_) | PostError::Timeout(_)) => "unavailable",
-        Failure::Error(PostError::Tls(_)) => "tls",
-        Failure::Error(PostError::Lookup(_) | PostError::LookupUnavailable(_)) => "lookup",
-        Failure::Error(_) => "exchange",
-        // The last row of 9.3, and a point refused alone.
-        Failure::Status(_) => "refused",
-        Failure::TooLarge => "too large",
-        Failure::Undecodable => "undecodable",
-        _ => "other",
-    }
-}
-
-/// The failure condition of the exporter, logged when it starts or changes
-/// kind and when it clears, not at every attempt (design 10.2).
-#[derive(Debug, Default)]
-struct Condition {
-    /// The kind of the failure that was logged last, while it lasts.
-    failing: Option<String>,
-}
-
-impl Condition {
-    fn failed(&mut self, kind: &str, why: &str) {
-        if self.failing.as_deref() != Some(kind) {
-            self.failing = Some(kind.to_owned());
-            #[cfg(feature = "test-hooks")]
-            crate::test_hooks::exporter::before_warning();
-            warning!("pg_argus: metric export failed: {why}");
-        }
-    }
-
-    fn failure(&mut self, failure: &Failure) {
-        self.failed(kind(failure), &describe(failure));
-    }
-
-    fn recovered(&mut self) {
-        if self.failing.take().is_some() {
-            log!("pg_argus: metric export works again");
-        }
+/// Writes what the failure condition logs (design 10.2).
+fn write(log: Option<Log>) {
+    match log {
+        Some(Log::Failed(why)) => warning!("pg_argus: metric export failed: {why}"),
+        Some(Log::Recovered) => log!("pg_argus: metric export works again"),
+        None => {}
     }
 }
 
@@ -305,8 +225,7 @@ fn apply_config_file() {
     // SAFETY: on the only thread, outside a transaction and a critical
     // section; an ERROR ends the worker.
     unsafe { pg_sys::ProcessConfigFile(pg_sys::GucContext::PGC_SIGHUP) };
-    #[cfg(feature = "test-hooks")]
-    crate::test_hooks::exporter::reloaded();
+    hooks::reloaded();
 }
 
 /// What a send looks at between its steps: a pending reload ends it, and
@@ -323,7 +242,7 @@ impl Watch for SendWatch<'_> {
     fn cancelled(&mut self) -> bool {
         // The wait of the send has reset the latch of the SIGHUP; its flag
         // stays until it is taken here or in the main loop.
-        if !self.reloaded && take_reload() {
+        if !self.reloaded && signals::take_reload() {
             apply_config_file();
             self.reloaded = true;
         }
@@ -334,80 +253,7 @@ impl Watch for SendWatch<'_> {
         // A 400 or 413 that halves the request is no failure of the export;
         // a point still refused alone is logged when the request ends.
         if class.action != Action::Split {
-            self.condition.failure(failure);
-        }
-    }
-}
-
-/// What the sends of one request added up to.
-#[derive(Debug, Default)]
-struct Totals {
-    accepted: u64,
-    rejected: u64,
-    dropped: u64,
-    unsent: u64,
-    /// The part of `unsent` that the deadline left: of the unsent points,
-    /// only these are undelivered in the sense of design 10.1. Those of a
-    /// shutdown are sent again at the next start (9.3).
-    expired: u64,
-    /// Every send ended in `Done`: nothing was left for later.
-    all_done: bool,
-    /// A shutdown ended a send.
-    stopped: bool,
-    last_failure: Option<Failure>,
-}
-
-impl Totals {
-    fn add(&mut self, sent: &SendOutcome) {
-        self.accepted = self.accepted.saturating_add(sent.accepted);
-        self.rejected = self.rejected.saturating_add(sent.rejected);
-        self.dropped = self.dropped.saturating_add(sent.dropped);
-        if sent.last_failure.is_some() {
-            self.last_failure.clone_from(&sent.last_failure);
-        }
-        match sent.state {
-            State::Done => {}
-            // What a cancel left is sent again.
-            State::Cancelled => self.all_done = false,
-            State::Stopped => {
-                self.stopped = true;
-                self.all_done = false;
-                self.unsent = self.unsent.saturating_add(sent.unsent);
-            }
-            State::Expired => {
-                self.all_done = false;
-                self.unsent = self.unsent.saturating_add(sent.unsent);
-                self.expired = self.expired.saturating_add(sent.unsent);
-            }
-            _ => {
-                self.all_done = false;
-                self.unsent = self.unsent.saturating_add(sent.unsent);
-            }
-        }
-    }
-
-    /// The outcome for the slot, for a request of `items` points.
-    ///
-    /// `PartiallyAccepted` carries the points the endpoint rejected; the
-    /// dropped ones and those unsent at the deadline go to the counter of
-    /// undelivered points, which the slot has no field for.
-    fn outcome(&self, items: u64) -> Outcome {
-        let delivered =
-            self.accepted >= items && self.rejected == 0 && self.dropped == 0 && self.unsent == 0;
-        if self.stopped {
-            Outcome::Failed
-        } else if delivered && self.all_done {
-            Outcome::Accepted
-        } else if self.accepted > 0 {
-            Outcome::PartiallyAccepted {
-                accepted: self.accepted,
-                rejected: self.rejected,
-            }
-        } else if self.all_done {
-            // Everything was refused or dropped; nothing was left.
-            Outcome::Rejected
-        } else {
-            Outcome::Failed
+            write(self.condition.failure(failure));
         }
     }
 }
@@ -431,12 +277,10 @@ impl Worker {
     /// Sends a request that the exporter took and records its outcome. As
     /// design 3.4 has it: the outcome, the detach, then the launcher's latch.
     fn handle(&mut self, taken: &Taken) {
-        #[cfg(feature = "test-hooks")]
-        crate::test_hooks::exporter::at(crate::test_hooks::exporter::Stage::Take);
+        hooks::at(hooks::Stage::Take);
         match Attached::new(taken) {
             Ok(segment) => {
-                #[cfg(feature = "test-hooks")]
-                crate::test_hooks::exporter::at(crate::test_hooks::exporter::Stage::Attach);
+                hooks::at(hooks::Stage::Attach);
                 let outcome = self.send(segment.payload(), taken.deadline);
                 self.finish(taken, outcome);
                 segment.detach();
@@ -453,30 +297,18 @@ impl Worker {
         // False when the slot no longer holds the request: a new launcher
         // has discarded it, and nobody reads the outcome.
         let _recorded = shmem::exporter_finish(Exporter::Metrics, taken.key, outcome);
-        #[cfg(feature = "test-hooks")]
-        crate::test_hooks::exporter::finished(outcome);
+        hooks::finished(outcome);
     }
 
     /// Sends `payload` until its deadline. A pending reload ends a send; what
     /// it left is sent again after the reload, within the same deadline
     /// (design 9.3).
     fn send(&mut self, payload: &[u8], deadline: Deadline) -> Outcome {
-        #[cfg(feature = "test-hooks")]
-        crate::test_hooks::exporter::at(crate::test_hooks::exporter::Stage::Send);
-        #[cfg(feature = "test-hooks")]
-        let body: Cow<'_, [u8]> = crate::test_hooks::exporter::body(payload);
-        #[cfg(not(feature = "test-hooks"))]
-        let body: Cow<'_, [u8]> = Cow::Borrowed(payload);
-        #[cfg(feature = "test-hooks")]
-        let max_bytes = crate::test_hooks::exporter::max_bytes().unwrap_or(MAX_REQUEST_BYTES);
-        #[cfg(not(feature = "test-hooks"))]
-        let max_bytes = MAX_REQUEST_BYTES;
+        hooks::at(hooks::Stage::Send);
+        let body = hooks::body(payload);
         let items = 1;
         let headers = Headers::default();
-        let mut totals = Totals {
-            all_done: true,
-            ..Totals::default()
-        };
+        let mut totals = Totals::default();
         let mut todo: Vec<(Cow<'_, [u8]>, u64)> = vec![(body, items)];
         loop {
             let Worker {
@@ -487,10 +319,8 @@ impl Worker {
             let sender = match &transport.sender {
                 Ok(sender) => sender,
                 Err(why) => {
-                    condition.failed("setup", why);
-                    let left: u64 = todo.iter().map(|(_, n)| *n).sum();
-                    totals.unsent = totals.unsent.saturating_add(left);
-                    totals.all_done = false;
+                    write(condition.failed("setup", why));
+                    totals.leave(todo.iter().map(|(_, n)| *n).sum());
                     break;
                 }
             };
@@ -500,7 +330,7 @@ impl Worker {
             };
             let mut next = Vec::new();
             for (part, n) in todo {
-                if watch.reloaded || totals.stopped {
+                if watch.reloaded || totals.stopped() {
                     next.push((part, n));
                     continue;
                 }
@@ -508,7 +338,7 @@ impl Worker {
                     &Request {
                         body: &part,
                         items: n,
-                        max_bytes,
+                        max_bytes: MAX_REQUEST_BYTES,
                         signal: Signal::Metrics,
                         deadline,
                         headers: &headers,
@@ -516,8 +346,7 @@ impl Worker {
                     },
                     &mut watch,
                 );
-                #[cfg(feature = "test-hooks")]
-                crate::test_hooks::exporter::sent(&sent);
+                hooks::sent(&sent);
                 totals.add(&sent);
                 if sent.state == State::Cancelled {
                     match sent.leftover {
@@ -537,73 +366,30 @@ impl Worker {
             if reloaded {
                 self.reload();
             }
-            if totals.stopped || next.is_empty() {
+            if totals.stopped() || next.is_empty() {
                 break;
             }
             if !reloaded {
                 // Only a reload cancels; what a cancel without one would
                 // leave counts as not sent.
-                let left: u64 = next.iter().map(|(_, n)| *n).sum();
-                totals.unsent = totals.unsent.saturating_add(left);
+                totals.leave(next.iter().map(|(_, n)| *n).sum());
                 break;
             }
             todo = next;
-            totals.all_done = true;
+            totals.next_round();
         }
         self.account(&totals);
         totals.outcome(items)
     }
 
-    /// Counts what was not delivered, as design 10.1 has it (dropped alone,
-    /// above the limit or with a request, and unsent at the deadline), and
-    /// logs the condition.
+    /// Counts what was not delivered (design 10.1) and logs the condition.
     fn account(&mut self, totals: &Totals) {
         shmem::Counters::add_n(
             &shmem::COUNTERS.get().undelivered,
             Exporter::Metrics,
-            totals.dropped.saturating_add(totals.expired),
+            totals.undelivered(),
         );
-        if totals.stopped {
-            return;
-        }
-        match (&totals.last_failure, totals.all_done) {
-            // A status of the last row of 9.3, or a point alone above the
-            // limit: the request was dropped.
-            (Some(failure), true) if totals.dropped > 0 => self.condition.failure(failure),
-            // Delivered; points that the endpoint listed in partial_success
-            // are its verdict on the data, not a failure of the export.
-            (_, true) => self.condition.recovered(),
-            (Some(failure), false) => self.condition.failure(failure),
-            (None, false) => {}
-        }
-    }
-}
-
-/// Waits for the latch or the postmaster's death, and resets the latch.
-fn wait_for_work() {
-    // SAFETY: MyLatch is this process's latch; the wait has no timeout and
-    // watches the postmaster.
-    unsafe {
-        pg_sys::WaitLatch(
-            pg_sys::MyLatch,
-            (pg_sys::WL_LATCH_SET | pg_sys::WL_EXIT_ON_PM_DEATH) as c_int,
-            -1,
-            pg_sys::PG_WAIT_EXTENSION,
-        );
-        pg_sys::ResetLatch(pg_sys::MyLatch);
-    }
-}
-
-/// Whether a SIGHUP is pending; clears it.
-fn take_reload() -> bool {
-    // SAFETY: a sig_atomic_t that the SIGHUP handler of this process sets;
-    // only this thread clears it.
-    unsafe {
-        let pending = (&raw const pg_sys::ConfigReloadPending).read_volatile() != 0;
-        if pending {
-            (&raw mut pg_sys::ConfigReloadPending).write_volatile(0);
-        }
-        pending
+        write(self.condition.ended(totals));
     }
 }
 
@@ -642,18 +428,17 @@ pub extern "C-unwind" fn pg_argus_metrics_exporter_main(_arg: pg_sys::Datum) {
             // SAFETY: the main loop holds no lock and is between requests.
             unsafe { exit() };
         }
-        if take_reload() {
+        if signals::take_reload() {
             apply_config_file();
             worker.reload();
         }
-        #[cfg(feature = "test-hooks")]
-        crate::test_hooks::exporter::on_wake();
+        hooks::on_wake();
         if let Some(taken) = shmem::exporter_take(Exporter::Metrics) {
             worker.handle(&taken);
             // The state is read again before the next wait.
             continue;
         }
-        wait_for_work();
+        crate::wait::latch_wait(None, pg_sys::PG_WAIT_EXTENSION);
         pgrx::check_for_interrupts();
     }
 }

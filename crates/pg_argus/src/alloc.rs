@@ -68,10 +68,7 @@ fn checked(block: *mut u8, size: usize) -> *mut u8 {
 /// Fault injection of the server tests.
 #[inline]
 fn injected_failure() -> bool {
-    #[cfg(feature = "test-hooks")]
-    return crate::test_hooks::allocation_fails();
-    #[cfg(not(feature = "test-hooks"))]
-    false
+    crate::hooks::allocation_fails()
 }
 
 // SAFETY: every method calls the one of System with the arguments it got, and

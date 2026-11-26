@@ -757,7 +757,9 @@ version = "0.0.0"
 dependencies = [
  "argus-core",
  "libc",
+ "opentelemetry-proto",
  "pgrx",
+ "prost",
 ]
 
 [[package]]
