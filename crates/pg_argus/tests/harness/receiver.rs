@@ -8,7 +8,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use flate2::read::GzDecoder;
 use opentelemetry_proto::tonic::collector::metrics::v1::{
@@ -35,6 +35,8 @@ pub struct Received {
     /// From 1, in the order of arrival.
     pub number: u64,
     pub at: Instant,
+    /// The wall clock at arrival, for the times of the data points.
+    pub wall: SystemTime,
     pub gzip: bool,
     pub request: ExportMetricsServiceRequest,
 }
@@ -174,6 +176,7 @@ fn serve(stream: TcpStream, shared: &Shared) {
     let mut writer = stream.try_clone().unwrap();
     let mut reader = BufReader::new(stream);
     while let Some((body, gzip)) = read_request(&mut reader) {
+        let wall = SystemTime::now();
         let in_flight = shared.in_flight.fetch_add(1, SeqCst) + 1;
         shared.max_in_flight.fetch_max(in_flight, SeqCst);
         let number = shared.count.fetch_add(1, SeqCst) + 1;
@@ -191,6 +194,7 @@ fn serve(stream: TcpStream, shared: &Shared) {
         shared.received.lock().unwrap().push(Received {
             number,
             at: Instant::now(),
+            wall,
             gzip,
             request,
         });

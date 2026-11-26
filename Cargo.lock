@@ -766,11 +766,13 @@ name = "pg_argus"
 version = "0.0.0"
 dependencies = [
  "argus-core",
+ "base64",
  "flate2",
  "libc",
  "opentelemetry-proto",
  "pgrx",
  "prost",
+ "serde_json",
 ]
 
 [[package]]
