@@ -23,10 +23,10 @@ use argus_core::otlp::split::{Halves, halve_logs, halve_metrics};
 use argus_core::otlp::{
     Cursor, EncodedRequest, Encoder, Resource, ResourceInput, parse_resource_attributes,
 };
-use argus_core::result::{Limits, RunBuilder, RunResult};
-use argus_core::snapshot::{EntryKey, Position, QueryDef, Snapshot};
+use argus_core::result::RunResult;
+use argus_core::snapshot::{Position, QueryDef, Snapshot};
 use argus_core::value::Value;
-use common::{Planned, built};
+use common::{COUNTER, Planned, built, key, run_with};
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
@@ -43,25 +43,10 @@ const NOW: u64 = 5_000;
 const VERSION: &str = "9.8.7-lib";
 
 const QUERY: &str = "q:\n  query: q\n  metrics:\n  - l: {usage: LABEL}\n  - m: {usage: LABEL}\n  - c: {usage: COUNTER, description: a counter}\n  - g: {usage: GAUGE}\n";
-const COUNTER_ONLY: &str =
-    "q:\n  query: q\n  metrics:\n  - l: {usage: LABEL}\n  - c: {usage: COUNTER}\n";
 const HISTOGRAM: &str = "q:\n  query: q\n  metrics:\n  - l: {usage: LABEL}\n  - h: {usage: HISTOGRAM, description: a histogram}\n";
 
 fn run(c: &Compiled, names: &[&str], rows: &[Vec<Value<'_>>]) -> RunResult {
-    let limits = Limits {
-        max_series: 1_000_000,
-        max_label_len: 100_000,
-    };
-    let mut b = RunBuilder::new(c, limits);
-    b.columns(names).unwrap();
-    for row in rows {
-        assert!(b.row(row).is_continue());
-    }
-    b.finish()
-}
-
-fn key(query: &str, database: &str) -> EntryKey {
-    EntryKey::new(query, database)
+    run_with(c, names, rows, 1_000_000, 100_000)
 }
 
 fn encoder(max_points: usize, max_bytes: usize) -> Encoder {
@@ -78,7 +63,7 @@ fn resource() -> Resource {
 
 /// A snapshot of counters `c` in `databases`, each with the labels `0..n`.
 fn counters(databases: &[&str], n: usize, observed: u64) -> Snapshot {
-    let c = built(COUNTER_ONLY);
+    let c = built(COUNTER);
     let d = Arc::new(QueryDef::new(&c));
     let mut s = Snapshot::new(10_000_000);
     for db in databases {
@@ -519,7 +504,7 @@ fn a_request_never_exceeds_the_byte_limit_and_the_limit_is_exact() {
 
 #[test]
 fn a_point_above_the_byte_limit_is_dropped_and_counted() {
-    let c = built(COUNTER_ONLY);
+    let c = built(COUNTER);
     let d = Arc::new(QueryDef::new(&c));
     let big = "x".repeat(5_000);
     let rows = [
@@ -555,7 +540,7 @@ fn a_point_above_the_byte_limit_is_dropped_and_counted() {
 
 #[test]
 fn a_dropped_point_at_the_end_of_the_export_is_reported() {
-    let c = built(COUNTER_ONLY);
+    let c = built(COUNTER);
     let d = Arc::new(QueryDef::new(&c));
     let big = "x".repeat(5_000);
     let r = run(
@@ -586,7 +571,7 @@ fn ids_of(reqs: &[EncodedRequest]) -> Vec<String> {
 
 /// A snapshot with one counter per database, labelled by it.
 fn per_database(names: &[&str]) -> (Snapshot, Compiled, Arc<QueryDef>) {
-    let c = built(COUNTER_ONLY);
+    let c = built(COUNTER);
     let d = Arc::new(QueryDef::new(&c));
     let mut s = Snapshot::new(1000);
     for n in names {
@@ -741,7 +726,7 @@ fn new_values_between_requests_repeat_and_skip_nothing() {
 
 #[test]
 fn an_entry_that_changes_its_series_is_followed_by_identity() {
-    let c = built(COUNTER_ONLY);
+    let c = built(COUNTER);
     let d = Arc::new(QueryDef::new(&c));
     let e = encoder(2, 1 << 20);
     // (before, after, what the rest of the export sends)
@@ -1142,7 +1127,7 @@ fn a_series_without_labels_that_is_added_does_not_stand_for_its_name() {
 
 #[test]
 fn what_is_added_and_remembered_is_limited() {
-    let c = built(COUNTER_ONLY);
+    let c = built(COUNTER);
     let d = Arc::new(QueryDef::new(&c));
     let mut s = Snapshot::new(3);
     put(&mut s, &c, &d, "a", &["a1", "a2"]);

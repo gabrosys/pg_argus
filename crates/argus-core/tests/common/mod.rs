@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use argus_core::convert::histogram::HistogramValue;
 use argus_core::definition::{CompileOptions, Compiled, compile, parse_file};
-use argus_core::result::RunResult;
+use argus_core::result::{Limits, RunBuilder, RunResult};
 use argus_core::snapshot::{Applied, EntryKey, QueryDef, Snapshot};
 use argus_core::value::Value;
 use argus_core::version::PgVersion;
@@ -321,6 +321,37 @@ pub fn count_differs(cell: &Owned) -> bool {
         Owned::Float(f) => !(f.trunc() >= 0.0 && *f < 18_446_744_073_709_551_616.0),
         _ => false,
     }
+}
+
+/// One label and the counter `c`.
+pub const COUNTER: &str =
+    "q:\n  query: q\n  metrics:\n  - l: {usage: LABEL}\n  - c: {usage: COUNTER}\n";
+
+/// The result of `rows` under `names` with at most `max_series` series and
+/// labels of at most `max_label_len` bytes.
+pub fn run_with(
+    c: &Compiled,
+    names: &[&str],
+    rows: &[Vec<Value<'_>>],
+    max_series: usize,
+    max_label_len: usize,
+) -> RunResult {
+    let mut b = RunBuilder::new(
+        c,
+        Limits {
+            max_series,
+            max_label_len,
+        },
+    );
+    b.columns(names).unwrap();
+    for row in rows {
+        assert!(b.row(row).is_continue());
+    }
+    b.finish()
+}
+
+pub fn key(query: &str, database: &str) -> EntryKey {
+    EntryKey::new(query, database)
 }
 
 /// Runs of a snapshot whose planning is up to date.

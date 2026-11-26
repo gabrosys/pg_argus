@@ -25,27 +25,15 @@ use argus_core::snapshot::{
     Applied, EntryClass, EntryKey, Exported, Failed, Position, QueryDef, SampleRef, Snapshot,
 };
 use argus_core::value::Value;
-use common::{Planned, built};
+use common::{COUNTER, Planned, built, key, run_with};
 
-/// One label and the counter `c`.
-const COUNTER: &str =
-    "q:\n  query: q\n  metrics:\n  - l: {usage: LABEL}\n  - c: {usage: COUNTER}\n";
 fn run_limited(
     c: &Compiled,
     names: &[&str],
     rows: &[Vec<Value<'_>>],
     max_series: usize,
 ) -> RunResult {
-    let limits = Limits {
-        max_series,
-        max_label_len: 1024,
-    };
-    let mut b = RunBuilder::new(c, limits);
-    b.columns(names).unwrap();
-    for row in rows {
-        assert!(b.row(row).is_continue());
-    }
-    b.finish()
+    run_with(c, names, rows, max_series, 1024)
 }
 
 fn run(c: &Compiled, names: &[&str], rows: &[Vec<Value<'_>>]) -> RunResult {
@@ -59,10 +47,6 @@ fn counters(c: &Compiled, rows: &[(&str, f64)]) -> RunResult {
         .map(|(l, v)| vec![Value::Text(l), Value::Float(*v)])
         .collect();
     run(c, &["l", "c"], &rows)
-}
-
-fn key(query: &str, database: &str) -> EntryKey {
-    EntryKey::new(query, database)
 }
 
 fn def(c: &Compiled) -> Arc<QueryDef> {
