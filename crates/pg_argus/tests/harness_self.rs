@@ -26,6 +26,7 @@ use harness::{
     wait_until,
 };
 
+const SIGINT: i32 = 2;
 const SIGTERM: i32 = 15;
 const SIGCONT: i32 = 18;
 const SIGSTOP: i32 = 19;
@@ -189,8 +190,16 @@ impl Leftovers {
 }
 
 impl Drop for Leftovers {
+    /// What could not be removed fails the test, or is reported when the
+    /// test already fails.
     fn drop(&mut self) {
-        let _ = self.remove();
+        if let Err(error) = self.remove() {
+            if thread::panicking() {
+                eprintln!("left behind: {error}");
+            } else {
+                panic!("left behind: {error}");
+            }
+        }
     }
 }
 
@@ -252,6 +261,84 @@ fn a_killed_postmaster_leaves_nothing() {
     assert!(!control.exists());
     assert!(!sysv_segment_exists(&shmid));
     assert!(!any_runs_in(&data));
+}
+
+/// The clean-up of a killed postmaster fails when the single-user start does,
+/// also when it removes its PID file on the way out.
+#[test]
+fn a_failed_clean_up_fails_the_drop() {
+    let mut server = Server::start(&Options::default());
+    let data = server.data();
+    let base = data.parent().unwrap().to_owned();
+    let pid_file = fs::read_to_string(data.join("postmaster.pid")).unwrap();
+    let shmid = pid_file
+        .lines()
+        .nth(6)
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .to_owned();
+    server.kill_postmaster(SIGKILL);
+    let segments = server.known_segments();
+    // What the clean-up does not remove, also if an assertion fails.
+    let leftovers = Leftovers {
+        files: segments,
+        shmid: Some(shmid),
+    };
+    // Single-user mode takes the lock file, and then fails with FATAL before
+    // it removes the segments: "too many server processes configured"
+    // (InitializeMaxBackends). FATAL removes the lock file on the way out.
+    harness::append(&data.join("postgresql.conf"), "max_connections = 262143\n");
+    let found = panic_of(|| drop(server)).expect("a failure of the drop");
+    let failed = format!("the end of {} failed", data.display());
+    assert!(found.starts_with(&failed), "{found}");
+    assert!(found.contains("the single-user clean-up of "), "{found}");
+    assert!(
+        found.contains("too many server processes configured"),
+        "{found}"
+    );
+    assert!(
+        base.join("single").exists(),
+        "the files of the end are kept"
+    );
+    let shmid = leftovers.shmid.clone().unwrap();
+    assert_eq!(
+        leftovers.remove(),
+        Ok(()),
+        "what the clean-up left is removed"
+    );
+    for file in &leftovers.files {
+        assert!(!file.exists(), "{}", file.display());
+    }
+    assert!(!sysv_segment_exists(&shmid), "the segment is removed");
+    drop(leftovers);
+    fs::remove_dir_all(base).unwrap();
+}
+
+/// What `Leftovers` cannot remove fails the test at its drop: here a file
+/// in a directory without write permission.
+#[test]
+fn leftovers_that_stay_fail_the_drop() {
+    let dir = harness::new_directory();
+    let file = dir.join("left");
+    fs::write(&file, "left").unwrap();
+    let mut permissions = fs::metadata(&dir).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o500);
+    fs::set_permissions(&dir, permissions.clone()).unwrap();
+    let leftovers = Leftovers {
+        files: vec![file.clone()],
+        shmid: None,
+    };
+    let found = panic_of(|| drop(leftovers));
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o700);
+    fs::set_permissions(&dir, permissions).unwrap();
+    let found = found.expect("a failure of the drop");
+    assert!(
+        found.starts_with(&format!("left behind: {}: ", file.display())),
+        "{found}"
+    );
+    fs::remove_dir_all(dir).unwrap();
 }
 
 const CHILD: &str = "PG_ARGUS_TEST_CHILD";
@@ -390,6 +477,39 @@ fn a_crash_during_the_stop_fails_the_drop() {
     fs::remove_dir_all(base).unwrap();
 }
 
+/// A crash restart under a log level, set after the start, that hides its
+/// lines still fails the check: the crash restart made a new checkpointer.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_crash_restart_under_a_quiet_log_is_found() {
+    let mut base = PathBuf::new();
+    let found = panic_of(|| {
+        let server = Server::start(&Options::default());
+        base = server.data().parent().unwrap().to_owned();
+        // Past `append`, which refuses the line.
+        let set = "ALTER SYSTEM SET log_min_messages = fatal; SELECT pg_reload_conf()";
+        server.psql(set).unwrap();
+        wait_until("the reload", || {
+            server.psql("SHOW log_min_messages").as_deref() == Ok("fatal")
+        });
+        let checkpointer = server.worker_pid("checkpointer");
+        harness::start_worker(&server, "pg_argus_test_abort_main");
+        wait_until("a crash restart", || {
+            let now = server.worker_pid("checkpointer");
+            now.is_some() && now != checkpointer
+        });
+        wait_until("the server is back", || server.psql("SELECT 1").is_ok());
+        assert!(crash_lines(&server.log()).is_empty(), "the log has no line");
+        server.assert_no_crash_restart();
+    })
+    .expect("a crash restart is found");
+    assert!(
+        found.starts_with("a crash restart: the checkpointer was Some("),
+        "{found}"
+    );
+    fs::remove_dir_all(base).unwrap();
+}
+
 /// `expect_crash` covers what comes after it, not a crash before it.
 #[cfg(feature = "test-hooks")]
 #[test]
@@ -482,9 +602,48 @@ fn a_timeout_names_the_wait_and_the_processes() {
         found.starts_with("not in 200ms: nothing (after "),
         "{found}"
     );
+    // The postmaster's line: PID, state, wait channel, title.
     let postmaster = format!("  {} ", server.postmaster());
-    assert!(found.contains(&postmaster), "{found}");
-    assert!(found.contains("memory.events"), "{found}");
+    let rest = found
+        .lines()
+        .find_map(|line| line.strip_prefix(&postmaster))
+        .unwrap_or_else(|| panic!("no line of the postmaster: {found}"));
+    assert!(
+        rest.chars()
+            .next()
+            .is_some_and(|state| state.is_ascii_alphabetic())
+            && rest.chars().nth(1) == Some(' ')
+            && rest.contains("bin/postgres"),
+        "{rest}"
+    );
+    for file in ["memory.events: ", "memory.pressure: ", "io.pressure: "] {
+        assert!(found.contains(&format!("\n  {file}")), "{file}: {found}");
+    }
+    let stat = found
+        .lines()
+        .find_map(|line| line.strip_prefix("  memory.stat: "))
+        .unwrap_or_else(|| panic!("no memory.stat: {found}"));
+    let names: Vec<&str> = stat
+        .split("; ")
+        .filter_map(|pair| pair.split_whitespace().next())
+        .collect();
+    assert_eq!(names, ["file_dirty", "file_writeback"], "{stat}");
+}
+
+/// A connection of `psql` that times out adds the same report to its error:
+/// here the postmaster is stopped, so the kernel accepts the connection and
+/// nothing answers it.
+#[test]
+fn a_psql_timeout_names_the_processes() {
+    let server = Server::start(&Options::default());
+    kill(server.postmaster(), SIGSTOP);
+    let error = server.psql_within(Duration::from_secs(2), "SELECT 1");
+    kill(server.postmaster(), SIGCONT);
+    let error = error.expect_err("a timeout");
+    assert!(error.contains("timeout expired"), "{error}");
+    let postmaster = format!("\n  {} T ", server.postmaster());
+    assert!(error.contains(&postmaster), "{error}");
+    assert!(error.contains("\n  memory.stat: file_dirty "), "{error}");
 }
 
 /// The test launcher is in the block after the extension's launcher.
@@ -538,85 +697,168 @@ fn a_test_that_ends_during_the_start_still_stops_its_server() {
     fs::remove_dir_all(base).unwrap();
 }
 
-/// A base backup whose WAL stream is held, as storage that stalls holds it,
-/// is cut by a walsender with a replication timeout, and is not cut under the
-/// harness's setting of 0. The child of pg_basebackup that streams the WAL
-/// is stopped with SIGSTOP; the cut is an event of the log.
+/// Replication timeouts of 1 s, in the server's configuration before the
+/// harness's lines: a test of those lines fails if they are missing or do
+/// not turn the timeouts off.
+fn short_timeouts() -> Options {
+    Options {
+        defaults: vec![
+            "wal_sender_timeout = 1s".to_owned(),
+            "wal_receiver_timeout = 1s".to_owned(),
+        ],
+        ..Options::default()
+    }
+}
+
+/// How long a test holds a stream: longer than the timeouts of
+/// `short_timeouts`.
+const HOLD: Duration = Duration::from_secs(3);
+
+/// A WAL stream whose client is held, as storage that stalls holds it, is
+/// cut by a walsender with a replication timeout, and is not cut under the
+/// harness's `wal_sender_timeout = 0`, which wins over the 1 s set before
+/// it. The client is pg_receivewal, stopped with SIGSTOP: it streams until
+/// it is told to stop, and replies every second. The cut is an event of the
+/// log; the stream that is not cut goes on after the hold.
 #[test]
-fn a_held_base_backup_stream_is_not_cut() {
-    let server = Server::start(&Options::default());
-    for timeout in [Some("1s"), None] {
-        let dir = harness::new_directory().join("backup");
-        let mut backup = Command::new(server.bin().join("pg_basebackup"));
-        backup
-            .args([
-                "-h",
-                "127.0.0.1",
-                "-U",
-                "postgres",
-                "-X",
-                "stream",
-                "--no-sync",
-            ])
-            .args(["-p", &port_of(&server), "-D"])
+fn a_held_wal_stream_is_not_cut() {
+    let server = Server::start(&short_timeouts());
+    assert_eq!(server.psql("SHOW wal_sender_timeout").as_deref(), Ok("0"));
+    let cut = "terminating walsender process due to replication timeout";
+    for timeout in [None, Some("1s")] {
+        let dir = harness::new_directory();
+        let mut receive = Command::new(server.bin().join("pg_receivewal"));
+        receive
+            .args(["-h", "127.0.0.1", "-U", "postgres", "-p", &port_of(&server)])
+            .args(["--no-loop", "--no-sync", "-s", "1", "-D"])
             .arg(&dir)
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         if let Some(timeout) = timeout {
-            backup.env("PGOPTIONS", format!("-c wal_sender_timeout={timeout}"));
+            receive.env("PGOPTIONS", format!("-c wal_sender_timeout={timeout}"));
         }
-        let backup = backup.spawn().unwrap();
-        let parent = i32::try_from(backup.id()).unwrap();
-        let mut child = None;
-        wait_until("the WAL child of pg_basebackup streams", || {
-            child = harness::processes().find(|pid| harness::parent(*pid) == Some(parent));
-            child.is_some()
-                && server
-                    .psql("SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming'")
-                    .as_deref()
-                    == Ok("1")
-        });
-        let child = child.unwrap();
-        kill(child, SIGSTOP);
+        let receive = receive.spawn().unwrap();
+        let client = i32::try_from(receive.id()).unwrap();
+        let sender = streaming_sender(&server);
+        kill(client, SIGSTOP);
         if timeout.is_some() {
-            harness::wait_log(
-                &server,
-                "terminating walsender process due to replication timeout",
-            );
+            harness::wait_log(&server, cut);
         } else {
-            // Longer than the 1 s of the control, and the walsender saw no
-            // reply in that time.
-            wait_until("no reply for 3 s", || {
-                server
-                    .psql(
-                        "SELECT count(*) FROM pg_stat_replication
-                          WHERE reply_time < now() - interval '3 s'",
-                    )
-                    .as_deref()
-                    == Ok("1")
-            });
+            thread::sleep(HOLD);
         }
-        kill(child, SIGCONT);
-        let output = backup.wait_with_output().unwrap();
-        let errors = String::from_utf8_lossy(&output.stderr).into_owned();
+        let held = server.log().matches(cut).count();
+        let continued = server.psql("SELECT now()").unwrap();
+        kill(client, SIGCONT);
         if timeout.is_some() {
+            let output = receive.wait_with_output().unwrap();
+            let errors = String::from_utf8_lossy(&output.stderr).into_owned();
             assert!(!output.status.success(), "the control is cut: {errors}");
             assert!(
                 errors.contains("could not receive data from WAL stream"),
                 "{errors}"
             );
         } else {
+            assert_eq!(held, 0, "not cut during the hold");
+            // The same walsender has a reply from after the hold, and the
+            // WAL written after it.
+            let lsn = server
+                .psql("SELECT pg_switch_wal(); SELECT pg_current_wal_flush_lsn()")
+                .unwrap();
+            let lsn = lsn.lines().last().unwrap().to_owned();
+            wait_until("the stream goes on", || {
+                server
+                    .psql(&format!(
+                        "SELECT count(*) FROM pg_stat_replication
+                          WHERE pid = {sender} AND reply_time > '{continued}'
+                            AND write_lsn >= '{lsn}'"
+                    ))
+                    .as_deref()
+                    == Ok("1")
+            });
+            kill(client, SIGINT);
+            let output = receive.wait_with_output().unwrap();
+            let errors = String::from_utf8_lossy(&output.stderr).into_owned();
             assert!(output.status.success(), "{errors}");
         }
-        let _ = fs::remove_dir_all(dir.parent().unwrap());
+        fs::remove_dir_all(dir).unwrap();
     }
-    let cut = server
-        .log()
-        .matches("terminating walsender process due to replication timeout")
-        .count();
-    assert_eq!(cut, 1, "only the control is cut");
+    assert_eq!(
+        server.log().matches(cut).count(),
+        1,
+        "only the control is cut"
+    );
+}
+
+/// A standby whose walsender is held, as storage that stalls holds it, is
+/// cut by a walreceiver with a timeout, and is not cut under the harness's
+/// `wal_receiver_timeout = 0`, which wins over the 1 s set before it. The
+/// walsender on the primary is stopped with SIGSTOP; the cut is an event of
+/// the standby's log, and the stream that is not cut goes on after the hold.
+#[test]
+fn a_held_standby_stream_is_not_cut() {
+    let primary = Server::start(&short_timeouts());
+    let cut = "terminating walreceiver due to timeout";
+    for (timeout, table) in [(None, "zero"), (Some("wal_receiver_timeout = 1s"), "short")] {
+        let mut opts = short_timeouts();
+        opts.conf.extend(timeout.map(str::to_owned));
+        let standby = primary.standby(&opts);
+        let expected = if timeout.is_some() { "1s" } else { "0" };
+        let shown = standby.psql("SHOW wal_receiver_timeout");
+        assert_eq!(shown.as_deref(), Ok(expected));
+        let mut receiver = String::new();
+        wait_until("the walreceiver streams", || {
+            receiver = standby
+                .psql("SELECT pid FROM pg_stat_wal_receiver WHERE status = 'streaming'")
+                .unwrap_or_default();
+            !receiver.is_empty()
+        });
+        let sender = streaming_sender(&primary);
+        kill(sender, SIGSTOP);
+        if timeout.is_some() {
+            harness::wait_log(&standby, cut);
+        } else {
+            thread::sleep(HOLD);
+        }
+        let held = standby.log().matches(cut).count();
+        kill(sender, SIGCONT);
+        if timeout.is_none() {
+            assert_eq!(held, 0, "not cut during the hold");
+        }
+        primary.psql(&format!("CREATE TABLE {table} ()")).unwrap();
+        wait_until("the standby has the table", || {
+            standby
+                .psql(&format!("SELECT to_regclass('{table}') IS NOT NULL"))
+                .as_deref()
+                == Ok("t")
+        });
+        let now = standby
+            .psql("SELECT pid FROM pg_stat_wal_receiver")
+            .unwrap();
+        if timeout.is_some() {
+            assert_ne!(now, receiver, "the control is cut");
+        } else {
+            assert_eq!(now, receiver, "the same walreceiver streams");
+        }
+        assert_eq!(
+            standby.log().matches(cut).count(),
+            usize::from(timeout.is_some())
+        );
+    }
+}
+
+/// The PID of the walsender of a server's one streaming client, once the
+/// walsenders of earlier clients are gone.
+fn streaming_sender(server: &Server) -> i32 {
+    let mut sender = String::new();
+    wait_until("one client streams", || {
+        sender = server
+            .psql("SELECT pid FROM pg_stat_replication WHERE state = 'streaming'")
+            .unwrap_or_default();
+        !sender.is_empty() && !sender.contains('\n')
+    });
+    sender.parse().unwrap()
 }
 
 /// The port of a running server, from its configuration.

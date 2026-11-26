@@ -51,6 +51,9 @@ pub struct Options {
     pub major: u32,
     /// Lines for postgresql.conf; the last one of a setting wins.
     pub conf: Vec<String>,
+    /// Lines for postgresql.conf before the harness's own, which win over
+    /// them: a test of a setting of the harness.
+    pub defaults: Vec<String>,
     /// Use the package of `PG_ARGUS_PACKAGE` in place of cargo's library.
     pub package: bool,
     /// Variables added to the environment of the server, such as
@@ -63,6 +66,7 @@ impl Default for Options {
         Options {
             major: MAJOR,
             conf: Vec::new(),
+            defaults: Vec::new(),
             package: false,
             env: Vec::new(),
         }
@@ -139,7 +143,7 @@ impl Server {
     }
 
     fn create(opts: &Options, cluster: impl Fn(&Path, &Path) -> Command) -> Server {
-        for line in &opts.conf {
+        for line in opts.defaults.iter().chain(&opts.conf) {
             if let Some(why) = hides_crashes(line) {
                 panic!("the line \"{line}\" hides crashes from the log: {why}");
             }
@@ -213,12 +217,18 @@ impl Server {
     /// error. Err has what psql wrote to its standard error, and after a
     /// connection that timed out what the processes wait for.
     pub fn psql(&self, sql: &str) -> Result<String, String> {
+        self.psql_within(LIMIT, sql)
+    }
+
+    /// `psql` whose connection waits at most `limit`, whole seconds of at
+    /// least 2 (libpq's `connect_timeout`).
+    pub fn psql_within(&self, limit: Duration, sql: &str) -> Result<String, String> {
         let mut psql = command(self.bin.join("psql"))
             .args(["-X", "-At", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1"])
             .args(["-p", &self.port.to_string(), "-U", "postgres"])
             .args(["-d", "postgres", "-f", "-"])
             // A connection may wait as long as the waits that make it.
-            .env("PGCONNECT_TIMEOUT", LIMIT.as_secs().to_string())
+            .env("PGCONNECT_TIMEOUT", limit.as_secs().to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -916,7 +926,12 @@ fn configure(base: &Path, port: u16, opts: &Options) {
     // started to write a line: a stall in the write shows as a gap before its
     // next one. The replication timeouts are off: a stream that the storage
     // holds is not cut (stalled storage is no failure of the tests).
-    let mut conf = format!(
+    let mut conf = String::new();
+    for line in &opts.defaults {
+        writeln!(conf, "{line}").expect("write to a string");
+    }
+    write!(
+        conf,
         "shared_preload_libraries = 'pg_argus'
 dynamic_library_path = '{}:$libdir'
 listen_addresses = '127.0.0.1'
@@ -933,7 +948,8 @@ wal_sender_timeout = 0
 wal_receiver_timeout = 0
 ",
         lib.display(),
-    );
+    )
+    .expect("write to a string");
     if let Some(share) = share {
         writeln!(
             conf,
