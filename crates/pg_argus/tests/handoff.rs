@@ -19,17 +19,15 @@ use std::time::Duration;
 
 use harness::{Options, Server, State, kill, start_worker, wait_until};
 
-const LAUNCHER: &str = "pg_argus test launcher";
+/// The test launcher; `harness::LAUNCHER` is the extension's.
+const TEST_LAUNCHER: &str = "pg_argus test launcher";
 const EXPORTER: &str = "pg_argus test exporter";
 const SIGTERM: i32 = 15;
 /// Restart time of the test exporter: that of the exporters (design 3.1).
 const EXPORTER_RESTART: i32 = 10;
 
+/// Besides `harness::HANDOFF_SQL`.
 const FUNCTIONS: &str = "
-CREATE FUNCTION start_handoff(text, text, int) RETURNS bool LANGUAGE c STRICT
-    AS 'pg_argus', 'pg_argus_test_start_handoff_worker_wrapper';
-CREATE FUNCTION request(text, bigint) RETURNS bool LANGUAGE c STRICT
-    AS 'pg_argus', 'pg_argus_test_handoff_request_wrapper';
 CREATE FUNCTION set_flag(text, bool) RETURNS bool LANGUAGE c STRICT
     AS 'pg_argus', 'pg_argus_test_handoff_set_wrapper';
 CREATE FUNCTION handoff_state() RETURNS text LANGUAGE c STRICT
@@ -44,21 +42,23 @@ CREATE FUNCTION handoff_missing() RETURNS text LANGUAGE c STRICT
 
 fn server() -> Server {
     let server = Server::start(&Options::default());
-    server.psql(FUNCTIONS).expect("create the functions");
+    server
+        .psql(&format!("{}{FUNCTIONS}", harness::HANDOFF_SQL))
+        .expect("create the functions");
     server
 }
 
+fn try_state(server: &Server) -> Result<State, String> {
+    Ok(State::parse(&server.psql("SELECT handoff_state()")?))
+}
+
 fn state(server: &Server) -> State {
-    State::parse(
-        &server
-            .psql("SELECT handoff_state()")
-            .expect("read the state"),
-    )
+    try_state(server).unwrap_or_else(|error| panic!("read the state: {error}"))
 }
 
 /// Waits until `condition` holds for the state, and returns that state.
 fn wait_state(server: &Server, what: &str, condition: impl Fn(&State) -> bool) -> State {
-    harness::wait_state(what, || state(server), condition)
+    harness::wait_state(what, || try_state(server), condition)
 }
 
 fn sql_true(server: &Server, sql: &str) {
@@ -76,9 +76,16 @@ fn start_launcher(server: &Server, restart: i32) {
     let before = state(server).n("launcher_starts");
     harness::start_test_launcher(
         server,
-        LAUNCHER,
-        || state(server).pid("launcher_pid"),
-        || start(server, "pg_argus_test_launcher_main", LAUNCHER, restart),
+        TEST_LAUNCHER,
+        || try_state(server).map(|s| s.pid("launcher_pid")),
+        || {
+            start(
+                server,
+                "pg_argus_test_launcher_main",
+                TEST_LAUNCHER,
+                restart,
+            )
+        },
     );
     wait_state(server, "the launcher runs", |s| {
         s.n("launcher_starts") == before + 1

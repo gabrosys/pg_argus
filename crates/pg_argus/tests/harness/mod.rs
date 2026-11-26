@@ -31,8 +31,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -111,8 +110,12 @@ pub struct Server {
     /// Segments that the cluster was seen to have, its control segment too.
     known: Mutex<BTreeSet<u32>>,
     supervisor: Child,
-    /// The test makes a crash on purpose: `Drop` does not check the log.
-    crash_expected: AtomicBool,
+    /// The test makes a crash on purpose: `Drop` checks the log only up to
+    /// this length, the log's when `expect_crash` was called.
+    crash_expected: AtomicUsize,
+    /// The checkpointer at the start: a crash restart makes a new one,
+    /// whatever the log shows.
+    checkpointer: Option<i32>,
     /// `close` or `Drop` ended the server.
     closed: bool,
     /// The logging collector writes `collected/server.log`.
@@ -185,6 +188,7 @@ impl Server {
             .args(["-c", include_str!("supervisor.sh"), "supervisor.sh"])
             .args([bin, &base])
             .arg(opts.stop_limit.as_secs().max(1).to_string())
+            .arg(LIMIT.as_secs().to_string())
             .envs(opts.env.iter().map(|(name, value)| (name, value)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -200,7 +204,8 @@ impl Server {
             state: Phase::Stopped,
             known: Mutex::default(),
             supervisor,
-            crash_expected: AtomicBool::new(false),
+            crash_expected: AtomicUsize::new(usize::MAX),
+            checkpointer: None,
             closed: false,
             collector: opts.collector,
         };
@@ -223,6 +228,9 @@ impl Server {
         server.postmaster = pid.lines().next().expect("a line").parse().expect("a PID");
         server.state = Phase::Running;
         server.segments();
+        let checkpointer = server.worker_pid("checkpointer");
+        server.checkpointer = checkpointer;
+        live().insert(server.data());
         Ok(server)
     }
 
@@ -233,7 +241,8 @@ impl Server {
             .args(["-X", "-At", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1"])
             .args(["-p", &self.port.to_string(), "-U", "postgres"])
             .args(["-d", "postgres", "-f", "-"])
-            .env("PGCONNECT_TIMEOUT", "60")
+            // A connection may wait as long as the waits that make it.
+            .env("PGCONNECT_TIMEOUT", LIMIT.as_secs().to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -347,15 +356,22 @@ impl Server {
             return Some(format!("a setting of the cluster hides crashes: {why}"));
         }
         let log = self.log();
-        let found = crash_lines(&log);
-        if !found.is_empty() {
-            return Some(format!("a process crashed:\n{}", found.join("\n")));
+        if let Some(found) = log_finding(&log) {
+            return Some(found);
         }
-        if let Some(why) = hidden_change(&log) {
-            return Some(format!("a setting hid the log for a while: {why}"));
-        }
-        if self.state == Phase::Running && !self.postmaster_alive() {
-            return Some(format!("the postmaster ended by itself\n{log}"));
+        if self.state == Phase::Running {
+            if !self.postmaster_alive() {
+                return Some(format!("the postmaster ended by itself\n{log}"));
+            }
+            // A crash restart under a level that hides its lines still makes
+            // a new checkpointer; only a crash restart does.
+            let now = self.worker_pid("checkpointer");
+            if self.checkpointer.is_some() && now.is_some() && now != self.checkpointer {
+                return Some(format!(
+                    "a crash restart: the checkpointer was {:?} and is {now:?}\n{log}",
+                    self.checkpointer
+                ));
+            }
         }
         None
     }
@@ -373,15 +389,35 @@ impl Server {
                 }
             }
         }
+        // The collector's own lines, which `configure` writes and `log` reads.
+        let collected = self
+            .base
+            .join("collected")
+            .display()
+            .to_string()
+            .to_lowercase();
+        let own = |name: &str, line: &str| {
+            let value = setting(line).map(|(_, value)| value).unwrap_or_default();
+            self.collector
+                && match name {
+                    "logging_collector" => value == "on",
+                    "log_directory" => value == collected,
+                    "log_filename" => value == "server.log",
+                    "log_rotation_age" | "log_rotation_size" => value == "0",
+                    _ => false,
+                }
+        };
         last.iter()
-            .filter(|(name, _)| !(self.collector && name.as_str() == "logging_collector"))
+            .filter(|(name, line)| !own(name, line))
             .find_map(|(_, line)| hides_crashes(line))
     }
 
-    /// The test makes a process crash, or the postmaster end, on purpose:
-    /// `Drop` does not check the log. `assert_no_crash_restart` still does.
+    /// The test makes a process crash, or the postmaster end, on purpose,
+    /// from now on: `Drop` checks the log only up to here.
+    /// `assert_no_crash_restart` still checks all of it.
     pub fn expect_crash(&self) {
-        self.crash_expected.store(true, Ordering::Relaxed);
+        let length = self.log().len();
+        let _ = self.crash_expected.fetch_min(length, Ordering::Relaxed);
     }
 
     /// Ends the server as `Drop` does, with the same checks, and returns what
@@ -390,28 +426,37 @@ impl Server {
         self.finish()
     }
 
-    /// Ends the server, once, and checks the log unless a crash is expected.
+    /// Ends the server, once, and checks the log; when a crash is expected,
+    /// the log up to `expect_crash`.
     fn finish(&mut self) -> String {
         self.closed = true;
-        let expected = self.crash_expected.load(Ordering::Relaxed);
+        let offset = self.crash_expected.load(Ordering::Relaxed);
+        let expected = offset != usize::MAX;
         // Before the end: the end removes the configuration files, and a
         // postmaster that is gone now ended by itself.
-        let before = if expected { None } else { self.crash_finding() };
+        let before = if expected {
+            let log = self.log();
+            log_finding(log.get(..offset).unwrap_or(&log))
+        } else {
+            self.crash_finding()
+        };
         drop(self.supervisor.stdin.take());
         let ended = self.supervisor.wait().is_ok_and(|status| status.success());
+        live().remove(&self.data());
         let report = fs::read_to_string(self.base.join("supervisor")).unwrap_or_default();
         // The log of the stop too: a crash then is still logged, because only
         // an immediate stop silences it.
         let after = if expected {
             None
         } else {
-            let log = self.log();
-            let found = crash_lines(&log);
-            (!found.is_empty()).then(|| format!("a process crashed:\n{}", found.join("\n")))
+            log_finding(&self.log())
         };
         let failed = format!("the end of {} failed\n{report}", self.data().display());
         let kept = format!("files of the server: {}", self.base.display());
         if std::thread::panicking() {
+            for found in [&before, &after].into_iter().flatten() {
+                eprintln!("{found}");
+            }
             if !ended {
                 eprintln!("{failed}");
             }
@@ -419,7 +464,8 @@ impl Server {
             return report;
         }
         if let Some(found) = before.or(after) {
-            panic!("{found}\n{kept}");
+            let failed = if ended { String::new() } else { failed };
+            panic!("{found}\n{failed}{kept}");
         }
         // The files of the end stay for a failure: stop, single, log.
         assert!(ended, "{failed}{kept}");
@@ -512,20 +558,23 @@ fn setting(line: &str) -> Option<(String, String)> {
 /// Why a configuration line hides crash lines from the log file that
 /// `assert_no_crash_restart` reads, None if it does not.
 ///
-/// A test of the server logs of section 11.1 (`logging_collector`, `jsonlog`)
-/// is refused here: it needs a reader of `data/log` that keeps the crash
-/// check, which does not exist yet.
+/// The harness reads the postmaster's standard error, in `log`, and with
+/// `Options::collector` the collector's stderr file. A test of the server
+/// logs in `jsonlog` or `csvlog` (section 11.1) is refused here: it needs a
+/// reader of those files that keeps the crash check, which does not exist.
 ///
 /// `include`, `include_if_exists` and `include_dir` are refused, because the
 /// check does not follow them. `lc_messages` other than C translates the
-/// lines where the server has NLS (the PGDG builds of the arm64 job).
+/// lines where the server has NLS (the PGDG builds of the arm64 job). The
+/// settings that move or cut the collector's file (`log_directory`,
+/// `log_filename`, rotation and truncation) are refused always: without the
+/// collector they do nothing, and with it the harness sets its own.
 ///
-/// The check reads the standard error of the postmaster, in `log`. A
-/// collector or another destination sends the lines elsewhere. The crash lines
-/// are at level LOG, which `fatal` and `panic` hide, and `log` hides ERROR
-/// (`is_log_level_output` of elog.c, 18 and 19). On 19 the setting is a list
-/// by process type, which is refused as a whole. `log_line_prefix` stays,
-/// because tests match the process name it puts in front.
+/// The crash lines are at level LOG, which `fatal` and `panic` hide, and
+/// `log` hides ERROR (`is_log_level_output` of elog.c, 18 and 19). On 19 the
+/// setting is a list by process type, which is refused as a whole.
+/// `log_line_prefix` stays, because tests match the process name it puts in
+/// front.
 pub fn hides_crashes(line: &str) -> Option<String> {
     const LEVELS: [&str; 9] = [
         "debug5", "debug4", "debug3", "debug2", "debug1", "info", "notice", "warning", "error",
@@ -538,31 +587,69 @@ pub fn hides_crashes(line: &str) -> Option<String> {
         "log_line_prefix" => value != "%b [%p]",
         "include" | "include_if_exists" | "include_dir" => true,
         "lc_messages" => !matches!(value.as_str(), "c" | "posix"),
+        "log_directory"
+        | "log_filename"
+        | "log_truncate_on_rotation"
+        | "log_rotation_age"
+        | "log_rotation_size" => true,
         _ => false,
     };
     hides.then(|| format!("{name} = '{value}'"))
 }
 
-/// A setting that hid the log and was set back: on a reload the postmaster
-/// logs `parameter "N" changed to "V"` at LOG after it applied V (guc.c,
-/// `ProcessConfigFileInternal`, 18 and 19), so the change to a value that
-/// hides is not in the log, and the change back is. A change back to the value
-/// that the log already shows means a change in between that it does not show.
-/// A hidden change followed by a visible change to another value is not
-/// found; the configuration files still are, by `assert_no_crash_restart`.
+/// A reload that the log does not fully show.
+///
+/// On a reload the postmaster logs `received SIGHUP, reloading
+/// configuration files` at LOG and then runs `ProcessConfigFile`
+/// (postmaster.c 18:2003-2005, 19:2031-2033), which logs `parameter "N"
+/// changed to "V"` at LOG after it applied V; only the postmaster logs these
+/// at LOG (guc.c 18:568-570, 19:567-569). Two rules:
+/// - a change back to the value that the log already shows means a change in
+///   between that it does not show;
+/// - a batch of changes with no SIGHUP line since the previous batch ran
+///   under a level that hid its SIGHUP line.
+///
+/// A reload to a hiding value followed by one to another visible value
+/// leaves one SIGHUP line and one batch, which no rule can tell from a single
+/// reload. A crash in between still shows: `crash_finding` compares the
+/// checkpointer, which only a crash restart replaces.
 pub fn hidden_change(log: &str) -> Option<String> {
     let mut shown = [
         ("log_min_messages", String::from("warning")),
         ("log_destination", String::from("stderr")),
         ("lc_messages", String::from("c")),
     ];
+    // A SIGHUP line since the last batch; the previous postmaster line was
+    // a change.
+    let mut sighup = false;
+    let mut in_batch = false;
     for line in log.lines() {
-        let Some((_, change)) = line.split_once("parameter \"") else {
+        if !line.starts_with("postmaster [") {
+            continue;
+        }
+        if line.contains("received SIGHUP, reloading configuration files") {
+            sighup = true;
+            in_batch = false;
+            continue;
+        }
+        let change = line
+            .split_once("parameter \"")
+            .and_then(|(_, change)| change.split_once("\" changed to \""));
+        let Some((name, value)) = change else {
+            // Other lines of the same reload, such as "parameter ... cannot
+            // be changed without restarting the server", stay in the batch.
+            if !line.contains("parameter \"") && !line.contains("configuration file") {
+                in_batch = false;
+            }
             continue;
         };
-        let Some((name, value)) = change.split_once("\" changed to \"") else {
-            continue;
-        };
+        if !in_batch {
+            if !sighup {
+                return Some(format!("no SIGHUP line before: {line}"));
+            }
+            sighup = false;
+            in_batch = true;
+        }
         let value = value.trim_end().trim_end_matches('"').to_lowercase();
         if let Some((_, last)) = shown.iter_mut().find(|(known, _)| *known == name) {
             if *last == value {
@@ -572,6 +659,15 @@ pub fn hidden_change(log: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// What the crash rules find in `log`: crash lines, or a hidden reload.
+fn log_finding(log: &str) -> Option<String> {
+    let found = crash_lines(log);
+    if !found.is_empty() {
+        return Some(format!("a process crashed:\n{}", found.join("\n")));
+    }
+    hidden_change(log).map(|why| format!("a setting hid the log for a while: {why}"))
 }
 
 /// The lines of a server log that show a crash, or an exit code that the
@@ -594,13 +690,67 @@ pub fn crash_lines(log: &str) -> Vec<&str> {
 }
 
 /// Limit of a wait. Only a failure takes it, so it leaves room for a slow disk.
-const LIMIT: Duration = Duration::from_secs(120);
+pub const LIMIT: Duration = Duration::from_secs(120);
 
-/// Waits for `condition`, at most `LIMIT`.
-pub fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
+/// Data directories of the servers of this test process that run.
+fn live() -> std::sync::MutexGuard<'static, BTreeSet<PathBuf>> {
+    static LIVE: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+    LIVE.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// What the processes of this test wait for: the state and wait channel of
+/// every process of a running server and of every child of this process
+/// (psql), and the memory events and pressure of this process's cgroup.
+pub fn diagnosis() -> String {
+    let mut out = String::new();
+    let dirs: Vec<PathBuf> = live().iter().cloned().collect();
+    let me = std::process::id();
+    for pid in processes() {
+        let ours = dirs.iter().any(|dir| runs_in(pid, dir));
+        let child = parent(pid).is_some_and(|p| u32::try_from(p) == Ok(me));
+        if !ours && !child {
+            continue;
+        }
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        let state = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .unwrap_or("?");
+        let wchan = fs::read_to_string(format!("/proc/{pid}/wchan")).unwrap_or_default();
+        let title = fs::read(format!("/proc/{pid}/cmdline"))
+            .map(|line| text(&line).replace('\0', " "))
+            .unwrap_or_default();
+        let _ = writeln!(out, "  {pid} {state} {wchan} {}", title.trim());
+    }
+    let cgroup = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    if let Some(path) = cgroup.lines().find_map(|line| line.strip_prefix("0::")) {
+        let dir = Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/'));
+        for file in ["memory.events", "memory.pressure", "io.pressure"] {
+            let value = fs::read_to_string(dir.join(file)).unwrap_or_default();
+            let _ = writeln!(out, "  {file}: {}", value.replace('\n', "; "));
+        }
+    }
+    out
+}
+
+/// Waits for `condition`, at most `LIMIT`. On a timeout the panic names
+/// the wait, the time and what the processes of the test wait for.
+pub fn wait_until(what: &str, condition: impl FnMut() -> bool) {
+    wait_until_within(LIMIT, what, condition);
+}
+
+/// `wait_until` with another limit, for the harness's own tests.
+pub fn wait_until_within(limit: Duration, what: &str, mut condition: impl FnMut() -> bool) {
     let start = Instant::now();
     while !condition() {
-        assert!(start.elapsed() < LIMIT, "not in {LIMIT:?}: {what}");
+        if start.elapsed() >= limit {
+            panic!(
+                "not in {limit:?}: {what} (after {:?})\n{}",
+                start.elapsed(),
+                diagnosis()
+            );
+        }
         sleep(Duration::from_millis(20));
     }
 }
@@ -622,6 +772,13 @@ impl State {
 
     /// The value `name` as a number.
     pub fn n(&self, name: &str) -> u64 {
+        self.text(name)
+            .parse()
+            .unwrap_or_else(|error| panic!("{name}: {error} in {self:?}"))
+    }
+
+    /// The value `name` as a signed number.
+    pub fn i(&self, name: &str) -> i64 {
         self.text(name)
             .parse()
             .unwrap_or_else(|error| panic!("{name}: {error} in {self:?}"))
@@ -649,27 +806,46 @@ impl std::fmt::Debug for State {
 }
 
 /// Waits until `condition` holds for the state that `read` returns, and
-/// returns that state.
-pub fn wait_state(
+/// returns that state. A read that fails is tried again; on a timeout the
+/// panic names the wait, the time, the last error and the diagnosis.
+pub fn wait_state<T: std::fmt::Debug>(
     what: &str,
-    mut read: impl FnMut() -> State,
-    condition: impl Fn(&State) -> bool,
-) -> State {
-    let mut last = None;
-    wait_until(what, || {
-        let now = read();
-        let done = condition(&now);
-        last = Some(now);
-        done
-    });
-    last.unwrap()
+    mut read: impl FnMut() -> Result<T, String>,
+    condition: impl Fn(&T) -> bool,
+) -> T {
+    let start = Instant::now();
+    loop {
+        let error = match read() {
+            Ok(now) if condition(&now) => return now,
+            Ok(now) => format!("last state: {now:?}"),
+            Err(failure) => format!("last error: {failure}"),
+        };
+        if start.elapsed() >= LIMIT {
+            panic!(
+                "not in {LIMIT:?}: {what} (after {:?}); {error}\n{}",
+                start.elapsed(),
+                diagnosis()
+            );
+        }
+        sleep(Duration::from_millis(20));
+    }
 }
 
 /// `bgw_name` of the extension's launcher, which every build registers.
 pub const LAUNCHER: &str = "pg_argus launcher";
 
+/// SQL declarations of the hand-off test functions that several suites use:
+/// a worker of the hand-off hooks, and a request to the test launcher.
+pub const HANDOFF_SQL: &str = "
+CREATE FUNCTION start_handoff(text, text, int) RETURNS bool LANGUAGE c STRICT
+    AS 'pg_argus', 'pg_argus_test_start_handoff_worker_wrapper';
+CREATE FUNCTION request(text, bigint) RETURNS bool LANGUAGE c STRICT
+    AS 'pg_argus', 'pg_argus_test_handoff_request_wrapper';
+";
+
 /// Starts a test launcher named `name` with `start`, and returns once the
-/// shared block names it; `block_pid` reads the block's launcher PID.
+/// shared block names it; `block_pid` reads the block's launcher PID, and a
+/// read that fails is tried again.
 ///
 /// The extension's launcher publishes its PID, latch and epoch once, when it
 /// starts. A test launcher that published before it would lose its place,
@@ -678,19 +854,19 @@ pub const LAUNCHER: &str = "pg_argus launcher";
 pub fn start_test_launcher(
     server: &Server,
     name: &str,
-    block_pid: impl Fn() -> i32,
+    block_pid: impl Fn() -> Result<i32, String>,
     start: impl FnOnce(),
 ) {
     wait_until("the extension's launcher has published itself", || {
         server
             .titled_pid(LAUNCHER)
-            .is_some_and(|pid| block_pid() == pid)
+            .is_some_and(|pid| block_pid() == Ok(pid))
     });
     start();
     wait_until("the test launcher has published itself", || {
         server
             .titled_pid(name)
-            .is_some_and(|pid| block_pid() == pid)
+            .is_some_and(|pid| block_pid() == Ok(pid))
     });
 }
 

@@ -34,22 +34,20 @@ CREATE FUNCTION launcher_state() RETURNS text LANGUAGE c STRICT
     AS 'pg_argus', 'pg_argus_test_launcher_state_wrapper';
 CREATE FUNCTION launcher_value(text) RETURNS bigint LANGUAGE c STRICT
     AS 'pg_argus', 'pg_argus_test_launcher_value_wrapper';
-CREATE FUNCTION start_handoff(text, text, int) RETURNS bool LANGUAGE c STRICT
-    AS 'pg_argus', 'pg_argus_test_start_handoff_worker_wrapper';
 ";
 
 // ------------------------------------------------------------------ helpers
 
+fn try_state(server: &Server) -> Result<State, String> {
+    Ok(State::parse(&server.psql("SELECT launcher_state()")?))
+}
+
 fn state(server: &Server) -> State {
-    State::parse(
-        &server
-            .psql("SELECT launcher_state()")
-            .expect("read the state"),
-    )
+    try_state(server).unwrap_or_else(|error| panic!("read the state: {error}"))
 }
 
 fn wait_state(server: &Server, what: &str, condition: impl Fn(&State) -> bool) -> State {
-    harness::wait_state(what, || state(server), condition)
+    harness::wait_state(what, || try_state(server), condition)
 }
 
 fn set(server: &Server, name: &str, value: i64) {
@@ -91,7 +89,7 @@ impl Cluster {
     fn new(standby: bool, conf: &[&str]) -> Cluster {
         let opts = Options::conf(conf);
         let primary = Server::start(&opts);
-        sql(&primary, FUNCTIONS);
+        sql(&primary, &format!("{}{FUNCTIONS}", harness::HANDOFF_SQL));
         running(&primary);
         let standby = standby.then(|| {
             let standby = primary.standby(&opts);
@@ -274,7 +272,10 @@ fn sample(pid: i32, seconds: u32) -> String {
          {}SELECT current_setting('argus_test.waits');
          {}SELECT launcher_value('now');
          SELECT launcher_value('max_gap_us');
-         SELECT (launcher_value('now') - launcher_value('last_wake')) / 1000;\n",
+         SELECT (launcher_value('now') - launcher_value('last_wake')) / 1000;
+         SELECT launcher_value('max_gap_less_log_us');
+         SELECT greatest((launcher_value('now') - launcher_value('last_wake')) / 1000
+                         - launcher_value('log_since_wake'), 0);\n",
         mark("waits"),
         mark("released"),
     )
@@ -334,7 +335,7 @@ fn ignores_sigint(pid: i32) -> bool {
     u64::from_str_radix(mask, 16).unwrap() & (1 << (SIGINT - 1)) != 0
 }
 
-// ------------------------------------------------------------ step 1
+// ------------------------------------------------ signals, restart, wakes (3.1, 3.2)
 
 both!(a_cancel_leaves_the_launcher, cancel);
 
@@ -437,8 +438,9 @@ fn terminate(standby: bool) {
 /// No launcher starts while the server stops (3.1). For smart and fast the
 /// launcher must also exit with code 1. An immediate stop ends every child
 /// with SIGQUIT and hides exit codes, so there only the absence of a second
-/// start is checked: that is the postmaster's rule, which the brief asks to
-/// show for all three modes, not code of the launcher.
+/// start is checked: that is the postmaster's rule (3.1, "the postmaster
+/// restarts nothing while the server shuts down"), shown for all three modes,
+/// not code of the launcher.
 fn shutdown(standby: bool, mode: &str) {
     let mut cluster = Cluster::new(standby, &[]);
     let pid = running(cluster.target()).pid("pid");
@@ -541,15 +543,71 @@ fn sigterm_in_lock_wait(standby: bool) {
     );
 }
 
+both!(a_wake_consumed_by_a_lock_wait_is_not_lost, consumed_wake);
+
+/// A reload asked for during a real lock wait, which resets the latch at
+/// each wake (proc.c), is handled within 1 s after the lock goes (3.2): the
+/// SIGHUP lands while the launcher waits for `pg_database`, and the loop
+/// reads the state before it waits again. On a primary this can pass without
+/// that check, because the release of the lock may set the latch once more;
+/// `inner_wake` below is the deterministic version.
+fn consumed_wake(standby: bool) {
+    let cluster = Cluster::new(standby, &[]);
+    let server = cluster.target();
+    let pid = running(server).pid("pid");
+    // Rounds every 60 s; a reload runs one at once and schedules the next.
+    set(server, "round_ms", 60_000);
+    let before = state(server);
+    kill(pid, SIGHUP);
+    wait_state(server, "the reload", |s| {
+        s.n("reloads") == before.n("reloads") + 1 && s.n("rounds_ok") > before.n("rounds_ok")
+    });
+    let before = state(server);
+    // The wait for the lock resets the latch that SIGHUP sets.
+    let output = under_lock(
+        &cluster,
+        LOCK_PG_DATABASE,
+        PG_DATABASE,
+        10,
+        &format!(
+            "SELECT launcher_set('probe', 1);
+             {}SELECT pg_reload_conf(); SELECT pg_sleep(0.3);
+             {}SELECT launcher_value('reloads');
+             {}SELECT wait_event FROM pg_stat_get_activity({pid});",
+            until(&waits_on_lock(pid)),
+            mark("reloads"),
+            mark("wait"),
+        ),
+    );
+    let found = marks(&output);
+    assert_eq!(
+        found["reloads"][0],
+        before.n("reloads").to_string(),
+        "not yet"
+    );
+    assert_eq!(found["wait"][0], "relation");
+    let after = wait_state(server, "the reload after the lock", |s| {
+        s.n("reloads") == before.n("reloads") + 1
+    });
+    let late = Duration::from_nanos(after.n("reload_at") - after.n("probe_end"));
+    eprintln!(
+        "consumed wake: reload {late:?} after the lock, load {}",
+        load()
+    );
+    assert_eq!(after.n("probes_done"), before.n("probes_done") + 1);
+    assert!(after.n("reload_at") >= after.n("probe_end"), "{after:?}");
+    assert!(late < Duration::from_secs(1), "{late:?}");
+    assert_eq!(after.pid("pid"), pid);
+}
+
 both!(a_wake_consumed_by_an_inner_wait_is_not_lost, inner_wake);
 
 /// A wake that a wait inside the process consumes is not lost. The wait is
 /// one of the test hooks that resets the latch at each wake, as a lock wait
 /// does (proc.c), and ends at its own timeout only, so no later wake can
 /// rescue the consumed one: with rounds every 60 s, the reload is late by up
-/// to 60 s unless the loop reads the state before it waits. A version with a
-/// real lock wait was dropped: the release of the lock can set the latch
-/// again, so it passed without the check on a primary.
+/// to 60 s unless the loop reads the state before it waits. A read right
+/// after the signal proves that it came during the inner wait.
 fn inner_wake(standby: bool) {
     let cluster = Cluster::new(standby, &[]);
     let server = cluster.target();
@@ -561,9 +619,19 @@ fn inner_wake(standby: bool) {
         s.n("reloads") == before.n("reloads") + 1 && s.n("rounds_ok") > before.n("rounds_ok")
     });
     let before = state(server);
-    set(server, "inner_ms", 3000);
+    set(server, "inner_ms", 10_000);
     wait_state(server, "the inner wait", |s| s.n("inner_active") == 1);
     kill(pid, SIGHUP);
+    // Still inside: a signal sent before this read was taken during the wait,
+    // whose loop runs until it clears `inner_active`.
+    let during = state(server);
+    assert_eq!(during.n("inner_active"), 1, "inside the wait: {during:?}");
+    assert_eq!(during.n("inner_end"), before.n("inner_end"), "{during:?}");
+    assert_eq!(
+        during.n("reloads"),
+        before.n("reloads"),
+        "not yet: {during:?}"
+    );
     let after = wait_state(server, "the reload after the inner wait", |s| {
         s.n("reloads") == before.n("reloads") + 1
     });
@@ -654,19 +722,36 @@ fn a_failed_round_is_logged_when_it_starts_and_ends() {
     let server = cluster.target();
     let pid = running(server).pid("pid");
     set(server, "round_ms", 100);
+    // Only what this test makes counts: the lines after here, and rounds
+    // that failed by the hook, not by the round timeout.
+    let first = state(server);
+    let start = server.log().len();
+    let since = || server.log().get(start..).unwrap_or_default().to_owned();
     for (rounds, end) in [(1, "after 1 failed round"), (3, "after 3 failed rounds")] {
         let before = state(server);
         set(server, "fail_rounds", rounds);
         wait_state(server, "the failed rounds and one more", |s| {
-            s.n("rounds_failed") == before.n("rounds_failed") + rounds as u64
+            s.n("rounds_failed") >= before.n("rounds_failed") + rounds as u64
                 && s.n("rounds_ok") > before.n("rounds_ok")
+                && s.n("fail_rounds_left") == 0
         });
         // The whole line: "after 1 failed round" is also the start of the
         // plural.
         let line = format!("[{pid}] LOG:  pg_argus: planning round succeeded {end}");
-        wait_until(&line, || server.log().lines().any(|l| l.ends_with(&line)));
+        wait_until(&line, || since().lines().any(|l| l.ends_with(&line)));
     }
-    let log = server.log();
+    let after = state(server);
+    assert_eq!(
+        after.n("rounds_timed_out"),
+        first.n("rounds_timed_out"),
+        "no round timed out on its own: {after:?}"
+    );
+    assert_eq!(
+        after.n("rounds_failed"),
+        first.n("rounds_failed") + 4,
+        "{after:?}"
+    );
+    let log = since();
     assert_eq!(
         log.matches(
             "pg_argus: planning round failed: pg_argus test launcher: round fails as asked"
@@ -680,7 +765,7 @@ fn a_failed_round_is_logged_when_it_starts_and_ends() {
         2,
         "{log}"
     );
-    assert_eq!(state(server).pid("pid"), pid);
+    assert_eq!(after.pid("pid"), pid);
 }
 
 /// No round runs while `pg_argus.enabled` is off.

@@ -59,10 +59,6 @@ exporter_exit_ms() {
     ' "$1"
 }
 
-crash_lines() {
-    grep -cE 'terminating any other active server processes|terminated by signal|exited with exit code [^01]|untracked child' "$1" || true
-}
-
 case $step in
 init)
     "$bin/initdb" -D "$data" -A trust -U postgres --no-sync >/dev/null
@@ -105,7 +101,7 @@ stops)
             sleep 0.3
             left=$(pgrep -cx getent || true)
             exits=$(grep -c 'pg_argus metrics exporter" (PID [0-9]*) exited with exit code 1' "$log" || true)
-            echo "RESULT stop mode=$mode run=$run getent_ran=$running child_core=$core stop_ms=$(((t1 - t0) / 1000000)) idle_ms=$idle exporter_ms=$(exporter_exit_ms "$log") getent_left=$left crash_lines=$(($(crash_lines "$log") + $(crash_lines "$log.idle"))) exits=$exits load=$(cut -d' ' -f1 /proc/loadavg)"
+            echo "RESULT stop mode=$mode run=$run getent_ran=$running child_core=$core stop_ms=$(((t1 - t0) / 1000000)) idle_ms=$idle exporter_ms=$(exporter_exit_ms "$log") getent_left=$left exits=$exits load=$(cut -d' ' -f1 /proc/loadavg)"
         done
     done
     ;;
@@ -118,7 +114,7 @@ pid1-lookup)
     psql "SELECT request('', 5000)" >/dev/null
     # The request ends at its deadline, and its failure is logged then.
     sleep 7
-    echo "RESULT pid1 postmaster=$(head -n 1 "$data/postmaster.pid") getent_runs=$(pgrep -cx getent || true) refused=$(grep -c 'the postmaster is PID 1' "$log" || true) crash_lines=$(crash_lines "$log")"
+    echo "RESULT pid1 postmaster=$(head -n 1 "$data/postmaster.pid") getent_runs=$(pgrep -cx getent || true) refused=$(grep -c 'the postmaster is PID 1' "$log" || true)"
     ;;
 orphan)
     # The container's PID 1 is docker-init and postgres is its direct child:

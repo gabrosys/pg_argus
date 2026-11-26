@@ -20,8 +20,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use harness::{
-    MAJOR, Options, SIGHUP, SIGKILL, Server, any_runs_in, check_library, crash_lines, kill,
-    library, wait_log, wait_until,
+    MAJOR, Options, SIGHUP, SIGKILL, Server, State, any_runs_in, check_library, crash_lines,
+    hidden_change, kill, library, wait_log, wait_until,
 };
 
 const SIGTERM: i32 = 15;
@@ -91,6 +91,7 @@ fn each_mode_stops_the_server() {
 #[test]
 fn an_aborted_worker_is_a_crash() {
     let mut server = Server::start(&Options::default());
+    server.expect_crash();
     harness::start_worker(&server, "pg_argus_test_abort_main");
     wait_log(&server, "terminating any other active server processes");
     let found = panic_of(|| server.assert_no_crash_restart()).expect("a crash");
@@ -100,7 +101,6 @@ fn an_aborted_worker_is_a_crash() {
     );
     assert!(found.contains("was terminated by signal 6"), "{found}");
     assert!(found.contains("terminating any other active"), "{found}");
-    server.expect_crash();
 
     // The server goes on, with restart_after_crash, and the log still tells.
     wait_log(&server, "all server processes terminated; reinitializing");
@@ -116,19 +116,20 @@ fn an_aborted_worker_is_a_crash() {
 #[test]
 fn an_exit_code_above_1_is_a_crash() {
     let server = Server::start(&Options::default());
+    server.expect_crash();
     harness::start_worker(&server, "pg_argus_test_exit_main");
     wait_log(&server, "terminating any other active server processes");
     let found = panic_of(|| server.assert_no_crash_restart()).expect("a crash");
     let worker = r#"background worker "pg_argus_test_exit_main" (PID "#;
     assert!(found.contains(worker), "{found}");
     assert!(found.contains("exited with exit code 3"), "{found}");
-    server.expect_crash();
 }
 
 #[test]
 fn a_postmaster_that_ends_by_itself_is_a_failure() {
     let server = Server::start(&Options::default());
     server.assert_no_crash_restart();
+    server.expect_crash();
     // Not through the harness, which would expect the end.
     kill(server.postmaster(), SIGTERM);
     wait_until("the postmaster ends", || !server.postmaster_alive());
@@ -137,7 +138,6 @@ fn a_postmaster_that_ends_by_itself_is_a_failure() {
         found.starts_with("the postmaster ended by itself"),
         "{found}"
     );
-    server.expect_crash();
 }
 
 #[test]
@@ -329,6 +329,25 @@ fn segments_are_those_of_the_cluster() {
     assert!(other.segments() >= 1);
 }
 
+/// Removes what a test leaves on purpose, also when it fails: files in
+/// /dev/shm and a System V segment.
+#[derive(Default)]
+struct Leftovers {
+    files: Vec<PathBuf>,
+    shmid: Option<String>,
+}
+
+impl Drop for Leftovers {
+    fn drop(&mut self) {
+        for file in self.files.iter().filter(|file| file.exists()) {
+            let _ = fs::remove_file(file);
+        }
+        if let Some(shmid) = self.shmid.as_deref().filter(|id| sysv_segment_exists(id)) {
+            let _ = Command::new("ipcrm").args(["-m", shmid]).status();
+        }
+    }
+}
+
 #[test]
 fn a_segment_that_stays_is_counted() {
     let server = Server::start(&Options::default());
@@ -349,9 +368,13 @@ fn a_segment_that_stays_is_counted() {
     });
     wait_until("the segment is gone", || server.segments() == before);
     // What a process that does not remove its segment leaves.
+    let leftovers = Leftovers {
+        files: vec![left.clone()],
+        shmid: None,
+    };
     fs::write(&left, "left").unwrap();
     assert_eq!(server.segments(), before + 1);
-    fs::remove_file(&left).unwrap();
+    drop(leftovers);
     assert_eq!(server.segments(), before);
 }
 
@@ -593,6 +616,7 @@ fn a_crash_after_a_reload_to_a_quiet_log_is_found() {
         server.psql("SHOW log_min_messages").as_deref() == Ok("fatal")
     });
     let checkpointer = server.worker_pid("checkpointer");
+    server.expect_crash();
     harness::start_worker(&server, "pg_argus_test_abort_main");
     // The crash restart starts a new checkpointer.
     wait_until("a crash restart", || {
@@ -602,7 +626,6 @@ fn a_crash_after_a_reload_to_a_quiet_log_is_found() {
     assert!(crash_lines(&server.log()).is_empty(), "the log has no line");
     let found = panic_of(|| server.assert_no_crash_restart()).expect("a refusal");
     assert!(found.contains("hides crashes"), "{found}");
-    server.expect_crash();
 }
 
 #[cfg(feature = "test-hooks")]
@@ -699,6 +722,11 @@ fn a_failed_clean_up_fails_the_drop() {
         .to_owned();
     server.kill_postmaster(SIGKILL);
     let segments = server.known_segments();
+    // What the clean-up does not remove, also if an assertion fails.
+    let leftovers = Leftovers {
+        files: segments,
+        shmid: Some(shmid),
+    };
     // Single-user mode takes the lock file, and then fails with FATAL before
     // it removes the segments: "too many server processes configured"
     // (InitializeMaxBackends). FATAL removes the lock file on the way out.
@@ -715,14 +743,9 @@ fn a_failed_clean_up_fails_the_drop() {
         base.join("single").exists(),
         "the files of the end are kept"
     );
-    // What the clean-up did not remove.
-    for segment in segments.iter().filter(|segment| segment.exists()) {
-        fs::remove_file(segment).unwrap();
-    }
-    if sysv_segment_exists(&shmid) {
-        let removed = Command::new("ipcrm").args(["-m", &shmid]).status().unwrap();
-        assert!(removed.success());
-    }
+    let shmid = leftovers.shmid.clone().unwrap();
+    drop(leftovers);
+    assert!(!sysv_segment_exists(&shmid), "the segment is removed");
     fs::remove_dir_all(base).unwrap();
 }
 
@@ -742,4 +765,260 @@ fn a_postmaster_that_ends_by_itself_fails_the_drop() {
         "{found}"
     );
     fs::remove_dir_all(base).unwrap();
+}
+
+// ---------------------------------------------------- final review checks
+
+/// The collector's file is the log that the checks read: a crash there
+/// fails the drop.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_crash_under_the_collector_fails_the_drop() {
+    let mut base = PathBuf::new();
+    let found = panic_of(|| {
+        let server = Server::start(&Options {
+            collector: true,
+            ..Options::default()
+        });
+        base = server.data().parent().unwrap().to_owned();
+        harness::start_worker(&server, "pg_argus_test_abort_main");
+        wait_log(&server, "terminating any other active server processes");
+        drop(server);
+    })
+    .expect("a failure of the drop");
+    assert!(found.starts_with("a process crashed"), "{found}");
+    assert!(found.contains("was terminated by signal 6"), "{found}");
+    fs::remove_dir_all(base).unwrap();
+}
+
+/// The settings that move or cut the collector's file are refused, with
+/// and without the collector.
+#[test]
+fn the_collector_file_cannot_be_moved() {
+    for line in [
+        "log_directory = '/elsewhere'",
+        "log_filename = 'x.log'",
+        "log_truncate_on_rotation = on",
+        "log_rotation_age = 1",
+        "log_rotation_size = 1",
+    ] {
+        assert!(harness::hides_crashes(line).is_some(), "{line}");
+        let found = panic_of(|| {
+            let _ = Server::start(&Options {
+                collector: true,
+                conf: vec![line.to_owned()],
+                ..Options::default()
+            });
+        })
+        .expect("a refusal");
+        assert!(found.contains("hides crashes"), "{line}: {found}");
+    }
+    // The collector's own lines are accepted.
+    let server = Server::start(&Options {
+        collector: true,
+        ..Options::default()
+    });
+    server.assert_no_crash_restart();
+}
+
+/// A batch of changes without a SIGHUP line before it ran under a level
+/// that hid its SIGHUP line.
+#[test]
+fn a_reload_without_its_sighup_line_is_found() {
+    let sighup = "postmaster [1] LOG:  received SIGHUP, reloading configuration files";
+    let change = |name: &str, value: &str| {
+        format!("postmaster [1] LOG:  parameter \"{name}\" changed to \"{value}\"")
+    };
+    let visible = format!(
+        "{sighup}\n{}\n{}\nother [2] LOG:  x\n{sighup}\n{}\n",
+        change("work_mem", "8MB"),
+        change("log_min_messages", "error"),
+        change("work_mem", "16MB")
+    );
+    assert_eq!(hidden_change(&visible), None);
+    let hidden = format!(
+        "{sighup}\n{}\n{}\n",
+        change("work_mem", "8MB"),
+        change("work_mem", "16MB")
+    );
+    assert_eq!(hidden_change(&hidden), None, "one batch");
+    let restart =
+        "postmaster [1] LOG:  parameter \"port\" cannot be changed without restarting the server";
+    let one = format!(
+        "{sighup}\n{}\n{restart}\n{}\n",
+        change("work_mem", "8MB"),
+        change("work_mem", "16MB")
+    );
+    assert_eq!(hidden_change(&one), None, "one batch with another line");
+    let exit = "postmaster [1] LOG:  background worker \"x\" (PID 3) exited with exit code 1";
+    let hidden = format!(
+        "{sighup}\n{}\n{exit}\n{}\n",
+        change("work_mem", "8MB"),
+        change("work_mem", "16MB")
+    );
+    let found = hidden_change(&hidden).expect("a batch without its SIGHUP line");
+    assert!(found.contains("16MB"), "{found}");
+}
+
+/// warning, then fatal, a crash, then error: the log shows one SIGHUP line
+/// and one change, as a single reload would. The new checkpointer of the
+/// crash restart shows it.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_crash_under_a_hiding_level_set_to_another_value_fails_the_drop() {
+    let mut base = PathBuf::new();
+    let found = panic_of(|| {
+        let mut server = Server::start(&Options::default());
+        base = server.data().parent().unwrap().to_owned();
+        let set = "ALTER SYSTEM SET log_min_messages = fatal; SELECT pg_reload_conf()";
+        server.psql(set).unwrap();
+        wait_until("the reload", || {
+            server.psql("SHOW log_min_messages").as_deref() == Ok("fatal")
+        });
+        let checkpointer = server.worker_pid("checkpointer");
+        harness::start_worker(&server, "pg_argus_test_abort_main");
+        wait_until("a crash restart", || {
+            let now = server.worker_pid("checkpointer");
+            now.is_some() && now != checkpointer
+        });
+        wait_until("the server is back", || server.psql("SELECT 1").is_ok());
+        server
+            .psql("ALTER SYSTEM SET log_min_messages = error")
+            .unwrap();
+        server.kill_postmaster(SIGHUP);
+        wait_until("the reload to error", || {
+            server.psql("SHOW log_min_messages").as_deref() == Ok("error")
+        });
+        let log = server.log();
+        assert!(crash_lines(&log).is_empty(), "the log has no line");
+        assert_eq!(hidden_change(&log), None, "nor a hidden reload");
+        drop(server);
+    })
+    .expect("a failure of the drop");
+    assert!(
+        found.contains("a crash restart: the checkpointer"),
+        "{found}"
+    );
+    fs::remove_dir_all(base).unwrap();
+}
+
+/// `expect_crash` covers what comes after it, not a crash before it.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn expect_crash_covers_only_what_follows() {
+    let mut base = PathBuf::new();
+    let found = panic_of(|| {
+        let server = Server::start(&Options::default());
+        base = server.data().parent().unwrap().to_owned();
+        harness::start_worker(&server, "pg_argus_test_abort_main");
+        wait_log(&server, "terminating any other active server processes");
+        server.expect_crash();
+        drop(server);
+    })
+    .expect("a failure of the drop");
+    assert!(found.contains("was terminated by signal 6"), "{found}");
+    fs::remove_dir_all(base).unwrap();
+    // After it: the drop passes.
+    let server = Server::start(&Options::default());
+    server.expect_crash();
+    harness::start_worker(&server, "pg_argus_test_abort_main");
+    wait_log(&server, "terminating any other active server processes");
+    drop(server);
+}
+
+/// `titled_pid` finds the process of its own cluster only.
+#[test]
+fn titled_pid_is_per_cluster() {
+    let one = Server::start(&Options::default());
+    let two = Server::start(&Options::default());
+    let name = "logical replication launcher";
+    let (mut a, mut b) = (None, None);
+    wait_until("both launchers", || {
+        a = one.titled_pid(name);
+        b = two.titled_pid(name);
+        a.is_some() && b.is_some()
+    });
+    assert_eq!(a, one.worker_pid(name));
+    assert_eq!(b, two.worker_pid(name));
+    assert_ne!(a, b);
+    assert_eq!(one.titled_pid("logical replication"), None);
+}
+
+#[test]
+fn state_parses_pairs() {
+    let state = State::parse("SET\nstarts=2\nname=a=b\nneg=-3\n\nCOMMIT");
+    assert_eq!(state.n("starts"), 2);
+    assert_eq!(state.pid("starts"), 2);
+    assert_eq!(state.text("name"), "a=b");
+    assert_eq!(state.i("neg"), -3);
+    assert_eq!(state.0.len(), 3, "{state:?}");
+    assert!(panic_of(|| assert_eq!(state.n("missing"), 0)).is_some());
+    assert_eq!(
+        format!("{state:?}"),
+        r#"[("name", "a=b"), ("neg", "-3"), ("starts", "2")]"#
+    );
+}
+
+/// A read that fails is tried again; the state that meets the condition is
+/// returned.
+#[test]
+fn wait_state_tries_again() {
+    let mut reads = 0;
+    let found = harness::wait_state(
+        "the third read",
+        || {
+            reads += 1;
+            match reads {
+                1 => Err(String::from("no connection")),
+                2 => Ok(State::parse("n=1")),
+                _ => Ok(State::parse("n=2")),
+            }
+        },
+        |s| s.n("n") == 2,
+    );
+    assert_eq!(found.n("n"), 2);
+    assert_eq!(reads, 3);
+}
+
+/// A wait that times out names itself, its time, and what the processes of
+/// the test wait for.
+#[test]
+fn a_timeout_names_the_wait_and_the_processes() {
+    let server = Server::start(&Options::default());
+    let found = panic_of(|| {
+        harness::wait_until_within(Duration::from_millis(200), "nothing", || false);
+    })
+    .expect("a timeout");
+    assert!(
+        found.starts_with("not in 200ms: nothing (after "),
+        "{found}"
+    );
+    let postmaster = format!("  {} ", server.postmaster());
+    assert!(found.contains(&postmaster), "{found}");
+    assert!(found.contains("memory.events"), "{found}");
+}
+
+/// The test launcher is in the block after the extension's launcher.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn start_test_launcher_waits_for_both_launchers() {
+    let server = Server::start(&Options::default());
+    let sql = format!(
+        "{}CREATE FUNCTION handoff_state() RETURNS text LANGUAGE c STRICT
+             AS 'pg_argus', 'pg_argus_test_handoff_state_wrapper';",
+        harness::HANDOFF_SQL
+    );
+    server.psql(&sql).unwrap();
+    let block = || {
+        let text = server.psql("SELECT handoff_state()")?;
+        Ok(State::parse(&text).pid("launcher_pid"))
+    };
+    let name = "pg_argus test launcher";
+    harness::start_test_launcher(&server, name, block, || {
+        let start = format!("SELECT start_handoff('pg_argus_test_launcher_main', '{name}', 0)");
+        assert_eq!(server.psql(&start).as_deref(), Ok("t"));
+    });
+    let test = server.titled_pid(name).expect("the test launcher");
+    assert_eq!(block(), Ok(test));
+    assert_ne!(server.titled_pid(harness::LAUNCHER), Some(test));
 }

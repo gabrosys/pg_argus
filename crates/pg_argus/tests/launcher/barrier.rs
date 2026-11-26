@@ -188,7 +188,7 @@ fn standby_slot(primary: &Server, standby: &Server) {
 fn a_promotion_with_a_logical_slot() {
     let opts = Options::default();
     let primary = Server::start(&opts);
-    sql(&primary, FUNCTIONS);
+    sql(&primary, &format!("{}{FUNCTIONS}", harness::HANDOFF_SQL));
     running(&primary);
     sql(
         &primary,

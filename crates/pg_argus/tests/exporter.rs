@@ -40,11 +40,8 @@ const SIGTERM: i32 = 15;
 const SIGKILL: i32 = 9;
 const EXITED: &str = "background worker \"pg_argus metrics exporter\" (PID";
 
+/// Besides `harness::HANDOFF_SQL`.
 const FUNCTIONS: &str = "
-CREATE FUNCTION start_handoff(text, text, int) RETURNS bool LANGUAGE c STRICT
-    AS 'pg_argus', 'pg_argus_test_start_handoff_worker_wrapper';
-CREATE FUNCTION request(text, bigint) RETURNS bool LANGUAGE c STRICT
-    AS 'pg_argus', 'pg_argus_test_handoff_request_wrapper';
 CREATE FUNCTION handoff_state() RETURNS text LANGUAGE c STRICT
     AS 'pg_argus', 'pg_argus_test_handoff_state_wrapper';
 CREATE FUNCTION fault(text, int) RETURNS bool LANGUAGE c STRICT
@@ -64,33 +61,20 @@ fn load() -> String {
         .to_owned()
 }
 
-struct State(HashMap<String, String>);
+/// The harness's state, read as signed numbers: this suite compares values
+/// that the hooks print as `i64`.
+struct State(harness::State);
 
 impl State {
     fn n(&self, name: &str) -> i64 {
-        self.0
-            .get(name)
-            .unwrap_or_else(|| panic!("no {name} in {self:?}"))
-            .parse()
-            .unwrap()
+        self.0.i(name)
     }
 }
 
 impl std::fmt::Debug for State {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut pairs: Vec<_> = self.0.iter().collect();
-        pairs.sort();
-        write!(f, "{pairs:?}")
+        self.0.fmt(f)
     }
-}
-
-fn parse(text: &str) -> State {
-    State(
-        text.lines()
-            .filter_map(|line| line.split_once('='))
-            .map(|(name, value)| (name.to_owned(), value.to_owned()))
-            .collect(),
-    )
 }
 
 /// A directory of this test for scripts and their output.
@@ -183,7 +167,9 @@ impl Bench {
     }
 
     fn with(server: Server, dir: PathBuf) -> Bench {
-        server.psql(FUNCTIONS).expect("create the functions");
+        server
+            .psql(&format!("{}{FUNCTIONS}", harness::HANDOFF_SQL))
+            .expect("create the functions");
         let bench = Bench { server, dir };
         bench.test_launcher();
         bench.exporter();
@@ -196,7 +182,10 @@ impl Bench {
         harness::start_test_launcher(
             &self.server,
             "pg_argus test launcher",
-            || i32::try_from(self.handoff().n("launcher_pid")).unwrap(),
+            || {
+                let state = self.try_read("handoff_state")?;
+                i32::try_from(state.i("launcher_pid")).map_err(|error| error.to_string())
+            },
             || {
                 self.sql_true(
                     "SELECT start_handoff('pg_argus_test_launcher_main', 'pg_argus test launcher', 0)",
@@ -209,34 +198,29 @@ impl Bench {
         assert_eq!(self.server.psql(sql).as_deref(), Ok("t"), "{sql}");
     }
 
+    fn try_read(&self, function: &str) -> Result<harness::State, String> {
+        let text = self.server.psql(&format!("SELECT {function}()"))?;
+        Ok(harness::State::parse(&text))
+    }
+
     fn handoff(&self) -> State {
-        parse(&self.server.psql("SELECT handoff_state()").unwrap())
+        State(self.try_read("handoff_state").unwrap())
     }
 
     fn state(&self) -> State {
-        parse(&self.server.psql("SELECT exporter_state()").unwrap())
+        State(self.try_read("exporter_state").unwrap())
+    }
+
+    fn wait_on(&self, function: &str, what: &str, condition: impl Fn(&State) -> bool) -> State {
+        harness::wait_state(what, || self.try_read(function).map(State), condition)
     }
 
     fn wait_handoff(&self, what: &str, condition: impl Fn(&State) -> bool) -> State {
-        let mut last = None;
-        wait_until(what, || {
-            let now = self.handoff();
-            let done = condition(&now);
-            last = Some(now);
-            done
-        });
-        last.unwrap()
+        self.wait_on("handoff_state", what, condition)
     }
 
     fn wait_state(&self, what: &str, condition: impl Fn(&State) -> bool) -> State {
-        let mut last = None;
-        wait_until(what, || {
-            let now = self.state();
-            let done = condition(&now);
-            last = Some(now);
-            done
-        });
-        last.unwrap()
+        self.wait_on("exporter_state", what, condition)
     }
 
     /// The PID of the exporter once it has published itself.
@@ -1887,6 +1871,25 @@ impl Drop for Container {
     }
 }
 
+/// The crash rules of the harness on every server log of the container
+/// (`log.*`), and no "untracked child" line (S1, 13.2).
+fn assert_logs_clean(dir: &Path) {
+    let mut read = 0;
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if !name.starts_with("log.") {
+            continue;
+        }
+        let log = fs::read_to_string(&path).unwrap();
+        let found = harness::crash_lines(&log);
+        assert!(found.is_empty(), "{name}: {found:?}");
+        assert!(!log.contains("untracked child"), "{name}:\n{log}");
+        read += 1;
+    }
+    assert_ne!(read, 0, "no log in {}", dir.display());
+}
+
 /// `name=value` fields of the RESULT lines of `step`.
 fn results(text: &str, step: &str) -> Vec<HashMap<String, String>> {
     text.lines()
@@ -1911,11 +1914,11 @@ fn a_stop_during_a_lookup_with_a_dead_name_server_leaves_no_getent() {
     eprintln!("{text}");
     let rows = results(&text, "stop");
     assert_eq!(rows.len(), 9, "{text}");
+    assert_logs_clean(&c.dir);
     for row in rows {
         assert_eq!(row["getent_ran"], "1", "{row:?}");
         assert_eq!(row["child_core"], "0", "{row:?}");
         assert_eq!(row["getent_left"], "0", "{row:?}");
-        assert_eq!(row["crash_lines"], "0", "{row:?}");
         if row["mode"] != "immediate" {
             // An immediate stop does not log the exit codes.
             assert_eq!(row["exits"], "1", "{row:?}");
@@ -1944,7 +1947,7 @@ fn a_postmaster_that_is_pid_1_starts_no_lookup() {
     assert_eq!(row["postmaster"], "1", "{row:?}");
     assert_eq!(row["getent_runs"], "0", "{row:?}");
     assert_ne!(row["refused"], "0", "{row:?}");
-    assert_eq!(row["crash_lines"], "0", "{row:?}");
+    assert_logs_clean(&c.dir);
 }
 
 /// Under docker-init, with postgres as its direct child, the postmaster is

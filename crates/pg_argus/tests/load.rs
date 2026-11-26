@@ -200,6 +200,7 @@ mod hooks {
         // Control: the allocations do fail, and an assign hook that makes one
         // ends the postmaster.
         set_and_reload(&mut server, "pg_argus.enabled = on");
+        server.expect_crash();
         set_and_reload(&mut server, "pg_argus.test_alloc_in_hook = on");
         wait_until("the postmaster ends", || !server.postmaster_alive());
         let fatal = format!(
@@ -207,6 +208,5 @@ mod hooks {
             server.postmaster()
         );
         assert!(server.log().contains(&fatal), "{}", server.log());
-        server.expect_crash();
     }
 }

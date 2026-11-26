@@ -88,6 +88,11 @@ pub(crate) struct Control {
     round_cpu: AtomicU64,
     /// The longest write of a log line by the launcher, in us.
     max_log_us: AtomicU64,
+    /// Time spent writing log lines since the last wake, in us.
+    log_since_wake: AtomicU64,
+    /// The largest gap between two wakes less the log writes inside it,
+    /// since the gap reset, in us.
+    max_gap_less_log_us: AtomicU64,
     round_faults: AtomicU64,
     gap_reset_seen: AtomicU64,
     last_wake: AtomicU64,
@@ -209,7 +214,9 @@ fn usage() -> (u64, u64) {
 
 pub(crate) fn logged(took: Duration) {
     let us = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
-    control().max_log_us.fetch_max(us, SeqCst);
+    let c = control();
+    c.max_log_us.fetch_max(us, SeqCst);
+    c.log_since_wake.fetch_add(us, SeqCst);
 }
 
 pub(crate) fn acl_called() {
@@ -283,14 +290,18 @@ pub(crate) fn on_wake() {
     let now = Mono::now().as_nanos();
     let reset = c.gap_reset.load(SeqCst);
     let last = c.last_wake.swap(now, SeqCst);
+    let logged = c.log_since_wake.swap(0, SeqCst);
     if c.gap_reset_seen.swap(reset, SeqCst) != reset {
         c.max_gap_us.store(0, SeqCst);
+        c.max_gap_less_log_us.store(0, SeqCst);
         c.max_round_us.store(0, SeqCst);
     } else if last != 0 {
         let gap = now.saturating_sub(last) / 1000;
         if c.max_gap_us.fetch_max(gap, SeqCst) < gap {
             c.max_gap_end.store(now, SeqCst);
         }
+        c.max_gap_less_log_us
+            .fetch_max(gap.saturating_sub(logged), SeqCst);
     }
     if !checks_interrupts() {
         return;
@@ -417,7 +428,7 @@ fn pg_argus_test_launcher_set(name: &str, value: i64) -> bool {
 }
 
 /// The values of the state.
-fn values() -> [(&'static str, u64); 41] {
+fn values() -> [(&'static str, u64); 44] {
     let (block_pid, block_epoch) = shmem::with_block(|block| (block.launcher_pid(), block.epoch()));
     let c = control();
     [
@@ -454,6 +465,9 @@ fn values() -> [(&'static str, u64); 41] {
         ("max_round_cpu", c.max_round_cpu.load(SeqCst)),
         ("max_round_faults", c.max_round_faults.load(SeqCst)),
         ("max_log_us", c.max_log_us.load(SeqCst)),
+        ("max_gap_less_log_us", c.max_gap_less_log_us.load(SeqCst)),
+        ("fail_rounds_left", c.fail_rounds.load(SeqCst)),
+        ("log_since_wake", c.log_since_wake.load(SeqCst)),
         ("inner_active", c.inner_active.load(SeqCst).into()),
         ("inner_end", c.inner_end.load(SeqCst)),
         ("nocheck", c.nocheck.load(SeqCst).into()),
