@@ -242,7 +242,7 @@ fn compare(d: &Document, ours: &Result<QueryFile, String>) -> String {
 #[test]
 fn definitions_match_go() {
     let documents = documents();
-    assert_eq!(documents.len(), 3868, "fixture size changed");
+    assert_eq!(documents.len(), 3867, "fixture size changed");
     let known = known();
     let (mut accepted, mut refused, mut differing, mut cache_seconds, mut groups) = (0, 0, 0, 0, 0);
     let mut report = String::new();
@@ -290,7 +290,7 @@ fn definitions_match_go() {
         }
     }
     assert!(report.is_empty(), "{report}");
-    assert_eq!(accepted, 1612, "documents that CNPG accepts");
+    assert_eq!(accepted, 1611, "documents that CNPG accepts");
     assert_eq!(refused, 2256, "documents that CNPG refuses");
     assert_eq!(
         differing,
@@ -1016,7 +1016,7 @@ fn error_messages_follow_the_style_guide() {
             None => assert_eq!(text, "UTF-16 is not supported", "{}", d.name),
         }
     }
-    assert_eq!(seen, 2282);
+    assert_eq!(seen, 2281);
     let long = "é".repeat(100);
     assert_eq!(
         error_text(&format!("a: {{primary: {long}}}")),

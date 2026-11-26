@@ -301,7 +301,7 @@ fn check_targets(name: &str, events: &[Event], anchors: &[Option<String>]) {
 #[test]
 fn tree_matches_go() {
     let documents = documents();
-    assert_eq!(documents.len(), 3868, "fixture size changed");
+    assert_eq!(documents.len(), 3867, "fixture size changed");
     let known: BTreeMap<&str, Difference> = READER_REFUSES
         .iter()
         .map(|&(name, error, _)| (name, Refused(error)))
@@ -377,8 +377,8 @@ fn tree_matches_go() {
     }
     assert!(report.is_empty(), "{report}");
     assert_eq!(go_errors, 414, "documents that Go refuses");
-    assert_eq!(go_empty, 24, "empty documents");
-    assert_eq!(differing, 178, "differences");
+    assert_eq!(go_empty, 23, "empty documents");
+    assert_eq!(differing, 177, "differences");
 }
 
 fn error_text(input: &[u8]) -> String {
@@ -1079,5 +1079,5 @@ fn error_messages_follow_the_style_guide() {
             d.name
         );
     }
-    assert_eq!(errors, 578);
+    assert_eq!(errors, 577);
 }
