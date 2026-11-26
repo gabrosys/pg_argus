@@ -57,6 +57,9 @@ pub(crate) struct Control {
     launcher_hold: AtomicBool,
     exporter_hold: AtomicBool,
     resume: AtomicBool,
+    /// The test exporter holds the emission of its FATAL until cleared, as
+    /// storage that stalls holds the write of the line.
+    hold_fatal: AtomicBool,
     // Written by the launcher.
     launcher_starts: AtomicU32,
     offered: AtomicU64,
@@ -78,6 +81,9 @@ pub(crate) struct Control {
     /// When the test exporter last reached its exit callbacks, after the
     /// FATAL of its end is logged, on the monotonic clock.
     exporter_exit_at: AtomicU64,
+    /// When the test exporter started to emit its FATAL, before the write
+    /// of the line, on the monotonic clock.
+    fatal_emit_at: AtomicU64,
     // Written by the exporter.
     exporter_starts: AtomicU32,
     last_reaped: AtomicBool,
@@ -149,6 +155,7 @@ fn pg_argus_test_handoff_set(flag: &str, on: bool) -> bool {
         "exporter_hold" => &control.exporter_hold,
         "resume" => &control.resume,
         "bad_header" => &control.bad_header,
+        "hold_fatal" => &control.hold_fatal,
         _ => return false,
     };
     cell.store(on, SeqCst);
@@ -175,7 +182,7 @@ fn pg_argus_test_handoff_state() -> String {
     };
     let counters = shmem::COUNTERS.get();
     let c = control();
-    let values: [(&str, u64); 27] = [
+    let values: [(&str, u64); 28] = [
         ("epoch", epoch),
         ("launcher_pid", u64::try_from(launcher_pid).unwrap_or(0)),
         ("exporter_pid", u64::try_from(exporter_pid).unwrap_or(0)),
@@ -208,6 +215,7 @@ fn pg_argus_test_handoff_state() -> String {
         ("stale_discards", c.stale_discards.load(SeqCst).into()),
         ("stale_failed_at", c.stale_failed_at.load(SeqCst)),
         ("exporter_exit_at", c.exporter_exit_at.load(SeqCst)),
+        ("fatal_emit_at", c.fatal_emit_at.load(SeqCst)),
         ("exporter_starts", c.exporter_starts.load(SeqCst).into()),
         ("last_reaped", c.last_reaped.load(SeqCst).into()),
         ("paused_at", c.paused_at.load(SeqCst).into()),
@@ -352,6 +360,11 @@ pub extern "C-unwind" fn pg_argus_test_exporter_main(_arg: pg_sys::Datum) {
     // callback has the type of pg_on_exit_callback. Registered after
     // `exporter_start`'s, it runs before it (callbacks run in reverse).
     unsafe { pg_sys::before_shmem_exit(Some(exporter_exiting), pg_sys::Datum::from(0)) };
+    // SAFETY: on the single thread, before any report of this worker; the
+    // hook has the type of emit_log_hook_type and chains no other hook,
+    // because a background worker of this library has none.
+    unsafe { pg_sys::emit_log_hook = Some(fatal_emitted) };
+    c.fatal_emit_at.store(0, SeqCst);
     c.last_reaped.store(reaped, SeqCst);
     c.exporter_starts.fetch_add(1, SeqCst);
     loop {
@@ -383,6 +396,26 @@ pub extern "C-unwind" fn pg_argus_test_exporter_main(_arg: pg_sys::Datum) {
             }
         }
         wait(None);
+    }
+}
+
+/// Records when the test exporter starts to emit a FATAL, and holds the
+/// emission while `hold_fatal` is set. Interrupts are not serviced inside
+/// the emission, so the loop only polls the flag.
+#[pg_guard]
+unsafe extern "C-unwind" fn fatal_emitted(edata: *mut pg_sys::ErrorData) {
+    // SAFETY: PostgreSQL passes the report it emits.
+    let level = unsafe { (*edata).elevel };
+    if level != pg_sys::FATAL as c_int {
+        return;
+    }
+    let c = control();
+    let _ = c
+        .fatal_emit_at
+        .compare_exchange(0, Mono::now().as_nanos(), SeqCst, SeqCst);
+    while c.hold_fatal.load(SeqCst) {
+        // SAFETY: a plain sleep of 1 ms.
+        unsafe { pg_sys::pg_usleep(1000) };
     }
 }
 

@@ -129,6 +129,17 @@ fn outcome(server: &Server, before: &State) -> State {
     })
 }
 
+/// The state and the wait channel of `pid`.
+fn wait_of(pid: i32) -> String {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    let state = stat
+        .rsplit_once(')')
+        .and_then(|(_, rest)| rest.split_whitespace().next().map(str::to_owned))
+        .unwrap_or_else(|| "gone".to_owned());
+    let wchan = std::fs::read_to_string(format!("/proc/{pid}/wchan")).unwrap_or_default();
+    format!("{state} {wchan}")
+}
+
 /// One request without a death is delivered and accepted.
 fn deliver(server: &Server) {
     let before = state(server);
@@ -371,21 +382,35 @@ fn a_new_launcher_fails_an_older_taken_request_when_its_exporter_dies() {
     // below show the launcher failed it, not a new exporter. The times are
     // the hooks' own (CLOCK_MONOTONIC, as `Mono`): the reads of the test can
     // stall on a loaded disk, the launcher does not wait for them.
+    let exporter = taken.pid("exporter_pid");
     let killed = monotonic_ns();
-    kill(taken.pid("exporter_pid"), SIGTERM);
-    let freed = wait_state(&server, "the request is failed and freed", |s| {
-        s.text("state") == "free"
-            && (s.n("failed_by_launcher") > taken.n("failed_by_launcher")
-                || s.n("failed_by_new_exporter") > taken.n("failed_by_new_exporter"))
-    });
+    kill(exporter, SIGTERM);
+    // What the exporter waits in while the test polls: state and wait
+    // channel, each value once.
+    let mut seen = std::collections::BTreeSet::new();
+    let freed = harness::wait_state(
+        "the request is failed and freed",
+        || {
+            seen.insert(wait_of(exporter));
+            harness::handoff_state(&server)
+        },
+        |s| {
+            s.text("state") == "free"
+                && (s.n("failed_by_launcher") > taken.n("failed_by_launcher")
+                    || s.n("failed_by_new_exporter") > taken.n("failed_by_new_exporter"))
+        },
+    );
     // The launcher reacts to the exporter's exit, which follows the kill
     // after the FATAL is written to the log: a write that a loaded disk can
     // hold for seconds. The bound is on the launcher, from the exit.
     let exited = freed.n("exporter_exit_at");
     let failed = freed.n("stale_failed_at");
+    let emitted = freed.n("fatal_emit_at");
     eprintln!(
-        "the exporter exited {:?} after the kill, the request failed {:?} after the exit",
-        Duration::from_nanos(exited.saturating_sub(killed)),
+        "kill to the FATAL {:?}, the FATAL to the exit {:?}, the exit to the failure {:?}; \
+         the exporter waited in {seen:?}",
+        Duration::from_nanos(emitted.saturating_sub(killed)),
+        Duration::from_nanos(exited.saturating_sub(emitted)),
         Duration::from_nanos(failed.saturating_sub(exited))
     );
     assert!(killed <= exited && exited <= failed, "{freed:?}");
@@ -406,5 +431,56 @@ fn a_new_launcher_fails_an_older_taken_request_when_its_exporter_dies() {
         new.n("stale_discards") + 1,
         "{freed:?}"
     );
+    server.assert_no_crash_restart();
+}
+
+/// The exit of an exporter, and with it the launcher's failure of its
+/// request, waits for the emission of its FATAL: a write that the storage
+/// holds delays both, and the launcher's bound runs from the exit. The test
+/// exporter holds its FATAL until the test clears `hold_fatal`, at the point
+/// just before the write of the line.
+#[test]
+fn an_exporter_whose_fatal_write_stalls_is_failed_after_its_exit() {
+    let server = server();
+    start_launcher(&server, 1);
+    start_exporter(&server);
+    deliver(&server);
+    request(&server, "take:pause", 0);
+    let taken = wait_state(&server, "the exporter pauses", |s| s.n("paused_at") == 1);
+    kill(taken.pid("launcher_pid"), SIGTERM);
+    let new = wait_state(&server, "a new launcher", |s| {
+        s.n("launcher_starts") == taken.n("launcher_starts") + 1 && s.n("launcher_pid") != 0
+    });
+    assert_eq!(new.text("state"), "taken", "{new:?}");
+    set(&server, "hold_fatal", true);
+    let killed = monotonic_ns();
+    kill(taken.pid("exporter_pid"), SIGTERM);
+    let held = wait_state(&server, "the FATAL is held", |s| s.n("fatal_emit_at") != 0);
+    assert_eq!(
+        held.n("exporter_exit_at"),
+        new.n("exporter_exit_at"),
+        "{held:?}"
+    );
+    assert_eq!(held.text("state"), "taken", "{held:?}");
+    assert_eq!(
+        held.n("failed_by_launcher"),
+        taken.n("failed_by_launcher"),
+        "{held:?}"
+    );
+    set(&server, "hold_fatal", false);
+    let freed = wait_state(&server, "the request is failed and freed", |s| {
+        s.text("state") == "free" && s.n("failed_by_launcher") > taken.n("failed_by_launcher")
+    });
+    let (emitted, exited, failed) = (
+        freed.n("fatal_emit_at"),
+        freed.n("exporter_exit_at"),
+        freed.n("stale_failed_at"),
+    );
+    assert!(
+        killed <= emitted && emitted <= exited && exited <= failed,
+        "{freed:?}"
+    );
+    let took = Duration::from_nanos(failed - exited);
+    assert!(took < Duration::from_secs(5), "{took:?} {freed:?}");
     server.assert_no_crash_restart();
 }
