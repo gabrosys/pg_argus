@@ -37,7 +37,7 @@ use pgrx::prelude::*;
 // not preload the library.
 extension_sql!("LOAD 'MODULE_PATHNAME';", name = "load_library");
 
-/// Called by PostgreSQL when it loads the library.
+/// Refuses a load outside `shared_preload_libraries`: the workers need it.
 #[pg_guard]
 pub extern "C-unwind" fn _PG_init() {
     if !preloading() {
