@@ -200,7 +200,6 @@ fn body(job: &JobSpec<'_>, sink: &mut dyn RowSink, in_step_6: &Cell<bool>) -> Ou
         pg_sys::SetUserIdAndSecContext(user, security);
         pg_sys::CommitTransactionCommand();
     }
-    in_step_6.set(false);
     outcome
 }
 
@@ -233,11 +232,9 @@ fn predicate_holds(predicate: &CStr) -> bool {
             // output of the type's output function in the current context,
             // and a value that is not NULL gives a string.
             unsafe {
-                let value = pg_sys::SPI_getvalue(*tuples, tupdesc, 1);
-                if value.is_null() {
-                    predicate_value_error();
-                }
-                CStr::from_ptr(value).to_bytes().to_vec()
+                CStr::from_ptr(pg_sys::SPI_getvalue(*tuples, tupdesc, 1))
+                    .to_bytes()
+                    .to_vec()
             }
         };
         holds = match argus_core::predicate::holds(column_type.to_u32(), &value) {
@@ -325,14 +322,11 @@ fn with_cursor(
     // transaction is read-only either way. The snapshot is popped before
     // SPI_finish.
     unsafe {
-        if pg_sys::SPI_connect() != pg_sys::SPI_OK_CONNECT.cast_signed() {
-            spi_error("SPI_connect failed");
-        }
+        // On 18 and 19 SPI_connect only returns SPI_OK_CONNECT, SPI_prepare
+        // returns NULL only unconnected, and SPI_cursor_open never: they raise.
+        pg_sys::SPI_connect();
         pg_sys::PushActiveSnapshot(pg_sys::GetTransactionSnapshot());
         let plan = pg_sys::SPI_prepare(sql.as_ptr(), 0, std::ptr::null_mut());
-        if plan.is_null() {
-            spi_error("SPI_prepare failed");
-        }
         let portal = pg_sys::SPI_cursor_open(
             std::ptr::null(),
             plan,
@@ -340,9 +334,6 @@ fn with_cursor(
             std::ptr::null(),
             false,
         );
-        if portal.is_null() {
-            spi_error("SPI_cursor_open failed");
-        }
         loop {
             interrupt_check();
             pg_sys::SPI_cursor_fetch(portal, true, BATCH);
@@ -365,11 +356,6 @@ fn with_cursor(
         pg_sys::PopActiveSnapshot();
         pg_sys::SPI_finish();
     }
-}
-
-/// Raises an internal ERROR; SPI reports a failure that is not one this way.
-fn spi_error(message: &'static str) -> ! {
-    pgrx::ereport!(ERROR, pgrx::PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, message);
 }
 
 /// The output functions of a query's columns, and a memory context reset

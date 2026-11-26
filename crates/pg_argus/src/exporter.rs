@@ -440,18 +440,6 @@ impl Worker {
     }
 }
 
-/// Ends the process with exit code 1, which the postmaster restarts. It does
-/// not return.
-///
-/// # Safety
-///
-/// Called on the process's only thread, outside a critical section, with no
-/// LWLock held and no Rust state that an exit callback reads half written.
-unsafe fn exit() {
-    // SAFETY: the caller's guarantee.
-    unsafe { pg_sys::proc_exit(1) }
-}
-
 /// The main function of the metrics exporter.
 #[unsafe(no_mangle)]
 #[pg_guard]
@@ -474,7 +462,7 @@ pub extern "C-unwind" fn pg_argus_metrics_exporter_main(_arg: pg_sys::Datum) {
         if shutdown_pending() {
             hooks::stopping();
             // SAFETY: the main loop holds no lock and is between requests.
-            unsafe { exit() };
+            unsafe { pg_sys::proc_exit(1) };
         }
         if signals::take_reload() {
             apply_config_file();

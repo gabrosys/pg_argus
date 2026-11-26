@@ -66,11 +66,7 @@ pub(crate) fn os_text(error: &io::Error) -> String {
     // returns is not overwritten before it is copied here; it is a
     // NUL-terminated string that the C library owns.
     unsafe {
-        let text = libc::strerror(code);
-        if text.is_null() {
-            return error.to_string();
-        }
-        std::ffi::CStr::from_ptr(text)
+        std::ffi::CStr::from_ptr(libc::strerror(code))
             .to_string_lossy()
             .into_owned()
     }

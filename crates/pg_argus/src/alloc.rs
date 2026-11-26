@@ -65,17 +65,11 @@ fn checked(block: *mut u8, size: usize) -> *mut u8 {
     block
 }
 
-/// Fault injection of the server tests.
-#[inline]
-fn injected_failure() -> bool {
-    crate::hooks::allocation_fails()
-}
-
 // SAFETY: every method calls the one of System with the arguments it got, and
 // returns its result, or ends the process. None unwinds: see `fatal`.
 unsafe impl GlobalAlloc for PgFatalAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if injected_failure() {
+        if crate::hooks::allocation_fails() {
             return checked(std::ptr::null_mut(), layout.size());
         }
         // SAFETY: the caller keeps the contract of `alloc`.
@@ -83,7 +77,7 @@ unsafe impl GlobalAlloc for PgFatalAlloc {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        if injected_failure() {
+        if crate::hooks::allocation_fails() {
             return checked(std::ptr::null_mut(), layout.size());
         }
         // SAFETY: the caller keeps the contract of `alloc_zeroed`.
@@ -91,7 +85,7 @@ unsafe impl GlobalAlloc for PgFatalAlloc {
     }
 
     unsafe fn realloc(&self, block: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if injected_failure() {
+        if crate::hooks::allocation_fails() {
             return checked(std::ptr::null_mut(), new_size);
         }
         // SAFETY: the caller keeps the contract of `realloc`.

@@ -351,49 +351,13 @@ fn read_catalogs() -> Catalogs {
 
 // ------------------------------------------------------------------- loop
 
-/// How a wait of [`Loop`] ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Wake {
-    /// Work was pending before the wait, which did not sleep.
-    Pending,
-    /// The latch was set.
-    Latch,
-    /// The timeout passed.
-    Timeout,
-}
-
-/// The wait of the launcher's loop.
-#[derive(Debug)]
-pub(crate) struct Loop {
-    _private: (),
-}
-
-impl Loop {
-    fn new() -> Loop {
-        Loop { _private: () }
-    }
-
-    /// Waits on the latch for at most `timeout`.
-    ///
-    /// The order is: read the state, `WaitLatch`, `ResetLatch`,
-    /// `CHECK_FOR_INTERRUPTS`. A wait inside PostgreSQL, for a lock for
-    /// example, resets the latch and consumes the wake of a signal that came
-    /// during it, so the state that a signal leaves is read right before the
-    /// wait; when something is pending, the wait does not sleep.
-    pub(crate) fn wait(&mut self, timeout: Duration) -> Wake {
-        let pending = pending();
-        let timeout = if pending { Duration::ZERO } else { timeout };
-        let latch = crate::wait::latch_wait(Some(timeout), pg_sys::PG_WAIT_EXTENSION);
-        if hooks::checks_interrupts() {
-            pgrx::check_for_interrupts();
-        }
-        if pending {
-            Wake::Pending
-        } else if latch {
-            Wake::Latch
-        } else {
-            Wake::Timeout
-        }
+/// Waits on the latch for at most `timeout`, without sleeping when work is
+/// pending: a wait inside PostgreSQL may have consumed the latch of a signal.
+fn sleep(timeout: Duration) {
+    let timeout = if pending() { Duration::ZERO } else { timeout };
+    crate::wait::latch_wait(Some(timeout), pg_sys::PG_WAIT_EXTENSION);
+    if hooks::checks_interrupts() {
+        pgrx::check_for_interrupts();
     }
 }
 
@@ -495,7 +459,6 @@ impl Launcher {
 
     /// The loop of the process; it never returns.
     fn run(&mut self) -> ! {
-        let mut wait = Loop::new();
         let mut next_round = Mono::now();
         loop {
             if signals::take_reload() {
@@ -517,7 +480,7 @@ impl Launcher {
                 next_round = Mono::now().saturating_add(interval);
             }
             hooks::on_wake();
-            wait.wait(hooks::tick(next_round.saturating_since(Mono::now())));
+            sleep(hooks::tick(next_round.saturating_since(Mono::now())));
         }
     }
 }
