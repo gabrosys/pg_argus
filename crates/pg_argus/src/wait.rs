@@ -125,11 +125,20 @@ impl Wait for PgWait {
         // descriptor. After a latch event at or past the deadline one more
         // call looks at the descriptor, with no time left.
         let mut looked_again = false;
+        let mut first = true;
         loop {
             if mode == Interrupt::OnShutdown && shutdown_pending() {
                 return Ok(Woken::Shutdown);
             }
-            let ms = whole_ms(deadline.saturating_since(Mono::now()));
+            // The first call waits the whole timeout rounded up: the time
+            // between the two clock reads is not taken from it, so a timeout
+            // shorter than that gap still waits 1 ms instead of a poll.
+            let left = if std::mem::take(&mut first) {
+                timeout
+            } else {
+                deadline.saturating_since(Mono::now())
+            };
+            let ms = whole_ms(left);
             crate::hooks::exporter::in_wait(socket);
             // SAFETY: MyLatch is this process's latch; `ms` is between 0 and
             // INT_MAX; `socket` is open for the call (a BorrowedFd), or no

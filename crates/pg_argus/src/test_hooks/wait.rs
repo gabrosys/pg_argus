@@ -479,8 +479,12 @@ fn latch_not_ready(wait: &Arc<dyn Wait>) -> Result<(), String> {
 }
 
 fn one_microsecond(wait: &Arc<dyn Wait>) -> Result<(), String> {
-    for _ in 0..20 {
-        let (woken, took) = waited(wait, None, Interest::None, Duration::from_micros(1))?;
+    // 1 ns too: shorter than the time between any two clock reads.
+    for timeout in [Duration::from_micros(1), Duration::from_nanos(1)]
+        .into_iter()
+        .flat_map(|timeout| std::iter::repeat_n(timeout, 20))
+    {
+        let (woken, took) = waited(wait, None, Interest::None, timeout)?;
         check(woken == Woken::TimedOut && took >= MS(1), || {
             format!("{woken:?} after {took:?}")
         })?;
