@@ -2674,3 +2674,28 @@ fn retry_after_with_a_two_digit_year_survives_a_far_clock() {
         Some(Duration::ZERO)
     );
 }
+
+// The input of a crash of the `headers` fuzz target, through each of its
+// steps: the halving, the headers, the endpoint, the resource attributes and
+// a `Retry-After` date against the clock made of the first eight bytes.
+#[test]
+fn the_headers_fuzz_crash_input_is_read() {
+    let mut data = b"k=v,\0hC".to_vec();
+    data.extend([0xcc; 35]);
+    data.extend(b"u\xd2\x8f\xd0\x8f\xc5\xc5\x8b\xbfhost\0a\0Sunday, 06-Nov-94 08:49:37 GMT");
+    assert_eq!(data.len(), 88);
+    let _ = argus_core::otlp::split::halve_metrics(&data);
+    let _ = argus_core::otlp::split::halve_logs(&data);
+    let parts: Vec<String> = data
+        .split(|b| *b == 0)
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .collect();
+    assert_eq!(parts.len(), 4);
+    // A trailing comma leaves an empty element.
+    assert!(Headers::parse(&parts[0]).is_err());
+    let _ = Endpoint::full(&parts[1]);
+    let _ = Endpoint::base(&parts[1], Signal::Metrics);
+    assert!(argus_core::otlp::parse_resource_attributes(&parts[2]).is_err());
+    let now = u64::from_le_bytes(data[..8].try_into().unwrap());
+    assert_eq!(parse_retry_after(&parts[3], now), Some(Duration::ZERO));
+}
