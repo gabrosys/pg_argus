@@ -66,51 +66,25 @@ pub struct LabelSet {
     ends: Box<[u32]>,
 }
 
-/// The values of a [`LabelSet`] are longer than 4 GiB together.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LabelsTooLong;
-
-impl fmt::Display for LabelsTooLong {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("label values are too long together")
-    }
-}
-
-impl Error for LabelsTooLong {}
-
 impl LabelSet {
-    /// The set of these values, in this order.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LabelsTooLong`] when the values have more than [`u32::MAX`]
-    /// bytes together, before the one that is too much is copied.
-    pub fn new<I>(values: I) -> Result<Self, LabelsTooLong>
-    where
-        I: IntoIterator<Item: AsRef<str>>,
-    {
-        Self::limited(values, u32::MAX)
-    }
-
-    fn limited<I>(values: I, max_bytes: u32) -> Result<Self, LabelsTooLong>
+    /// The set of these values, in this order. Runs build theirs from a
+    /// [`ResultPlan`]; the values have less than 4 GiB together.
+    pub fn new<I>(values: I) -> Self
     where
         I: IntoIterator<Item: AsRef<str>>,
     {
         let mut text = String::new();
-        let mut ends = Vec::new();
-        for value in values {
-            let value = value.as_ref();
-            let end = u32::try_from(text.len().saturating_add(value.len()))
-                .ok()
-                .filter(|end| *end <= max_bytes)
-                .ok_or(LabelsTooLong)?;
-            text.push_str(value);
-            ends.push(end);
-        }
-        Ok(Self {
+        let ends = values
+            .into_iter()
+            .map(|value| {
+                text.push_str(value.as_ref());
+                u32::try_from(text.len()).unwrap_or(u32::MAX)
+            })
+            .collect();
+        Self {
             text: text.into_boxed_str(),
-            ends: ends.into_boxed_slice(),
-        })
+            ends,
+        }
     }
 
     /// The number of labels.
@@ -270,25 +244,6 @@ impl<'c> ResultPlan<'c> {
     }
 }
 
-/// The values of the label columns of a row, in the order of
-/// [`Compiled::labels`]. For many rows of a result, build a [`ResultPlan`]
-/// once; this plans for this row alone.
-///
-/// `columns` are the names of the result and `row` its values, one per
-/// column. See [`ResultPlan::labels`] for the rules.
-///
-/// # Errors
-///
-/// Returns why the row is dropped, as [`ResultPlan::labels`].
-pub fn labels(
-    c: &Compiled,
-    columns: &[&str],
-    row: &[Value<'_>],
-    max_len: usize,
-) -> Result<LabelSet, RowError> {
-    ResultPlan::new(c, columns).labels(row, max_len)
-}
-
 /// Where the column `name` is in the result.
 fn find(columns: &[&str], name: &str) -> Found {
     let mut found = Found::Missing;
@@ -435,19 +390,6 @@ mod tests {
     )]
 
     use super::*;
-
-    #[test]
-    fn a_label_set_has_a_limit() {
-        for (values, fits) in [
-            (["ab", "cd", ""], true),
-            (["ab", "cde", ""], false),
-            (["abcde", "", ""], false),
-            (["", "", "abcd"], true),
-        ] {
-            assert_eq!(LabelSet::limited(values, 4).is_ok(), fits, "{values:?}");
-        }
-        assert!(LabelSet::limited([""], 0).is_ok());
-    }
 
     #[test]
     fn the_reservation_is_capped_at_the_limit() {

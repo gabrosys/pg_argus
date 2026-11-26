@@ -8,10 +8,27 @@
 //! `MAX_BOUNDS` of them, and a count equal to the sum of the buckets.
 #![no_main]
 
+use std::sync::LazyLock;
+
 use argus_core::convert::array::parse_array;
-use argus_core::convert::histogram::{HistogramValue, MAX_BOUNDS, histogram};
+use argus_core::convert::histogram::{HistogramPlan, HistogramValue, MAX_BOUNDS};
+use argus_core::definition::{CompileOptions, compile, parse_file};
 use argus_core::value::Value;
 use libfuzzer_sys::fuzz_target;
+
+/// The plan of a query with one histogram `h`, of the columns in this order.
+static PLAN: LazyLock<HistogramPlan> = LazyLock::new(|| {
+    let file = parse_file(b"q:\n  query: q\n  metrics:\n  - h: {usage: HISTOGRAM}\n")
+        .expect("the query file is valid");
+    let (key, query) = file.queries.into_iter().next().expect("one query");
+    let options = CompileOptions {
+        prefix: "cnpg".to_owned(),
+        exclude_metrics: Vec::new(),
+        max_labels: 32,
+    };
+    let compiled = compile(&key, &query, &options).expect("the query compiles");
+    HistogramPlan::new(&compiled, &["h", "h_bucket", "h_sum", "h_count"])
+});
 
 fuzz_target!(|data: &[u8]| {
     let mut parts = data.split(|b| *b == 0).map(String::from_utf8_lossy);
@@ -38,8 +55,10 @@ fuzz_target!(|data: &[u8]| {
         ),
         (Value::Null, Value::Null),
     ];
+    let histogram = PLAN.iter().next().expect("the plan has the histogram");
     for (sum, count) in cases {
-        if let Ok(h) = histogram(Value::Text(&bounds), Value::Text(&counts), sum, count) {
+        let row = [Value::Text(&bounds), Value::Text(&counts), sum, count];
+        if let Ok(h) = histogram.value(&row) {
             check(&h);
         }
     }

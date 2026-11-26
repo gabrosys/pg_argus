@@ -8,9 +8,8 @@ publish.workspace = true
 description = "PostgreSQL-independent core of pg_argus"
 
 [features]
-# Test helpers shared with integration tests and benches: `TestClock` and
-# `TestWait`, the reasons of a dropped histogram, and how many series a run
-# holds. A test binary that uses them lists the feature in `required-features`
+# Test helpers shared with integration tests and benches: `TestClock`,
+# `TestWait` and how many series a run holds. A test binary that uses them lists the feature in `required-features`
 # below, so a plain `cargo test` skips it; run it with
 # `--features test-support`.
 test-support = []
