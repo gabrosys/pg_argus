@@ -8,10 +8,10 @@
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use ureq::http::Uri;
+use ureq::http::{HeaderName, Uri};
 
 use super::lookup::{HostError, HostName};
-use crate::percent::{self, PercentError};
+use crate::percent::{PairError, PercentError, parse_pairs};
 
 /// The path that follows a base URL.
 const METRICS_PATH: &str = "/v1/metrics";
@@ -365,38 +365,33 @@ impl Headers {
     ///
     /// [`HeadersError`], with the number of the element.
     pub fn parse(list: &str) -> Result<Self, HeadersError> {
-        if list.trim().is_empty() {
-            return Ok(Self::default());
-        }
-        let mut out = Vec::new();
-        for (n, element) in list.split(',').enumerate() {
-            let n = n.saturating_add(1);
-            if element.trim().is_empty() {
-                return Err(HeadersError::Empty(n));
-            }
-            let (key, value) = element
-                .split_once('=')
-                .ok_or(HeadersError::NoSeparator(n))?;
-            let key = key.trim();
-            if key.is_empty() {
-                return Err(HeadersError::EmptyKey(n));
-            }
-            if !key.bytes().all(is_token_byte) {
-                return Err(HeadersError::BadKey(n));
-            }
-            if RESERVED.iter().any(|r| key.eq_ignore_ascii_case(r)) {
-                return Err(HeadersError::Reserved(n));
-            }
-            let value = percent::decode(value.trim()).map_err(|e| match e {
-                PercentError::BadEscape => HeadersError::BadEscape(n),
-                PercentError::NotUtf8 => HeadersError::NotUtf8(n),
-            })?;
-            if value.chars().any(char::is_control) {
-                return Err(HeadersError::BadValue(n));
-            }
-            out.push((key.to_owned(), value));
-        }
-        Ok(Self(out))
+        parse_pairs(
+            list,
+            |n, e| match e {
+                PairError::Empty => HeadersError::Empty(n),
+                PairError::NoSeparator => HeadersError::NoSeparator(n),
+                PairError::EmptyKey => HeadersError::EmptyKey(n),
+                PairError::Value(PercentError::BadEscape) => HeadersError::BadEscape(n),
+                PairError::Value(PercentError::NotUtf8) => HeadersError::NotUtf8(n),
+            },
+            |n, key| {
+                if HeaderName::from_bytes(key.as_bytes()).is_err() {
+                    Err(HeadersError::BadKey(n))
+                } else if RESERVED.iter().any(|r| key.eq_ignore_ascii_case(r)) {
+                    Err(HeadersError::Reserved(n))
+                } else {
+                    Ok(())
+                }
+            },
+            |n, value| {
+                if value.chars().any(char::is_control) {
+                    Err(HeadersError::BadValue(n))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .map(Self)
     }
 
     /// The pairs in the order given.
@@ -415,28 +410,6 @@ impl Headers {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
-}
-
-/// A byte of an HTTP token (RFC 9110 section 5.6.2).
-const fn is_token_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(
-            b,
-            b'!' | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'.'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'|'
-                | b'~'
-        )
 }
 
 impl fmt::Debug for Headers {

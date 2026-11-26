@@ -8,7 +8,7 @@ use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
 use opentelemetry_proto::tonic::resource::v1::Resource as ProtoResource;
 use prost::Message;
 
-use crate::percent::{self, PercentError};
+use crate::percent::{PairError, PercentError, parse_pairs};
 
 /// The attributes of the table of section 9.6. The extra attributes cannot
 /// take any of these keys, also when the table leaves one out.
@@ -65,7 +65,6 @@ pub struct ResourceInput {
 /// order never changes between calls with the same input.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resource {
-    attributes: Vec<(String, String)>,
     /// The `Resource` message.
     encoded: Vec<u8>,
 }
@@ -131,16 +130,7 @@ impl Resource {
             ..ProtoResource::default()
         }
         .encode_to_vec();
-        Self {
-            attributes,
-            encoded,
-        }
-    }
-
-    /// The attributes, in order.
-    #[must_use]
-    pub fn attributes(&self) -> &[(String, String)] {
-        &self.attributes
+        Self { encoded }
     }
 
     /// The `Resource` message, encoded.
@@ -149,7 +139,8 @@ impl Resource {
     }
 }
 
-fn string_attribute(key: &str, value: &str) -> KeyValue {
+/// A `KeyValue` with a string value.
+pub(super) fn string_attribute(key: &str, value: &str) -> KeyValue {
     KeyValue {
         key: key.to_owned(),
         value: Some(AnyValue {
@@ -211,29 +202,16 @@ impl Error for ResourceAttributeError {}
 pub fn parse_resource_attributes(
     list: &str,
 ) -> Result<Vec<(String, String)>, ResourceAttributeError> {
-    if list.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::new();
-    for (n, element) in list.split(',').enumerate() {
-        let n = n.saturating_add(1);
-        if element.trim().is_empty() {
-            return Err(ResourceAttributeError::Empty(n));
-        }
-        let (key, value) = element
-            .split_once('=')
-            .ok_or(ResourceAttributeError::NoSeparator(n))?;
-        let key = key.trim();
-        if key.is_empty() {
-            return Err(ResourceAttributeError::EmptyKey(n));
-        }
-        out.push((
-            key.to_owned(),
-            percent::decode(value.trim()).map_err(|e| match e {
-                PercentError::BadEscape => ResourceAttributeError::BadEscape(n),
-                PercentError::NotUtf8 => ResourceAttributeError::NotUtf8(n),
-            })?,
-        ));
-    }
-    Ok(out)
+    parse_pairs(
+        list,
+        |n, e| match e {
+            PairError::Empty => ResourceAttributeError::Empty(n),
+            PairError::NoSeparator => ResourceAttributeError::NoSeparator(n),
+            PairError::EmptyKey => ResourceAttributeError::EmptyKey(n),
+            PairError::Value(PercentError::BadEscape) => ResourceAttributeError::BadEscape(n),
+            PairError::Value(PercentError::NotUtf8) => ResourceAttributeError::NotUtf8(n),
+        },
+        |_, _| Ok(()),
+        |_, _| Ok(()),
+    )
 }

@@ -12,13 +12,13 @@
 use std::collections::HashMap;
 use std::mem;
 
-use opentelemetry_proto::tonic::common::v1::{AnyValue, InstrumentationScope, KeyValue, any_value};
+use opentelemetry_proto::tonic::common::v1::{InstrumentationScope, KeyValue};
 use opentelemetry_proto::tonic::metrics::v1::{
     HistogramDataPoint, NumberDataPoint, number_data_point,
 };
 use prost::Message;
 
-use super::resource::Resource;
+use super::resource::{Resource, string_attribute};
 use super::winners::Winners;
 use crate::definition::Kind;
 use crate::snapshot::{Exported, Labels, Position, SampleRef, Snapshot};
@@ -312,13 +312,7 @@ impl Point {
 fn attributes(labels: Labels<'_>) -> Vec<KeyValue> {
     labels
         .iter()
-        .map(|(name, value)| KeyValue {
-            key: name.to_owned(),
-            value: Some(AnyValue {
-                value: Some(any_value::Value::StringValue(value.to_owned())),
-            }),
-            key_strindex: 0,
-        })
+        .map(|(name, value)| string_attribute(name, value))
         .collect()
 }
 
@@ -702,33 +696,17 @@ impl<'a> Out<'a> {
     /// A tag and the length of what follows.
     fn tagged(&mut self, tag: u8, len: usize) {
         self.put(&[tag]);
-        let (bytes, n) = varint(len);
-        self.put(bytes.get(..n).unwrap_or_default());
+        let mut dst = self.take(prost::length_delimiter_len(len));
+        self.failed |= prost::encode_length_delimiter(len, &mut dst).is_err();
     }
-}
-
-/// A varint of up to 10 bytes, and its length.
-fn varint(n: usize) -> ([u8; 10], usize) {
-    let mut n = u64::try_from(n).unwrap_or(u64::MAX);
-    let mut bytes = [0_u8; 10];
-    let mut len = 0_usize;
-    for slot in &mut bytes {
-        let low = u8::try_from(n & 0x7f).unwrap_or(0);
-        n >>= 7;
-        len = len.saturating_add(1);
-        if n == 0 {
-            *slot = low;
-            break;
-        }
-        *slot = low | 0x80;
-    }
-    (bytes, len)
 }
 
 /// The size of a field with `len` bytes of content, tag and length included.
 /// The tags of this module take one byte.
 fn field_len(len: usize) -> usize {
-    1_usize.saturating_add(varint(len).1).saturating_add(len)
+    1_usize
+        .saturating_add(prost::length_delimiter_len(len))
+        .saturating_add(len)
 }
 
 /// The size of a string field, 0 for an empty string.
