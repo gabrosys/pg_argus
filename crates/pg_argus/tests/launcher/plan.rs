@@ -87,6 +87,8 @@ pub(super) fn cluster(standby: bool, dir: &Path, conf: &[&str]) -> Cluster {
     let mut lines = vec![
         "pg_argus.plan_interval = 1s",
         "pg_argus.default_interval = 1s",
+        // The built-ins of tests/builtin.rs would add jobs to every plan here.
+        "pg_argus.builtin_metrics = off",
         files.as_str(),
     ];
     lines.extend_from_slice(conf);
@@ -344,10 +346,14 @@ fn a_superuser_role_plans_nothing() {
     wait_observed(server, "the query exported", |t| exported(t, "q"));
     sql(server, "ALTER ROLE argus_monitor SUPERUSER");
     let text = wait_observed(server, "no job", |t| jobs(t).is_empty());
+    // Self-metrics only (tests/builtin.rs checks their names).
     let all: Vec<&str> = text.lines().filter(|l| l.starts_with("series ")).collect();
-    assert_eq!(
-        all,
-        ["series argus_self_check  argus_self_check {check=superuser} 1 start=0"],
+    assert!(
+        all.iter().all(|l| l.split(' ').nth(2) == Some("")),
+        "{text}"
+    );
+    assert!(
+        all.contains(&"series argus_self_check  argus_self_check {check=superuser} 1 start=0"),
         "{text}"
     );
     sql(server, "ALTER ROLE argus_monitor NOSUPERUSER");

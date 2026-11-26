@@ -19,11 +19,12 @@ use std::time::Duration;
 
 use argus_core::clock::Mono;
 use argus_core::convert::LabelSet;
-use argus_core::definition::{CompileOptions, Kind, MetricDef};
+use argus_core::definition::{self as definition, CompileOptions, QueryFile};
 use argus_core::files::{FileSet, QueryTable};
 use argus_core::pattern::Pattern;
 use argus_core::plan::{self, Connect, Job, Plan, Schedule, Settings, SkipReason, Start};
-use argus_core::result::{Dropped, RunResult, SampleValue, Series};
+use argus_core::result::{RunResult, SampleValue, Series};
+use argus_core::selfmetrics::{self as selfm, Table};
 use argus_core::snapshot::{Applied, EntryKey, QueryDef, Snapshot};
 use argus_core::wire::{JobDef, Outcome, RunDef, RunLimits, SkipReason as WireSkip};
 use pgrx::bgworkers::{BackgroundWorkerBuilder, BgWorkerStartTime};
@@ -31,7 +32,8 @@ use pgrx::pg_sys::panic::CaughtError;
 use pgrx::prelude::*;
 
 use crate::hooks::launcher as hooks;
-use crate::{guc, shmem, signals};
+use crate::selfmetrics::{self, Builtins, Endpoints, Inputs, JobStats, Rounds};
+use crate::{exporter, guc, shmem, signals};
 pub(crate) use catalog::Catalogs;
 use export::ExportState;
 use runs::{Finished, Runs};
@@ -233,11 +235,32 @@ fn pending() -> bool {
 }
 
 /// Self-metric series that planning reserves per job (design section 6.9).
-const SELF_SERIES_PER_JOB: u64 = 8;
+const SELF_SERIES_PER_JOB: u64 = selfmetrics::SERIES_PER_JOB;
 
-/// The key of the launcher's own self-metric entry: no query has an empty
-/// database name.
-const SELF_KEY: &str = "argus_self_check";
+/// The SQL built-ins of design section 6.10.
+const BUILTIN_FILE: &[u8] = include_bytes!("builtin.yaml");
+
+/// The built-in whose failed run reports -1, as CNPG does.
+const SYNC_REPLICAS: &str = "builtin_sync_replicas";
+
+fn bump<K: Ord>(map: &mut BTreeMap<K, u64>, key: K) {
+    let count = map.entry(key).or_default();
+    *count = count.saturating_add(1);
+}
+
+fn unix_seconds() -> f64 {
+    let nanos = runs::unix_nanos();
+    #[expect(clippy::cast_precision_loss, reason = "a sample is a float")]
+    let seconds = nanos as f64 / 1e9;
+    seconds
+}
+
+fn sqlstate_text(outcome: Outcome) -> String {
+    match outcome {
+        Outcome::Error { sqlstate } => format!("error (SQLSTATE {})", selfm::sqlstate(sqlstate)),
+        other => outcome_name(other).to_owned(),
+    }
+}
 
 fn patterns(entries: Vec<String>) -> Vec<Pattern> {
     entries
@@ -319,7 +342,19 @@ pub(crate) struct Launcher {
     schedule: Schedule,
     jobs: Vec<Job>,
     snapshot: Snapshot,
-    self_def: Arc<QueryDef>,
+    builtin: Option<QueryFile>,
+    self_table: Table,
+    builtin_table: Table,
+    prefix: String,
+    stats: BTreeMap<(String, String), JobStats>,
+    loads: BTreeMap<(String, &'static str), u64>,
+    duplicates: u64,
+    rounds: Rounds,
+    text_replaced: u64,
+    endpoints: Endpoints,
+    generation: u64,
+    seen: export::Counts,
+    last_export_success: Option<f64>,
     runs: Runs,
     epoch: u64,
     export: ExportState,
@@ -332,14 +367,21 @@ pub(crate) struct Launcher {
 
 impl Launcher {
     fn new(timer: RoundTimer, epoch: u64) -> Launcher {
-        let self_def = Arc::new(QueryDef::self_metrics(
-            vec![MetricDef {
-                name: SELF_KEY.to_owned(),
-                kind: Kind::Gauge,
-                description: Arc::from("1 when the check fails"),
-            }],
-            vec!["check".to_owned()],
-        ));
+        let mut loads = BTreeMap::new();
+        let builtin = match definition::parse_file(BUILTIN_FILE) {
+            Ok(file) => {
+                loads.insert(("builtin".to_owned(), "ok"), 1);
+                Some(file)
+            }
+            Err(error) => {
+                loads.insert(("builtin".to_owned(), "error"), 1);
+                logged(|| log!("pg_argus: the built-in queries do not load: {error}"));
+                None
+            }
+        };
+        let prefix = guc::text(&guc::METRIC_PREFIX)
+            .to_string_lossy()
+            .into_owned();
         Launcher {
             timer,
             acl_ready: false,
@@ -353,7 +395,19 @@ impl Launcher {
             schedule: Schedule::new(usize_of(guc::count(&guc::MAX_COLLECTORS))),
             jobs: Vec::new(),
             snapshot: Snapshot::new(usize_of(guc::count(&guc::MAX_SERIES_TOTAL))),
-            self_def,
+            builtin,
+            self_table: Table::new(&selfm::self_descs(), ""),
+            builtin_table: Table::new(&selfm::builtin_descs(&prefix), "builtin:"),
+            prefix,
+            stats: BTreeMap::new(),
+            loads,
+            duplicates: 0,
+            rounds: Rounds::default(),
+            text_replaced: 0,
+            endpoints: Endpoints::of(&exporter::resolve()),
+            generation: 0,
+            seen: export::Counts::default(),
+            last_export_success: None,
             runs: Runs::default(),
             epoch,
             export: ExportState::new(epoch, Mono::now()),
@@ -381,7 +435,7 @@ impl Launcher {
 
     #[cfg_attr(
         not(feature = "test-hooks"),
-        expect(dead_code, reason = "the self-metrics read them, from task T9 on")
+        expect(dead_code, reason = "only the test hooks read them")
     )]
     pub(crate) fn jobs(&self) -> &[Job] {
         &self.jobs
@@ -389,7 +443,7 @@ impl Launcher {
 
     #[cfg_attr(
         not(feature = "test-hooks"),
-        expect(dead_code, reason = "the self-metrics read them, from task T9 on")
+        expect(dead_code, reason = "only the test hooks read them")
     )]
     pub(crate) fn outcomes(&self) -> &BTreeMap<(String, String), &'static str> {
         &self.outcomes
@@ -397,7 +451,7 @@ impl Launcher {
 
     #[cfg_attr(
         not(feature = "test-hooks"),
-        expect(dead_code, reason = "the self-metrics read them, from task T9 on")
+        expect(dead_code, reason = "only the test hooks read them")
     )]
     pub(crate) fn counters(&self) -> runs::Counters {
         self.runs.counters
@@ -409,7 +463,19 @@ impl Launcher {
             .into_iter()
             .map(PathBuf::from)
             .collect();
-        let loaded = self.files.refresh(&mut fs::Disk, &entries, Mono::now());
+        let started = Mono::now();
+        let loaded = self.files.refresh(&mut fs::Disk, &entries, started);
+        for path in &loaded.loaded {
+            self.count_load(path.display().to_string(), "ok");
+        }
+        for error in &loaded.errors {
+            self.count_load(error.path.display().to_string(), "error");
+        }
+        if loaded.changed {
+            self.duplicates = self
+                .duplicates
+                .saturating_add(self.files.merged().duplicates);
+        }
         for error in &loaded.log {
             logged(|| {
                 log!(
@@ -429,6 +495,24 @@ impl Launcher {
             catalog::read()
         });
         self.acl_ready = acl_ready.get();
+        let ended = Mono::now();
+        self.rounds.total = self.rounds.total.saturating_add(1);
+        self.rounds.last_ok = result.is_ok();
+        self.rounds.last_seconds = ended.saturating_since(started).as_secs_f64();
+        if result.is_err() {
+            self.rounds.failed = self.rounds.failed.saturating_add(1);
+        }
+        let ok = result.is_ok();
+        let message = result.as_ref().err().map(|f| f.message.clone());
+        let unix = runs::unix_nanos();
+        shmem::update_status(|s| {
+            s.plan_unix_nanos = unix;
+            s.plan_mono_nanos = ended.as_nanos();
+            s.plan_ok = ok;
+            if let Some(message) = &message {
+                shmem::set_error(s, unix, message);
+            }
+        });
         match &result {
             Ok(catalogs) => {
                 self.plan(catalogs);
@@ -485,7 +569,23 @@ impl Launcher {
             exclude_metrics: patterns(guc::list_of(&guc::EXCLUDE_METRICS)),
             max_labels: usize_of(guc::count(&guc::MAX_LABELS_PER_SERIES)),
         };
-        let diff = self.table.reload(&self.files.merged(), &options);
+        let mut merged = self.files.merged();
+        if guc::BUILTIN_METRICS.get()
+            && let Some(file) = &self.builtin
+        {
+            // A query file that defines the same key replaces the built-in.
+            for (key, query) in &file.queries {
+                merged
+                    .queries
+                    .entry(key.clone())
+                    .or_insert_with(|| query.clone());
+            }
+        }
+        if options.prefix != self.prefix {
+            self.builtin_table = Table::new(&selfm::builtin_descs(&options.prefix), "builtin:");
+            self.prefix.clone_from(&options.prefix);
+        }
+        let diff = self.table.reload(&merged, &options);
         let superuser = catalogs.superuser();
         if superuser != self.superuser {
             let role = guc::text(&guc::ROLE);
@@ -534,19 +634,9 @@ impl Launcher {
                 );
             }
         }
-        let key = EntryKey::new(SELF_KEY, "");
-        s.hold(key.clone(), Arc::clone(&self.self_def));
-        let check = RunResult {
-            series: vec![Series {
-                metric: 0,
-                labels: Arc::new(LabelSet::new(["superuser"])),
-                value: SampleValue::Number(if superuser { 1.0 } else { 0.0 }),
-            }],
-            dropped: Dropped::default(),
-            capped_series: None,
-        };
-        let _ = s.apply(&key, &self.self_def.fingerprint, runs::unix_nanos(), check);
         self.outcomes
+            .retain(|(q, d), _| planned.contains_key(&(q.as_str(), d.as_str())));
+        self.stats
             .retain(|(q, d), _| planned.contains_key(&(q.as_str(), d.as_str())));
         self.jobs = plan.jobs;
     }
@@ -565,8 +655,10 @@ impl Launcher {
                     &EntryKey::new(key.0.as_str(), key.1.as_str()),
                     &self.version(&key.0),
                 );
+                self.skip(&key, "no_slot");
                 self.outcomes.insert(key, "skipped no_slot");
             } else {
+                self.skip(&key, "in_progress");
                 self.outcomes.insert(key, "skipped in_progress");
             }
         }
@@ -628,8 +720,9 @@ impl Launcher {
                     let _ = self
                         .snapshot
                         .fail(&EntryKey::new(q.as_str(), start.database.as_str()), v);
-                    self.outcomes
-                        .insert((q.clone(), start.database.clone()), "skipped no_slot");
+                    let key = (q.clone(), start.database.clone());
+                    self.skip(&key, "no_slot");
+                    self.outcomes.insert(key, "skipped no_slot");
                 }
                 self.schedule.finished(start.id, now);
             }
@@ -670,6 +763,19 @@ impl Launcher {
             };
             let key = EntryKey::new(query.as_str(), database);
             let mut name = outcome_name(result.outcome);
+            let stats = self
+                .stats
+                .entry((query.clone(), database.to_owned()))
+                .or_default();
+            let dropped = &result.result.dropped;
+            let d = &mut stats.dropped;
+            d.conversion = d.conversion.saturating_add(dropped.conversion);
+            d.label = d.label.saturating_add(dropped.label);
+            d.label_too_long = d.label_too_long.saturating_add(dropped.label_too_long);
+            d.duplicate = d.duplicate.saturating_add(dropped.duplicate);
+            let capped_series = result.result.capped_series;
+            let series = u64::try_from(result.result.series.len()).unwrap_or(u64::MAX);
+            self.text_replaced = self.text_replaced.saturating_add(result.text_replaced);
             match result.outcome {
                 Outcome::Ok => {
                     let applied =
@@ -677,16 +783,184 @@ impl Launcher {
                             .apply(&key, version, observed_unix_nanos, result.result);
                     if applied == Applied::Capped {
                         name = "capped";
+                        stats.capped = Some(capped_series.unwrap_or(series));
+                    } else {
+                        stats.last_success = Some(unix_seconds());
                     }
                 }
                 Outcome::Skipped(WireSkip::RunBudget) => {}
+                Outcome::Error { .. } | Outcome::Timeout { .. } if query == SYNC_REPLICAS => {
+                    let failed = sync_replicas_failed(&self.table, query);
+                    let _ = self
+                        .snapshot
+                        .apply(&key, version, observed_unix_nanos, failed);
+                }
                 _ => {
                     let _ = self.snapshot.fail(&key, version);
                 }
             }
+            if let Outcome::Capped = result.outcome {
+                stats.capped = Some(capped_series.unwrap_or(series));
+            }
+            match result.outcome {
+                Outcome::Skipped(WireSkip::RunBudget) => {
+                    bump(&mut stats.skips, "run_budget");
+                }
+                Outcome::Skipped(WireSkip::Superuser) => {
+                    bump(&mut stats.skips, "superuser");
+                }
+                _ => {
+                    bump(&mut stats.runs, name);
+                    stats.last_duration = Some(result.duration.as_secs_f64());
+                }
+            }
+            if matches!(
+                result.outcome,
+                Outcome::Error { .. } | Outcome::Timeout { .. } | Outcome::Denied
+            ) {
+                let message = format!(
+                    "query \"{query}\" in database \"{database}\": {}",
+                    sqlstate_text(result.outcome)
+                );
+                let unix = runs::unix_nanos();
+                shmem::update_status(|s| shmem::set_error(s, unix, &message));
+            }
             self.outcomes
                 .insert((query.clone(), database.to_owned()), name);
         }
+    }
+
+    fn count_load(&mut self, source: String, outcome: &'static str) {
+        bump(&mut self.loads, (source, outcome));
+    }
+
+    fn skip(&mut self, key: &(String, String), reason: &'static str) {
+        let stats = self.stats.entry(key.clone()).or_default();
+        bump(&mut stats.skips, reason);
+    }
+
+    /// The checks of `argus_self_check` (design 10.1), true when one fails.
+    fn checks(&self) -> Vec<(&'static str, bool)> {
+        let mut checks = vec![("superuser", self.superuser)];
+        let Some(catalogs) = &self.last else {
+            return checks;
+        };
+        let setting = |name: &str| {
+            catalogs
+                .reported
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, v)| v.as_str())
+        };
+        checks.push(("pg_monitor", !catalogs.role.is_some_and(|r| r.monitor)));
+        for name in ["track_io_timing", "track_wal_io_timing"] {
+            checks.push((name, setting(name) != Some("on")));
+        }
+        checks.push((
+            "track_functions",
+            setting("track_functions") == Some("none"),
+        ));
+        checks
+    }
+
+    /// Writes the self-metrics and the launcher's built-ins into the snapshot.
+    fn publish(&mut self) {
+        let mut intervals: BTreeMap<&str, f64> = BTreeMap::new();
+        for job in &self.jobs {
+            intervals.insert(&job.query, job.interval.as_secs_f64());
+        }
+        let c = self.runs.counters;
+        let e = self.export.counts();
+        let inputs = Inputs {
+            jobs: Some(&self.stats),
+            intervals: intervals
+                .into_iter()
+                .map(|(q, i)| (q.to_owned(), i))
+                .collect(),
+            series: self.snapshot.series_total(),
+            loads: Some(&self.loads),
+            duplicates: self.duplicates,
+            generation: self.generation,
+            hash: selfm::config_hash(self.table.iter().map(|(k, l)| (k, &l.compiled.fingerprint))),
+            checks: self.checks(),
+            exports: [
+                ("ok", e.ok),
+                ("partial", e.partial),
+                ("error", e.error),
+                ("skipped", e.skipped),
+            ],
+            dropped_points: e.dropped_points.saturating_add(shmem::Counters::get(
+                &shmem::COUNTERS.get().undelivered,
+                shmem::Exporter::Metrics,
+            )),
+            last_export_success: self.last_export_success,
+            starts: [
+                ("started", c.started),
+                ("no_slot", c.no_slot),
+                ("failed", c.failed),
+            ],
+            deadlines: [("connect", c.deadline_connect), ("run", c.deadline_run)],
+            exits: [
+                ("0", c.exits.saturating_sub(c.exits_failed)),
+                ("1", c.exits_failed),
+            ],
+            text_replaced: self.text_replaced,
+        };
+        let points = selfmetrics::self_points(&inputs, &self.endpoints);
+        let builtins = if guc::BUILTIN_METRICS.get() && !self.superuser {
+            let last_error = self
+                .outcomes
+                .values()
+                .any(|o| matches!(*o, "error" | "timeout" | "denied"));
+            let version = self
+                .last
+                .as_ref()
+                .and_then(|c| c.server)
+                .map(|s| (s.version.major, s.version.patch));
+            selfmetrics::builtin_points(&Builtins {
+                rounds: self.rounds,
+                version,
+                cluster: &self.endpoints.cluster,
+                last_error,
+            })
+        } else {
+            Vec::new()
+        };
+        let now = runs::unix_nanos();
+        let built = self
+            .self_table
+            .build(points)
+            .into_iter()
+            .chain(self.builtin_table.build(builtins));
+        for b in built {
+            self.snapshot.hold(b.key.clone(), Arc::clone(&b.def));
+            let _ = self
+                .snapshot
+                .apply(&b.key, &b.def.fingerprint, now, b.result);
+        }
+    }
+
+    /// Records an export that ended in this wake, for the status and 10.1.
+    fn exported(&mut self) {
+        let now = self.export.counts();
+        let before = std::mem::replace(&mut self.seen, now);
+        let outcome = if now.ok > before.ok {
+            self.last_export_success = Some(unix_seconds());
+            shmem::ExportOutcome::Ok
+        } else if now.partial > before.partial {
+            shmem::ExportOutcome::Partial
+        } else if now.error > before.error {
+            shmem::ExportOutcome::Error
+        } else {
+            return;
+        };
+        let unix = runs::unix_nanos();
+        shmem::update_status(|s| {
+            let [metrics, _] = &mut s.export_unix_nanos;
+            *metrics = unix;
+            let [metrics, _] = &mut s.export_outcome;
+            *metrics = outcome;
+        });
     }
 
     /// The next event besides a signal: a round, a start, a deadline.
@@ -709,8 +983,9 @@ impl Launcher {
                 // SAFETY: on the process's only thread, outside a
                 // transaction, as every backend does after SIGHUP.
                 unsafe { pg_sys::ProcessConfigFile(pg_sys::GucContext::PGC_SIGHUP) };
-                shmem::new_generation();
+                self.generation = shmem::new_generation();
                 self.export.configure();
+                self.endpoints = Endpoints::of(&exporter::resolve());
                 hooks::reloaded();
                 next_round = Mono::now();
             }
@@ -735,8 +1010,11 @@ impl Launcher {
             self.work();
             // Only the launcher that the block names offers requests: a test
             // launcher may have taken its place.
+            self.publish();
             let export = if shmem::published(self.epoch) {
-                self.export.wake(&self.snapshot, Mono::now())
+                let export = self.export.wake(&self.snapshot, Mono::now());
+                self.exported();
+                export
             } else {
                 None
             };
@@ -745,6 +1023,29 @@ impl Launcher {
             let wake = self.next_wake(next_round).min(export.unwrap_or(next_round));
             sleep(hooks::tick(wake.saturating_since(Mono::now())));
         }
+    }
+}
+
+/// `sync_replicas{value="observed"}` -1, as CNPG reports a failed count.
+fn sync_replicas_failed(table: &QueryTable, query: &str) -> RunResult {
+    let metric = table
+        .get(query)
+        .and_then(|l| {
+            l.compiled
+                .metrics
+                .iter()
+                .position(|m| m.name.ends_with("_sync_replicas"))
+        })
+        .and_then(|i| u32::try_from(i).ok())
+        .unwrap_or(0);
+    RunResult {
+        series: vec![Series {
+            metric,
+            labels: Arc::new(LabelSet::new(["observed"])),
+            value: SampleValue::Number(-1.0),
+        }],
+        dropped: argus_core::result::Dropped::default(),
+        capped_series: None,
     }
 }
 

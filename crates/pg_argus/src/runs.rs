@@ -109,6 +109,11 @@ impl Run {
         Poll::Done(self.finish())
     }
 
+    /// Every job sent its end marker: the collector exits with code 0.
+    pub(crate) fn complete(&self) -> bool {
+        self.ended.iter().all(|ended| *ended)
+    }
+
     /// The results and the end markers received.
     #[cfg_attr(
         not(feature = "test-hooks"),

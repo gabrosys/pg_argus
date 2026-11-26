@@ -17,10 +17,6 @@ pub(crate) struct Catalogs {
     pub(crate) role: Option<RoleCheck>,
     pub(crate) server: Option<Server>,
     /// The settings that the built-in metrics report (step 2).
-    #[cfg_attr(
-        not(feature = "test-hooks"),
-        expect(dead_code, reason = "the built-in metrics read it, from task T9 on")
-    )]
     pub(crate) reported: Vec<(&'static str, String)>,
 }
 
@@ -36,10 +32,6 @@ impl Catalogs {
 pub(crate) struct RoleCheck {
     pub(crate) superuser: bool,
     pub(crate) superuser_privileges: bool,
-    #[cfg_attr(
-        not(feature = "test-hooks"),
-        expect(dead_code, reason = "the self-checks read it, from task T9 on")
-    )]
     pub(crate) monitor: bool,
 }
 

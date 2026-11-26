@@ -53,6 +53,8 @@ pub(crate) struct Counters {
     pub(crate) deadline_connect: u64,
     pub(crate) deadline_run: u64,
     pub(crate) exits: u64,
+    /// Exits with code 1: a collector that did not end every job.
+    pub(crate) exits_failed: u64,
 }
 
 struct Active {
@@ -143,6 +145,9 @@ impl Runs {
             let handle = a.run.worker() as usize;
             RUNNING.with(|r| r.borrow_mut().retain(|h| *h != handle));
             let connected = a.run.connected().is_some();
+            if a.terminated || !a.run.complete() {
+                self.counters.exits_failed = self.counters.exits_failed.saturating_add(1);
+            }
             a.run.close();
             self.counters.exits = self.counters.exits.saturating_add(1);
             // A collector that ends before it connects to a database kept

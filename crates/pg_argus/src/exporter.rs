@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::Relaxed};
 use std::time::Duration;
 
-use argus_core::clock::{Deadline, SystemClock};
+use argus_core::clock::{Deadline, Mono, SystemClock};
 use argus_core::export::{Condition, Log, Totals};
 use argus_core::handoff::Outcome;
 use argus_core::http::client::{Client, ClientOptions, Compression};
@@ -389,6 +389,7 @@ impl Worker {
 
     fn send(&mut self, payload: &[u8], items: u64, deadline: Deadline) -> Outcome {
         hooks::at(hooks::Stage::Send);
+        let started = Mono::now();
         let body = hooks::body(payload);
         let mut totals = Totals::default();
         // A headers file that cannot be used fails the request unsent.
@@ -483,6 +484,17 @@ impl Worker {
         }
         let outcome = totals.outcome(items);
         self.account(&totals, outcome, items);
+        let failed = matches!(outcome, Outcome::Rejected | Outcome::Failed);
+        // A request that the endpoint took was answered with 200 (OTLP/HTTP).
+        let status = if failed {
+            totals.last_status().unwrap_or(0)
+        } else {
+            200
+        };
+        let [metrics, _] = &shmem::COUNTERS.get().durations;
+        let [ok, error] = metrics;
+        let cell = if failed { error } else { ok };
+        cell.observe(Mono::now().saturating_since(started), status);
         outcome
     }
 

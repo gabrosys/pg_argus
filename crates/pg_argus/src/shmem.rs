@@ -120,6 +120,40 @@ pub(crate) struct Counters {
     /// `otel.sdk.exporter.*.exported` without and with `error.type`.
     pub(crate) exported: [AtomicU64; 2],
     pub(crate) not_exported: [AtomicU64; 2],
+    /// `otel.sdk.exporter.operation.duration`, by exporter and by success (0)
+    /// or failure (1).
+    pub(crate) durations: [[Durations; 2]; 2],
+}
+
+/// The bounds of the duration histogram, in seconds.
+pub(crate) const DURATION_BOUNDS: [f64; 14] = [
+    0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0,
+];
+
+#[derive(Debug, Default)]
+pub(crate) struct Durations {
+    pub(crate) buckets: [AtomicU64; 15],
+    pub(crate) sum_nanos: AtomicU64,
+    pub(crate) count: AtomicU64,
+    /// The HTTP status of the last operation, 0 for none.
+    pub(crate) status: AtomicU64,
+}
+
+impl Durations {
+    pub(crate) fn observe(&self, length: std::time::Duration, status: u16) {
+        let seconds = length.as_secs_f64();
+        let bucket = DURATION_BOUNDS
+            .iter()
+            .position(|b| seconds <= *b)
+            .unwrap_or(DURATION_BOUNDS.len());
+        if let Some(cell) = self.buckets.get(bucket) {
+            cell.fetch_add(1, Relaxed);
+        }
+        let nanos = u64::try_from(length.as_nanos()).unwrap_or(u64::MAX);
+        self.sum_nanos.fetch_add(nanos, Relaxed);
+        self.count.fetch_add(1, Relaxed);
+        self.status.store(u64::from(status), Relaxed);
+    }
 }
 
 impl Counters {
@@ -157,6 +191,7 @@ pub(crate) static COUNTERS: PgAtomic<Counters> = unsafe { PgAtomic::new(c"pg_arg
 pub(crate) fn init() {
     pg_shmem_init!(BLOCK = Block::new());
     pg_shmem_init!(COUNTERS);
+    pg_shmem_init!(STATUS = Status::new());
     crate::hooks::handoff::init_shmem();
 }
 
@@ -529,4 +564,111 @@ impl Attached {
         // SAFETY: `seg` is mapped, and this consumes the only owner.
         unsafe { pg_sys::dsm_detach(self.seg) }
     }
+}
+
+/// What `argus.status()` reports besides the processes (design 10.3); the
+/// launcher writes it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Status {
+    /// The end of the last planning round, by both clocks; 0 for none.
+    pub(crate) plan_unix_nanos: u64,
+    pub(crate) plan_mono_nanos: u64,
+    pub(crate) plan_ok: bool,
+    /// The end of the last export of each signal and its outcome.
+    pub(crate) export_unix_nanos: [u64; 2],
+    pub(crate) export_outcome: [ExportOutcome; 2],
+    pub(crate) error_unix_nanos: u64,
+    pub(crate) error_len: usize,
+    pub(crate) error: [u8; ERROR_BYTES],
+}
+
+pub(crate) const ERROR_BYTES: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExportOutcome {
+    None,
+    Ok,
+    Partial,
+    Error,
+}
+
+impl ExportOutcome {
+    pub(crate) fn name(self) -> Option<&'static str> {
+        match self {
+            ExportOutcome::None => None,
+            ExportOutcome::Ok => Some("ok"),
+            ExportOutcome::Partial => Some("partial"),
+            ExportOutcome::Error => Some("error"),
+        }
+    }
+}
+
+impl Status {
+    const fn new() -> Status {
+        Status {
+            plan_unix_nanos: 0,
+            plan_mono_nanos: 0,
+            plan_ok: false,
+            export_unix_nanos: [0; 2],
+            export_outcome: [ExportOutcome::None; 2],
+            error_unix_nanos: 0,
+            error_len: 0,
+            error: [0; ERROR_BYTES],
+        }
+    }
+
+    pub(crate) fn error(&self) -> Option<&str> {
+        let bytes = self.error.get(..self.error_len)?;
+        (!bytes.is_empty()).then(|| std::str::from_utf8(bytes).unwrap_or_default())
+    }
+}
+
+// SAFETY: plain data without a pointer.
+unsafe impl PGRXSharedMemory for Status {}
+
+// SAFETY: as for BLOCK, with a name of its own.
+pub(crate) static STATUS: PgLwLock<Status> = unsafe { PgLwLock::new(c"pg_argus status") };
+
+/// `f` must not allocate, raise or wait.
+pub(crate) fn update_status(f: impl FnOnce(&mut Status)) {
+    f(&mut STATUS.exclusive());
+}
+
+pub(crate) fn status() -> Status {
+    *STATUS.share()
+}
+
+/// Cut at a character boundary to the bytes that fit.
+pub(crate) fn set_error(status: &mut Status, unix_nanos: u64, message: &str) {
+    let mut len = message.len().min(ERROR_BYTES);
+    while !message.is_char_boundary(len) {
+        len = len.saturating_sub(1);
+    }
+    let bytes = message.as_bytes().get(..len).unwrap_or_default();
+    if let Some(dst) = status.error.get_mut(..len) {
+        dst.copy_from_slice(bytes);
+    }
+    status.error_len = len;
+    status.error_unix_nanos = unix_nanos;
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Processes {
+    pub(crate) launcher_pid: i32,
+    pub(crate) exporter_pids: [i32; 2],
+    pub(crate) exporter_busy: [bool; 2],
+    pub(crate) generation: u64,
+}
+
+pub(crate) fn processes() -> Processes {
+    with_block(|block| {
+        let busy = |e: &ExporterEntry| e.slot.state() != SlotState::Free;
+        let [metrics, logs] = &block.exporters;
+        Processes {
+            launcher_pid: block.launcher.pid,
+            exporter_pids: [metrics.process.pid, logs.process.pid],
+            exporter_busy: [busy(metrics), busy(logs)],
+            generation: block.generation,
+        }
+    })
 }

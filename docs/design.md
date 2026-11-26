@@ -448,7 +448,7 @@ With `pg_argus.builtin_metrics = on`, pg_argus adds the portable part of CNPG's 
 | Metric | Source | Runs in |
 |---|---|---|
 | `<prefix>_collector_up{cluster}` | 1 when the last planning round succeeded, else 0. Not reported while `pg_argus.role` is a superuser. `cluster` as below. | launcher |
-| `<prefix>_collector_postgres_version{full, cluster}` | The value is the number `major.minor` (18.7 for 18.7), which CNPG computes as major plus patch; `full` is the same text; `cluster` comes from `CLUSTER_NAME`, else the `cluster_name` setting | launcher |
+| `<prefix>_collector_postgres_version{full, cluster}` | The value is the number `major.minor` (18.7 for 18.7), which CNPG computes as major plus patch; `full` is the same text; `cluster` comes from `CLUSTER_NAME`, else the `cluster_name` setting. As in CNPG, the value is the text `major.minor` parsed as a float, so 18.10 is reported as 18.1 while `full` stays `18.10`. | launcher |
 | `<prefix>_collector_lo_pages{datname}` | `pg_largeobject` pages | every database (`*`) |
 | `<prefix>_collector_pg_wal{value=count,size,min,max,keep,slots_max}` | `pg_ls_waldir()` files whose whole name matches `^[0-9A-F]{24}$`, and WAL settings | default database |
 | `<prefix>_collector_pg_wal_archive_status{value=ready,done}` | `pg_ls_archive_statusdir()` | default database |

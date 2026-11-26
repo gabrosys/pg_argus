@@ -1,0 +1,130 @@
+# The SQL built-ins of design section 6.10, in CNPG's format. The SQL
+# reproduces CNPG at 1a61c1ac: pg_collector.go, wal.go and probes.go of
+# pkg/management/postgres.
+
+collector:
+  query: |
+    SELECT pg_catalog.current_database() as datname, relpages as lo_pages
+    FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON (n.oid = c.relnamespace)
+    WHERE n.nspname = 'pg_catalog' AND c.relname = 'pg_largeobject';
+  target_databases:
+    - '*'
+  metrics:
+    - datname:
+        usage: LABEL
+        description: Name of the database
+    - lo_pages:
+        usage: GAUGE
+        description: Estimated number of pages in the pg_largeobject table
+
+# A NULL setting is 0; min, max, keep and slots_max are megabytes over the
+# segment size, slots_max NaN when max_slot_wal_keep_size is -1.
+builtin_pg_wal:
+  name: collector
+  query: |
+    WITH s AS (
+      SELECT
+        COALESCE(max(setting::float8) FILTER (WHERE name = 'wal_segment_size'), 0) AS seg,
+        COALESCE(max(setting::float8) FILTER (WHERE name = 'min_wal_size'), 0) AS min_size,
+        COALESCE(max(setting::float8) FILTER (WHERE name = 'max_wal_size'), 0) AS max_size,
+        COALESCE(max(setting::float8) FILTER (WHERE name = 'wal_keep_size'), 0) AS keep_size,
+        COALESCE(max(setting::float8) FILTER (WHERE name = 'max_slot_wal_keep_size'), 0) AS slots
+      FROM pg_catalog.pg_settings
+      WHERE name IN ('wal_segment_size', 'min_wal_size', 'max_wal_size', 'wal_keep_size', 'max_slot_wal_keep_size')
+    ), c AS (
+      SELECT count(*)::float8 AS n FROM pg_catalog.pg_ls_waldir() WHERE name ~ '^[0-9A-F]{24}$'
+    )
+    SELECT v.value, v.pg_wal FROM s, c, LATERAL (VALUES
+      ('count', c.n),
+      ('size', c.n * s.seg),
+      ('min', s.min_size * 1048576 / s.seg),
+      ('max', s.max_size * 1048576 / s.seg),
+      ('keep', s.keep_size * 1048576 / s.seg),
+      ('slots_max', CASE WHEN s.slots = -1 THEN 'NaN'::float8 ELSE s.slots * 1048576 / s.seg END)
+    ) AS v(value, pg_wal)
+  metrics:
+    - value:
+        usage: LABEL
+        description: count, size, min, max, keep or slots_max
+    - pg_wal:
+        usage: GAUGE
+        description: Total size in bytes of WAL segments in the 'pg_wal' directory computed as (wal_segment_size * count)
+
+builtin_pg_wal_archive_status:
+  name: collector
+  query: |
+    SELECT v.value, v.pg_wal_archive_status
+    FROM (
+      SELECT count(*) FILTER (WHERE name LIKE '%.ready') AS ready,
+             count(*) FILTER (WHERE name LIKE '%.done') AS done
+      FROM pg_catalog.pg_ls_archive_statusdir()
+    ) a, LATERAL (VALUES ('ready', a.ready), ('done', a.done)) AS v(value, pg_wal_archive_status)
+  metrics:
+    - value:
+        usage: LABEL
+        description: ready or done
+    - pg_wal_archive_status:
+        usage: GAUGE
+        description: Number of WAL segments in the 'pg_wal/archive_status' directory (ready, done)
+
+# stats_reset as Go's time.RFC3339Nano in UTC, '-infinity' when NULL.
+builtin_wal:
+  name: collector
+  query: |
+    SELECT wal_records, wal_fpi, wal_bytes, wal_buffers_full,
+      COALESCE(regexp_replace(to_char(stats_reset AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US'), '\.?0+$', '') || 'Z', '-infinity') AS stats_reset
+    FROM pg_catalog.pg_stat_wal
+  metrics:
+    - wal_records:
+        usage: GAUGE
+        description: Total number of WAL records generated. Only available on PG 14+
+    - wal_fpi:
+        usage: GAUGE
+        description: Total number of WAL full page images generated. Only available on PG 14+
+    - wal_bytes:
+        usage: GAUGE
+        description: Total amount of WAL generated in bytes. Only available on PG 14+
+    - wal_buffers_full:
+        usage: GAUGE
+        description: Number of times WAL data was written to disk because WAL buffers became full. Only available on PG 14+
+    - stats_reset:
+        usage: LABEL
+        description: Time at which these statistics were last reset
+
+builtin_wal_io:
+  name: collector
+  runonserver: "<18.0.0"
+  query: |
+    SELECT wal_write, wal_sync, wal_write_time, wal_sync_time,
+      COALESCE(regexp_replace(to_char(stats_reset AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US'), '\.?0+$', '') || 'Z', '-infinity') AS stats_reset
+    FROM pg_catalog.pg_stat_wal
+  metrics:
+    - wal_write:
+        usage: GAUGE
+        description: Number of times WAL buffers were written out to disk via XLogWrite request. Only available on PG 14 to 17.
+    - wal_sync:
+        usage: GAUGE
+        description: Number of times WAL files were synced to disk via issue_xlog_fsync request (if fsync is on and wal_sync_method is either fdatasync, fsync or fsync_writethrough, otherwise zero). Only available on PG 14 to 17.
+    - wal_write_time:
+        usage: GAUGE
+        description: Total amount of time spent writing WAL buffers to disk via XLogWrite request, in milliseconds (if track_wal_io_timing is enabled, otherwise zero). Only available on PG 14 to 17.
+    - wal_sync_time:
+        usage: GAUGE
+        description: Total amount of time spent syncing WAL files to disk via issue_xlog_fsync request, in milliseconds (if track_wal_io_timing is enabled, fsync is on, and wal_sync_method is either fdatasync, fsync or fsync_writethrough, otherwise zero). Only available on PG 14 to 17.
+    - stats_reset:
+        usage: LABEL
+        description: Time at which these statistics were last reset
+
+builtin_sync_replicas:
+  name: collector
+  primary: true
+  query: |
+    SELECT 'observed' AS value, count(*) AS sync_replicas
+    FROM pg_catalog.pg_stat_replication WHERE sync_state IN ('sync', 'quorum')
+  metrics:
+    - value:
+        usage: LABEL
+        description: observed
+    - sync_replicas:
+        usage: GAUGE
+        description: Number of standbys currently attached as synchronous

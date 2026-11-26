@@ -23,8 +23,10 @@ mod job;
 mod launcher;
 mod runs;
 mod segment;
+mod selfmetrics;
 mod shmem;
 mod signals;
+mod status;
 #[cfg(feature = "test-hooks")]
 mod test_hooks;
 #[cfg(feature = "test-hooks")]
