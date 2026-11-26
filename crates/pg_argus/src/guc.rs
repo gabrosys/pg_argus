@@ -1,19 +1,12 @@
-//! Settings.
-//!
-//! A check or assign hook runs in the postmaster too, at each reload, where an
-//! error or a failed allocation ends the server. A hook of this crate
-//! therefore makes no Rust allocation, reads no `GucSetting`, uses no
-//! `GucCheckError` and never raises. pgrx defines a setting without hooks by
-//! passing no hook at all.
+//! Settings. A check or assign hook also runs in the postmaster, where an
+//! error or a failed allocation ends the server: it must not allocate or raise.
 #![expect(unsafe_code, reason = "calls PostgreSQL")]
 
 use pgrx::guc::{GucContext, GucFlags, GucRegistry, GucSetting};
 use pgrx::pg_sys;
 
-/// `pg_argus.enabled`: planning and export run.
 pub(crate) static ENABLED: GucSetting<bool> = GucSetting::<bool>::new(true);
 
-/// Defines the settings and reserves the prefix.
 pub(crate) fn register() {
     GucRegistry::define_bool_guc(
         c"pg_argus.enabled",

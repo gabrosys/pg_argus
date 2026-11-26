@@ -1,35 +1,18 @@
-//! Close-on-exec for every descriptor above 2 (design section 9.1).
-//!
-//! PostgreSQL opens its own descriptors close-on-exec, but one that the
-//! postmaster inherited from its starter, or that another library opened,
-//! may not be, and a lookup child would inherit it. `close_range` with
-//! `CLOSE_RANGE_CLOEXEC` (Linux 5.11) sets the flag on all of them in one
-//! call; when it fails, with ENOSYS or EPERM for example, the flag is set
-//! with `fcntl` on each descriptor listed in `/proc/self/fd`. rustix 1.1.6 has
-//! no `close_range`, so this calls the system call through `libc`.
+//! Close-on-exec for every descriptor above 2 (design section 9.1): one that
+//! the postmaster inherited, or another library opened, would reach a child.
 
 use std::fs;
 use std::io;
 use std::path::Path;
 
-/// How the flags were set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Method {
-    /// One `close_range` call.
     CloseRange,
-    /// `fcntl` on each listed descriptor, after `close_range` failed.
     Listing,
 }
 
-/// The first descriptor that is not standard input, output or error.
 const FIRST: u32 = 3;
 
-/// Sets close-on-exec on every descriptor above 2.
-///
-/// # Errors
-///
-/// The text for the log when both ways failed: the listing could not be
-/// read or one `fcntl` failed. No lookup child starts then.
 pub(crate) fn close_on_exec() -> Result<Method, String> {
     if let Some(result) = crate::hooks::exporter::close_on_exec() {
         return result;
@@ -37,8 +20,8 @@ pub(crate) fn close_on_exec() -> Result<Method, String> {
     close_on_exec_with(close_range, Path::new("/proc/self/fd"))
 }
 
-/// [`close_on_exec`] with the system call and the directory of the listing
-/// given, so that a test can make each fail.
+/// The system call and the listing are parameters, so that a test can make
+/// each fail.
 pub(crate) fn close_on_exec_with(
     close_range: fn() -> io::Result<()>,
     listing: &Path,
@@ -56,8 +39,7 @@ pub(crate) fn close_on_exec_with(
     })
 }
 
-/// The text of an error as PostgreSQL's `%m` gives it: `strerror` alone,
-/// without the "(os error N)" of Rust.
+/// As PostgreSQL's `%m` gives it, without Rust's "(os error N)".
 pub(crate) fn os_text(error: &io::Error) -> String {
     let Some(code) = error.raw_os_error() else {
         return error.to_string();
@@ -72,7 +54,7 @@ pub(crate) fn os_text(error: &io::Error) -> String {
     }
 }
 
-/// `close_range(3, ~0, CLOSE_RANGE_CLOEXEC)`.
+/// Through `libc`: rustix 1.1.6 has no `close_range`.
 pub(crate) fn close_range() -> io::Result<()> {
     // SAFETY: close_range only changes the flags of this process's
     // descriptors and reads no memory.
@@ -91,7 +73,6 @@ pub(crate) fn close_range() -> io::Result<()> {
     }
 }
 
-/// Sets the flag on each descriptor above 2 that `listing` names.
 fn by_listing(listing: &Path) -> io::Result<()> {
     for entry in fs::read_dir(listing)? {
         let name = entry?.file_name();

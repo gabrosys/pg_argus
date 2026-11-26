@@ -1,14 +1,5 @@
-//! Shared memory block and the hand-off slots (design section 3.4).
-//!
-//! [`BLOCK`] is the structure under the LWLock of the tranche `pg_argus`;
-//! [`COUNTERS`] holds atomics read without it. Only this module takes the
-//! lock, and nothing here allocates, formats, logs or panics: the lints of
-//! `clippy.toml` are denied below. Latches are set after the release.
-//!
-//! A process that catches an ERROR outside a transaction may still hold the
-//! lock: PostgreSQL's error recovery resets the interrupt holdoff, after
-//! which the guard of pgrx skips its release. Such a process calls
-//! [`release_after_caught_error`], or ends.
+//! Shared memory block and the hand-off slots (design section 3.4). Only this
+//! module takes the LWLock, so the lints of `clippy.toml` are denied here.
 #![deny(
     clippy::disallowed_methods,
     clippy::disallowed_macros,
@@ -34,15 +25,11 @@ use argus_core::handoff::{Failed, Outcome, RequestKey, Slot, SlotState};
 use pgrx::prelude::*;
 use pgrx::{PGRXSharedMemory, PgAtomic, PgLwLock, pg_shmem_init};
 
-/// Name of the structure and of the LWLock tranche.
 const NAME: &std::ffi::CStr = c"pg_argus";
 
-/// An exporter, and the index of its slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Exporter {
-    /// The metrics exporter.
     Metrics = 0,
-    /// The logs exporter.
     Logs = 1,
 }
 
@@ -56,7 +43,6 @@ impl Exporter {
     }
 }
 
-/// A process of the block: no PID is 0.
 #[derive(Debug, Clone, Copy)]
 struct Process {
     pid: i32,
@@ -69,7 +55,6 @@ impl Process {
         latch: std::ptr::null_mut(),
     };
 
-    /// The calling process.
     fn me() -> Process {
         // SAFETY: both are set when the process starts, before this library
         // runs, and only its single thread writes them.
@@ -88,10 +73,8 @@ struct ExporterEntry {
     slot: Slot,
 }
 
-/// The structure under the LWLock.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Block {
-    /// The epoch of the newest launcher; the first has epoch 1.
     epoch: u64,
     launcher: Process,
     exporters: [ExporterEntry; 2],
@@ -110,7 +93,6 @@ impl Block {
     }
 
     fn entry(&mut self, exporter: Exporter) -> &mut ExporterEntry {
-        // The array has one entry per variant, indexed by its discriminant.
         let [metrics, logs] = &mut self.exporters;
         match exporter {
             Exporter::Metrics => metrics,
@@ -127,21 +109,14 @@ impl Block {
 // process a spurious wake and nothing else.
 unsafe impl PGRXSharedMemory for Block {}
 
-/// Counters of the hand-off, per exporter, read without the lock.
 #[derive(Debug, Default)]
 pub(crate) struct Counters {
-    /// Requests that the launcher failed because no exporter ran.
     pub(crate) failed_by_launcher: [AtomicU64; 2],
-    /// Requests of a dead exporter that its successor failed.
     pub(crate) failed_by_new_exporter: [AtomicU64; 2],
-    /// Points or records an exporter did not deliver: left unsent at the
-    /// deadline, alone above the size limit, refused alone, or dropped with
-    /// a request (`argus_self_export_dropped_points_total`, design 10.1).
     pub(crate) undelivered: [AtomicU64; 2],
 }
 
 impl Counters {
-    /// The value of `counter` for `exporter`.
     pub(crate) fn get(counter: &[AtomicU64; 2], exporter: Exporter) -> u64 {
         Self::cell(counter, exporter).load(Relaxed)
     }
@@ -150,7 +125,6 @@ impl Counters {
         Self::add_n(counter, exporter, 1);
     }
 
-    /// Adds `n` to `counter` for `exporter`.
     pub(crate) fn add_n(counter: &[AtomicU64; 2], exporter: Exporter, n: u64) {
         Self::cell(counter, exporter).fetch_add(n, Relaxed);
     }
@@ -174,22 +148,17 @@ pub(crate) static BLOCK: PgLwLock<Block> = unsafe { PgLwLock::new(NAME) };
 // SAFETY: as for BLOCK, with a name of its own.
 pub(crate) static COUNTERS: PgAtomic<Counters> = unsafe { PgAtomic::new(c"pg_argus counters") };
 
-/// Requests the shared memory, through `shmem_request_hook` and
-/// `shmem_startup_hook`, each chained to the one before. Called from
-/// `_PG_init` while the postmaster preloads the library.
 pub(crate) fn init() {
     pg_shmem_init!(BLOCK = Block::new());
     pg_shmem_init!(COUNTERS);
     crate::hooks::handoff::init_shmem();
 }
 
-/// Runs `f` under the lock in exclusive mode. `f` must not allocate, raise or
-/// wait.
+/// `f` must not allocate, raise or wait.
 fn with_block<R>(f: impl FnOnce(&mut Block) -> R) -> R {
     f(&mut BLOCK.exclusive())
 }
 
-/// What the test hooks read of the block, in one hold of the lock.
 #[cfg(feature = "test-hooks")]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Snapshot {
@@ -199,7 +168,6 @@ pub(crate) struct Snapshot {
     pub(crate) epoch: u64,
 }
 
-/// The block as the test hooks see it, for `exporter`.
 #[cfg(feature = "test-hooks")]
 pub(crate) fn snapshot(exporter: Exporter) -> Snapshot {
     with_block(|block| {
@@ -215,14 +183,11 @@ pub(crate) fn snapshot(exporter: Exporter) -> Snapshot {
     })
 }
 
-/// Runs `f` while this process holds the lock, for the test of an ERROR
-/// raised under it.
 #[cfg(feature = "test-hooks")]
 pub(crate) fn under_lock(f: fn()) {
     with_block(|_| f());
 }
 
-/// Whether this process holds the lock.
 pub(crate) fn lock_held_by_me() -> bool {
     // SAFETY: the tranche was requested in shmem_request_hook, so the lookup
     // finds it in every process of the server, and its lock lives in the main
@@ -233,8 +198,8 @@ pub(crate) fn lock_held_by_me() -> bool {
     }
 }
 
-/// Releases every LWLock of this process, after an ERROR was caught outside
-/// a transaction. Within a transaction its abort does the same.
+/// After an ERROR caught outside a transaction: error recovery resets the
+/// interrupt holdoff, so pgrx's guard skips the release of the LWLock.
 pub(crate) fn release_after_caught_error() {
     // SAFETY: called on the process's only thread, outside a critical
     // section; LWLockReleaseAll holds interrupts around each release itself.
@@ -255,21 +220,15 @@ fn register_exit(callback: unsafe extern "C-unwind" fn(c_int, pg_sys::Datum), ar
     unsafe { pg_sys::before_shmem_exit(Some(callback), pg_sys::Datum::from(arg)) }
 }
 
-/// Wakes the launcher.
 pub(crate) fn wake_launcher() {
     set_latch(with_block(|block| block.launcher.latch));
 }
 
-/// Wakes `exporter`.
 pub(crate) fn wake_exporter(exporter: Exporter) {
     set_latch(with_block(|block| block.entry(exporter).process.latch));
 }
 
-// ---------------------------------------------------------------- launcher
-
-/// Starts a launcher: registers the exit callback, then, in one hold of the
-/// lock, increments the epoch and publishes the PID and latch. Returns the
-/// new epoch. Requests of older epochs are left to [`launcher_check`].
+/// Requests of older epochs are left to [`launcher_check`].
 pub(crate) fn launcher_start() -> u64 {
     register_exit(launcher_exit, 0);
     with_block(|block| {
@@ -279,7 +238,6 @@ pub(crate) fn launcher_start() -> u64 {
     })
 }
 
-/// Clears the launcher's PID and latch, when they are still this process's.
 #[pg_guard]
 unsafe extern "C-unwind" fn launcher_exit(_code: c_int, _arg: pg_sys::Datum) {
     let me = Process::me().pid;
@@ -290,8 +248,6 @@ unsafe extern "C-unwind" fn launcher_exit(_code: c_int, _arg: pg_sys::Datum) {
     });
 }
 
-/// The launcher offers a request to `exporter` and wakes it. False when the
-/// slot is not free; the launcher still owns the segment then.
 #[must_use = "the launcher still owns the segment of a refused request"]
 pub(crate) fn offer(exporter: Exporter, key: RequestKey, handle: u32, deadline: Deadline) -> bool {
     let (offered, latch) = with_block(|block| {
@@ -304,39 +260,23 @@ pub(crate) fn offer(exporter: Exporter, key: RequestKey, handle: u32, deadline: 
     offered
 }
 
-/// What became of the launcher's own request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Own {
-    /// Still in the slot, not ended.
     Pending,
-    /// Ended with this outcome; the slot is free again and the launcher
-    /// destroys the segment.
     Ended(Outcome),
-    /// Not in the slot. Cannot happen to a launcher that offered it.
+    /// Cannot happen to a launcher that offered it.
     Missing,
 }
 
-/// What [`launcher_check`] did, in one hold of the lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Checked {
-    /// It freed a ready or done request of an older epoch.
     pub(crate) discarded_stale: bool,
-    /// It failed a taken request of an older epoch first, because no
-    /// exporter PID was published.
     pub(crate) failed_stale: bool,
-    /// Whether an exporter PID was published.
     pub(crate) exporter_alive: bool,
-    /// It failed the own request, because no exporter ran.
     pub(crate) failed: Failed,
-    /// The own request, when the launcher has one.
     pub(crate) own: Option<Own>,
 }
 
-/// The launcher's work on `exporter`'s slot at every wake while the slot is
-/// not free: fail a taken request of an older epoch whose exporter is gone,
-/// discard a stale request, fail its own request when nobody else would end
-/// it, read the outcome and free the slot (design 3.4: the launcher marks a
-/// taken request failed when it finds the exporter PID cleared).
 pub(crate) fn launcher_check(
     exporter: Exporter,
     epoch: u64,
@@ -379,11 +319,8 @@ pub(crate) fn launcher_check(
     checked
 }
 
-// ---------------------------------------------------------------- exporter
-
-/// Clears the exporter's PID and latch, when they are still this process's,
-/// and wakes the launcher. It reads nothing but the block and the process's
-/// PID, so a FATAL anywhere before it leaves it nothing half written.
+/// It reads nothing but the block and the PID, so a FATAL anywhere before it
+/// leaves it nothing half written.
 #[pg_guard]
 unsafe extern "C-unwind" fn exporter_exit(_code: c_int, arg: pg_sys::Datum) {
     let Some(exporter) = Exporter::from_datum(arg) else {
@@ -400,12 +337,6 @@ unsafe extern "C-unwind" fn exporter_exit(_code: c_int, arg: pg_sys::Datum) {
     set_latch(latch);
 }
 
-/// Starts an exporter: registers the exit callback, then, in one hold of the
-/// lock, publishes the PID and latch and fails a request that a predecessor
-/// had taken. True when it failed one; it then wakes the launcher.
-///
-/// This is the only hold in which a taken request can be a predecessor's, so
-/// it looks there and only there. Called once, by the main function.
 pub(crate) fn exporter_start(exporter: Exporter) -> bool {
     register_exit(exporter_exit, exporter as usize);
     let (reaped, latch) = with_block(|block| {
@@ -420,18 +351,13 @@ pub(crate) fn exporter_start(exporter: Exporter) -> bool {
     reaped
 }
 
-/// A request that the exporter took.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Taken {
-    /// Its key.
     pub(crate) key: RequestKey,
-    /// Its segment.
     pub(crate) handle: u32,
-    /// Its deadline.
     pub(crate) deadline: Deadline,
 }
 
-/// The exporter takes the ready request of its slot, if there is one.
 pub(crate) fn exporter_take(exporter: Exporter) -> Option<Taken> {
     with_block(|block| {
         let slot = &mut block.entry(exporter).slot;
@@ -446,8 +372,6 @@ pub(crate) fn exporter_take(exporter: Exporter) -> Option<Taken> {
     })
 }
 
-/// The exporter writes the outcome of the request it took and wakes the
-/// launcher. False when the slot no longer holds that request as taken.
 #[must_use = "a refused outcome was not recorded"]
 pub(crate) fn exporter_finish(exporter: Exporter, key: RequestKey, outcome: Outcome) -> bool {
     let (finished, latch) = with_block(|block| {
@@ -458,9 +382,6 @@ pub(crate) fn exporter_finish(exporter: Exporter, key: RequestKey, outcome: Outc
     finished
 }
 
-// ---------------------------------------------------------------- segments
-
-/// The header of a request segment.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 struct Header {
@@ -471,20 +392,14 @@ struct Header {
 
 const HEADER: usize = size_of::<Header>();
 
-/// A request segment that the launcher created and maps. It goes away when
-/// the launcher detaches it, or exits, and no exporter maps it.
-///
 /// No `Drop`: `dsm_detach` takes LWLocks, which an unwind after an ERROR
-/// must not do. A segment that is not detached is unmapped when the process
-/// ends.
+/// must not do.
 #[derive(Debug)]
 pub(crate) struct Created {
     seg: *mut pg_sys::dsm_segment,
 }
 
 impl Created {
-    /// Creates a segment with the header of `key` and `payload`. None when
-    /// the server has no segment left.
     pub(crate) fn new(key: RequestKey, payload: &[u8]) -> Option<Created> {
         let size = HEADER.checked_add(payload.len())?;
         let len = u64::try_from(payload.len()).ok()?;
@@ -512,29 +427,23 @@ impl Created {
         Some(Created { seg })
     }
 
-    /// The handle for the slot.
     pub(crate) fn handle(&self) -> u32 {
         // SAFETY: `seg` is mapped until `detach` consumes self.
         unsafe { pg_sys::dsm_segment_handle(self.seg) }
     }
 
-    /// Detaches the segment, which destroys it unless an exporter maps it.
     pub(crate) fn detach(self) {
         // SAFETY: `seg` is mapped, and this consumes the only owner.
         unsafe { pg_sys::dsm_detach(self.seg) }
     }
 }
 
-/// Why [`Attached::new`] failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AttachError {
-    /// The segment is gone: its launcher has exited.
     Gone,
-    /// The header names another request, or a length that does not fit.
     Mismatch,
 }
 
-/// A request segment that an exporter maps.
 #[derive(Debug)]
 pub(crate) struct Attached {
     seg: *mut pg_sys::dsm_segment,
@@ -542,8 +451,6 @@ pub(crate) struct Attached {
 }
 
 impl Attached {
-    /// Attaches the segment of `taken` and checks its header. The caller
-    /// finishes the request as failed on an error, and sends nothing.
     pub(crate) fn new(taken: &Taken) -> Result<Attached, AttachError> {
         // SAFETY: called on the process's only thread; dsm_attach returns
         // null for a handle whose segment is gone.
@@ -572,7 +479,6 @@ impl Attached {
         }
     }
 
-    /// The request.
     pub(crate) fn payload(&self) -> &[u8] {
         // SAFETY: `new` checked that the mapping holds `len` bytes after the
         // header; the launcher does not write them after the offer.
@@ -582,7 +488,6 @@ impl Attached {
         }
     }
 
-    /// Detaches the segment.
     pub(crate) fn detach(self) {
         // SAFETY: `seg` is mapped, and this consumes the only owner.
         unsafe { pg_sys::dsm_detach(self.seg) }

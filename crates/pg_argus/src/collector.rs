@@ -1,10 +1,4 @@
 //! Collector processes (design section 3.3).
-//!
-//! The parts of a collector that do not depend on its segment: its signal
-//! handling, its connection, the superuser check, its jobs, and the worker
-//! that the launcher registers. The launcher ends a collector at its
-//! deadlines, `argus_core::collector::Deadlines`, with
-//! `TerminateBackgroundWorker`.
 #![cfg_attr(
     not(feature = "test-hooks"),
     expect(
@@ -23,12 +17,10 @@ use pgrx::pg_sys;
 
 use crate::job::{JobResult, JobSpec, Outcome, RowSink, run_job};
 
-/// `bgw_name` and `bgw_type` of a collector, and so its process title.
 pub(crate) const NAME: &CStr = c"pg_argus collector";
 
-/// SIGTERM to `die`, as in a regular backend, then the signals unblocked.
-/// Before the connection: a worker starts with every signal blocked, and
-/// SIGALRM would stay pending, so no timer would fire.
+/// Before the connection: a worker starts with every signal blocked, and a
+/// pending SIGALRM would fire no timer.
 pub(crate) fn prepare_signals() {
     // SAFETY: in the main thread of the worker, before any Rust code that a
     // signal could interrupt. `die` only sets flags and the latch.
@@ -38,8 +30,7 @@ pub(crate) fn prepare_signals() {
     }
 }
 
-/// Connects to `database` as `role`, a role without LOGIN too. A wait for
-/// the database lock here is bounded by the connect deadline.
+/// A wait for the database lock here is bounded by the connect deadline.
 pub(crate) fn connect(database: &CStr, role: &CStr) {
     // SAFETY: once, in a worker registered with the database connection
     // flag, after `prepare_signals`. Both strings are NUL-terminated.
@@ -52,17 +43,12 @@ pub(crate) fn connect(database: &CStr, role: &CStr) {
     }
 }
 
-/// Whether the session role, the role of the connection, is a superuser.
-/// Such a collector runs no job (S7).
 pub(crate) fn session_is_superuser() -> bool {
     // SAFETY: after `connect`, which set the session user and whether it is
     // a superuser, from `rolsuper` at the connection.
     unsafe { pg_sys::GetSessionUserIsSuperuser() }
 }
 
-/// Runs `jobs` in order and calls `report` after each. Ends the process
-/// with exit code 1 after an error in step 6 of a job, so the jobs after it
-/// do not run.
 pub(crate) fn run_jobs<'a, S: RowSink>(
     jobs: impl IntoIterator<Item = (JobSpec<'a>, S)>,
     mut report: impl FnMut(&JobSpec<'a>, &S, Option<Outcome>),
@@ -80,9 +66,6 @@ pub(crate) fn run_jobs<'a, S: RowSink>(
     }
 }
 
-/// The worker that runs `function` of this library as a collector of the
-/// calling launcher: database connection, never restarted, started also on
-/// a standby, and on PostgreSQL 19 ended by the database commands of S4.
 pub(crate) fn worker(function: &CStr, argument: pg_sys::Datum) -> pg_sys::BackgroundWorker {
     let mut worker = pg_sys::BackgroundWorker {
         bgw_flags: c_int::try_from(
@@ -107,7 +90,6 @@ pub(crate) fn worker(function: &CStr, argument: pg_sys::Datum) -> pg_sys::Backgr
     worker
 }
 
-/// Copies `text` into a fixed field, cut to leave its NUL.
 fn copy(field: &mut [std::ffi::c_char], text: &CStr) {
     let bytes = text.to_bytes();
     let room = field.len().saturating_sub(1);

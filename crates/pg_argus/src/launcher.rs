@@ -1,14 +1,4 @@
 //! Launcher process (design sections 3.1 and 3.2).
-//!
-//! A static background worker that connects to no database. It sets its
-//! signal handlers before it unblocks signals, connects, sets the timeouts of
-//! the server to 0, registers the timeout of a planning round, and publishes
-//! itself in the shared block. Its loop then runs a planning round when one is
-//! due and waits on its latch in between.
-//!
-//! A round reads the shared catalogs that planning needs, in one transaction
-//! under [`ROUND_TIMEOUT`]. Planning itself is not built yet: the round reads
-//! and reports, and plans nothing.
 #![expect(
     unsafe_code,
     reason = "signal handlers, timeouts, catalogs and the latch of PostgreSQL"
@@ -27,45 +17,36 @@ use pgrx::prelude::*;
 use crate::hooks::launcher as hooks;
 use crate::{shmem, signals};
 
-/// `bgw_name` and `bgw_type` of the launcher.
 pub(crate) const NAME: &str = "pg_argus launcher";
 
-/// The postmaster restarts the launcher this long after it exits with code 1.
 const RESTART: Duration = Duration::from_secs(10);
 
-/// Bound of the catalog lock waits of one planning round (section 3.2).
 pub(crate) const ROUND_TIMEOUT: Duration = Duration::from_millis(100);
 
-/// Time between two planning rounds: the default of `pg_argus.plan_interval`
-/// (section 4.1), which the configuration does not define yet.
+/// The default of `pg_argus.plan_interval`, which is not defined yet.
 const PLAN_INTERVAL: Duration = Duration::from_secs(30);
 
-/// The role that a round checks: the default of `pg_argus.role` (section
-/// 4.1), which the configuration does not define yet.
+/// The default of `pg_argus.role`, which is not defined yet.
 const ROLE: &CStr = c"argus_monitor";
 
-/// Registers the launcher. Called from `_PG_init`.
 pub(crate) fn register_launcher() {
     hooks::init();
     BackgroundWorkerBuilder::new(NAME)
         .set_library("pg_argus")
         .set_function("pg_argus_launcher_main")
-        // Shared memory and a database connection; it also sets the start
-        // time to RecoveryFinished, so the start time comes after it.
+        // It also sets the start time to RecoveryFinished, so the start time
+        // comes after it.
         .enable_spi_access()
         .set_start_time(BgWorkerStartTime::ConsistentState)
         .set_restart_time(Some(RESTART))
         .load();
 }
 
-// ------------------------------------------------------------------ signals
-
 /// `SIG_IGN` on Linux.
 const SIG_IGN: usize = 1;
 
-/// SIGTERM runs `die`, SIGHUP asks for a reload, SIGINT is ignored; then
-/// signals are unblocked. A worker starts with them blocked, so the order
-/// leaves no moment with the handlers of `BackgroundWorkerMain`.
+/// A worker starts with signals blocked, so unblocking them last leaves no
+/// moment with the handlers of `BackgroundWorkerMain`.
 fn install_signals() {
     // SAFETY: SIG_IGN is the value 1, which sigaction takes as "ignore". A
     // function pointer that is not null is a valid value of the type; this
@@ -82,9 +63,8 @@ fn install_signals() {
     }
 }
 
-/// Connects without a database, then sets the timeouts of the server to 0,
-/// as the autovacuum launcher does: `transaction_timeout` would end the
-/// process with FATAL during a long round.
+/// The timeouts of the server are set to 0, as the autovacuum launcher does:
+/// `transaction_timeout` would end the process with FATAL during a long round.
 fn connect() {
     // SAFETY: once, in a worker registered with a database connection; no
     // database and no user.
@@ -114,11 +94,8 @@ fn connect() {
     }
 }
 
-// ------------------------------------------------------------ round timeout
-
-/// Handler of the round timeout. It runs inside `handle_sig_alarm`, a signal
-/// handler, and does what `StatementCancelHandler` does: a lock wait wakes on
-/// the latch and its interrupt check raises the cancel as an ERROR.
+/// Does what `StatementCancelHandler` does, inside `handle_sig_alarm`: a lock
+/// wait wakes on the latch and its interrupt check raises the cancel.
 unsafe extern "C-unwind" fn round_timed_out() {
     // SAFETY: signal-handler context. It writes two sig_atomic_t flags and
     // sets the process's own latch, which is async-signal safe; it allocates
@@ -132,15 +109,11 @@ unsafe extern "C-unwind" fn round_timed_out() {
     }
 }
 
-/// Why a round failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Failure {
-    /// SQLSTATE of the ERROR.
     pub(crate) code: PgSqlErrorCode,
-    /// Its message.
     pub(crate) message: String,
-    /// The round timeout had fired: a 57014 with it is a lock wait that it
-    /// ended.
+    /// A 57014 with the round timeout fired is a lock wait that it ended.
     pub(crate) timed_out: bool,
 }
 
@@ -154,20 +127,17 @@ impl Failure {
         }
     }
 
-    /// The round timeout ended a wait.
     pub(crate) fn is_timeout(&self) -> bool {
         self.timed_out && self.code == PgSqlErrorCode::ERRCODE_QUERY_CANCELED
     }
 }
 
-/// The timeout of a planning round, registered once per process.
 struct RoundTimer {
     id: pg_sys::TimeoutId::Type,
 }
 
 impl RoundTimer {
-    /// Registers the timeout. Called once, after the connection:
-    /// `RegisterTimeout` raises FATAL beyond ten user timeouts.
+    /// Called once: `RegisterTimeout` raises FATAL beyond ten user timeouts.
     fn register() -> RoundTimer {
         // SAFETY: on the process's only thread, after InitializeTimeouts,
         // which BackgroundWorkerMain ran; the handler only sets flags.
@@ -177,12 +147,8 @@ impl RoundTimer {
         RoundTimer { id }
     }
 
-    /// Runs `body` in one transaction under the round timeout. An ERROR
-    /// aborts the transaction and is returned; a FATAL ends the process.
-    ///
-    /// The order after the body is that of the autovacuum launcher: disable
-    /// the timeout, so that it cannot fire again, then clear a cancel that no
-    /// interrupt check took, then abort.
+    /// After the body, as in the autovacuum launcher: disable the timeout so
+    /// that it cannot fire again, clear a cancel that no check took, abort.
     #[expect(
         clippy::result_large_err,
         reason = "the caught error moves out unchanged: boxing it would allocate before the abort releases what the ERROR held"
@@ -204,13 +170,8 @@ impl RoundTimer {
             unsafe { pg_sys::CommitTransactionCommand() };
             Ok(value)
         })
-        // The caught error stays as pgrx made it; this crate's own copy is
-        // made after the abort, which releases what the ERROR left held.
-        // pgrx itself copies the ERROR into Rust strings inside `execute`,
-        // before this abort (`ErrorDataCopy::new`, pgrx-pg-sys 0.20.1
-        // `panic.rs`): a failed allocation there is a FATAL with an LWLock
-        // of the ERROR still held, which ShutdownPostgres then releases.
-        // Only a catch without pgrx (sigsetjmp of its own) would avoid it.
+        // This crate copies the ERROR after the abort, which releases what it
+        // held; pgrx's own copy, before it, can only fail with a FATAL.
         .catch_others(Err)
         .execute();
         // SAFETY: the timeout is this process's; the flag is a sig_atomic_t
@@ -234,39 +195,27 @@ impl RoundTimer {
     }
 }
 
-// ------------------------------------------------------------------ round
-
-/// What a round read from the catalogs.
 #[derive(Debug, Clone, Copy, Default)]
 #[cfg_attr(
     not(feature = "test-hooks"),
     expect(dead_code, reason = "planning reads it; only the tests do so far")
 )]
 pub(crate) struct Catalogs {
-    /// Databases that allow connections, are not templates and are valid.
     pub(crate) databases: u32,
-    /// The checks of the role, None when it does not exist.
     pub(crate) role: Option<RoleCheck>,
 }
 
-/// The checks of step 4 of a planning round.
 #[derive(Debug, Clone, Copy, Default)]
 #[cfg_attr(
     not(feature = "test-hooks"),
     expect(dead_code, reason = "planning reads it; only the tests do so far")
 )]
 pub(crate) struct RoleCheck {
-    /// The role is a superuser.
     pub(crate) superuser: bool,
-    /// It has the privileges of another role that is a superuser.
     pub(crate) superuser_privileges: bool,
-    /// It has the privileges of `pg_monitor`.
     pub(crate) monitor: bool,
 }
 
-/// Calls `f` for every tuple of the shared catalog `relation`, read with a
-/// heap scan, as the autovacuum launcher reads `pg_database`.
-///
 /// # Safety
 /// In a transaction; `f` receives a tuple that is valid until it returns.
 unsafe fn scan(relation: pg_sys::Oid, mut f: impl FnMut(pg_sys::HeapTuple)) {
@@ -294,9 +243,6 @@ unsafe fn scan(relation: pg_sys::Oid, mut f: impl FnMut(pg_sys::HeapTuple)) {
     }
 }
 
-/// Reads `pg_database`, `pg_authid` and, through the membership checks,
-/// `pg_auth_members`: what steps 3 and 4 of a planning round read. In a
-/// transaction.
 fn read_catalogs() -> Catalogs {
     let mut databases: u32 = 0;
     let mut first = true;
@@ -349,8 +295,6 @@ fn read_catalogs() -> Catalogs {
     }
 }
 
-// ------------------------------------------------------------------- loop
-
 /// Waits on the latch for at most `timeout`, without sleeping when work is
 /// pending: a wait inside PostgreSQL may have consumed the latch of a signal.
 fn sleep(timeout: Duration) {
@@ -375,18 +319,11 @@ fn pending() -> bool {
     reload || (interrupt && hooks::checks_interrupts()) || hooks::pending()
 }
 
-// --------------------------------------------------------------- launcher
-
-/// The state of the launcher process.
 pub(crate) struct Launcher {
     timer: RoundTimer,
-    /// `initialize_acl()` has succeeded.
     acl_ready: bool,
-    /// The last round failed: the condition was logged.
     failing: bool,
-    /// Rounds that failed since the condition started.
     failed_rounds: u64,
-    /// The last catalogs read.
     last: Option<Catalogs>,
 }
 
@@ -401,7 +338,6 @@ impl Launcher {
         }
     }
 
-    /// The last catalogs that a round read.
     #[cfg_attr(
         not(feature = "test-hooks"),
         expect(dead_code, reason = "planning reads it; only the tests do so far")
@@ -410,8 +346,6 @@ impl Launcher {
         self.last
     }
 
-    /// One planning round: `initialize_acl()` until it has succeeded once,
-    /// then the catalogs. A failure keeps what the last round read.
     fn round(&mut self) -> Result<Catalogs, Failure> {
         let acl_ready = Cell::new(self.acl_ready);
         let result = self.timer.run(|| {
@@ -457,7 +391,6 @@ impl Launcher {
         result
     }
 
-    /// The loop of the process; it never returns.
     fn run(&mut self) -> ! {
         let mut next_round = Mono::now();
         loop {
@@ -469,9 +402,8 @@ impl Launcher {
                 next_round = Mono::now();
             }
             if Mono::now() >= next_round {
-                // Disabled, the round is skipped but rescheduled, so that
-                // the wait does not spin; a reload that enables it runs one
-                // at once.
+                // A skipped round is rescheduled, so that the wait does not
+                // spin; a reload that enables rounds runs one at once.
                 if crate::guc::ENABLED.get() && hooks::rounds_run() {
                     let result = self.round();
                     hooks::round_ended(self, &result);
@@ -485,17 +417,15 @@ impl Launcher {
     }
 }
 
-/// Writes a line of the server log. A write can wait for the storage like
-/// any other (section 3.1); the test hooks take its time out of the gaps
-/// between two wakes that they bound.
+/// A log write can wait for the storage (section 3.1): the test hooks take
+/// its time out of the gaps between two wakes that they bound.
 fn logged(write: impl FnOnce()) {
     let start = Mono::now();
     write();
     hooks::logged(Mono::now().saturating_since(start));
 }
 
-/// Registers the callbacks that keep role membership current; opens
-/// `pg_database`, so it runs under the round timeout.
+/// It opens `pg_database`, so it runs under the round timeout.
 fn init_acl() {
     if hooks::skip_acl() {
         return;
@@ -506,7 +436,6 @@ fn init_acl() {
     unsafe { pg_sys::initialize_acl() };
 }
 
-/// Entry point of the launcher.
 #[unsafe(no_mangle)]
 #[pg_guard]
 pub extern "C-unwind" fn pg_argus_launcher_main(_arg: pg_sys::Datum) {
