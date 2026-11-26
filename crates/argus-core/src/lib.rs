@@ -22,4 +22,5 @@ pub mod result;
 pub mod snapshot;
 pub mod value;
 pub mod version;
+pub mod wire;
 pub mod yaml;
