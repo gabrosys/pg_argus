@@ -265,10 +265,7 @@ fn a_barrier_is_absorbed_while_a_round_waits_on_a_lock() {
                  BEGIN; LOCK TABLE pg_authid IN ACCESS EXCLUSIVE MODE;
                  SELECT 1 FROM pg_switch_wal();
                  {}COMMIT;",
-                until(&format!(
-                    "pg_stat_file('{}', true) IS NOT NULL",
-                    release.display()
-                ))
+                until(&file_exists(&release))
             ))
         });
         let observed = observer.join().unwrap();

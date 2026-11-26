@@ -22,6 +22,7 @@ mod harness;
 
 use std::collections::HashMap;
 use std::fs;
+use std::path::Path;
 use std::thread::{scope, sleep};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -180,6 +181,16 @@ fn lock_held(oid: u32) -> String {
     format!(
         "EXISTS (SELECT 1 FROM pg_locks WHERE relation = {oid}
                  AND mode = 'AccessExclusiveLock' AND granted)"
+    )
+}
+
+/// True once the file at `path` exists. `pg_stat_file` returns a row, and a
+/// row is `IS NOT NULL` only when every field is: its `creation` is NULL on
+/// Linux.
+fn file_exists(path: &Path) -> String {
+    format!(
+        "(pg_stat_file('{}', true)).size IS NOT NULL",
+        path.display()
     )
 }
 
