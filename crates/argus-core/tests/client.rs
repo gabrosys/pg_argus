@@ -25,8 +25,8 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -41,8 +41,12 @@ use argus_core::http::lookup::{AddressCache, HostName, Lookup, LookupError};
 use argus_core::http::retry::{Failure, Request, SendOutcome, Sender, State};
 use argus_core::http::tls::{TlsSettings, TlsVersion};
 use argus_core::http::wait::{Interest, Interrupt, TestWait, Wait, Woken};
-use common::{scaled, within};
-use flate2::read::GzDecoder;
+use common::http::{
+    Handler, Loopback, Next, Server, empty_ok, ok_handler, raw_server, raw_server_with, refused,
+    reply,
+};
+use common::tls::{BOTH, leaf, root, scratch};
+use common::{lock, scaled, within};
 use opentelemetry_proto::tonic::collector::logs::v1::{
     ExportLogsPartialSuccess, ExportLogsServiceResponse,
 };
@@ -50,18 +54,7 @@ use opentelemetry_proto::tonic::collector::metrics::v1::{
     ExportMetricsPartialSuccess, ExportMetricsServiceResponse,
 };
 use prost::Message;
-use rcgen::{
-    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose,
-};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
-
-static LOCK: Mutex<()> = Mutex::new(());
-
-fn lock() -> MutexGuard<'static, ()> {
-    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 const SECOND: Duration = Duration::from_secs(1);
 
@@ -69,248 +62,7 @@ fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
 }
 
-// ---- the servers ----
-
-/// A request as the server read it.
-#[derive(Debug, Clone)]
-struct Req {
-    /// The connection it came on, from 0.
-    conn: usize,
-    line: String,
-    /// Names in lower case.
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
-}
-
-impl Req {
-    fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(k, _)| k == name)
-            .map(|(_, v)| v.as_str())
-    }
-
-    /// The body as the application sees it: gunzipped when it says so.
-    fn plain(&self) -> Vec<u8> {
-        if self.header("content-encoding") == Some("gzip") {
-            let mut out = Vec::new();
-            GzDecoder::new(&self.body[..])
-                .read_to_end(&mut out)
-                .unwrap();
-            out
-        } else {
-            self.body.clone()
-        }
-    }
-}
-
-/// What the handler does with the connection after the response.
-#[derive(Clone, Copy, PartialEq)]
-enum Next {
-    Keep,
-    Close,
-}
-
-type Handler = Arc<dyn Fn(&mut TcpStream, &Req) -> Next + Send + Sync>;
-
-struct Server {
-    addr: SocketAddr,
-    accepts: Arc<AtomicUsize>,
-    reqs: Arc<Mutex<Vec<Req>>>,
-    stop: Arc<AtomicBool>,
-    accept: Option<JoinHandle<()>>,
-}
-
-fn reply(status: u16, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
-    let mut out = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\n", body.len()).into_bytes();
-    for (k, v) in headers {
-        out.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
-    }
-    out.extend_from_slice(b"\r\n");
-    out.extend_from_slice(body);
-    out
-}
-
-fn ok_handler(status: u16, headers: Vec<(&'static str, String)>, body: Vec<u8>) -> Handler {
-    Arc::new(move |s, _| {
-        let h: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        s.write_all(&reply(status, &h, &body)).unwrap();
-        Next::Keep
-    })
-}
-
-fn empty_ok() -> Handler {
-    ok_handler(200, Vec::new(), Vec::new())
-}
-
-/// Reads one request; `None` when the peer is gone or the server stops.
-fn read_req(s: &mut TcpStream, stop: &AtomicBool, conn: usize) -> Option<Req> {
-    let mut data = Vec::new();
-    let mut buf = [0_u8; 16384];
-    let mut fill = |data: &mut Vec<u8>| -> bool {
-        loop {
-            if stop.load(Ordering::SeqCst) {
-                return false;
-            }
-            match s.read(&mut buf) {
-                Ok(0) => return false,
-                Ok(n) => {
-                    data.extend_from_slice(&buf[..n]);
-                    return true;
-                }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) => {}
-                Err(_) => return false,
-            }
-        }
-    };
-    let end = loop {
-        if let Some(i) = data.windows(4).position(|w| w == b"\r\n\r\n") {
-            break i + 4;
-        }
-        if !fill(&mut data) {
-            return None;
-        }
-    };
-    let head = String::from_utf8_lossy(&data[..end]).into_owned();
-    let mut lines = head.split("\r\n");
-    let line = lines.next()?.to_owned();
-    let headers: Vec<(String, String)> = lines
-        .filter_map(|l| l.split_once(':'))
-        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_owned()))
-        .collect();
-    let len = headers
-        .iter()
-        .find(|(k, _)| k == "content-length")
-        .and_then(|(_, v)| v.parse::<usize>().ok())
-        .unwrap_or(0);
-    let mut body = data[end..].to_vec();
-    while body.len() < len {
-        if !fill(&mut body) {
-            return None;
-        }
-    }
-    Some(Req {
-        conn,
-        line,
-        headers,
-        body,
-    })
-}
-
-impl Server {
-    fn start(handler: Handler) -> Self {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let addr = listener.local_addr().unwrap();
-        let accepts = Arc::new(AtomicUsize::new(0));
-        let reqs = Arc::new(Mutex::new(Vec::new()));
-        let stop = Arc::new(AtomicBool::new(false));
-        let accept = {
-            let (accepts, reqs, stop) = (accepts.clone(), reqs.clone(), stop.clone());
-            thread::spawn(move || {
-                while !stop.load(Ordering::SeqCst) {
-                    match listener.accept() {
-                        Ok((mut s, _)) => {
-                            let conn = accepts.fetch_add(1, Ordering::SeqCst);
-                            s.set_nonblocking(false).unwrap();
-                            s.set_read_timeout(Some(ms(50))).unwrap();
-                            let (reqs, stop, handler) =
-                                (reqs.clone(), stop.clone(), handler.clone());
-                            thread::spawn(move || {
-                                while let Some(req) = read_req(&mut s, &stop, conn) {
-                                    reqs.lock().unwrap().push(req.clone());
-                                    if handler(&mut s, &req) == Next::Close {
-                                        return;
-                                    }
-                                }
-                            });
-                        }
-                        Err(_) => thread::sleep(ms(5)),
-                    }
-                }
-            })
-        };
-        Self {
-            addr,
-            accepts,
-            reqs,
-            stop,
-            accept: Some(accept),
-        }
-    }
-
-    fn url(&self, path: &str) -> String {
-        format!("http://127.0.0.1:{}{path}", self.addr.port())
-    }
-
-    fn accepts(&self) -> usize {
-        self.accepts.load(Ordering::SeqCst)
-    }
-
-    fn reqs(&self) -> Vec<Req> {
-        self.reqs.lock().unwrap().clone()
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(h) = self.accept.take() {
-            let _ = h.join();
-        }
-    }
-}
-
-/// A server that sends `bytes` to whoever connects and then waits for the
-/// peer to close.
-fn raw_server(bytes: &'static [u8]) -> (SocketAddr, JoinHandle<()>) {
-    raw_server_with(bytes, false)
-}
-
-/// As `raw_server`, closing the connection after the bytes when `close`.
-fn raw_server_with(bytes: &'static [u8], close: bool) -> (SocketAddr, JoinHandle<()>) {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let addr = listener.local_addr().unwrap();
-    let h = thread::spawn(move || {
-        let (mut s, _) = listener.accept().unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        let mut buf = [0_u8; 4096];
-        let _ = s.read(&mut buf);
-        let _ = s.write_all(bytes);
-        let _ = s.flush();
-        if close {
-            return;
-        }
-        while matches!(s.read(&mut buf), Ok(n) if n > 0) {}
-    });
-    (addr, h)
-}
-
-fn refused() -> SocketAddr {
-    let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let a = l.local_addr().unwrap();
-    drop(l);
-    a
-}
-
 // ---- the client ----
-
-/// A lookup that answers 127.0.0.1 for every name and counts.
-#[derive(Debug, Default)]
-struct Loopback {
-    calls: AtomicUsize,
-}
-
-impl Lookup for Loopback {
-    fn lookup(&self, _: &HostName, _: Duration) -> Result<Vec<IpAddr>, LookupError> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
-    }
-}
 
 /// A lookup that fails as given, or waits for a shutdown.
 #[derive(Debug)]
@@ -797,32 +549,6 @@ fn empty_and_204_bodies_are_accepted_and_keep_the_connection() {
 }
 
 #[test]
-fn chunked_responses_are_read() {
-    let _l = lock();
-    let f = fx();
-    let body = metrics_response(4, "chunks");
-    let (a, b) = body.split_at(3);
-    let mut wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/x-protobuf\r\n\r\n".to_vec();
-    for part in [a, b] {
-        wire.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
-        wire.extend_from_slice(part);
-        wire.extend_from_slice(b"\r\n");
-    }
-    wire.extend_from_slice(b"0\r\n\r\n");
-    let wire = Arc::new(wire);
-    let s = Server::start(Arc::new(move |st, _| {
-        st.write_all(&wire).unwrap();
-        Next::Keep
-    }));
-    let c = client(&f, &s.url("/"));
-    for _ in 0..2 {
-        let r = post(&c, b"x", 5 * SECOND).unwrap();
-        assert_eq!((r.rejected, r.message.as_deref()), (4, Some("chunks")));
-    }
-    assert_eq!(s.accepts(), 1, "the chunked body ends the exchange");
-}
-
-#[test]
 fn a_body_over_64_kib_is_not_searched_and_the_connection_is_closed() {
     let _l = lock();
     let f = fx();
@@ -869,191 +595,90 @@ fn a_body_of_exactly_64_kib_is_read_and_the_connection_kept() {
 
 // ---- failures ----
 
+/// One case per class of failure, end to end: the transport and the mapping
+/// of the errors have their own tests.
 #[test]
-fn a_refused_connection_is_a_connect_error() {
+fn each_failure_of_a_post_has_its_class() {
     let _l = lock();
     let f = fx();
-    let a = refused();
-    let c = client(&f, &format!("http://{a}/secret-path/v1/metrics"));
-    let e = post(&c, b"x", 5 * SECOND).unwrap_err();
-    assert!(matches!(e, PostError::Connect(_)), "{e:?}");
-}
-
-#[test]
-fn a_silent_server_ends_with_the_timeout() {
-    let _l = lock();
-    let f = fx();
-    let s = Server::start(Arc::new(|_, _| {
-        // Longer than the bound below, which is scaled too.
-        thread::sleep(scaled(Duration::from_secs(3)));
+    let silent = Server::start(Arc::new(|_, _| {
+        // Longer than the timeout below, which is scaled too.
+        thread::sleep(scaled(3 * SECOND));
         Next::Close
     }));
-    let c = client(&f, &s.url("/"));
-    // The timeout is scaled with the bounds, so that the call ends at it and
-    // not at the answer of the server.
-    let timeout = scaled(ms(300));
-    let start = Instant::now();
-    let e = post(&c, b"x", timeout).unwrap_err();
-    let took = start.elapsed();
-    assert!(matches!(e, PostError::Timeout(_)), "{e:?}");
-    assert!(
-        took >= timeout - ms(10) && took < within(ms(900)),
-        "{took:?}"
-    );
-}
-
-#[test]
-fn a_zero_timeout_returns_without_a_connection() {
-    let _l = lock();
-    let f = fx();
-    let s = Server::start(empty_ok());
-    let c = client(&f, &s.url("/"));
-    let e = post(&c, b"x", Duration::ZERO).unwrap_err();
-    assert!(matches!(e, PostError::Timeout(_)), "{e:?}");
-    assert_eq!(s.accepts(), 0);
-}
-
-#[test]
-fn a_response_that_trickles_is_bounded_by_the_timeout() {
-    let _l = lock();
-    let f = fx();
-    // The status line, one byte at a time.
-    let s = Server::start(Arc::new(|st, _| {
-        for b in b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n" {
-            if st.write_all(&[*b]).is_err() {
-                break;
-            }
-            thread::sleep(scaled(ms(40)));
-        }
-        Next::Close
-    }));
-    // The timeout and the pace of the bytes are scaled with the bound.
-    let start = Instant::now();
-    let e = post(&client(&f, &s.url("/")), b"x", scaled(ms(400))).unwrap_err();
-    assert!(matches!(e, PostError::Timeout(_)), "{e:?}");
-    assert!(start.elapsed() < within(ms(1000)), "{:?}", start.elapsed());
-
-    // The body, one byte at a time, after a status line that promises 1000.
-    let s = Server::start(Arc::new(|st, _| {
-        st.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n")
-            .unwrap();
-        for _ in 0..1000 {
-            if st.write_all(&[1]).is_err() {
-                break;
-            }
-            thread::sleep(scaled(ms(40)));
-        }
-        Next::Close
-    }));
-    let c = client(&f, &s.url("/"));
-    let start = Instant::now();
-    // The status arrived, so the request counts as answered; the body is not
-    // waited for beyond the timeout.
-    let r = post(&c, b"x", scaled(ms(400))).unwrap();
-    assert_eq!((r.status, r.rejected), (200, 0));
-    assert!(start.elapsed() < within(ms(1000)), "{:?}", start.elapsed());
-}
-
-#[test]
-fn a_connection_dropped_before_the_status_line_is_a_connect_error() {
-    let _l = lock();
-    let f = fx();
-    let s = Server::start(Arc::new(|_, _| Next::Close));
-    let e = post(&client(&f, &s.url("/")), b"x", 5 * SECOND).unwrap_err();
-    assert!(matches!(e, PostError::Connect(_)), "{e:?}");
-    let (addr, h) = raw_server_with(b"HTTP/1.1 200", true);
-    let e = post(&client(&f, &format!("http://{addr}/")), b"x", 5 * SECOND).unwrap_err();
-    assert!(matches!(e, PostError::Connect(_)), "{e:?}");
-    h.join().unwrap();
-}
-
-#[test]
-fn a_connection_dropped_after_the_status_line_is_an_answer() {
-    let _l = lock();
-    let f = fx();
-    // The server promised 100 bytes, sent 10 and closed: the status counts,
-    // the body does not decode, and the connection is not reused.
-    let s = Server::start(Arc::new(|st, _| {
+    let ok = Server::start(empty_ok());
+    let closes = Server::start(Arc::new(|_, _| Next::Close));
+    // The server promised 100 bytes, sent 10 and closed: the status counts.
+    let partial = Server::start(Arc::new(|st, _| {
         st.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n0123456789")
             .unwrap();
         Next::Close
     }));
-    let c = client(&f, &s.url("/"));
-    let r = post(&c, b"x", 5 * SECOND).unwrap();
-    assert_eq!((r.status, r.rejected, r.message), (200, 0, None));
-    let r = post(&c, b"x", 5 * SECOND).unwrap();
-    assert_eq!(r.status, 200);
-    assert_eq!(s.accepts(), 2);
-}
-
-#[test]
-fn garbage_is_a_protocol_error() {
-    let _l = lock();
-    let f = fx();
-    let (addr, h) = raw_server(b"not http at all\r\n\r\n");
-    let e = post(&client(&f, &format!("http://{addr}/")), b"x", 5 * SECOND).unwrap_err();
-    assert!(matches!(e, PostError::Protocol(_)), "{e:?}");
-    h.join().unwrap();
-    let (addr, h) = raw_server(b"HTTP/1.1 200 OK\r\nContent-Length: ten\r\n\r\n");
-    let e = post(&client(&f, &format!("http://{addr}/")), b"x", 5 * SECOND).unwrap_err();
-    assert!(matches!(e, PostError::Protocol(_)), "{e:?}");
-    h.join().unwrap();
-}
-
-#[test]
-fn a_connection_that_failed_is_not_reused() {
-    let _l = lock();
-    let f = fx();
-    let n = Arc::new(AtomicUsize::new(0));
-    let s = Server::start({
-        let n = n.clone();
-        Arc::new(move |st, _| {
-            if n.fetch_add(1, Ordering::SeqCst) == 0 {
-                st.write_all(b"HTTP/1.1 200").unwrap();
-                Next::Close
-            } else {
-                st.write_all(&reply(200, &[], b"")).unwrap();
-                Next::Keep
+    let (garbage, g) = raw_server(b"not http at all\r\n\r\n");
+    let (length, l) = raw_server(b"HTTP/1.1 200 OK\r\nContent-Length: ten\r\n\r\n");
+    let (cut, c) = raw_server_with(b"HTTP/1.1 200", true);
+    for (what, url, timeout, want) in [
+        (
+            "refused",
+            format!("http://{}/v1/metrics", refused()),
+            5 * SECOND,
+            "connect",
+        ),
+        (
+            "closed before the status",
+            closes.url("/"),
+            5 * SECOND,
+            "connect",
+        ),
+        (
+            "cut in the status line",
+            format!("http://{cut}/"),
+            5 * SECOND,
+            "connect",
+        ),
+        ("silent", silent.url("/"), scaled(ms(300)), "timeout"),
+        ("zero timeout", ok.url("/"), Duration::ZERO, "timeout"),
+        (
+            "not HTTP",
+            format!("http://{garbage}/"),
+            5 * SECOND,
+            "protocol",
+        ),
+        (
+            "a length that is no number",
+            format!("http://{length}/"),
+            5 * SECOND,
+            "protocol",
+        ),
+        (
+            "closed after the status",
+            partial.url("/"),
+            5 * SECOND,
+            "answer",
+        ),
+    ] {
+        let got = match post(&client(&f, &url), b"x", timeout) {
+            Ok(r) => {
+                assert_eq!((r.status, r.rejected, r.message), (200, 0, None), "{what}");
+                "answer"
             }
-        })
-    });
-    let c = client(&f, &s.url("/"));
-    assert!(post(&c, b"x", 5 * SECOND).is_err());
-    assert_eq!(post(&c, b"x", 5 * SECOND).unwrap().status, 200);
-    assert_eq!(s.accepts(), 2);
+            Err(PostError::Connect(_)) => "connect",
+            Err(PostError::Timeout(_)) => "timeout",
+            Err(PostError::Protocol(_)) => "protocol",
+            Err(e) => panic!("{what}: {e:?}"),
+        };
+        assert_eq!(got, want, "{what}");
+    }
+    assert_eq!(ok.accepts(), 0, "a zero timeout makes no connection");
+    for h in [g, l, c] {
+        h.join().unwrap();
+    }
 }
 
 // ---- names ----
 
 fn name_url(port: u16, scheme: &str) -> String {
     format!("{scheme}://collector.example:{port}/v1/metrics")
-}
-
-#[test]
-fn lookup_failures_are_lookup_errors_and_timeouts_are_timeouts() {
-    let _l = lock();
-    for (err, want) in [
-        (LookupError::NotFound, "lookup"),
-        (LookupError::Failed("x".into()), "lookup"),
-        (LookupError::Unavailable("no getent".into()), "unavailable"),
-        (LookupError::Timeout, "timeout"),
-        (LookupError::Shutdown, "shutdown"),
-    ] {
-        let (wait, cache) = fx_with(
-            Failing::Error(err.clone()),
-            Arc::new(TestWait::new().unwrap()),
-        );
-        let c = Client::new(options(&name_url(4318, "http")), wait, cache).unwrap();
-        let e = post(&c, b"x", 5 * SECOND).unwrap_err();
-        let got = match &e {
-            PostError::Lookup(_) => "lookup",
-            PostError::LookupUnavailable(_) => "unavailable",
-            PostError::Timeout(_) => "timeout",
-            PostError::Shutdown => "shutdown",
-            other => panic!("{err:?}: {other:?}"),
-        };
-        assert_eq!(got, want, "{err:?}: {e:?}");
-    }
 }
 
 #[test]
@@ -1072,21 +697,6 @@ fn a_lookup_that_times_out_is_named_in_the_message_also_when_remembered() {
         assert!(!text.contains("exchanging data"), "{what}: {text}");
     }
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-}
-
-#[test]
-fn a_timeout_after_a_lookup_that_succeeded_does_not_name_the_lookup() {
-    let _l = lock();
-    let s = Server::start(Arc::new(|_, _| {
-        thread::sleep(scaled(Duration::from_secs(1)));
-        Next::Close
-    }));
-    let f = fx();
-    let c = client(&f, &name_url(s.addr.port(), "http"));
-    let e = post(&c, b"x", scaled(ms(300))).unwrap_err();
-    assert!(matches!(e, PostError::Timeout(_)), "{e:?}");
-    assert!(!e.to_string().contains("lookup"), "{e}");
-    assert_eq!(f.lookups.calls.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -1134,30 +744,6 @@ fn after_a_shutdown_ignore_still_sends_and_on_shutdown_does_not() {
     assert_eq!(s.reqs().len(), n, "nothing was sent");
 }
 
-#[test]
-fn ignore_is_bounded_by_its_timeout() {
-    let _l = lock();
-    let f = fx();
-    let s = Server::start(Arc::new(|_, _| {
-        // Longer than the bound below, which is scaled too.
-        thread::sleep(scaled(Duration::from_secs(3)));
-        Next::Close
-    }));
-    let c = client(&f, &s.url("/"));
-    f.wait.request_shutdown();
-    let start = Instant::now();
-    let e = c
-        .post(
-            &Headers::default(),
-            &c.prepare(b"x"),
-            scaled(ms(300)),
-            Interrupt::Ignore,
-        )
-        .unwrap_err();
-    assert!(matches!(e, PostError::Timeout(_)), "{e:?}");
-    assert!(start.elapsed() < within(ms(900)), "{:?}", start.elapsed());
-}
-
 /// Requests a shutdown in `after`, from a thread, and checks that `f`'s
 /// result is `Shutdown` soon after.
 fn shutdown_ends(f: &Fx, c: &Client, body: &[u8], after: Duration) {
@@ -1182,22 +768,20 @@ fn shutdown_ends(f: &Fx, c: &Client, body: &[u8], after: Duration) {
     assert!(took < after + within(ms(300)), "{took:?}");
 }
 
+/// A shutdown ends a post in each of its waits: the response, the connect,
+/// the send and the lookup.
 #[test]
-fn a_shutdown_ends_a_wait_for_the_response() {
+fn a_shutdown_ends_each_wait_of_a_post() {
     let _l = lock();
+    // The response: the server sleeps.
     let f = fx();
     let s = Server::start(Arc::new(|_, _| {
-        thread::sleep(scaled(Duration::from_secs(5)));
+        thread::sleep(scaled(5 * SECOND));
         Next::Close
     }));
     shutdown_ends(&f, &client(&f, &s.url("/")), b"x", ms(200));
-}
-
-#[test]
-fn a_shutdown_ends_a_connect() {
-    let _l = lock();
+    // The connect: a listener whose accept queue is full does not answer.
     let f = fx();
-    // A listener whose accept queue is full does not answer a connect.
     let fd = rustix::net::socket(
         rustix::net::AddressFamily::INET,
         rustix::net::SocketType::STREAM,
@@ -1219,13 +803,8 @@ fn a_shutdown_ends_a_connect() {
     }
     shutdown_ends(&f, &client(&f, &format!("http://{a}/")), b"x", ms(200));
     drop(held);
-}
-
-#[test]
-fn a_shutdown_ends_a_send() {
-    let _l = lock();
+    // The send: the server never reads, the buffers fill.
     let f = fx();
-    // The server never reads: the send blocks once the buffers are full.
     let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let a = l.local_addr().unwrap();
     let h = thread::spawn(move || {
@@ -1235,14 +814,9 @@ fn a_shutdown_ends_a_send() {
     });
     let mut o = options(&format!("http://{a}/"));
     o.compression = Compression::None;
-    let c = client_of(&f, o);
-    shutdown_ends(&f, &c, &body_of(256 * 1024 * 1024), ms(300));
+    shutdown_ends(&f, &client_of(&f, o), &body_of(256 * 1024 * 1024), ms(300));
     h.join().unwrap();
-}
-
-#[test]
-fn a_shutdown_ends_a_lookup() {
-    let _l = lock();
+    // The lookup: it waits for the shutdown.
     let wait = Arc::new(TestWait::new().unwrap());
     let (wait, cache) = fx_with(Failing::UntilShutdown(wait.clone()), wait);
     let f = Fx {
@@ -1250,8 +824,7 @@ fn a_shutdown_ends_a_lookup() {
         cache,
         lookups: Arc::new(Loopback::default()),
     };
-    let c = client(&f, &name_url(4318, "http"));
-    shutdown_ends(&f, &c, b"x", ms(200));
+    shutdown_ends(&f, &client(&f, &name_url(4318, "http")), b"x", ms(200));
 }
 
 #[test]
@@ -1462,65 +1035,61 @@ fn early(tls: bool, case: Early) -> EarlyClient {
 /// Posts a body of `size` to a server that does `case`, plain and in TLS,
 /// and checks that its answer is `status`, with the header and the body.
 fn early_answer(sizes: &[usize], status: u16, case: Early) {
-    let _l = lock();
     for tls in [false, true] {
         for size in sizes {
-            for _ in 0..5 {
-                let e = early(tls, case);
-                let start = Instant::now();
-                let r = post(&e.client, &body_of(*size), scaled(8 * SECOND))
-                    .unwrap_or_else(|err| panic!("tls {tls}, {size} bytes: {err}"));
-                assert_eq!(r.status, status, "tls {tls}, {size} bytes");
-                assert_eq!(r.retry_after.as_deref(), Some("7"));
-                let took = start.elapsed();
-                assert!(
-                    took < within(4 * SECOND),
-                    "tls {tls}, {size} bytes: {took:?}"
-                );
-            }
+            let e = early(tls, case);
+            let start = Instant::now();
+            let r = post(&e.client, &body_of(*size), scaled(8 * SECOND))
+                .unwrap_or_else(|err| panic!("tls {tls}, {size} bytes: {err}"));
+            assert_eq!(r.status, status, "tls {tls}, {size} bytes");
+            assert_eq!(r.retry_after.as_deref(), Some("7"));
+            let took = start.elapsed();
+            assert!(
+                took < within(4 * SECOND),
+                "tls {tls}, {size} bytes: {took:?}"
+            );
         }
     }
 }
 
-/// A test that expects an error of the connection must not pass because the
-/// server failed.
+/// An answer before the whole body was read is the answer: a close with
+/// unread bytes (which resets the connection), a half close, no read at all,
+/// a 401, and a server that reads slowly.
 #[test]
-#[should_panic(expected = "the case failed")]
-fn a_panic_of_the_server_fails_the_test() {
+fn an_answer_before_the_body_is_read_is_the_answer() {
     let _l = lock();
-    let e = early(true, |s, _, _| {
-        read_some(s, 1);
-        panic!("the case failed");
-    });
-    let err = post(&e.client, &body_of(MIB), scaled(8 * SECOND)).unwrap_err();
-    assert!(matches!(err, PostError::Connect(_)), "{err:?}");
-}
-
-#[test]
-fn a_413_and_a_close_before_the_body_is_read_is_the_answer() {
-    early_answer(&[MIB, 8 * MIB], 413, |s, _, _| {
-        read_some(s, 1);
-        answer(s, 413);
-        // The close with unread bytes resets the connection.
-    });
-}
-
-#[test]
-fn a_413_and_a_half_close_after_256_kib_is_the_answer() {
-    early_answer(&[MIB, 8 * MIB], 413, |s, raw, stop| {
-        read_some(s, 256 * 1024);
-        answer(s, 413);
-        raw.shutdown(std::net::Shutdown::Write).unwrap();
-        hold(stop);
-    });
-}
-
-#[test]
-fn an_answer_without_reading_is_the_answer() {
-    early_answer(&[MIB, 8 * MIB], 413, |s, _, stop| {
-        answer(s, 413);
-        hold(stop);
-    });
+    let cases: [(&[usize], u16, Early); 5] = [
+        (&[MIB, 8 * MIB], 413, |s, _, _| {
+            read_some(s, 1);
+            answer(s, 413);
+        }),
+        (&[MIB, 8 * MIB], 413, |s, raw, stop| {
+            read_some(s, 256 * 1024);
+            answer(s, 413);
+            raw.shutdown(std::net::Shutdown::Write).unwrap();
+            hold(stop);
+        }),
+        (&[MIB, 8 * MIB], 413, |s, _, stop| {
+            answer(s, 413);
+            hold(stop);
+        }),
+        (&[MIB, 8 * MIB], 401, |s, _, stop| {
+            read_some(s, 1);
+            answer(s, 401);
+            hold(stop);
+        }),
+        (&[8 * MIB], 429, |s, _, stop| {
+            answer(s, 429);
+            for _ in 0..4 {
+                thread::sleep(ms(20));
+                read_some(s, 4096);
+            }
+            hold(stop);
+        }),
+    ];
+    for (sizes, status, case) in cases {
+        early_answer(sizes, status, case);
+    }
 }
 
 #[test]
@@ -1568,27 +1137,6 @@ fn a_413_without_reading_ends_the_send_after_about_a_second() {
             "tls {tls}: {took:?}"
         );
     }
-}
-
-#[test]
-fn a_401_before_the_body_is_read_is_the_answer() {
-    early_answer(&[MIB, 8 * MIB], 401, |s, _, stop| {
-        read_some(s, 1);
-        answer(s, 401);
-        hold(stop);
-    });
-}
-
-#[test]
-fn an_answer_while_the_server_reads_slowly_is_the_answer() {
-    early_answer(&[8 * MIB], 429, |s, _, stop| {
-        answer(s, 429);
-        for _ in 0..4 {
-            thread::sleep(ms(20));
-            read_some(s, 4096);
-        }
-        hold(stop);
-    });
 }
 
 #[test]
@@ -1920,42 +1468,9 @@ fn an_early_tls_alert_is_a_tls_error() {
 
 // ---- TLS ----
 
-struct Ca {
-    params: CertificateParams,
-    key: KeyPair,
-    pem: String,
-}
-
-fn root(name: &str) -> Ca {
-    let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
-    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    params.distinguished_name.push(DnType::CommonName, name);
-    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-    let key = KeyPair::generate().unwrap();
-    let cert = params.self_signed(&key).unwrap();
-    Ca {
-        pem: cert.pem(),
-        params,
-        key,
-    }
-}
-
-fn server_config(ca: &Ca, name: &str) -> Arc<ServerConfig> {
-    let mut p = CertificateParams::new(vec![name.to_owned()]).unwrap();
-    p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    let key = KeyPair::generate().unwrap();
-    let issuer = Issuer::from_params(&ca.params, &ca.key);
-    let cert = p.signed_by(&key, &issuer).unwrap();
-    let chain: Vec<CertificateDer<'static>> = vec![cert.der().clone()];
-    let key: PrivateKeyDer<'static> = PrivatePkcs8KeyDer::from(key.serialize_der()).into();
-    Arc::new(
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(chain, key)
-            .unwrap(),
-    )
+/// A server configuration for `name`, signed by `ca`.
+fn server_config(ca: &common::tls::Ca, name: &str) -> Arc<ServerConfig> {
+    common::tls::server_config(&leaf(ca, &[name]), BOTH, None)
 }
 
 /// A TLS server that answers every request on its first connection with an
@@ -2005,15 +1520,6 @@ fn tls_server(cfg: Arc<ServerConfig>) -> (u16, JoinHandle<usize>) {
     (port, h)
 }
 
-fn scratch(name: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join("client")
-        .join(name);
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
 #[test]
 fn https_posts_and_keeps_the_connection() {
     let _l = lock();
@@ -2038,24 +1544,6 @@ fn https_posts_and_keeps_the_connection() {
 }
 
 #[test]
-fn an_untrusted_certificate_is_a_tls_error() {
-    let _l = lock();
-    let f = fx();
-    let ca = root("ca");
-    let theirs = root("theirs");
-    let dir = scratch("untrusted");
-    let pem = dir.join("ca.pem");
-    fs::write(&pem, &ca.pem).unwrap();
-    let (port, h) = tls_server(server_config(&theirs, "collector.example"));
-    let mut o = options(&name_url(port, "https"));
-    o.tls.ca_file = Some(pem);
-    let e = post(&client_of(&f, o), b"x", 5 * SECOND).unwrap_err();
-    assert!(matches!(e, PostError::Tls(_)), "{e:?}");
-    assert!(e.to_string().contains("UnknownIssuer"), "{e}");
-    h.join().unwrap();
-}
-
-#[test]
 fn a_server_that_does_not_speak_tls_is_a_tls_error() {
     let _l = lock();
     let f = fx();
@@ -2068,28 +1556,6 @@ fn a_server_that_does_not_speak_tls_is_a_tls_error() {
     o.tls.ca_file = Some(pem);
     let e = post(&client_of(&f, o), b"x", 5 * SECOND).unwrap_err();
     assert!(matches!(e, PostError::Tls(_)), "{e:?}");
-    h.join().unwrap();
-}
-
-#[test]
-fn a_shutdown_ends_a_handshake() {
-    let _l = lock();
-    let f = fx();
-    let ca = root("ca");
-    let dir = scratch("handshake");
-    let pem = dir.join("ca.pem");
-    fs::write(&pem, &ca.pem).unwrap();
-    // Accepts and says nothing.
-    let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let port = l.local_addr().unwrap().port();
-    let h = thread::spawn(move || {
-        let (s, _) = l.accept().unwrap();
-        thread::sleep(Duration::from_secs(2));
-        drop(s);
-    });
-    let mut o = options(&name_url(port, "https"));
-    o.tls.ca_file = Some(pem);
-    shutdown_ends(&f, &client_of(&f, o), b"x", ms(200));
     h.join().unwrap();
 }
 

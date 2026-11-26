@@ -31,7 +31,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -55,8 +55,6 @@ const LONG: Duration = Duration::from_secs(30);
 /// The bound of a lookup's end after a shutdown, best of five runs: 100 ms of
 /// reaping, one wait of 10 ms and some room.
 const PROMPT: Duration = Duration::from_millis(150);
-
-static LOCK: Mutex<()> = Mutex::new(());
 
 /// The processes whose parent is this process, zombies included.
 fn children() -> Vec<i32> {
@@ -101,7 +99,7 @@ fn new_slot() -> &'static AtomicI32 {
 }
 
 fn bench(name: &str) -> Bench {
-    let lock = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let lock = common::lock();
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("transport-{}-{name}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();

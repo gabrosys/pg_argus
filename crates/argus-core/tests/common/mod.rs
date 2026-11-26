@@ -10,7 +10,7 @@
     reason = "each test binary uses some of these helpers, and a test reports a failure by panicking"
 )]
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use argus_core::convert::histogram::HistogramValue;
@@ -21,6 +21,16 @@ use argus_core::value::Value;
 use argus_core::version::PgVersion;
 use rustix::time::{ClockId, clock_gettime};
 use serde_json::Value as Json;
+
+pub mod http;
+pub mod tls;
+
+/// The lock that every test of a binary with timing bounds holds, so that the
+/// bounds see no load from another test of the binary.
+pub fn lock() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// The processor time of this thread, which other processes do not add to.
 pub fn thread_cpu() -> Duration {

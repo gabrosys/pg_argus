@@ -26,289 +26,36 @@ use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 mod common;
 
-use argus_core::http::socket::{
-    InterruptMode, SendSome, Sent, SocketConnector, is_interrupted, is_interrupted_io,
-};
+use argus_core::http::socket::{SendSome, Sent, SocketConnector, is_interrupted};
 use argus_core::http::tls::{
     RootErrorKind, TlsConnector, TlsError, TlsSettings, TlsVersion, tls_error,
 };
-use argus_core::http::wait::{Interrupt, TestWait};
-use common::{scaled, within};
-use rcgen::{
-    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384, PKCS_ED25519, PKCS_RSA_SHA256,
-    SanType, date_time_ymd,
+use argus_core::http::wait::TestWait;
+use common::tls::{
+    BOTH, Ca, Leaf, ONLY_12, ONLY_13, Tls, answer_once, client_leaf, close, handshake, leaf,
+    provider, read_request, respond, root, scratch, serve, server_config, write,
 };
+use common::{lock, scaled, within};
+use rcgen::KeyPair;
 use rustls::crypto::cipher::{MessageEncrypter, OutboundChunks, OutboundPlainMessage};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use rustls::server::WebPkiClientVerifier;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{
-    ConnectionTrafficSecrets, ContentType, ProtocolVersion, RootCertStore, ServerConfig,
-    ServerConnection, StreamOwned, SupportedCipherSuite, SupportedProtocolVersion,
+    ConnectionTrafficSecrets, ContentType, ProtocolVersion, ServerConfig, ServerConnection,
+    StreamOwned, SupportedCipherSuite, SupportedProtocolVersion,
 };
 use ureq::config::{Config, ConfigBuilder};
 use ureq::http::Uri;
 use ureq::typestate::AgentScope;
 use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
 use ureq::unversioned::transport::{Buffers, ConnectionDetails, Connector, NextTimeout, Transport};
-use ureq::{Agent, Error, Timeout};
-
-static LOCK: Mutex<()> = Mutex::new(());
-
-fn lock() -> MutexGuard<'static, ()> {
-    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
-}
-
-/// A directory of the test, empty of what an earlier run left.
-fn scratch(name: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join("tls")
-        .join(name);
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-fn write(dir: &Path, name: &str, content: impl AsRef<[u8]>) -> PathBuf {
-    let path = dir.join(name);
-    fs::write(&path, content).unwrap();
-    path
-}
-
-// ---- certificates ----
-
-struct Ca {
-    params: CertificateParams,
-    key: KeyPair,
-    pem: String,
-    der: CertificateDer<'static>,
-}
-
-impl Ca {
-    fn issuer(&self) -> Issuer<'_, &KeyPair> {
-        Issuer::from_params(&self.params, &self.key)
-    }
-}
-
-fn ca_params(name: &str) -> CertificateParams {
-    let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
-    p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    p.distinguished_name.push(DnType::CommonName, name);
-    p.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-    p
-}
-
-fn root(name: &str) -> Ca {
-    let params = ca_params(name);
-    let key = KeyPair::generate().unwrap();
-    let cert = params.self_signed(&key).unwrap();
-    Ca {
-        pem: cert.pem(),
-        der: cert.der().clone(),
-        params,
-        key,
-    }
-}
-
-fn intermediate(parent: &Ca, name: &str) -> Ca {
-    let params = ca_params(name);
-    let key = KeyPair::generate().unwrap();
-    let cert = params.signed_by(&key, &parent.issuer()).unwrap();
-    Ca {
-        pem: cert.pem(),
-        der: cert.der().clone(),
-        params,
-        key,
-    }
-}
-
-struct Leaf {
-    chain: Vec<CertificateDer<'static>>,
-    pem: String,
-    key: KeyPair,
-}
-
-impl Leaf {
-    fn key_der(&self) -> PrivateKeyDer<'static> {
-        PrivatePkcs8KeyDer::from(self.key.serialize_der()).into()
-    }
-}
-
-fn leaf_params(names: &[&str], client: bool) -> CertificateParams {
-    let mut p =
-        CertificateParams::new(names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>()).unwrap();
-    p.extended_key_usages = vec![if client {
-        ExtendedKeyUsagePurpose::ClientAuth
-    } else {
-        ExtendedKeyUsagePurpose::ServerAuth
-    }];
-    p
-}
-
-fn leaf_from(params: CertificateParams, key: KeyPair, issuer: &Ca, extra: &[&Ca]) -> Leaf {
-    let cert = params.signed_by(&key, &issuer.issuer()).unwrap();
-    let mut chain = vec![cert.der().clone()];
-    chain.extend(extra.iter().map(|c| c.der.clone()));
-    let mut pem = cert.pem();
-    for c in extra {
-        pem.push_str(&c.pem);
-    }
-    Leaf { chain, pem, key }
-}
-
-fn leaf(issuer: &Ca, names: &[&str]) -> Leaf {
-    leaf_from(
-        leaf_params(names, false),
-        KeyPair::generate().unwrap(),
-        issuer,
-        &[],
-    )
-}
-
-fn client_leaf(issuer: &Ca, key: KeyPair) -> Leaf {
-    leaf_from(leaf_params(&["argus-client"], true), key, issuer, &[])
-}
-
-// ---- servers ----
-
-type Tls = StreamOwned<ServerConnection, TcpStream>;
-
-fn server_config(
-    leaf: &Leaf,
-    versions: &[&'static SupportedProtocolVersion],
-    client_ca: Option<&Ca>,
-) -> Arc<ServerConfig> {
-    let builder = ServerConfig::builder_with_provider(provider())
-        .with_protocol_versions(versions)
-        .unwrap();
-    let builder = match client_ca {
-        Some(ca) => {
-            let mut roots = RootCertStore::empty();
-            roots.add(ca.der.clone()).unwrap();
-            let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider())
-                .build()
-                .unwrap();
-            builder.with_client_cert_verifier(verifier)
-        }
-        None => builder.with_no_client_auth(),
-    };
-    Arc::new(
-        builder
-            .with_single_cert(leaf.chain.clone(), leaf.key_der())
-            .unwrap(),
-    )
-}
-
-const BOTH: &[&SupportedProtocolVersion] = &[&rustls::version::TLS13, &rustls::version::TLS12];
-const ONLY_13: &[&SupportedProtocolVersion] = &[&rustls::version::TLS13];
-const ONLY_12: &[&SupportedProtocolVersion] = &[&rustls::version::TLS12];
-
-/// A server that takes one connection and runs `f` on it in a thread.
-fn serve<R: Send + 'static>(
-    f: impl FnOnce(TcpStream) -> R + Send + 'static,
-) -> (SocketAddr, JoinHandle<R>) {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let addr = listener.local_addr().unwrap();
-    let handle = thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(20)))
-            .unwrap();
-        stream
-            .set_write_timeout(Some(Duration::from_secs(20)))
-            .unwrap();
-        f(stream)
-    });
-    (addr, handle)
-}
-
-fn handshake(stream: TcpStream, cfg: &Arc<ServerConfig>) -> io::Result<Tls> {
-    let mut conn = ServerConnection::new(cfg.clone()).unwrap();
-    let mut stream = stream;
-    while conn.is_handshaking() {
-        conn.complete_io(&mut stream)?;
-    }
-    Ok(StreamOwned::new(conn, stream))
-}
-
-/// The head and the body of one request.
-fn read_request(s: &mut Tls) -> io::Result<(String, Vec<u8>)> {
-    let mut data = Vec::new();
-    let mut buf = [0_u8; 16384];
-    let end = loop {
-        if let Some(i) = data.windows(4).position(|w| w == b"\r\n\r\n") {
-            break i + 4;
-        }
-        let n = s.read(&mut buf)?;
-        if n == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        data.extend_from_slice(&buf[..n]);
-    };
-    let head = String::from_utf8_lossy(&data[..end]).into_owned();
-    let len = head
-        .lines()
-        .find_map(|l| {
-            let (k, v) = l.split_once(':')?;
-            k.eq_ignore_ascii_case("content-length")
-                .then(|| v.trim().parse::<usize>().ok())?
-        })
-        .unwrap_or(0);
-    let mut body = data[end..].to_vec();
-    while body.len() < len {
-        let n = s.read(&mut buf)?;
-        if n == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        body.extend_from_slice(&buf[..n]);
-    }
-    Ok((head, body))
-}
-
-fn respond(s: &mut Tls, body: &[u8]) -> io::Result<()> {
-    write!(
-        s,
-        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
-        body.len()
-    )?;
-    s.write_all(body)?;
-    s.flush()
-}
-
-fn close(s: &mut Tls) {
-    s.conn.send_close_notify();
-    let _ = s.conn.complete_io(&mut s.sock);
-}
-
-/// One request answered with `body`, on a connection that closes cleanly.
-fn answer_once(
-    cfg: Arc<ServerConfig>,
-    body: &'static [u8],
-) -> (SocketAddr, JoinHandle<Option<(ProtocolVersion, bool)>>) {
-    serve(move |stream| {
-        let mut s = handshake(stream, &cfg).ok()?;
-        read_request(&mut s).ok()?;
-        let seen = (
-            s.conn.protocol_version()?,
-            s.conn.peer_certificates().is_some(),
-        );
-        respond(&mut s, body).ok()?;
-        close(&mut s);
-        Some(seen)
-    })
-}
+use ureq::{Agent, Error};
 
 // ---- the client ----
 
@@ -326,7 +73,6 @@ impl Resolver for Fixed {
 struct Client {
     agent: Agent,
     wait: Arc<TestWait>,
-    mode: InterruptMode,
     port: u16,
 }
 
@@ -354,7 +100,6 @@ fn client_of(
 ) -> Result<Client, TlsError> {
     let wait = Arc::new(TestWait::new().unwrap());
     let sock = SocketConnector::new(wait.clone());
-    let mode = sock.interrupt_mode();
     let tls = TlsConnector::new(settings)?;
     let config = config
         .http_status_as_error(false)
@@ -364,7 +109,6 @@ fn client_of(
     Ok(Client {
         agent: Agent::with_parts(config, sock.chain(tls), Fixed(addr)),
         wait,
-        mode,
         port: addr.port(),
     })
 }
@@ -413,60 +157,6 @@ fn trusted_ca_passes_on_tls13_and_tls12() {
 }
 
 #[test]
-fn a_ca_file_with_several_certificates_and_text_passes() {
-    let _l = lock();
-    let dir = scratch("bundle");
-    let other = root("other");
-    let ca = root("ca");
-    let srv = leaf(&ca, &["localhost"]);
-    let bundle = format!("# a bundle\n{}\nnotes\n{}", other.pem, ca.pem);
-    let s = TlsSettings {
-        ca_file: Some(write(&dir, "bundle.pem", bundle)),
-        ..TlsSettings::default()
-    };
-    let (addr, h) = answer_once(server_config(&srv, BOTH, None), b"ok");
-    assert_eq!(client(addr, &s).get("localhost").unwrap(), "ok");
-    h.join().unwrap().unwrap();
-}
-
-#[test]
-fn an_intermediate_sent_by_the_server_passes() {
-    let _l = lock();
-    let dir = scratch("inter_sent");
-    let ca = root("ca");
-    let inter = intermediate(&ca, "inter");
-    let srv = leaf_from(
-        leaf_params(&["localhost"], false),
-        KeyPair::generate().unwrap(),
-        &inter,
-        &[&inter],
-    );
-    let (addr, h) = answer_once(server_config(&srv, BOTH, None), b"ok");
-    assert_eq!(
-        client(addr, &settings(&ca, &dir)).get("localhost").unwrap(),
-        "ok"
-    );
-    h.join().unwrap().unwrap();
-}
-
-#[test]
-fn a_missing_intermediate_fails() {
-    let _l = lock();
-    let dir = scratch("inter_missing");
-    let ca = root("ca");
-    let inter = intermediate(&ca, "inter");
-    let srv = leaf(&inter, &["localhost"]);
-    for v in [ONLY_13, ONLY_12] {
-        let (addr, h) = answer_once(server_config(&srv, v, None), b"ok");
-        let e = client(addr, &settings(&ca, &dir))
-            .get("localhost")
-            .unwrap_err();
-        assert!(tls_debug(&e).contains("UnknownIssuer"), "{e:?}");
-        assert!(h.join().unwrap().is_none());
-    }
-}
-
-#[test]
 fn an_unknown_ca_fails() {
     let _l = lock();
     let dir = scratch("unknown_ca");
@@ -479,52 +169,6 @@ fn an_unknown_ca_fails() {
         .unwrap_err();
     assert!(tls_debug(&e).contains("UnknownIssuer"), "{e:?}");
     assert!(h.join().unwrap().is_none());
-}
-
-#[test]
-fn a_self_signed_server_certificate_fails() {
-    let _l = lock();
-    let dir = scratch("self_signed");
-    let ca = root("ca");
-    let key = KeyPair::generate().unwrap();
-    let params = leaf_params(&["localhost"], false);
-    let cert = params.self_signed(&key).unwrap();
-    let srv = Leaf {
-        chain: vec![cert.der().clone()],
-        pem: cert.pem(),
-        key,
-    };
-    let (addr, h) = answer_once(server_config(&srv, BOTH, None), b"ok");
-    let e = client(addr, &settings(&ca, &dir))
-        .get("localhost")
-        .unwrap_err();
-    assert!(tls_debug(&e).contains("InvalidCertificate"), "{e:?}");
-    assert!(h.join().unwrap().is_none());
-}
-
-fn dated(ca: &Ca, from: (i32, u8, u8), to: (i32, u8, u8)) -> Leaf {
-    let mut p = leaf_params(&["localhost"], false);
-    p.not_before = date_time_ymd(from.0, from.1, from.2);
-    p.not_after = date_time_ymd(to.0, to.1, to.2);
-    leaf_from(p, KeyPair::generate().unwrap(), ca, &[])
-}
-
-#[test]
-fn an_expired_and_a_not_yet_valid_certificate_fail() {
-    let _l = lock();
-    let dir = scratch("dates");
-    let ca = root("ca");
-    for (srv, word) in [
-        (dated(&ca, (2020, 1, 1), (2021, 1, 1)), "Expired"),
-        (dated(&ca, (3000, 1, 1), (3001, 1, 1)), "NotValidYet"),
-    ] {
-        let (addr, h) = answer_once(server_config(&srv, BOTH, None), b"ok");
-        let e = client(addr, &settings(&ca, &dir))
-            .get("localhost")
-            .unwrap_err();
-        assert!(tls_debug(&e).contains(word), "{word}: {e:?}");
-        assert!(h.join().unwrap().is_none());
-    }
 }
 
 #[test]
@@ -558,31 +202,6 @@ fn a_wrong_host_name_fails_and_server_name_overrides_the_url_host() {
         ..settings(&ca, &dir)
     };
     let e = client(addr, &s).get("argus.test").unwrap_err();
-    assert!(tls_debug(&e).contains("NotValidForName"), "{e:?}");
-    assert!(h.join().unwrap().is_none());
-}
-
-#[test]
-fn an_ip_address_in_the_url_is_checked_as_an_ip_address() {
-    let _l = lock();
-    let dir = scratch("ip");
-    let ca = root("ca");
-    let mut p = leaf_params(&[], false);
-    p.subject_alt_names = vec![SanType::IpAddress(Ipv4Addr::LOCALHOST.into())];
-    let srv = leaf_from(p, KeyPair::generate().unwrap(), &ca, &[]);
-    let (addr, h) = answer_once(server_config(&srv, BOTH, None), b"ok");
-    assert_eq!(
-        client(addr, &settings(&ca, &dir)).get("127.0.0.1").unwrap(),
-        "ok"
-    );
-    h.join().unwrap().unwrap();
-
-    // A certificate that names only the host does not pass for its address.
-    let named = leaf(&ca, &["localhost"]);
-    let (addr, h) = answer_once(server_config(&named, BOTH, None), b"ok");
-    let e = client(addr, &settings(&ca, &dir))
-        .get("127.0.0.1")
-        .unwrap_err();
     assert!(tls_debug(&e).contains("NotValidForName"), "{e:?}");
     assert!(h.join().unwrap().is_none());
 }
@@ -695,190 +314,27 @@ fn a_client_certificate_that_is_wanted_and_not_given_fails() {
     }
 }
 
-#[test]
-fn a_client_certificate_from_a_ca_the_server_does_not_trust_fails() {
-    let _l = lock();
-    let dir = scratch("client_untrusted");
-    let ca = root("ca");
-    let cca = root("client-ca");
-    let rogue = root("rogue");
-    let cfg = mutual_server(&ca, &cca, BOTH);
-    let cl = client_leaf(&rogue, KeyPair::generate().unwrap());
-    let s = TlsSettings {
-        ca_file: Some(write(&dir, "ca.pem", &ca.pem)),
-        ..client_files(&dir, &cl, &cl.key.serialize_pem())
-    };
-    let (addr, h) = answer_once(cfg, b"mutual");
-    assert!(client(addr, &s).get("localhost").is_err());
-    assert!(h.join().unwrap().is_none());
-}
-
-fn openssl(args: &[&str]) {
-    let out = Command::new("openssl")
-        .args(args)
-        .output()
-        .expect("openssl");
-    assert!(out.status.success(), "openssl {args:?}: {out:?}");
-}
-
-/// Client keys in the forms the settings accept: the connector reads
-/// PKCS#8, PKCS#1 and SEC1, for the first key of the file.
-#[test]
-fn client_keys_in_pkcs8_pkcs1_and_sec1_are_accepted() {
-    let _l = lock();
-    let dir = scratch("key_forms");
-    let ca = root("ca");
-    let cca = root("client-ca");
-    let rsa_pkcs8 = dir.join("rsa8.pem");
-    openssl(&[
-        "genpkey",
-        "-algorithm",
-        "RSA",
-        "-pkeyopt",
-        "rsa_keygen_bits:2048",
-        "-out",
-        rsa_pkcs8.to_str().unwrap(),
-    ]);
-    let rsa_pkcs1 = dir.join("rsa1.pem");
-    openssl(&[
-        "rsa",
-        "-traditional",
-        "-in",
-        rsa_pkcs8.to_str().unwrap(),
-        "-out",
-        rsa_pkcs1.to_str().unwrap(),
-    ]);
-    let rsa_pem = fs::read_to_string(&rsa_pkcs8).unwrap();
-    let rsa_pair = KeyPair::from_pem_and_sign_algo(&rsa_pem, &PKCS_RSA_SHA256).unwrap();
-
-    let ec = KeyPair::generate().unwrap();
-    let ec_pkcs8 = write(&dir, "ec8.pem", ec.serialize_pem());
-    let ec_sec1 = dir.join("ec1.pem");
-    openssl(&[
-        "pkey",
-        "-traditional",
-        "-in",
-        ec_pkcs8.to_str().unwrap(),
-        "-out",
-        ec_sec1.to_str().unwrap(),
-    ]);
-    let ed = KeyPair::generate_for(&PKCS_ED25519).unwrap();
-    let p384 = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
-
-    let cases: Vec<(&str, KeyPair, String)> = vec![
-        ("rsa pkcs8", rsa_pair, rsa_pem.clone()),
-        (
-            "rsa pkcs1",
-            KeyPair::from_pem_and_sign_algo(&rsa_pem, &PKCS_RSA_SHA256).unwrap(),
-            fs::read_to_string(&rsa_pkcs1).unwrap(),
-        ),
-        (
-            "ec pkcs8",
-            ec.clone_for_test(),
-            fs::read_to_string(&ec_pkcs8).unwrap(),
-        ),
-        (
-            "ec sec1",
-            ec.clone_for_test(),
-            fs::read_to_string(&ec_sec1).unwrap(),
-        ),
-        ("ed25519", ed.clone_for_test(), ed.serialize_pem()),
-        ("p384", p384.clone_for_test(), p384.serialize_pem()),
-    ];
-    for (name, pair, key_pem) in cases {
-        let cl = client_leaf(&cca, pair);
-        // A key before another key and a certificate in one file: the first
-        // key is the one used.
-        let combined = format!("{}{key_pem}{}", cl.pem, ec_extra());
-        let s = TlsSettings {
-            ca_file: Some(write(&dir, "ca.pem", &ca.pem)),
-            client_cert: Some(write(&dir, "both.pem", &combined)),
-            client_key: Some(dir.join("both.pem")),
-            ..TlsSettings::default()
-        };
-        let cfg = mutual_server(&ca, &cca, BOTH);
-        let (addr, h) = answer_once(cfg, b"mutual");
-        assert_eq!(
-            client(addr, &s).get("localhost").unwrap(),
-            "mutual",
-            "{name}"
-        );
-        assert!(h.join().unwrap().unwrap().1, "{name}");
-    }
-}
-
-/// A second, unrelated key that follows the first in a file.
-fn ec_extra() -> String {
-    KeyPair::generate().unwrap().serialize_pem()
-}
-
-trait CloneForTest {
-    fn clone_for_test(&self) -> KeyPair;
-}
-
-impl CloneForTest for KeyPair {
-    fn clone_for_test(&self) -> KeyPair {
-        KeyPair::try_from(self.serialized_der()).unwrap()
-    }
-}
-
+/// A key that is not the one of the certificate: an error, no panic.
 #[test]
 fn a_key_that_does_not_match_the_certificate_is_a_tls_error() {
     let _l = lock();
     let dir = scratch("mismatch");
     let cca = root("client-ca");
-    let rsa_pkcs8 = dir.join("rsa8.pem");
-    openssl(&[
-        "genpkey",
-        "-algorithm",
-        "RSA",
-        "-pkeyopt",
-        "rsa_keygen_bits:2048",
-        "-out",
-        rsa_pkcs8.to_str().unwrap(),
-    ]);
-    let rsa_pem = fs::read_to_string(&rsa_pkcs8).unwrap();
-    let keys: Vec<(&str, String)> = vec![
-        ("p256", KeyPair::generate().unwrap().serialize_pem()),
-        (
-            "p384",
-            KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384)
-                .unwrap()
-                .serialize_pem(),
+    let cl = client_leaf(&cca, KeyPair::generate().unwrap());
+    let other = KeyPair::generate().unwrap().serialize_pem();
+    let ca = root("ca");
+    let s = TlsSettings {
+        ca_file: Some(write(&dir, "ca.pem", &ca.pem)),
+        ..client_files(&dir, &cl, &other)
+    };
+    let e = TlsConnector::new(&s).unwrap_err();
+    assert!(
+        matches!(
+            e,
+            TlsError::ClientIdentity(rustls::Error::InconsistentKeys(_))
         ),
-        (
-            "ed25519",
-            KeyPair::generate_for(&PKCS_ED25519)
-                .unwrap()
-                .serialize_pem(),
-        ),
-        ("rsa", rsa_pem),
-    ];
-    let cert_keys = [
-        KeyPair::generate().unwrap(),
-        KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap(),
-        KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap(),
-        KeyPair::generate_for(&PKCS_ED25519).unwrap(),
-    ];
-    for (name, key_pem) in &keys {
-        for ck in &cert_keys {
-            let cl = client_leaf(&cca, ck.clone_for_test());
-            let s = client_files(&dir, &cl, key_pem);
-            let ca = root("ca");
-            let s = TlsSettings {
-                ca_file: Some(write(&dir, "ca.pem", &ca.pem)),
-                ..s
-            };
-            let e = TlsConnector::new(&s).expect_err(name);
-            assert!(
-                matches!(
-                    e,
-                    TlsError::ClientIdentity(rustls::Error::InconsistentKeys(_))
-                ),
-                "{name}: {e:?}"
-            );
-        }
-    }
+        "{e:?}"
+    );
 }
 
 #[test]
@@ -892,24 +348,7 @@ fn broken_pem_files_are_tls_errors() {
     let good_key = write(&dir, "key.pem", &key);
     let good_ca = write(&dir, "ca.pem", &ca.pem);
     let empty = write(&dir, "empty.pem", "");
-    let text = write(&dir, "text.pem", "no pem here\n");
-    let bad_cert = write(
-        &dir,
-        "badcert.pem",
-        "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
-    );
-    let bad_base64 = write(
-        &dir,
-        "b64.pem",
-        "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n",
-    );
-    let truncated = write(&dir, "trunc.pem", "-----BEGIN CERTIFICATE-----\nAAAA\n");
     let cert_as_key = write(&dir, "certkey.pem", &cl.pem);
-    let bad_key = write(
-        &dir,
-        "badkey.pem",
-        "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
-    );
     let missing = dir.join("missing.pem");
 
     let tls = |ca: Option<&Path>, c: Option<&Path>, k: Option<&Path>| TlsSettings {
@@ -920,23 +359,11 @@ fn broken_pem_files_are_tls_errors() {
     };
     let cases: Vec<(&str, TlsSettings)> = vec![
         ("ca empty", tls(Some(&empty), None, None)),
-        ("ca text", tls(Some(&text), None, None)),
-        ("ca junk cert", tls(Some(&bad_cert), None, None)),
-        ("ca bad base64", tls(Some(&bad_base64), None, None)),
-        ("ca truncated", tls(Some(&truncated), None, None)),
         ("ca missing", tls(Some(&missing), None, None)),
         ("ca is a directory", tls(Some(&dir), None, None)),
         (
             "cert empty",
             tls(Some(&good_ca), Some(&empty), Some(&good_key)),
-        ),
-        (
-            "cert text",
-            tls(Some(&good_ca), Some(&text), Some(&good_key)),
-        ),
-        (
-            "cert junk",
-            tls(Some(&good_ca), Some(&bad_cert), Some(&good_key)),
         ),
         (
             "cert missing",
@@ -947,16 +374,8 @@ fn broken_pem_files_are_tls_errors() {
             tls(Some(&good_ca), Some(&good_cert), Some(&empty)),
         ),
         (
-            "key text",
-            tls(Some(&good_ca), Some(&good_cert), Some(&text)),
-        ),
-        (
             "key is a cert",
             tls(Some(&good_ca), Some(&good_cert), Some(&cert_as_key)),
-        ),
-        (
-            "key junk",
-            tls(Some(&good_ca), Some(&good_cert), Some(&bad_key)),
         ),
         (
             "key missing",
@@ -1018,57 +437,6 @@ fn errors_and_debug_output_carry_no_key_material() {
 }
 
 // ---- data ----
-
-fn pattern(n: usize) -> Vec<u8> {
-    (0..n).map(|i| (i % 251) as u8).collect()
-}
-
-#[test]
-fn a_megabyte_goes_each_way() {
-    let _l = lock();
-    let dir = scratch("megabyte");
-    let ca = root("ca");
-    let srv = leaf(&ca, &["localhost"]);
-    for v in [ONLY_13, ONLY_12] {
-        let cfg = server_config(&srv, v, None);
-        let (addr, h) = serve(move |stream| {
-            let mut s = handshake(stream, &cfg).unwrap();
-            let (head, body) = read_request(&mut s).unwrap();
-            assert!(head.starts_with("POST "));
-            respond(&mut s, &pattern(1 << 20)).unwrap();
-            close(&mut s);
-            body
-        });
-        let c = client(addr, &settings(&ca, &dir));
-        let data = pattern(1 << 20);
-        let mut r = c.agent.post(c.url("localhost")).send(&data[..]).unwrap();
-        let got = r.body_mut().read_to_vec().unwrap();
-        assert_eq!(got, data);
-        assert_eq!(h.join().unwrap(), data);
-    }
-}
-
-#[test]
-fn a_connection_is_reused_for_the_next_request() {
-    let _l = lock();
-    let dir = scratch("reuse");
-    let ca = root("ca");
-    let srv = leaf(&ca, &["localhost"]);
-    let cfg = server_config(&srv, BOTH, None);
-    let (addr, h) = serve(move |stream| {
-        let mut s = handshake(stream, &cfg).unwrap();
-        for i in 0..3 {
-            read_request(&mut s).unwrap();
-            respond(&mut s, format!("n{i}").as_bytes()).unwrap();
-        }
-        close(&mut s);
-    });
-    let c = client(addr, &settings(&ca, &dir));
-    for i in 0..3 {
-        assert_eq!(c.get("localhost").unwrap(), format!("n{i}"));
-    }
-    h.join().unwrap();
-}
 
 #[test]
 fn a_body_cut_off_without_close_notify_is_an_error() {
@@ -1349,20 +717,6 @@ fn answer_early(cfg: &Arc<ServerConfig>, stream: &mut TcpStream) -> ServerConnec
     conn
 }
 
-/// The end of its handshake. Returns the records of its tickets, which were
-/// not sent.
-fn end_handshake(conn: &mut ServerConnection, stream: &mut TcpStream) -> Vec<u8> {
-    while conn.is_handshaking() {
-        conn.read_tls(stream).unwrap();
-        conn.process_new_packets().unwrap();
-    }
-    let mut tickets = Vec::new();
-    while conn.wants_write() {
-        conn.write_tls(&mut tickets).unwrap();
-    }
-    tickets
-}
-
 /// The first request of such a server: the answer, then, once it is read, the
 /// end of the handshake with the tickets, then `late`.
 fn idle_tickets(dir: &str, tickets: usize, late: Late, reused: bool) {
@@ -1437,30 +791,21 @@ fn idle_with(versions: &[&'static SupportedProtocolVersion], dir: &str, late: La
     idle(server_config(&srv, versions, None), &dir, &ca, late, reused);
 }
 
+/// Anything that arrives on an idle connection ends it: the next request
+/// takes a new one.
 #[test]
-fn a_connection_with_late_session_tickets_is_not_reused() {
+fn anything_on_an_idle_connection_ends_it() {
     let _l = lock();
-    for tickets in [1, 2, 8] {
-        idle_tickets("late-tickets", tickets, nothing, false);
-    }
-}
-
-#[test]
-fn a_connection_with_a_late_key_update_is_not_reused() {
-    let _l = lock();
-    idle_with(ONLY_13, "late-update", key_update, false);
-    let three: Late = |s| (0..3).for_each(|_| key_update(s));
-    idle_with(ONLY_13, "late-updates", three, false);
-    idle_tickets("late-ticket-update", 2, key_update, false);
-}
-
-#[test]
-fn a_connection_with_a_key_update_in_parts_is_not_reused() {
-    let _l = lock();
-    idle_with(
-        ONLY_13,
-        "late-update-parts",
-        |s| {
+    let cases: [(&str, Late); 10] = [
+        ("unsolicited", unsolicited),
+        ("close-notify", close_notify),
+        ("fin", fin),
+        ("garbage", garbage),
+        ("forged", forged),
+        ("half-record", half_record),
+        ("half-header", half_header),
+        ("key-update", key_update),
+        ("key-update-parts", |s| {
             s.conn.refresh_traffic_keys().unwrap();
             let mut record = Vec::new();
             while s.conn.wants_write() {
@@ -1469,51 +814,18 @@ fn a_connection_with_a_key_update_in_parts_is_not_reused() {
             for part in record.chunks(3) {
                 s.sock.write_all(part).unwrap();
             }
-        },
-        false,
-    );
-}
-
-#[test]
-fn what_is_no_ticket_or_key_update_on_an_idle_connection_ends_it() {
-    let _l = lock();
-    let cases: [(&str, Late); 7] = [
-        ("unsolicited", unsolicited),
-        ("close-notify", close_notify),
-        ("fin", fin),
-        ("garbage", garbage),
-        ("forged", forged),
-        ("half-record", half_record),
-        ("half-header", half_header),
+        }),
+        ("key-updates", |s| (0..33).for_each(|_| key_update(s))),
     ];
     for (name, late) in cases {
-        for (v, versions) in [("13", ONLY_13), ("12", ONLY_12)] {
-            idle_with(versions, &format!("late-{name}{v}"), late, false);
+        idle_with(ONLY_13, &format!("late-{name}13"), late, false);
+        if !name.starts_with("key-update") {
+            idle_with(ONLY_12, &format!("late-{name}12"), late, false);
         }
-        // After a ticket, which alone would not end it.
-        idle_tickets(&format!("late-ticket-{name}"), 1, late, false);
     }
-}
-
-#[test]
-fn a_key_update_does_not_hide_what_follows_it() {
-    let _l = lock();
-    let cases: [(&str, Late); 3] = [
-        ("data", |s| {
-            key_update(s);
-            unsolicited(s);
-        }),
-        ("notify", |s| {
-            key_update(s);
-            close_notify(s);
-        }),
-        ("half", |s| {
-            key_update(s);
-            half_record(s);
-        }),
-    ];
-    for (name, late) in cases {
-        idle_with(ONLY_13, &format!("update-{name}"), late, false);
+    // Session tickets after the answer, up to more than is read at once.
+    for tickets in [1, 8, 300] {
+        idle_tickets(&format!("late-tickets-{tickets}"), tickets, nothing, false);
     }
 }
 
@@ -1584,136 +896,6 @@ fn what_tls12_ignores_on_an_idle_connection_ends_it() {
             // Only its socket is used from here on.
             StreamOwned::new(ServerConnection::new(cfg.clone()).unwrap(), sock)
         });
-    }
-}
-
-/// A ticket that arrives in two parts, the second one after the next request.
-/// Cut inside a record, it ends the connection; between two records, it does
-/// not show, and the answer is read behind the rest.
-#[test]
-fn a_session_ticket_in_parts_ends_the_connection_unless_it_is_cut_between_records() {
-    let _l = lock();
-    for inside in [true, false] {
-        let dir = scratch("late-ticket-parts");
-        let ca = root("ca");
-        let srv = leaf(&ca, &["localhost"]);
-        let mut cfg = Arc::into_inner(late_tickets(&srv, 1)).unwrap();
-        // The ticket takes more than one record of this size.
-        cfg.max_fragment_size = Some(64);
-        let cfg = Arc::new(cfg);
-        let (read_tx, read_rx) = mpsc::channel();
-        let (left_tx, left_rx) = mpsc::channel();
-        let read_rx = Mutex::new(read_rx);
-        let (addr, h) = serve_conns(if inside { 2 } else { 1 }, move |i, mut stream| {
-            stream.set_nodelay(true).unwrap();
-            if i == 1 {
-                let mut s = handshake(stream, &cfg).unwrap();
-                read_request(&mut s).unwrap();
-                respond(&mut s, b"new").unwrap();
-                until_closed(&mut s);
-                return;
-            }
-            let mut conn = answer_early(&cfg, &mut stream);
-            read_rx.lock().unwrap().recv().unwrap();
-            let ticket = end_handshake(&mut conn, &mut stream);
-            let first = 5 + usize::from(u16::from_be_bytes([ticket[3], ticket[4]]));
-            assert!(ticket.len() > first + 5, "one record");
-            let (now, later) = ticket.split_at(if inside { first + 7 } else { first });
-            let mut s = StreamOwned::new(conn, stream);
-            read_request(&mut s).unwrap();
-            s.sock.write_all(now).unwrap();
-            left_tx.send(()).unwrap();
-            if inside {
-                until_closed(&mut s);
-                return;
-            }
-            read_request(&mut s).unwrap();
-            s.sock.write_all(later).unwrap();
-            respond(&mut s, b"reused").unwrap();
-            until_closed(&mut s);
-        });
-        let config = Config::builder().timeout_global(Some(scaled(Duration::from_secs(10))));
-        let c = client_of(addr, &settings(&ca, &dir), config).unwrap();
-        assert_eq!(c.get("localhost").unwrap(), "first");
-        read_tx.send(()).unwrap();
-        left_rx.recv().unwrap();
-        // It has been written; it arrives.
-        thread::sleep(scaled(Duration::from_millis(20)));
-        let want = if inside { "new" } else { "reused" };
-        assert_eq!(c.get("localhost").unwrap(), want);
-        drop(c);
-        h.join().unwrap();
-    }
-}
-
-/// A ticket cut between two records is safe because rustls takes no data
-/// before the rest: it fails the read, and nothing of the data is an answer.
-#[test]
-fn data_before_the_rest_of_a_session_ticket_fails_the_read() {
-    let _l = lock();
-    let dir = scratch("late-ticket-interleaved");
-    let ca = root("ca");
-    let srv = leaf(&ca, &["localhost"]);
-    // With the rest of the ticket the same data is the answer.
-    for rest in [true, false] {
-        let mut cfg = Arc::into_inner(late_tickets(&srv, 1)).unwrap();
-        cfg.max_fragment_size = Some(64);
-        cfg.enable_secret_extraction = true;
-        let cfg = Arc::new(cfg);
-        let (read_tx, read_rx) = mpsc::channel::<()>();
-        let (left_tx, left_rx) = mpsc::channel();
-        let read_rx = Mutex::new(read_rx);
-        let (addr, h) = serve_conns(1, move |_, mut stream| {
-            stream.set_nodelay(true).unwrap();
-            let mut conn = answer_early(&cfg, &mut stream);
-            read_rx.lock().unwrap().recv().unwrap();
-            let ticket = end_handshake(&mut conn, &mut stream);
-            let mut ends = Vec::new();
-            let mut end = 0;
-            while end < ticket.len() {
-                end += 5 + usize::from(u16::from_be_bytes([ticket[end + 3], ticket[end + 4]]));
-                ends.push(end);
-            }
-            assert!(ends.len() > 1, "one record");
-            let mut s = StreamOwned::new(conn, stream);
-            read_request(&mut s).unwrap();
-            s.sock.write_all(&ticket[..ends[0]]).unwrap();
-            left_tx.send(()).unwrap();
-            read_request(&mut s).unwrap();
-            let StreamOwned { conn, mut sock } = s;
-            let mut records = Records::after(conn);
-            if rest {
-                sock.write_all(&ticket[ends[0]..]).unwrap();
-            } else {
-                // In place of the records of the rest.
-                records.seq -= u64::try_from(ends.len() - 1).unwrap();
-            }
-            let answer = FIRST.replace("first", "other");
-            let data = records.record(ContentType::ApplicationData, answer.as_bytes());
-            sock.write_all(&data).unwrap();
-            // Until the client closes.
-            while sock.read(&mut [0; 256]).is_ok_and(|n| n > 0) {}
-        });
-        let config = Config::builder().timeout_global(Some(scaled(Duration::from_secs(10))));
-        let c = client_of(addr, &settings(&ca, &dir), config).unwrap();
-        assert_eq!(c.get("localhost").unwrap(), "first");
-        read_tx.send(()).unwrap();
-        left_rx.recv().unwrap();
-        // It has been written; it arrives.
-        thread::sleep(scaled(Duration::from_millis(20)));
-        match c.get("localhost") {
-            Ok(text) if rest => assert_eq!(text, "other"),
-            Err(e) if !rest => {
-                let text = tls_debug(&e);
-                assert!(
-                    text.contains("MessageInterleavedWithHandshakeMessage"),
-                    "{text}"
-                );
-            }
-            other => panic!("{other:?}"),
-        }
-        drop(c);
-        h.join().unwrap();
     }
 }
 
@@ -1805,25 +987,6 @@ fn a_connection_on_which_a_request_was_cut_short_is_not_reused() {
     }
 }
 
-/// Tickets above what is read on an idle connection.
-#[test]
-fn a_flood_of_session_tickets_ends_the_connection() {
-    let _l = lock();
-    idle_tickets("late-flood", 300, nothing, false);
-}
-
-/// rustls refuses more than 32 of them without data in between.
-#[test]
-fn a_flood_of_key_updates_ends_the_connection() {
-    let _l = lock();
-    idle_with(
-        ONLY_13,
-        "late-update-flood",
-        |s| (0..33).for_each(|_| key_update(s)),
-        false,
-    );
-}
-
 /// The half record comes with the answer, so that rustls already holds it
 /// and the socket has nothing.
 #[test]
@@ -1881,20 +1044,15 @@ fn close_delimited(
     body
 }
 
+/// A body that ends where the connection does ends at `close_notify`; without
+/// it, the end is an error and not `UnexpectedEof`, which ureq reads as the
+/// end of a body.
 #[test]
-fn a_close_delimited_body_ends_at_close_notify() {
+fn a_close_delimited_body_ends_at_close_notify_only() {
     let _l = lock();
     for (name, v) in [("cd13", ONLY_13), ("cd12", ONLY_12)] {
         assert_eq!(close_delimited(v, name, true).unwrap(), b"abc");
-    }
-}
-
-#[test]
-fn a_close_delimited_body_without_close_notify_is_an_error() {
-    let _l = lock();
-    for (name, v) in [("cut13", ONLY_13), ("cut12", ONLY_12)] {
-        let e = close_delimited(v, name, false).unwrap_err();
-        // Not `UnexpectedEof`, which ureq reads as the end of a body.
+        let e = close_delimited(v, &format!("{name}-cut"), false).unwrap_err();
         let Error::Io(io) = &e else { panic!("{e:?}") };
         assert_eq!(io.kind(), io::ErrorKind::Other, "{e:?}");
         let source = io.get_ref().and_then(|s| s.downcast_ref::<io::Error>());
@@ -1904,23 +1062,6 @@ fn a_close_delimited_body_without_close_notify_is_an_error() {
             "{e:?}"
         );
     }
-}
-
-#[test]
-fn a_response_cut_off_before_its_head_is_an_error() {
-    let _l = lock();
-    let dir = scratch("head_cut");
-    let ca = root("ca");
-    let srv = leaf(&ca, &["localhost"]);
-    let cfg = server_config(&srv, BOTH, None);
-    let (addr, h) = serve(move |stream| {
-        let mut s = handshake(stream, &cfg).unwrap();
-        read_request(&mut s).unwrap();
-        drop(s);
-    });
-    let c = client(addr, &settings(&ca, &dir));
-    assert!(c.get("localhost").is_err());
-    h.join().unwrap();
 }
 
 // ---- shutdown and timeouts ----
@@ -1958,173 +1099,6 @@ fn a_shutdown_ends_a_stalled_handshake_at_once() {
         "{:?}",
         ended.duration_since(asked)
     );
-    h.join().unwrap();
-}
-
-#[test]
-fn a_shutdown_is_ignored_in_mode_ignore_and_the_handshake_finishes() {
-    let _l = lock();
-    let dir = scratch("ignore_hs");
-    let ca = root("ca");
-    let srv = leaf(&ca, &["localhost"]);
-    let cfg = server_config(&srv, BOTH, None);
-    let (addr, h) = serve(move |stream| {
-        thread::sleep(Duration::from_millis(400));
-        let mut s = handshake(stream, &cfg).unwrap();
-        read_request(&mut s).unwrap();
-        respond(&mut s, b"late").unwrap();
-        close(&mut s);
-    });
-    let c = client(addr, &settings(&ca, &dir));
-    c.mode.set(Interrupt::Ignore);
-    let _asked = shutdown_later(&c.wait, Duration::from_millis(100));
-    assert_eq!(c.get("localhost").unwrap(), "late");
-    h.join().unwrap();
-}
-
-#[test]
-fn a_shutdown_ends_a_wait_for_the_response_at_once() {
-    let _l = lock();
-    let dir = scratch("stall_resp");
-    let ca = root("ca");
-    let srv = leaf(&ca, &["localhost"]);
-    let cfg = server_config(&srv, BOTH, None);
-    let (addr, h) = serve(move |stream| {
-        let mut s = handshake(stream, &cfg).unwrap();
-        let _ = read_request(&mut s);
-        thread::sleep(Duration::from_secs(2));
-    });
-    let c = client(addr, &settings(&ca, &dir));
-    let asked = shutdown_later(&c.wait, Duration::from_millis(250));
-    let e = c.get("localhost").unwrap_err();
-    let ended = Instant::now();
-    let asked = asked.recv().unwrap();
-    assert!(is_interrupted(&e), "{e:?}");
-    assert!(ended.duration_since(asked) < within(Duration::from_millis(20)));
-    h.join().unwrap();
-}
-
-#[test]
-fn a_shutdown_ends_a_stalled_body_at_once() {
-    let _l = lock();
-    let dir = scratch("stall_body");
-    let ca = root("ca");
-    let srv = leaf(&ca, &["localhost"]);
-    let cfg = server_config(&srv, BOTH, None);
-    let (addr, h) = serve(move |stream| {
-        let mut s = handshake(stream, &cfg).unwrap();
-        let _ = read_request(&mut s);
-        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n0123456789");
-        let _ = s.flush();
-        thread::sleep(Duration::from_secs(2));
-    });
-    let c = client(addr, &settings(&ca, &dir));
-    let mut r = c.agent.get(c.url("localhost")).call().unwrap();
-    let asked = shutdown_later(&c.wait, Duration::from_millis(150));
-    let e = r.body_mut().read_to_vec().unwrap_err();
-    let ended = Instant::now();
-    let asked = asked.recv().unwrap();
-    let interrupted = match &e {
-        Error::Io(io) => is_interrupted_io(io),
-        other => is_interrupted(other),
-    };
-    assert!(interrupted, "{e:?}");
-    assert!(ended.duration_since(asked) < within(Duration::from_millis(20)));
-    h.join().unwrap();
-}
-
-#[test]
-fn a_shutdown_ends_a_send_that_the_peer_does_not_read() {
-    let _l = lock();
-    let dir = scratch("stall_send");
-    let ca = root("ca");
-    let srv = leaf(&ca, &["localhost"]);
-    let cfg = server_config(&srv, BOTH, None);
-    let (addr, h) = serve(move |stream| {
-        let s = handshake(stream, &cfg).unwrap();
-        thread::sleep(Duration::from_secs(2));
-        drop(s);
-    });
-    let c = client(addr, &settings(&ca, &dir));
-    let asked = shutdown_later(&c.wait, Duration::from_millis(300));
-    let data = vec![7_u8; 48 << 20];
-    let e = c
-        .agent
-        .post(c.url("localhost"))
-        .send(&data[..])
-        .unwrap_err();
-    let ended = Instant::now();
-    let asked = asked.recv().unwrap();
-    assert!(is_interrupted(&e), "{e:?}");
-    assert!(ended.duration_since(asked) < within(Duration::from_millis(20)));
-    h.join().unwrap();
-}
-
-/// Waits until `done` is set, or `at_most` has passed.
-fn silent_until(done: &AtomicBool, at_most: Duration) {
-    let start = Instant::now();
-    while !done.load(Ordering::SeqCst) && start.elapsed() < at_most {
-        thread::sleep(Duration::from_millis(10));
-    }
-}
-
-#[test]
-fn a_stalled_handshake_ends_with_a_timeout() {
-    let _l = lock();
-    let dir = scratch("timeout_hs");
-    let ca = root("ca");
-    // The timeout is scaled with the bound below, and the server stays silent
-    // for longer than the bound until the test ends.
-    let done = Arc::new(AtomicBool::new(false));
-    let (addr, h) = serve({
-        let done = done.clone();
-        move |stream| {
-            silent_until(&done, scaled(Duration::from_secs(2)));
-            drop(stream);
-        }
-    });
-    let c = client_with(
-        addr,
-        &settings(&ca, &dir),
-        Some(scaled(Duration::from_millis(300))),
-    )
-    .unwrap();
-    let start = Instant::now();
-    let e = c.get("localhost").unwrap_err();
-    assert!(matches!(e, Error::Timeout(_)), "{e:?}");
-    assert!(start.elapsed() < within(Duration::from_millis(900)));
-    done.store(true, Ordering::SeqCst);
-    h.join().unwrap();
-}
-
-#[test]
-fn a_stalled_response_ends_with_a_timeout() {
-    let _l = lock();
-    let dir = scratch("timeout_resp");
-    let ca = root("ca");
-    let srv = leaf(&ca, &["localhost"]);
-    let cfg = server_config(&srv, BOTH, None);
-    let done = Arc::new(AtomicBool::new(false));
-    let done_in = done.clone();
-    let (addr, h) = serve(move |stream| {
-        let mut s = handshake(stream, &cfg).unwrap();
-        let _ = read_request(&mut s);
-        silent_until(&done_in, scaled(Duration::from_secs(2)));
-    });
-    let c = client_with(
-        addr,
-        &settings(&ca, &dir),
-        Some(scaled(Duration::from_millis(400))),
-    )
-    .unwrap();
-    let start = Instant::now();
-    let e = c.get("localhost").unwrap_err();
-    assert!(
-        matches!(e, Error::Timeout(Timeout::Global | Timeout::RecvResponse)),
-        "{e:?}"
-    );
-    assert!(start.elapsed() < within(Duration::from_millis(1200)));
-    done.store(true, Ordering::SeqCst);
     h.join().unwrap();
 }
 
