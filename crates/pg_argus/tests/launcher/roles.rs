@@ -278,3 +278,23 @@ primary!(
 fn timeouts_kept(standby: bool) {
     timeouts(standby, true);
 }
+
+primary!(role_and_plan_interval_are_read_from_settings, settings_read);
+
+fn settings_read(standby: bool) {
+    let cluster = Cluster::new(
+        standby,
+        &[
+            "pg_argus.role = 'other_role'",
+            "pg_argus.plan_interval = '1s'",
+        ],
+    );
+    let server = cluster.target();
+    wait_log(server, "pg_argus: role \"other_role\" does not exist");
+    let start = Instant::now();
+    let first = state(server).n("rounds_started");
+    harness::wait_until_within(Duration::from_secs(4), "3 rounds within 4 s", || {
+        state(server).n("rounds_started") >= first + 3
+    });
+    assert!(start.elapsed() <= Duration::from_secs(4));
+}

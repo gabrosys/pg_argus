@@ -5,7 +5,7 @@
 )]
 
 use std::cell::Cell;
-use std::ffi::{CStr, c_int};
+use std::ffi::c_int;
 use std::panic::AssertUnwindSafe;
 use std::time::Duration;
 
@@ -15,19 +15,13 @@ use pgrx::pg_sys::panic::CaughtError;
 use pgrx::prelude::*;
 
 use crate::hooks::launcher as hooks;
-use crate::{shmem, signals};
+use crate::{guc, shmem, signals};
 
 pub(crate) const NAME: &str = "pg_argus launcher";
 
 const RESTART: Duration = Duration::from_secs(10);
 
 pub(crate) const ROUND_TIMEOUT: Duration = Duration::from_millis(100);
-
-/// The default of `pg_argus.plan_interval`, which is not defined yet.
-const PLAN_INTERVAL: Duration = Duration::from_secs(30);
-
-/// The default of `pg_argus.role`, which is not defined yet.
-const ROLE: &CStr = c"argus_monitor";
 
 pub(crate) fn register_launcher() {
     hooks::init();
@@ -261,8 +255,9 @@ fn read_catalogs() -> Catalogs {
             }
         });
     }
+    let name = guc::text(&guc::ROLE);
     // SAFETY: in the transaction; missing_ok, so a missing role is no ERROR.
-    let role = unsafe { pg_sys::get_role_oid(ROLE.as_ptr(), true) };
+    let role = unsafe { pg_sys::get_role_oid(name.as_ptr(), true) };
     if role == pg_sys::InvalidOid {
         return Catalogs {
             databases,
@@ -325,6 +320,7 @@ pub(crate) struct Launcher {
     failing: bool,
     failed_rounds: u64,
     last: Option<Catalogs>,
+    role_missing: bool,
 }
 
 impl Launcher {
@@ -335,6 +331,7 @@ impl Launcher {
             failing: false,
             failed_rounds: 0,
             last: None,
+            role_missing: false,
         }
     }
 
@@ -360,6 +357,17 @@ impl Launcher {
         match &result {
             Ok(catalogs) => {
                 self.last = Some(*catalogs);
+                let missing = catalogs.role.is_none();
+                if missing && !self.role_missing {
+                    let role = guc::text(&guc::ROLE);
+                    logged(|| {
+                        log!(
+                            "pg_argus: role \"{}\" does not exist",
+                            role.to_string_lossy()
+                        );
+                    });
+                }
+                self.role_missing = missing;
                 if std::mem::take(&mut self.failing) {
                     logged(|| {
                         if self.failed_rounds == 1 {
@@ -404,11 +412,12 @@ impl Launcher {
             if Mono::now() >= next_round {
                 // A skipped round is rescheduled, so that the wait does not
                 // spin; a reload that enables rounds runs one at once.
-                if crate::guc::ENABLED.get() && hooks::rounds_run() {
+                if guc::ENABLED.get() && hooks::rounds_run() {
                     let result = self.round();
                     hooks::round_ended(self, &result);
                 }
-                let interval = hooks::plan_interval().unwrap_or(PLAN_INTERVAL);
+                let interval =
+                    hooks::plan_interval().unwrap_or_else(|| guc::seconds(&guc::PLAN_INTERVAL));
                 next_round = Mono::now().saturating_add(interval);
             }
             hooks::on_wake();
