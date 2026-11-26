@@ -1,42 +1,26 @@
 //! The text of a `!!binary` scalar.
 
-/// Decodes base64 as Go's `base64.StdEncoding` does: line breaks are skipped,
-/// the padding is required, and the bits it leaves over are ignored. `None`
-/// when the text is not base64.
+use base64::Engine;
+use base64::alphabet::STANDARD;
+use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+
+/// Go's `base64.StdEncoding`: the padding is required, and the bits it
+/// leaves over are ignored.
+const GO_STD: GeneralPurpose = GeneralPurpose::new(
+    &STANDARD,
+    GeneralPurposeConfig::new()
+        .with_decode_allow_trailing_bits(true)
+        .with_decode_padding_mode(DecodePaddingMode::RequireCanonical),
+);
+
+/// Decodes base64 as Go's decoder of `!!binary` does: line breaks are
+/// skipped first. `None` when the text is not base64.
 pub(super) fn decode(text: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(text.len().div_ceil(4).saturating_mul(3));
-    let mut quantum: u32 = 0;
-    let mut digits: u32 = 0;
-    let mut padding: u32 = 0;
-    for c in text.bytes().filter(|c| !matches!(c, b'\n' | b'\r')) {
-        let value = match c {
-            b'A'..=b'Z' => c.checked_sub(b'A')?,
-            b'a'..=b'z' => c.checked_sub(b'a')?.checked_add(26)?,
-            b'0'..=b'9' => c.checked_sub(b'0')?.checked_add(52)?,
-            b'+' => 62,
-            b'/' => 63,
-            // The padding ends the text and follows at least two digits.
-            b'=' if digits >= 2 => {
-                padding = padding.checked_add(1)?;
-                0
-            }
-            _ => return None,
-        };
-        // A digit after the padding, also when the padding ended a quantum.
-        if padding > 0 && c != b'=' {
-            return None;
-        }
-        quantum = (quantum << 6) | u32::from(value);
-        digits = digits.checked_add(1)?;
-        if digits == 4 {
-            let [_, a, b, c] = quantum.to_be_bytes();
-            let bytes = [a, b, c];
-            let used = 3_u32.checked_sub(padding)?;
-            out.extend_from_slice(bytes.get(..usize::try_from(used).ok()?)?);
-            (quantum, digits) = (0, 0);
-        }
-    }
-    (digits == 0).then_some(out)
+    let text: Vec<u8> = text
+        .bytes()
+        .filter(|c| !matches!(c, b'\n' | b'\r'))
+        .collect();
+    GO_STD.decode(text).ok()
 }
 
 #[cfg(test)]

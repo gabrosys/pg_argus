@@ -37,8 +37,6 @@ pub enum Event {
         plain: bool,
         /// The tag, when the document states one.
         tag: Option<Arc<str>>,
-        /// The name of the anchor.
-        anchor: Option<Box<str>>,
         /// The line, counted from 1.
         line: u32,
     },
@@ -46,8 +44,6 @@ pub enum Event {
     SeqStart {
         /// The tag, when the document states one.
         tag: Option<Arc<str>>,
-        /// The name of the anchor.
-        anchor: Option<Box<str>>,
         /// The line, counted from 1.
         line: u32,
     },
@@ -57,8 +53,6 @@ pub enum Event {
     MapStart {
         /// The tag, when the document states one.
         tag: Option<Arc<str>>,
-        /// The name of the anchor.
-        anchor: Option<Box<str>>,
         /// The line, counted from 1.
         line: u32,
     },
@@ -330,7 +324,6 @@ impl<'a> Reader<'a> {
                     value,
                     plain: style == ScalarStyle::Plain,
                     tag,
-                    anchor: None,
                     line,
                 }
             }
@@ -339,22 +332,14 @@ impl<'a> Reader<'a> {
                 self.check_indentation(style, true, span)?;
                 self.open(style, line)?;
                 let tag = self.tag(tag.as_deref(), line)?;
-                Event::SeqStart {
-                    tag,
-                    anchor: None,
-                    line,
-                }
+                Event::SeqStart { tag, line }
             }
             ParserEvent::MappingStart(style, id, tag) => {
                 self.define(id);
                 self.check_indentation(style, false, span)?;
                 self.open(style, line)?;
                 let tag = self.tag(tag.as_deref(), line)?;
-                Event::MapStart {
-                    tag,
-                    anchor: None,
-                    line,
-                }
+                Event::MapStart { tag, line }
             }
             ParserEvent::SequenceEnd => {
                 self.close();
@@ -370,7 +355,7 @@ impl<'a> Reader<'a> {
                 if go_name(&name, after) != Some(&*name) {
                     return Err(YamlError::at(line, Reason::Name));
                 }
-                self.name_anchor(&name, line);
+                self.anchor_line(line);
                 return Ok(());
             }
             ParserEvent::Alias(id) => {
@@ -401,15 +386,14 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Gives the last event the name of its anchor, which is on line `at`.
-    fn name_anchor(&mut self, name: &str, at: u32) {
+    /// Gives the last event the line of its anchor, `at`, when it is earlier.
+    fn anchor_line(&mut self, at: u32) {
         if let Some(
-            Event::Scalar { anchor, line, .. }
-            | Event::SeqStart { anchor, line, .. }
-            | Event::MapStart { anchor, line, .. },
+            Event::Scalar { line, .. }
+            | Event::SeqStart { line, .. }
+            | Event::MapStart { line, .. },
         ) = self.events.last_mut()
         {
-            *anchor = Some(name.into());
             *line = at.min(*line);
         }
     }
