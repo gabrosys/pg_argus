@@ -970,9 +970,16 @@ fn stray_bench(name: &str, extra: &[&str]) -> StrayRun {
     }
 }
 
-fn only_standard(of_child: &[(i32, String)]) {
-    let fds: Vec<i32> = of_child.iter().map(|(fd, _)| *fd).collect();
+/// The standard three, and nothing else that the exporter holds: `getent` may have a
+/// descriptor of its own open, such as an NSS module it is loading.
+fn only_standard(of_child: &[(i32, String)], exporter: &[(i32, String)]) {
+    let fds: Vec<i32> = of_child.iter().take(3).map(|(fd, _)| *fd).collect();
     assert_eq!(fds, [0, 1, 2], "{of_child:?}");
+    let shared: Vec<_> = of_child
+        .iter()
+        .filter(|(fd, t)| *fd > 2 && exporter.iter().any(|(_, e)| e == t))
+        .collect();
+    assert!(shared.is_empty(), "inherited {shared:?} of {exporter:?}");
     assert_eq!(of_child[0].1, "/dev/null");
     assert!(of_child[1].1.starts_with("pipe:"), "{of_child:?}");
     assert_eq!(of_child[2].1, "/dev/null");
@@ -991,7 +998,7 @@ fn a_stray_descriptor_of_the_starter_reaches_no_child() {
         exporter.iter().any(|(n, t)| *n > 2 && *t == target),
         "{exporter:?}"
     );
-    only_standard(&child);
+    only_standard(&child, &exporter);
     let state = bench.state();
     assert!(state.i("by_close_range") >= 1, "{state:?}");
     bench.server.assert_no_crash_restart();
@@ -1054,7 +1061,7 @@ fn a_descriptor_opened_later_reaches_no_child() {
                 "control: {of_child:?}"
             );
         } else {
-            only_standard(&of_child);
+            only_standard(&of_child, &descriptors(bench.exporter()));
         }
     }
 }
@@ -1068,7 +1075,7 @@ fn the_listing_sets_the_flag_when_close_range_fails() {
     bench.fault("cloexec:enosys", 0);
     bench.request(0);
     let child = bench.lookup_child();
-    only_standard(&descriptors(child));
+    only_standard(&descriptors(child), &descriptors(bench.exporter()));
     let state = bench.state();
     assert_eq!(state.i("by_listing"), 1, "{state:?}");
     assert_eq!(state.i("cloexec_failed"), 0, "{state:?}");
@@ -1270,7 +1277,7 @@ fn with_io_uring_the_child_gets_only_its_own_descriptors() {
         exporter.iter().any(|(_, t)| t.contains("io_uring")),
         "{exporter:?}"
     );
-    only_standard(&child);
+    only_standard(&child, &exporter);
     bench.server.assert_no_crash_restart();
 }
 
