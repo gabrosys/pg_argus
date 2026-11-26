@@ -26,7 +26,7 @@ const PATHMATCH: &str = include_str!("fixtures/pathmatch.json");
 fn matches_go_path_match() {
     let rows: serde_json::Value = serde_json::from_str(PATHMATCH).unwrap();
     let rows = rows.as_array().unwrap();
-    assert_eq!(rows.len(), 8700, "fixture size changed");
+    assert_eq!(rows.len(), 6753, "fixture size changed");
     let (mut bad, mut matched_rows) = (0, 0);
     for row in rows {
         let pattern = row["pattern"].as_str().unwrap();
@@ -50,7 +50,8 @@ fn matches_go_path_match() {
             }
         }
     }
-    assert_eq!(bad, 1980, "bad patterns");
+    // A malformed pattern has one row: Go reports it for every name.
+    assert_eq!(bad, 33, "bad patterns");
     assert_eq!(matched_rows, 696, "matched rows");
 }
 

@@ -52,7 +52,7 @@ tools/cnpg-fixtures/test.sh unit WORK_DIR   # gofmt, go vet, go test; no docker
 tools/cnpg-fixtures/test.sh all WORK_DIR    # also the recorder on PostgreSQL 18 and 19
 ```
 
-`go vet` and `go test` cannot work on a package that only an overlay has, so `test.sh` runs them in a private copy of the CNPG checkout. The tests read the recorded files of the repository and write none. `TestServer` and `TestServerTerminated` need a server and are skipped without `ARGUS_FIXTURE_DSN`; `all` runs them in the images of `record.sh`, and fails when they did not run there.
+`go vet` and `go test` cannot work on a package that only an overlay has, so `test.sh` runs them in a private copy of the CNPG checkout. The tests read the recorded files of the repository and write none. `TestServer` needs a server and is skipped without `ARGUS_FIXTURE_DSN`; `all` runs it in the images of `record.sh`, and fails when it did not run there.
 
 ## Format
 
@@ -85,7 +85,7 @@ The `page` documents are all the YAML blocks of the CNPG Monitoring page, the da
 
 ### pathmatch.json
 
-`pattern`, `name`, `matched`, and `bad_pattern` for `path.ErrBadPattern`. With the Go version used, every malformed pattern here is reported for every name.
+`pattern`, `name`, `matched`, and `bad_pattern` for `path.ErrBadPattern`. A malformed pattern has one row, with an empty name: the generator fails when `path.Match` does not report it for every name.
 
 ### gotext.json
 
