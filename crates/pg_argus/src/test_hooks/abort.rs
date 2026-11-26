@@ -1,27 +1,19 @@
-//! A SIGTERM that arrives while `AbortCurrentTransaction` runs.
-//!
-//! A process registers [`register`] once; after [`arm`], its next
-//! transaction abort calls the XACT_EVENT_ABORT callback, which sends SIGTERM
-//! to the process itself. `die` then runs inside the abort, which holds
-//! interrupts, and the process must end at its next interrupt check with
-//! exit code 1.
+//! A SIGTERM during `AbortCurrentTransaction`: `die` runs while the abort holds
+//! interrupts, so the process must end at its next interrupt check, exit code 1.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
 use pgrx::prelude::*;
 
-/// The next abort of this process sends the signal.
 static ARMED: AtomicBool = AtomicBool::new(false);
 
-/// Registers the callback in this process.
 pub(crate) fn register() {
     // SAFETY: a guarded function with the signature of XactCallback, on the
     // process's only thread.
     unsafe { pg_sys::RegisterXactCallback(Some(term_at_abort), std::ptr::null_mut()) };
 }
 
-/// The next transaction abort of this process sends it SIGTERM.
 pub(crate) fn arm() {
     ARMED.store(true, SeqCst);
 }

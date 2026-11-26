@@ -1,6 +1,5 @@
-//! A test worker that runs the cases of the wait contract of argus-core
-//! (`http::wait::Wait`) on [`PgWait`], in a real background worker, and logs
-//! one line per case.
+//! Runs the cases of the wait contract of argus-core on [`PgWait`] in a real
+//! background worker.
 
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd};
@@ -15,8 +14,6 @@ use pgrx::prelude::*;
 use crate::exporter;
 use crate::wait::PgWait;
 
-/// A test worker that runs the cases of the wait contract on [`PgWait`] and
-/// logs one line per case, then `pg_argus test wait: done`.
 #[unsafe(no_mangle)]
 #[pg_guard]
 pub extern "C-unwind" fn pg_argus_test_wait_main(_arg: pg_sys::Datum) {
@@ -151,7 +148,6 @@ fn cpu() -> Duration {
     us(usage.ru_utime).saturating_add(us(usage.ru_stime))
 }
 
-/// A shell that runs `script` with `$P` set to this process.
 fn shell(script: &str, stdout: Stdio) -> Result<Child, String> {
     Command::new("/bin/sh")
         .arg("-c")
@@ -164,7 +160,6 @@ fn shell(script: &str, stdout: Stdio) -> Result<Child, String> {
         .map_err(|e| format!("could not start the shell: {e}"))
 }
 
-/// Reaps a shell that has ended or is about to.
 fn reap(mut child: Child) {
     let _ = child.wait();
 }
@@ -173,7 +168,6 @@ fn check(ok: bool, what: impl FnOnce() -> String) -> Result<(), String> {
     if ok { Ok(()) } else { Err(what()) }
 }
 
-/// A wait that a shutdown ends, and its time.
 fn waited(
     wait: &Arc<dyn Wait>,
     fd: Option<BorrowedFd<'_>>,

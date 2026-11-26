@@ -1,15 +1,5 @@
-//! Test hooks of the metrics exporter and of [`PgWait`]: settings that the
-//! exporter reads in place of the settings of section 4.6, faults at named
-//! points, counters, and a worker that runs the cases of the wait contract.
-//!
-//! - `pg_argus.test_exporter` (postmaster): registers the exporter. Off by
-//!   default, so that the other server tests keep the metrics slot for their
-//!   own test exporter.
-//! - `pg_argus.test_exporter_url`, `pg_argus.test_exporter_getent`,
-//!   `pg_argus.test_exporter_timeout` (ms), `pg_argus.test_exporter_skip_cloexec`.
-//! - `pg_argus_test_exporter_fault(fault, skip)`, `pg_argus_test_exporter_set`
-//!   and `pg_argus_test_exporter_state()`, created by the tests with
-//!   `CREATE FUNCTION ... AS 'pg_argus', '<name>_wrapper'`.
+//! Test hooks of the metrics exporter and of [`PgWait`]. `pg_argus.test_exporter` is
+//! off by default, so that the other server tests keep the metrics slot for their own.
 
 use std::borrow::Cow;
 use std::ffi::{CString, c_int};
@@ -39,34 +29,24 @@ static GETENT: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(
 static TIMEOUT_MS: GucSetting<i32> = GucSetting::<i32>::new(0);
 static SKIP_CLOEXEC: GucSetting<bool> = GucSetting::<bool>::new(false);
 
-/// Where a fault of the exporter fires.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Stage {
-    /// After the take, before the attach.
     Take = 1,
-    /// After the attach.
     Attach = 2,
-    /// Before the send.
     Send = 3,
-    /// Inside a wait on a descriptor (see `in_wait`).
     Wait = 4,
-    /// Descriptor hygiene, until the fault is cleared.
     Cloexec = 5,
-    /// At the next wake of the main loop.
     Wake = 6,
 }
 
-/// What a fault does. A process ends in two ways, which FATAL and a panic
-/// stand for: FATAL inside `errfinish`, and an ERROR, which a panic becomes
-/// in pgrx's guard.
+/// FATAL and a panic stand for the two ways a process ends: FATAL inside
+/// `errfinish`, and an ERROR, which a panic becomes in pgrx's guard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Pause = 1,
     Fatal = 2,
     Panic = 5,
-    /// `close_range` fails with ENOSYS.
     Enosys = 8,
-    /// `close_range` fails and the listing cannot be read.
     Broken = 9,
     /// A descriptor without close-on-exec is opened, as by another library.
     OpenStray = 10,
@@ -98,23 +78,19 @@ fn fault_code(text: &str) -> Option<u32> {
     Some(code(stage, kind))
 }
 
-/// Shared state of the hooks.
 #[derive(Debug, Default)]
 pub(crate) struct Control {
-    // Written by the test.
     fault: AtomicU32,
     skip: AtomicU32,
     resume: AtomicBool,
     body_bytes: AtomicU64,
     points: AtomicU64,
-    // Written by the exporter.
     paused_at: AtomicU32,
     spawns: AtomicU64,
     by_close_range: AtomicU64,
     by_listing: AtomicU64,
     cloexec_failed: AtomicU64,
     accepted: AtomicU64,
-    failed: AtomicU64,
     stray_fd: AtomicI32,
     reloads: AtomicU64,
 }
@@ -175,8 +151,6 @@ pub(crate) fn register_gucs() {
     );
 }
 
-/// Requests the shared memory of the hooks, from `_PG_init`. True when the
-/// exporter is to be registered.
 pub(crate) fn register() -> bool {
     pg_shmem_init!(CONTROL);
     TEST_EXPORTER.get()
@@ -189,7 +163,6 @@ fn text(setting: &GucSetting<Option<CString>>) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-/// The settings of the exporter in a test.
 pub(crate) fn settings() -> Option<Settings> {
     Some(Settings {
         url: text(&URL),
@@ -202,10 +175,6 @@ pub(crate) fn settings() -> Option<Settings> {
     })
 }
 
-// ------------------------------------------------------------ hook points
-
-/// When this process got SIGTERM, on the system clock in nanoseconds, 0
-/// before.
 static SIGTERM_AT: AtomicU64 = AtomicU64::new(0);
 
 fn record_sigterm() {
@@ -231,21 +200,18 @@ unsafe extern "C-unwind" fn timed_shutdown_request(
     unsafe { crate::signals::on_shutdown_request(signal, info) }
 }
 
-/// The SIGTERM handler of the exporter: PostgreSQL's, after it records the
-/// time, so that a test can tell the time of the postmaster's signal from
-/// the exporter's exit.
+/// Records the time first, so that a test can tell the time of the postmaster's
+/// signal from the exporter's exit.
 pub(crate) fn sigterm_handler() -> pg_sys::pqsigfunc {
     Some(timed_shutdown_request)
 }
 
-/// When the main loop ends on SIGTERM: logs the time of the signal.
 pub(crate) fn stopping() {
     if let Some(at) = super::time_of_day(SIGTERM_AT.load(SeqCst)) {
         log!("pg_argus test: exporter SIGTERM at {at}");
     }
 }
 
-/// Counts a start of a lookup child.
 pub(crate) fn before_spawn() {
     control().spawns.fetch_add(1, SeqCst);
 }
@@ -254,7 +220,6 @@ fn enosys() -> io::Result<()> {
     Err(io::Error::from_raw_os_error(libc::ENOSYS))
 }
 
-/// Descriptor hygiene with the faults of the tests, counted by method.
 pub(crate) fn close_on_exec() -> Option<Result<exporter::Method, String>> {
     let with = exporter::close_on_exec_with;
     let c = control();
@@ -278,8 +243,6 @@ pub(crate) fn close_on_exec() -> Option<Result<exporter::Method, String>> {
     Some(result)
 }
 
-/// The encoding of a fault: the stage in the second byte, the kind in the
-/// first.
 fn code(stage: Stage, kind: Kind) -> u32 {
     code_of(stage, kind as u32)
 }
@@ -288,7 +251,6 @@ fn code_of(stage: Stage, kind: u32) -> u32 {
     ((stage as u32) << 8) | kind
 }
 
-/// Takes the fault of `stage`, once.
 fn take_fault(stage: Stage) -> Option<u32> {
     let c = control();
     let fault = c.fault.load(SeqCst);
@@ -305,19 +267,15 @@ fn take_fault(stage: Stage) -> Option<u32> {
         .map(|fault| fault & 0xff)
 }
 
-/// A fault of the exporter at `stage`.
 pub(crate) fn at(stage: Stage) {
     if let Some(kind) = take_fault(stage) {
         raise(stage, kind);
     }
 }
 
-/// Calls of `WaitLatchOrSocket` by `PgWait` in this process.
 static WAIT_CALLS: AtomicU64 = AtomicU64::new(0);
-/// Latch resets by `PgWait` in this process.
 static WAIT_RESETS: AtomicU64 = AtomicU64::new(0);
 
-/// Before each call of `WaitLatchOrSocket` in `PgWait`.
 pub(crate) fn in_wait(socket: c_int) {
     WAIT_CALLS.fetch_add(1, SeqCst);
     if socket >= 0
@@ -327,23 +285,18 @@ pub(crate) fn in_wait(socket: c_int) {
     }
 }
 
-/// The calls of `WaitLatchOrSocket` and the latch resets of `PgWait` in
-/// this process.
 pub(crate) fn wait_counts() -> (u64, u64) {
     (WAIT_CALLS.load(SeqCst), WAIT_RESETS.load(SeqCst))
 }
 
-/// After a latch reset in `PgWait`.
 pub(crate) fn latch_reset() {
     WAIT_RESETS.fetch_add(1, SeqCst);
 }
 
-/// After the exporter applied a reload.
 pub(crate) fn reloaded() {
     control().reloads.fetch_add(1, SeqCst);
 }
 
-/// At each wake of the main loop.
 pub(crate) fn on_wake() {
     if take_fault(Stage::Wake) == Some(Kind::OpenStray as u32) {
         // SAFETY: opens a file without O_CLOEXEC, as a library could; the
@@ -353,8 +306,7 @@ pub(crate) fn on_wake() {
     }
 }
 
-/// The body to send: `payload`, or incompressible bytes of the size the
-/// test set, for a send that fills the socket buffers.
+/// Incompressible bytes of the size the test set: a send that fills the socket buffers.
 pub(crate) fn body(payload: &[u8]) -> Cow<'_, [u8]> {
     let points = control().points.load(SeqCst);
     if points > 0 {
@@ -376,7 +328,6 @@ pub(crate) fn body(payload: &[u8]) -> Cow<'_, [u8]> {
     Cow::Owned(bytes)
 }
 
-/// An `ExportMetricsServiceRequest` with one gauge of `points` points.
 fn gauge_request(points: u64) -> Vec<u8> {
     let data_points = (0..points)
         .map(|n| NumberDataPoint {
@@ -404,17 +355,12 @@ fn gauge_request(points: u64) -> Vec<u8> {
     .encode_to_vec()
 }
 
-/// After each send.
 pub(crate) fn sent(_sent: &SendOutcome) {}
 
-/// After each outcome.
 pub(crate) fn finished(outcome: Outcome) {
-    let c = control();
-    match outcome {
-        Outcome::Accepted => c.accepted.fetch_add(1, SeqCst),
-        Outcome::Failed => c.failed.fetch_add(1, SeqCst),
-        _ => 0,
-    };
+    if outcome == Outcome::Accepted {
+        control().accepted.fetch_add(1, SeqCst);
+    }
 }
 
 fn raise(stage: Stage, kind: u32) {
@@ -453,10 +399,6 @@ fn rust_panic() {
     panic!("pg_argus test exporter: panic as asked");
 }
 
-// ------------------------------------------------------------ SQL functions
-
-/// Sets the fault of the exporter: `stage:kind`, or '' for none, after
-/// `skip` chances to fire.
 #[pg_extern(sql = false)]
 fn pg_argus_test_exporter_fault(fault: &str, skip: i32) -> bool {
     let Some(code) = fault_code(fault) else {
@@ -469,8 +411,6 @@ fn pg_argus_test_exporter_fault(fault: &str, skip: i32) -> bool {
     true
 }
 
-/// Sets a value of the hooks: `resume` (0 or 1), `body_bytes` or `points`
-/// (a gauge request of that many points, 0 for the launcher's payload).
 #[pg_extern(sql = false)]
 fn pg_argus_test_exporter_set(name: &str, value: i64) -> bool {
     let c = control();
@@ -486,11 +426,10 @@ fn pg_argus_test_exporter_set(name: &str, value: i64) -> bool {
     true
 }
 
-/// The counters of the hooks, as `name=value` lines.
 #[pg_extern(sql = false)]
 fn pg_argus_test_exporter_state() -> String {
     let c = control();
-    let values: [(&str, i64); 10] = [
+    let values: [(&str, i64); 9] = [
         ("reloads", i(c.reloads.load(SeqCst))),
         (
             "undelivered",
@@ -505,7 +444,6 @@ fn pg_argus_test_exporter_state() -> String {
         ("by_listing", i(c.by_listing.load(SeqCst))),
         ("cloexec_failed", i(c.cloexec_failed.load(SeqCst))),
         ("accepted", i(c.accepted.load(SeqCst))),
-        ("failed", i(c.failed.load(SeqCst))),
         ("stray_fd", c.stray_fd.load(SeqCst).into()),
     ];
     let mut text = String::new();

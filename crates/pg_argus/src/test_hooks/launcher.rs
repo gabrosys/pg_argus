@@ -1,10 +1,5 @@
-//! Hooks of the launcher for the server tests: switches that a test sets
-//! through SQL, faults to inject, and what the launcher saw, all in
-//! [`CONTROL`]. Two switches act when a launcher starts, `skip_acl` and
-//! `keep_timeouts`: a test sets them and then restarts the launcher.
-//!
-//! A test drives them with `pg_argus_test_launcher_set(name, value)` and
-//! reads `pg_argus_test_launcher_state()`.
+//! Hooks of the launcher for the server tests. `skip_acl` and `keep_timeouts` act
+//! when a launcher starts: a test sets them and then restarts the launcher.
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering::SeqCst};
@@ -18,46 +13,25 @@ use crate::launcher::{Catalogs, Failure, Launcher};
 use crate::shmem;
 use crate::wait::latch_wait;
 
-/// Shared state of the hooks. Each field is written by one side.
+/// Each field is written by one side.
 #[derive(Debug, Default)]
 pub(crate) struct Control {
-    // Written by the test.
-    /// The launcher never checks for interrupts and runs no round.
     nocheck: AtomicBool,
-    /// Interval of the rounds in ms, 0 for the default.
     round_ms: AtomicU64,
-    /// The loop wakes at least this often, in ms; 0 for no tick.
     tick_ms: AtomicU64,
-    /// Every round starts with empty catalog caches of pg_authid.
     cold: AtomicBool,
-    /// Lock probes asked for.
     probes: AtomicU64,
-    /// Length in ms of an inner wait that the test asks for: a latch wait
-    /// that resets the latch at each wake and ends at its timeout only.
     inner_ms: AtomicU64,
-    /// How the launcher dies at its next wake: 1 FATAL, 4 panic, the two
-    /// ways a process ends: FATAL, and an ERROR, which a panic becomes.
     die: AtomicU32,
-    /// Each change restarts the measure of the largest gap.
     gap_reset: AtomicU64,
-    /// Rounds left that fail with an ERROR of their own.
     fail_rounds: AtomicU64,
-    /// The abort of the next failed round sends SIGTERM to the launcher.
     term_on_abort: AtomicBool,
-    /// Each round waits this long at the first row of pg_database, with
-    /// the scan's snapshot held, checking interrupts.
     scan_ms: AtomicU64,
-    /// Rounds that waited in the scan.
     scans_held: AtomicU64,
-    /// Rounds that failed by a conflict with recovery.
     conflicts: AtomicU64,
-    /// A new launcher does not call initialize_acl().
     skip_acl: AtomicBool,
-    /// A new launcher keeps the timeouts of the server.
     keep_timeouts: AtomicBool,
-    /// A new launcher waits before it publishes itself, until cleared.
     hold_start: AtomicBool,
-    // Written by the launcher.
     starts: AtomicU32,
     pid: AtomicI32,
     epoch: AtomicU64,
@@ -66,9 +40,7 @@ pub(crate) struct Control {
     rounds_ok: AtomicU64,
     rounds_failed: AtomicU64,
     rounds_timed_out: AtomicU64,
-    /// SQLSTATE of the last failed round, as PostgreSQL encodes it.
     last_code: AtomicU64,
-    /// Number of the last round that succeeded, counted by `rounds_started`.
     last_ok_round: AtomicU64,
     acl_ready: AtomicBool,
     databases: AtomicU64,
@@ -77,30 +49,20 @@ pub(crate) struct Control {
     role_super_privileges: AtomicBool,
     role_monitor: AtomicBool,
     reloads: AtomicU64,
-    /// When the last reload was handled, on the monotonic clock.
     reload_at: AtomicU64,
-    /// Calls of initialize_acl() by this launcher.
     acl_calls: AtomicU64,
     probes_done: AtomicU64,
     probe_end: AtomicU64,
-    /// The inner wait runs; when it ended, on the monotonic clock.
     inner_active: AtomicBool,
     inner_end: AtomicU64,
     max_gap_us: AtomicU64,
-    /// Time spent writing log lines since the last wake, in us.
     log_since_wake: AtomicU64,
-    /// The current round: when it started, its log writes in us, and the
-    /// major page faults of the process then.
     round_start: AtomicU64,
     log_in_round: AtomicU64,
     round_faults: AtomicU64,
-    /// The longest round less its log writes since the gap reset, in us,
-    /// and the log writes and major faults of that round.
     max_round_less_log_us: AtomicU64,
     max_round_log_us: AtomicU64,
     max_round_faults: AtomicU64,
-    /// The largest gap between two wakes less the log writes inside it,
-    /// since the gap reset, in us.
     max_gap_less_log_us: AtomicU64,
     gap_reset_seen: AtomicU64,
     last_wake: AtomicU64,
@@ -116,12 +78,9 @@ fn control() -> &'static Control {
     CONTROL.get()
 }
 
-/// Requests the shared memory of the hooks. Called from `_PG_init`.
 pub(crate) fn init() {
     pg_shmem_init!(CONTROL);
 }
-
-// ------------------------------------------------------ called by the launcher
 
 pub(crate) fn skip_acl() -> bool {
     control().skip_acl.load(SeqCst)
@@ -139,7 +98,6 @@ pub(crate) fn rounds_run() -> bool {
     checks_interrupts()
 }
 
-/// A probe or a death that the test asked for and the launcher has not run.
 pub(crate) fn pending() -> bool {
     let c = control();
     checks_interrupts()
@@ -183,8 +141,6 @@ fn record_timeouts() {
     control().timeouts_zero.store(zero, SeqCst);
 }
 
-/// When this launcher got SIGTERM, on the system clock in nanoseconds, 0
-/// before.
 static SIGTERM_AT: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(feature = "pg18")]
@@ -204,15 +160,14 @@ unsafe extern "C-unwind" fn timed_die(
     unsafe { crate::signals::die(signal, info) }
 }
 
-/// The SIGTERM handler of the launcher: `die`, after it records the time,
-/// so that a stop test can time the launcher from its receipt of the
-/// signal to its exit.
+/// Records the time before `die`, so that a stop test can time the launcher from
+/// its receipt of the signal to its exit.
 pub(crate) fn sigterm_handler() -> pg_sys::pqsigfunc {
     Some(timed_die)
 }
 
-/// Logs the time of the SIGTERM, from the exit callbacks: `die` ends the
-/// launcher by FATAL, so no code of its loop sees the signal.
+/// From the exit callbacks: `die` ends the launcher by FATAL, so no code of its
+/// loop sees the signal.
 #[pg_guard]
 unsafe extern "C-unwind" fn log_sigterm(_code: std::ffi::c_int, _arg: pg_sys::Datum) {
     if let Some(at) = super::time_of_day(SIGTERM_AT.load(SeqCst)) {
@@ -220,11 +175,8 @@ unsafe extern "C-unwind" fn log_sigterm(_code: std::ffi::c_int, _arg: pg_sys::Da
     }
 }
 
-/// Holds a new launcher before it publishes its PID and epoch and before
-/// it counts its start, while `hold_start` is set: a test then sees the
-/// state between the old launcher's exit and the new one's start for as
-/// long as it needs. The launcher's latch is not published yet, so the
-/// wait looks at the flag every 100 ms.
+/// So that a test sees the state between the old launcher's exit and the new one's
+/// start; the latch is not published yet, so the wait polls the flag every 100 ms.
 pub(crate) fn hold_start() {
     while control().hold_start.load(SeqCst) {
         latch_wait(Some(Duration::from_millis(100)), pg_sys::PG_WAIT_EXTENSION);
@@ -262,8 +214,6 @@ pub(crate) fn logged(took: Duration) {
     c.log_in_round.fetch_add(us, SeqCst);
 }
 
-/// The major page faults of this process, field 12 of `/proc/self/stat`;
-/// 0 when it cannot be read.
 fn major_faults() -> u64 {
     let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
     // The fields after the command name, which ends with the last ')',
@@ -303,10 +253,8 @@ pub(crate) fn in_round() {
     }
 }
 
-/// Called by a round at the first row of its scan of pg_database: waits
-/// `scan_ms`, with the scan's snapshot and its buffer pin held, and checks
-/// interrupts, so that a recovery conflict can cancel the scan. The round
-/// timeout still bounds the wait.
+/// Holds the scan's snapshot and buffer pin while it checks interrupts, so that a
+/// recovery conflict can cancel the scan; the round timeout still bounds the wait.
 pub(crate) fn in_scan() {
     let c = control();
     let ms = c.scan_ms.load(SeqCst);
@@ -365,8 +313,6 @@ pub(crate) fn round_ended(launcher: &Launcher, result: &Result<Catalogs, Failure
     debug_assert!(result.is_err() || launcher.last().is_some());
 }
 
-/// At every wake: the largest gap between two wakes, the lock probe, and
-/// the deaths.
 pub(crate) fn on_wake() {
     let c = control();
     let now = Mono::now().as_nanos();
@@ -419,9 +365,8 @@ fn rust_panic() {
     panic!("pg_argus test launcher: panic as asked");
 }
 
-/// Waits on the latch for `length` as a wait inside PostgreSQL does: each
-/// wake resets the latch and the wait goes on, so a signal's wake is
-/// consumed. Its wait event is of the class Timeout.
+/// As a wait inside PostgreSQL does: each wake resets the latch and the wait goes
+/// on, so that a signal's wake is consumed.
 fn inner_wait(length: Duration) {
     let c = control();
     c.inner_active.store(true, SeqCst);
@@ -437,8 +382,7 @@ fn inner_wait(length: Duration) {
     c.inner_active.store(false, SeqCst);
 }
 
-/// Opens `pg_database` in a transaction, without the round timeout, so that
-/// a lock on it makes the launcher wait.
+/// Without the round timeout, so that a lock on `pg_database` makes the launcher wait.
 fn probe() {
     // SAFETY: outside a transaction, on the process's only thread; the
     // relation is opened and closed in the transaction.
@@ -454,10 +398,6 @@ fn probe() {
     }
 }
 
-// ------------------------------------------------------------ SQL functions
-
-/// Sets a switch of the hooks and wakes the launcher. False for an unknown
-/// name.
 #[pg_extern(sql = false)]
 fn pg_argus_test_launcher_set(name: &str, value: i64) -> bool {
     let c = control();
@@ -487,7 +427,6 @@ fn pg_argus_test_launcher_set(name: &str, value: i64) -> bool {
     true
 }
 
-/// The values of the state.
 fn values() -> [(&'static str, u64); 42] {
     let block = shmem::snapshot(shmem::Exporter::Metrics);
     let (block_pid, block_epoch) = (block.launcher_pid, block.epoch);
@@ -547,7 +486,6 @@ fn values() -> [(&'static str, u64); 42] {
     ]
 }
 
-/// The state of the launcher, as `name=value` lines.
 #[pg_extern(sql = false)]
 fn pg_argus_test_launcher_state() -> String {
     let mut text = String::new();
@@ -557,7 +495,6 @@ fn pg_argus_test_launcher_state() -> String {
     text
 }
 
-/// One value of the state, -1 for an unknown name.
 #[pg_extern(sql = false)]
 fn pg_argus_test_launcher_value(name: &str) -> i64 {
     values()

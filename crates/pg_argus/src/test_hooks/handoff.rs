@@ -1,11 +1,5 @@
-//! Test workers that drive the hand-off slot of the metrics exporter: a
-//! launcher and an exporter that move requests through the slot, die where a
-//! test says, and record what they saw in [`CONTROL`]. They are scaffolding,
+//! Test workers that drive the hand-off slot of the metrics exporter; scaffolding,
 //! not the launcher and exporters of the extension.
-//!
-//! A test starts them with `pg_argus_test_start_handoff_worker`, drives them
-//! with `pg_argus_test_handoff_request` and `pg_argus_test_handoff_set`, and
-//! reads `pg_argus_test_handoff_state`.
 
 use std::ffi::c_int;
 use std::fmt::Write as _;
@@ -22,7 +16,6 @@ use crate::shmem::{self, Attached, Counters, Created, Exporter, Own};
 use crate::signals;
 use crate::wait::latch_wait;
 
-/// Where the test exporter stops.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stage {
     Take = 1,
@@ -30,8 +23,6 @@ enum Stage {
     Send = 3,
 }
 
-/// Where the exporter waits, checking interrupts, until the test resumes it
-/// or signals it: `stage:pause`, or '' for nowhere.
 fn death(text: &str) -> Option<u32> {
     if text.is_empty() {
         return Some(0);
@@ -46,10 +37,9 @@ fn death(text: &str) -> Option<u32> {
     (kind == "pause").then_some(stage as u32)
 }
 
-/// Shared state of the test workers. Each field is written by one side.
+/// Each field is written by one side.
 #[derive(Debug, Default)]
 pub(crate) struct Control {
-    // Written by the test.
     wanted: AtomicU64,
     death: AtomicU32,
     deadline_ms: AtomicU64,
@@ -57,34 +47,22 @@ pub(crate) struct Control {
     launcher_hold: AtomicBool,
     exporter_hold: AtomicBool,
     resume: AtomicBool,
-    /// The test exporter holds the emission of its FATAL until cleared, as
-    /// storage that stalls holds the write of the line.
+    /// As storage that stalls holds the write of the FATAL line.
     hold_fatal: AtomicBool,
-    // Written by the launcher.
     launcher_starts: AtomicU32,
     offered: AtomicU64,
     last_id: AtomicU64,
     last_epoch: AtomicU64,
     last_handle: AtomicU32,
     last_deadline: AtomicU64,
-    /// 0 pending, 1 accepted, 2 failed, 3 other.
     last_outcome: AtomicU32,
-    /// 0 not by the launcher, 1 ready, 2 taken.
     last_failed_by_launcher: AtomicU32,
     last_alive: AtomicBool,
     last_end: AtomicU64,
-    exporter_starts_at_end: AtomicU32,
     stale_discards: AtomicU32,
-    /// When this launcher last failed an older epoch's taken request, on the
-    /// monotonic clock.
     stale_failed_at: AtomicU64,
-    /// When the test exporter last reached its exit callbacks, after the
-    /// FATAL of its end is logged, on the monotonic clock.
     exporter_exit_at: AtomicU64,
-    /// When the test exporter started to emit its FATAL, before the write
-    /// of the line, on the monotonic clock.
     fatal_emit_at: AtomicU64,
-    // Written by the exporter.
     exporter_starts: AtomicU32,
     last_reaped: AtomicBool,
     paused_at: AtomicU32,
@@ -99,7 +77,6 @@ unsafe impl PGRXSharedMemory for Control {}
 // SAFETY: no other structure of the server has this name.
 static CONTROL: PgAtomic<Control> = unsafe { PgAtomic::new(c"pg_argus test handoff") };
 
-/// Requests the shared memory of the test workers.
 pub(crate) fn init_shmem() {
     pg_shmem_init!(CONTROL);
 }
@@ -108,10 +85,6 @@ fn control() -> &'static Control {
     CONTROL.get()
 }
 
-// ------------------------------------------------------------- SQL functions
-
-/// Starts a test worker of this module, restarted `restart` seconds after it
-/// exits with code 1, or never when `restart` is 0.
 #[pg_extern(sql = false)]
 fn pg_argus_test_start_handoff_worker(function: &str, name: &str, restart: i32) -> bool {
     let restart = u64::try_from(restart)
@@ -128,9 +101,6 @@ fn pg_argus_test_start_handoff_worker(function: &str, name: &str, restart: i32) 
         .is_ok()
 }
 
-/// Asks the test launcher for one more request; `death` says where the
-/// exporter dies with it (`take:fatal`, ...), `deadline_ms` is its deadline
-/// from the offer, 0 for none.
 #[pg_extern(sql = false)]
 fn pg_argus_test_handoff_request(death_at: &str, deadline_ms: i64) -> bool {
     let Some(code) = death(death_at) else {
@@ -146,7 +116,6 @@ fn pg_argus_test_handoff_request(death_at: &str, deadline_ms: i64) -> bool {
     true
 }
 
-/// Sets a flag of the test workers and wakes both.
 #[pg_extern(sql = false)]
 fn pg_argus_test_handoff_set(flag: &str, on: bool) -> bool {
     let control = control();
@@ -164,7 +133,6 @@ fn pg_argus_test_handoff_set(flag: &str, on: bool) -> bool {
     true
 }
 
-/// The state of the block and of the test workers, as `name=value` lines.
 #[pg_extern(sql = false)]
 fn pg_argus_test_handoff_state() -> String {
     let shmem::Snapshot {
@@ -182,7 +150,7 @@ fn pg_argus_test_handoff_state() -> String {
     };
     let counters = shmem::COUNTERS.get();
     let c = control();
-    let values: [(&str, u64); 28] = [
+    let values: [(&str, u64); 26] = [
         ("epoch", epoch),
         ("launcher_pid", u64::try_from(launcher_pid).unwrap_or(0)),
         ("exporter_pid", u64::try_from(exporter_pid).unwrap_or(0)),
@@ -196,7 +164,6 @@ fn pg_argus_test_handoff_state() -> String {
             Counters::get(&counters.failed_by_new_exporter, Exporter::Metrics),
         ),
         ("launcher_starts", c.launcher_starts.load(SeqCst).into()),
-        ("offered", c.offered.load(SeqCst)),
         ("last_id", c.last_id.load(SeqCst)),
         ("last_epoch", c.last_epoch.load(SeqCst)),
         ("last_handle", c.last_handle.load(SeqCst).into()),
@@ -208,10 +175,6 @@ fn pg_argus_test_handoff_state() -> String {
         ),
         ("last_alive", c.last_alive.load(SeqCst).into()),
         ("last_end", c.last_end.load(SeqCst)),
-        (
-            "exporter_starts_at_end",
-            c.exporter_starts_at_end.load(SeqCst).into(),
-        ),
         ("stale_discards", c.stale_discards.load(SeqCst).into()),
         ("stale_failed_at", c.stale_failed_at.load(SeqCst)),
         ("exporter_exit_at", c.exporter_exit_at.load(SeqCst)),
@@ -231,9 +194,6 @@ fn pg_argus_test_handoff_state() -> String {
     text
 }
 
-// ------------------------------------------------------------------ signals
-
-/// SIGTERM runs `die`, then the worker takes signals.
 fn unblock_signals() {
     // SAFETY: called at the start of a worker, on its only thread, while
     // signals are still blocked; `die` has the signature of pqsigfunc.
@@ -243,17 +203,12 @@ fn unblock_signals() {
     }
 }
 
-/// Waits on the latch, at most `timeout` when there is one, then checks
-/// interrupts. No other timeout: a wake that is lost hangs the test.
+/// No timeout of its own: a wake that is lost hangs the test.
 fn wait(timeout: Option<Duration>) {
     latch_wait(timeout, pg_sys::PG_WAIT_EXTENSION);
     pgrx::check_for_interrupts();
 }
 
-// ----------------------------------------------------------------- launcher
-
-/// The test launcher: offers the requests the test asks for, one at a time,
-/// and records their outcomes.
 #[unsafe(no_mangle)]
 #[pg_guard]
 pub extern "C-unwind" fn pg_argus_test_launcher_main(_arg: pg_sys::Datum) {
@@ -275,8 +230,6 @@ pub extern "C-unwind" fn pg_argus_test_launcher_main(_arg: pg_sys::Datum) {
             }
             match checked.own {
                 Some(Own::Ended(outcome)) => {
-                    c.exporter_starts_at_end
-                        .store(c.exporter_starts.load(SeqCst), SeqCst);
                     c.last_alive.store(checked.exporter_alive, SeqCst);
                     c.last_failed_by_launcher.store(
                         match checked.failed {
@@ -346,10 +299,6 @@ fn offer(epoch: u64, id: u64) -> Option<(RequestKey, Created, Deadline)> {
     }
 }
 
-// ----------------------------------------------------------------- exporter
-
-/// The test exporter: takes requests, "sends" them by reading them, and
-/// finishes them as accepted, after a pause where the test says.
 #[unsafe(no_mangle)]
 #[pg_guard]
 pub extern "C-unwind" fn pg_argus_test_exporter_main(_arg: pg_sys::Datum) {
@@ -399,9 +348,7 @@ pub extern "C-unwind" fn pg_argus_test_exporter_main(_arg: pg_sys::Datum) {
     }
 }
 
-/// Records when the test exporter starts to emit a FATAL, and holds the
-/// emission while `hold_fatal` is set. Interrupts are not serviced inside
-/// the emission, so the loop only polls the flag.
+/// Interrupts are not serviced inside the emission, so the loop only polls the flag.
 #[pg_guard]
 unsafe extern "C-unwind" fn fatal_emitted(edata: *mut pg_sys::ErrorData) {
     // SAFETY: PostgreSQL passes the report it emits.
@@ -419,8 +366,6 @@ unsafe extern "C-unwind" fn fatal_emitted(edata: *mut pg_sys::ErrorData) {
     }
 }
 
-/// Records when the test exporter starts its exit, just before its PID is
-/// cleared.
 #[pg_guard]
 unsafe extern "C-unwind" fn exporter_exiting(_code: c_int, _arg: pg_sys::Datum) {
     control()
@@ -428,7 +373,6 @@ unsafe extern "C-unwind" fn exporter_exiting(_code: c_int, _arg: pg_sys::Datum) 
         .store(Mono::now().as_nanos(), SeqCst);
 }
 
-/// Waits at `stage` when `death` says so.
 fn at(stage: Stage, death: u32) {
     if death != stage as u32 {
         return;
@@ -442,8 +386,8 @@ fn at(stage: Stage, death: u32) {
     c.paused_at.store(0, SeqCst);
 }
 
-/// Raises an ERROR inside PostgreSQL: the lookup of a tranche that does not
-/// exist (lwlock.c, the same message on 18 and 19).
+/// A C ERROR: the lookup of a tranche that does not exist (lwlock.c, the same
+/// message on 18 and 19).
 fn raise_c_error() {
     // SAFETY: the function only reads the tranche list, and raises an ERROR
     // for a name that is not there, which pgrx's guard turns into a panic.
@@ -452,10 +396,6 @@ fn raise_c_error() {
     }
 }
 
-// ------------------------------------------------------------ caught ERROR
-
-/// Takes the lock, raises a C ERROR under it and catches it outside a
-/// transaction, then releases what the catch left. Logs what it found.
 #[unsafe(no_mangle)]
 #[pg_guard]
 pub extern "C-unwind" fn pg_argus_test_caught_error_main(_arg: pg_sys::Datum) {
@@ -473,7 +413,6 @@ pub extern "C-unwind" fn pg_argus_test_caught_error_main(_arg: pg_sys::Datum) {
     );
 }
 
-/// Takes the lock and raises a C ERROR under it, which ends the worker.
 #[unsafe(no_mangle)]
 #[pg_guard]
 pub extern "C-unwind" fn pg_argus_test_uncaught_error_main(_arg: pg_sys::Datum) {

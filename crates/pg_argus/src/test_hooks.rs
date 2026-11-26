@@ -21,13 +21,11 @@ use pgrx::prelude::*;
 
 pub(crate) mod collector;
 
-/// PID of the process whose allocations all fail, 0 for none.
 static FAILING_PID: AtomicI32 = AtomicI32::new(0);
 
 static FAIL_POSTMASTER_ALLOC: GucSetting<bool> = GucSetting::<bool>::new(false);
 static ALLOC_IN_HOOK: GucSetting<bool> = GucSetting::<bool>::new(false);
 
-/// Whether allocations of this process must fail.
 pub(crate) fn allocation_fails() -> bool {
     let pid = FAILING_PID.load(Relaxed);
     // SAFETY: MyProcPid is written before any code of this library runs in
@@ -40,7 +38,6 @@ fn in_postmaster() -> bool {
     unsafe { pg_sys::IsPostmasterEnvironment && !pg_sys::IsUnderPostmaster }
 }
 
-/// Makes the allocations of the postmaster fail, or work again.
 unsafe extern "C-unwind" fn assign_fail_postmaster_alloc(newval: bool, _extra: *mut c_void) {
     if !in_postmaster() {
         return;
@@ -57,7 +54,6 @@ unsafe extern "C-unwind" fn assign_alloc_in_hook(newval: bool, _extra: *mut c_vo
     }
 }
 
-/// Defines the settings of the tests, and requests their shared memory.
 pub(crate) fn register_gucs() {
     collector::register();
     // SAFETY: called from _PG_init. Both hooks have the signature of
@@ -89,9 +85,8 @@ pub(crate) fn register_gucs() {
     }
 }
 
-/// Stores the time on the system clock in nanoseconds in `cell`, once.
-/// Async-signal-safe: one `clock_gettime` and one atomic store, for the
-/// SIGTERM handlers of the stop tests.
+/// Async-signal-safe (one `clock_gettime`, one atomic store): the SIGTERM
+/// handlers of the stop tests call it.
 pub(crate) fn record_time(cell: &std::sync::atomic::AtomicU64) {
     let mut now = libc::timespec {
         tv_sec: 0,
@@ -189,10 +184,6 @@ pub extern "C-unwind" fn pg_argus_test_abort_main(_arg: pg_sys::Datum) {
     std::process::abort();
 }
 
-/// Starts a worker that runs `function` once. Not part of the extension's
-/// SQL: a test creates it with
-/// `CREATE FUNCTION start_worker(text) RETURNS bool LANGUAGE c STRICT
-/// AS 'pg_argus', 'pg_argus_test_start_worker_wrapper'`.
 #[pg_extern(sql = false)]
 fn pg_argus_test_start_worker(function: &str) -> bool {
     BackgroundWorkerBuilder::new(function)

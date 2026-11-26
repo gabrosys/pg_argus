@@ -1,22 +1,5 @@
-//! A launcher and a collector for the server tests of the job runner and
-//! the deadlines, without the segment of a run.
-//!
-//! `collect()` puts a request in shared memory and starts the test launcher.
-//! The launcher registers a collector as the real one does and ends it with
-//! `TerminateBackgroundWorker` at a deadline on `CLOCK_MONOTONIC`. The
-//! collector connects, marks itself connected in the request, and runs the
-//! jobs of its script with the job runner. Both write `pg_argus test: run N
-//! ...` lines at LOG level, which the test servers keep.
-//!
-//! Script: one job per line, fields separated by tabs: name, query timeout
-//! in ms, lock timeout in ms, 1 if it reads the settings views, flags,
-//! predicate (empty for none), query. Flags, separated by commas: `keep=N`
-//! rows written in the line (3), `spin=US` of busy work per row without an
-//! interrupt check, `cap=N` rows, `mark` a line at the first row, `fail6` an
-//! ERROR before the commit of the job, `term_abort` a SIGTERM to the collector
-//! inside the abort of the job's transaction, `slow_start` 5 ms of busy work
-//! between the start of the job's transaction and step 2: a wait, without
-//! an interrupt check, until the transaction timer has fired.
+//! A test launcher and collector that run the job runner and the deadlines without
+//! the segment of a real run, so that a test drives each job by a script line.
 
 use std::ffi::{CStr, CString, c_int, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -36,7 +19,6 @@ use crate::wait::latch_wait;
 const NAME_BYTES: usize = 64;
 const SCRIPT_BYTES: usize = 16 * 1024;
 
-/// The request of the current run.
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct Request {
@@ -46,13 +28,10 @@ struct Request {
     connect_ms: u32,
     run_ms: u32,
     hold_ms: u32,
-    /// The session's `transaction_timeout` after the connection, 0 for none.
     txn_timeout_ms: u32,
     script_len: u32,
     script: [u8; SCRIPT_BYTES],
-    /// `Mono` of the connection in nanoseconds, 0 before it.
     connected: u64,
-    /// PID of the launcher, whose latch the collector sets.
     launcher: i32,
 }
 
@@ -95,7 +74,6 @@ mod locked {
 
     use super::{REQUEST, Request};
 
-    /// Stores `request` as the next run, and returns its number.
     pub(super) fn store(mut request: Request) -> u32 {
         let mut shared = REQUEST.exclusive();
         request.run = shared.run.wrapping_add(1);
@@ -103,35 +81,27 @@ mod locked {
         request.run
     }
 
-    /// Records the launcher's PID; the request.
     pub(super) fn launcher_takes(pid: i32) -> Request {
         let mut shared = REQUEST.exclusive();
         shared.launcher = pid;
         *shared
     }
 
-    /// The request.
     pub(super) fn read() -> Request {
         *REQUEST.share()
     }
 
-    /// Records the time of the connection.
     pub(super) fn connected(nanos: u64) {
         REQUEST.exclusive().connected = nanos;
     }
 }
 
-/// Times that the test reads without the lock, on CLOCK_MONOTONIC in
-/// nanoseconds as `Mono`, 0 before.
+/// On CLOCK_MONOTONIC as `Mono`, so that the test can read them without the lock.
 #[derive(Debug, Default)]
 struct Times {
-    /// The collector's receipt of SIGTERM, from its handler.
     sigterm_at: AtomicU64,
-    /// The first interrupt check of the job runner that saw
-    /// `ProcDiePending`, and the rows converted before it.
     die_seen_at: AtomicU64,
     die_seen_row: AtomicU64,
-    /// Rows converted after that check.
     rows_after_die: AtomicU64,
 }
 
@@ -141,7 +111,7 @@ unsafe impl PGRXSharedMemory for Times {}
 // SAFETY: no other structure of the server has this name.
 static TIMES: PgAtomic<Times> = unsafe { PgAtomic::new(c"pg_argus test collector times") };
 
-/// The time on CLOCK_MONOTONIC in nanoseconds, async-signal-safe.
+/// Async-signal-safe: the SIGTERM handler calls it.
 fn monotonic_ns() -> u64 {
     let mut now = libc::timespec {
         tv_sec: 0,
@@ -177,7 +147,6 @@ unsafe extern "C-unwind" fn timed_die(signal: c_int, info: *const pg_sys::pg_sig
     unsafe { crate::signals::die(signal, info) }
 }
 
-/// The collector's signals: `die` after its receipt time is recorded.
 fn prepare_timed_signals() {
     // SAFETY: first in the worker's main function, signals still blocked;
     // the handler only stores an atomic and calls `die`.
@@ -187,7 +156,6 @@ fn prepare_timed_signals() {
     }
 }
 
-/// The state and wait channel of `pid`.
 fn wait_of(pid: i32) -> String {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
     let state = stat
@@ -198,15 +166,12 @@ fn wait_of(pid: i32) -> String {
     format!("{pid} {state} {wchan}")
 }
 
-/// Number of interrupt checks of the job runner.
 static INTERRUPT_CHECKS: AtomicU64 = AtomicU64::new(0);
 
-/// Rows the current job's sink has converted.
 static SINK_ROWS: AtomicU64 = AtomicU64::new(0);
 
-/// At each interrupt check of the job runner, before the check itself,
-/// which raises the FATAL of a pending SIGTERM: the first check that sees
-/// it pending is recorded here, since no row callback runs after it.
+/// Before the check itself, which raises the FATAL of a pending SIGTERM: no row
+/// callback runs after it, so the first check that sees it is recorded here.
 pub(crate) fn interrupt_checked() {
     INTERRUPT_CHECKS.fetch_add(1, Relaxed);
     let times = TIMES.get();
@@ -221,16 +186,12 @@ pub(crate) fn interrupt_checked() {
     }
 }
 
-/// The job of the current job's commit to fail.
 static FAIL_AT_COMMIT: AtomicBool = AtomicBool::new(false);
 
-/// The current job's transaction waits after its start, before step 2.
 static SLOW_START: AtomicBool = AtomicBool::new(false);
 
-/// Called by the job runner right after the start of a job's transaction:
-/// for a job with `slow_start`, a wait without an interrupt check until the
-/// transaction timer has fired, so that it fires before the job resets it,
-/// every time.
+/// For `slow_start`: no interrupt check until the transaction timer has fired,
+/// so that it fires before the job resets it, every time.
 pub(crate) fn after_start() {
     if !SLOW_START.swap(false, Relaxed) {
         return;
@@ -253,12 +214,10 @@ pub(crate) fn after_start() {
 }
 
 thread_local! {
-    /// The run and the name of the job of `slow_start`, for its line.
     static RUN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static SLOW_START_JOB: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
-/// Requests the shared memory. Called from `_PG_init`.
 pub(crate) fn register() {
     pg_shmem_init!(REQUEST = Request::EMPTY);
     pg_shmem_init!(TIMES);
@@ -283,10 +242,6 @@ fn name(field: &[u8; NAME_BYTES]) -> CString {
     CString::new(field.get(..len).unwrap_or_default()).unwrap_or_default()
 }
 
-/// Starts a run: puts the request in shared memory and starts the test
-/// launcher. Returns the number of the run. A test creates it with
-/// `CREATE FUNCTION collect(text, text, text, int, int, int, int) RETURNS int
-/// LANGUAGE c STRICT AS 'pg_argus', 'pg_argus_test_collect_wrapper'`.
 #[pg_extern(sql = false)]
 fn pg_argus_test_collect(
     database: &str,
@@ -341,7 +296,6 @@ fn millis(duration: Duration) -> u128 {
     duration.as_millis()
 }
 
-/// The test launcher: registers one collector and ends it at a deadline.
 #[unsafe(no_mangle)]
 #[pg_guard]
 pub extern "C-unwind" fn pg_argus_test_collector_launcher_main(_arg: pg_sys::Datum) {
@@ -460,7 +414,6 @@ pub extern "C-unwind" fn pg_argus_test_collector_launcher_main(_arg: pg_sys::Dat
         }
         let wait = match (terminated, next) {
             (None, Some((_, at))) => at.saturating_since(now),
-            // Every 10 ms while the end of a deadline is pending.
             (Some(_), _) => Duration::from_millis(10),
             (None, None) => Duration::from_secs(1),
         };
@@ -473,7 +426,6 @@ pub extern "C-unwind" fn pg_argus_test_collector_launcher_main(_arg: pg_sys::Dat
     log!("pg_argus test: run {run} launcher done");
 }
 
-/// One job of the script.
 struct TestJob {
     name: CString,
     query: CString,
@@ -528,7 +480,6 @@ impl TestJob {
     }
 }
 
-/// Keeps a few rows as text, the peak of the memory, and the time.
 struct TestSink {
     run: u32,
     name: String,
@@ -570,8 +521,7 @@ impl TestSink {
     }
 }
 
-/// Sets `transaction_timeout` for the rest of the session. Outside a
-/// transaction the assign hook arms nothing, and every later transaction
+/// Outside a transaction the assign hook arms nothing, and every later transaction
 /// start arms the timer of this value, as the server's value would.
 fn session_transaction_timeout(ms: u32) {
     let Ok(value) = CString::new(format!("{ms}ms")) else {
@@ -673,7 +623,6 @@ fn report(sink: &TestSink, outcome: Option<Outcome>) {
     );
 }
 
-/// The times of the current run, as `name=value` lines.
 #[pg_extern(sql = false)]
 fn pg_argus_test_collector_times() -> String {
     let t = TIMES.get();
@@ -686,7 +635,6 @@ fn pg_argus_test_collector_times() -> String {
     )
 }
 
-/// Raises an ERROR before the commit of a job with `fail6`.
 #[pg_guard]
 unsafe extern "C-unwind" fn fail_at_commit(event: pg_sys::XactEvent::Type, _arg: *mut c_void) {
     if event == pg_sys::XactEvent::XACT_EVENT_PRE_COMMIT && FAIL_AT_COMMIT.swap(false, Relaxed) {
@@ -694,8 +642,7 @@ unsafe extern "C-unwind" fn fail_at_commit(event: pg_sys::XactEvent::Type, _arg:
     }
 }
 
-/// Waits `ms` before the connection, checking interrupts, as a collector
-/// that hangs before it is connected.
+/// As a collector that hangs before it is connected.
 fn hold(ms: u32) {
     let start = Instant::now();
     while start.elapsed() < duration_ms(ms) {
@@ -704,7 +651,6 @@ fn hold(ms: u32) {
     }
 }
 
-/// The test collector.
 #[unsafe(no_mangle)]
 #[pg_guard]
 pub extern "C-unwind" fn pg_argus_test_collector_main(_arg: pg_sys::Datum) {
