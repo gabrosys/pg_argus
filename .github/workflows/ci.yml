@@ -316,10 +316,13 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+    # arm64 on a push and on a manual run only, like the job test.
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        os: >-
+          ${{ fromJSON((github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+          && '["ubuntu-24.04", "ubuntu-24.04-arm"]' || '["ubuntu-24.04"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -340,8 +343,9 @@ jobs:
 
   # amd64: PostgreSQL built from source with assertions. `cargo pgrx init` would
   # take the newest minor release, unchecked, so the sources are pinned here and
-  # built with its flags. arm64: the PGDG packages, without assertions, on
-  # a push and on a manual run only, like the job test.
+  # built with its flags. arm64: the PGDG packages, without assertions. A
+  # pull request runs amd64 in the debug profile only, which has every check;
+  # arm64 and the release profile run on a push and on a manual run.
   extension:
     # One entry per architecture, major and profile, so that each fits the
     # time limit and a cold entry builds one server.
@@ -357,7 +361,9 @@ jobs:
           ${{ fromJSON((github.event_name == 'push' || github.event_name == 'workflow_dispatch')
           && '["amd64", "arm64"]' || '["amd64"]') }}
         major: ["18", "19"]
-        profile: [debug, release]
+        profile: >-
+          ${{ fromJSON((github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+          && '["debug", "release"]' || '["debug"]') }}
     env:
       CARGO_PGRX_VERSION: 0.20.1
       MAJOR: ${{ matrix.major }}
