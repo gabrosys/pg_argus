@@ -984,45 +984,24 @@ fn sigterm_during_the_abort_of_a_job_ends_the_collector() {
     }
 }
 
-/// The server's `transaction_timeout` at 1 ms, the smallest value: every
-/// job still runs, also one whose timer fires between the start of its
-/// transaction and the reset of step 2 (6.8 steps 1 and 2). The setting is
-/// set and reset in one session, whose own timeout the role keeps at 0, so
-/// that no other connection starts while it is in effect.
+/// A `transaction_timeout` of 1 ms, the smallest value, in effect when each
+/// job starts: every job still runs, also one whose timer fires between the
+/// start of its transaction and the reset of step 2 (6.8 steps 1 and 2).
+/// The value is the session's, set by the first job's flag after the
+/// connection: the timer is armed at transaction start whatever the source
+/// of the value, and a server value of 1 ms could end the collector by FATAL
+/// inside its own connection, before any job (3.3).
 #[test]
 fn a_transaction_timeout_of_one_millisecond_ends_no_job() {
     let (primary, standby) = servers(&options(&[]));
     for server in [&primary, &standby] {
         let jobs = vec![
-            job("plain", "SELECT 1"),
+            job("plain", "SELECT 1").flags("transaction_timeout=1"),
             job("slow_start", "SELECT 2").flags("slow_start"),
             job("sleep", "SELECT pg_sleep(0.1)"),
             job("last", "SELECT 'last'"),
         ];
-        let log = server.data().parent().unwrap().join("log");
-        let output = server
-            .psql(&format!(
-                "ALTER SYSTEM SET transaction_timeout = '1ms';
-                 SELECT pg_reload_conf();
-                 SELECT pg_sleep(0.5);
-                 DO $do$ DECLARE run int; n int := 0; BEGIN
-                   run := collect('postgres', 'argus', $jobs${}$jobs$, 60000, 120000, 0);
-                   WHILE position(format('pg_argus test: run %s launcher done', run)
-                                  IN pg_read_file('{}')) = 0 LOOP
-                     PERFORM pg_sleep(0.05);
-                     n := n + 1;
-                     IF n > 2400 THEN RAISE EXCEPTION 'no end of run % in 120 s', run; END IF;
-                   END LOOP;
-                   RAISE NOTICE 'run %', run;
-                 END $do$;
-                 ALTER SYSTEM RESET transaction_timeout;
-                 SELECT pg_reload_conf();",
-                script(&jobs),
-                log.display()
-            ))
-            .unwrap();
-        assert!(output.contains("ALTER SYSTEM"), "{output}");
-        let run = finished(server, latest_run(server));
+        let run = finished(server, collect(server, &Request::jobs(jobs)));
         let context = run.lines.join("\n");
         for name in ["plain", "slow_start", "sleep", "last"] {
             run.assert_ran(name, "ok");
@@ -1035,21 +1014,4 @@ fn a_transaction_timeout_of_one_millisecond_ends_no_job() {
         );
         server.assert_no_crash_restart();
     }
-}
-
-/// The number of the last run that the log names.
-fn latest_run(server: &Server) -> u32 {
-    server
-        .log()
-        .lines()
-        .filter_map(|line| {
-            line.split_once("pg_argus test: run ")?
-                .1
-                .split(' ')
-                .next()?
-                .parse()
-                .ok()
-        })
-        .max()
-        .expect("a run")
 }

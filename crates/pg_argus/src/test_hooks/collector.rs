@@ -15,7 +15,9 @@
 //! interrupt check, `cap=N` rows, `mark` a line at the first row, `fail6` an
 //! ERROR before the commit of the job, `term_abort` a SIGTERM to the collector
 //! inside the abort of the job's transaction, `slow_start` 5 ms of busy work
-//! between the start of the job's transaction and step 2.
+//! between the start of the job's transaction and step 2,
+//! `transaction_timeout=MS` the session's `transaction_timeout` before the
+//! job.
 
 use std::ffi::{CStr, CString, c_long, c_void};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -358,6 +360,9 @@ impl TestSink {
         if job.flag("term_abort").is_some() {
             super::abort::arm();
         }
+        if let Some(ms) = job.flag("transaction_timeout") {
+            session_transaction_timeout(ms);
+        }
         TestSink {
             run,
             name: job.name.to_string_lossy().into_owned(),
@@ -371,6 +376,26 @@ impl TestSink {
             started: Instant::now(),
             checks_before: INTERRUPT_CHECKS.load(Relaxed),
         }
+    }
+}
+
+/// Sets `transaction_timeout` for the rest of the session, as a value of
+/// the server would be: a value that is not 0 arms the timer at the start of
+/// each later transaction. Set after the connection, which a server value
+/// of 1 ms can end by FATAL (design 3.3) before any job runs.
+fn session_transaction_timeout(ms: &str) {
+    let Ok(value) = CString::new(format!("{ms}ms")) else {
+        error!("invalid transaction_timeout: {ms}");
+    };
+    // SAFETY: outside a transaction, between two jobs; both strings are
+    // NUL-terminated. An invalid value raises an ERROR.
+    unsafe {
+        pg_sys::SetConfigOption(
+            c"transaction_timeout".as_ptr(),
+            value.as_ptr(),
+            pg_sys::GucContext::PGC_SUSET,
+            pg_sys::GucSource::PGC_S_SESSION,
+        );
     }
 }
 
