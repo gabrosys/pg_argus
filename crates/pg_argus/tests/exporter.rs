@@ -1673,8 +1673,9 @@ fn a_stop_during_a_lookup_with_a_dead_name_server_leaves_no_getent() {
             // An immediate stop does not log the exit codes.
             assert_eq!(row["exits"], "1", "{row:?}");
         }
-        // S3: after SIGTERM the metrics exporter exits within 1 s, timed
-        // from its own receipt of the signal to its exit line; the
+        // S3: after SIGTERM the metrics exporter and the launcher exit
+        // within 1 s, each timed from its own receipt of the signal to its
+        // exit line; the
         // postmaster's share before the signal is printed. A smart or fast
         // stop delays the shutdown by at most `shutdown_flush_timeout` (1 s)
         // plus 1 s: the request to the exit of the last pg_argus process.
@@ -1682,9 +1683,17 @@ fn a_stop_during_a_lookup_with_a_dead_name_server_leaves_no_getent() {
         // on a loaded disk the stop of the server itself varies by seconds,
         // in its checkpoint. An immediate stop logs no exit.
         if row["mode"] != "immediate" {
-            let ms: u64 = row["exporter_ms"].parse().unwrap();
+            let ms: u64 = row["exporter_ms"]
+                .parse()
+                .unwrap_or_else(|_| panic!("{row:?}"));
             assert!(ms < 1_000, "{row:?}");
-            let last: u64 = row["last_exit_ms"].parse().unwrap();
+            let launcher: u64 = row["launcher_ms"]
+                .parse()
+                .unwrap_or_else(|_| panic!("{row:?}"));
+            assert!(launcher < 1_000, "{row:?}");
+            let last: u64 = row["last_exit_ms"]
+                .parse()
+                .unwrap_or_else(|_| panic!("{row:?}"));
             assert!(last < 2_000, "{row:?}");
         }
     }

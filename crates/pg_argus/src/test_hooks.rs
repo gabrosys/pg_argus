@@ -89,6 +89,47 @@ pub(crate) fn register_gucs() {
     }
 }
 
+/// Stores the time on the system clock in nanoseconds in `cell`, once.
+/// Async-signal-safe: one `clock_gettime` and one atomic store, for the
+/// SIGTERM handlers of the stop tests.
+pub(crate) fn record_time(cell: &std::sync::atomic::AtomicU64) {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes the structure, which lives for the call.
+    if unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &raw mut now) } == 0 {
+        let ns = u64::try_from(now.tv_sec)
+            .unwrap_or(0)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(u64::try_from(now.tv_nsec).unwrap_or(0));
+        let _ = cell.compare_exchange(0, ns, Relaxed, Relaxed);
+    }
+}
+
+/// `ns` on the system clock as the local time of day that `%m` writes,
+/// `HH:MM:SS.mmm`; None for 0.
+pub(crate) fn time_of_day(ns: u64) -> Option<String> {
+    if ns == 0 {
+        return None;
+    }
+    let seconds = libc::time_t::try_from(ns / 1_000_000_000).ok()?;
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
+    // SAFETY: localtime_r writes the structure when it returns it.
+    if unsafe { libc::localtime_r(&raw const seconds, tm.as_mut_ptr()) }.is_null() {
+        return None;
+    }
+    // SAFETY: filled by localtime_r above.
+    let tm = unsafe { tm.assume_init() };
+    Some(format!(
+        "{:02}:{:02}:{:02}.{:03}",
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec,
+        (ns % 1_000_000_000) / 1_000_000
+    ))
+}
+
 fn allocate(size: usize) {
     let Ok(layout) = Layout::from_size_align(black_box(size), 16) else {
         return;

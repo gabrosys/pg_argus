@@ -18,6 +18,11 @@ pub(crate) mod launcher {
 
     #[inline]
     pub(crate) fn init() {}
+    /// The SIGTERM handler of the launcher.
+    #[inline]
+    pub(crate) fn sigterm_handler() -> pgrx::pg_sys::pqsigfunc {
+        Some(crate::signals::die)
+    }
     #[inline]
     pub(crate) fn keep_timeouts() -> bool {
         false

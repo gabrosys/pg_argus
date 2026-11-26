@@ -451,9 +451,36 @@ fn terminate(standby: bool) {
     );
 }
 
+/// The milliseconds of the time of day `HH:MM:SS.mmm`.
+fn day_ms(time: &str) -> u64 {
+    let mut parts = time.split(':');
+    let mut next = || parts.next().unwrap_or("0").parse::<f64>().unwrap_or(0.0);
+    let (h, m, s) = (next(), next(), next());
+    ((h * 60.0 + m) * 60.0 + s).mul_add(1000.0, 0.5) as u64
+}
+
+/// From the launcher's receipt of SIGTERM, which it logs, to its exit, from
+/// the `%m` time of the postmaster's exit line, in ms (S3).
+fn receipt_to_exit(log: &str, pid: i32) -> u64 {
+    let received = log
+        .lines()
+        .find_map(|line| line.split_once("pg_argus test: launcher SIGTERM at "))
+        .map(|(_, at)| day_ms(at.trim()))
+        .unwrap_or_else(|| panic!("no receipt of SIGTERM: {log}"));
+    let exit = format!("background worker \"{NAME}\" (PID {pid}) exited");
+    let exited = log
+        .lines()
+        .find(|line| line.contains(&exit))
+        .and_then(|line| line.split_whitespace().nth(1))
+        .map(day_ms)
+        .unwrap_or_else(|| panic!("no exit: {log}"));
+    exited.saturating_sub(received)
+}
+
 /// No launcher starts while the server stops (3.1), and the launcher exits
-/// with code 1. An immediate stop is the postmaster's rule alone, and the
-/// launcher has no branch on recovery: a smart and a fast stop of a primary.
+/// with code 1 within 1 s of its receipt of SIGTERM (S3). An immediate stop
+/// is the postmaster's rule alone, and the launcher has no branch on
+/// recovery: a smart and a fast stop of a primary.
 fn shutdown(standby: bool, mode: &str) {
     let mut cluster = Cluster::new(standby, &[]);
     let pid = running(cluster.target()).pid("pid");
@@ -468,6 +495,9 @@ fn shutdown(standby: bool, mode: &str) {
     );
     assert!(!runs_in(pid, &server.data()));
     assert_eq!(exit_lines(&log, pid), 1, "{log}");
+    let took = receipt_to_exit(&log, pid);
+    eprintln!("{mode} stop: the launcher exited {took} ms after its SIGTERM");
+    assert!(took < 1_000, "{took} ms\n{log}");
 }
 
 mod a_shutdown_restarts_nothing {

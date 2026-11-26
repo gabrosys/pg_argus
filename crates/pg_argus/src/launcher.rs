@@ -75,7 +75,7 @@ fn install_signals() {
     // signals are still blocked. Both handlers have the signature of
     // pqsigfunc for this major.
     unsafe {
-        pg_sys::pqsignal_be(signals::SIGTERM, Some(signals::die));
+        pg_sys::pqsignal_be(signals::SIGTERM, hooks::sigterm_handler());
         pg_sys::pqsignal_be(signals::SIGHUP, Some(signals::on_config_reload));
         pg_sys::pqsignal_be(signals::SIGINT, ignore);
         pg_sys::BackgroundWorkerUnblockSignals();

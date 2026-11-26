@@ -183,6 +183,43 @@ fn record_timeouts() {
     control().timeouts_zero.store(zero, SeqCst);
 }
 
+/// When this launcher got SIGTERM, on the system clock in nanoseconds, 0
+/// before.
+static SIGTERM_AT: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "pg18")]
+unsafe extern "C-unwind" fn timed_die(signal: std::ffi::c_int) {
+    super::record_time(&SIGTERM_AT);
+    // SAFETY: PostgreSQL's handler, with the arguments of this one.
+    unsafe { crate::signals::die(signal) }
+}
+
+#[cfg(feature = "pg19")]
+unsafe extern "C-unwind" fn timed_die(
+    signal: std::ffi::c_int,
+    info: *const pg_sys::pg_signal_info,
+) {
+    super::record_time(&SIGTERM_AT);
+    // SAFETY: PostgreSQL's handler, with the arguments of this one.
+    unsafe { crate::signals::die(signal, info) }
+}
+
+/// The SIGTERM handler of the launcher: `die`, after it records the time,
+/// so that a stop test can time the launcher from its receipt of the
+/// signal to its exit.
+pub(crate) fn sigterm_handler() -> pg_sys::pqsigfunc {
+    Some(timed_die)
+}
+
+/// Logs the time of the SIGTERM, from the exit callbacks: `die` ends the
+/// launcher by FATAL, so no code of its loop sees the signal.
+#[pg_guard]
+unsafe extern "C-unwind" fn log_sigterm(_code: std::ffi::c_int, _arg: pg_sys::Datum) {
+    if let Some(at) = super::time_of_day(SIGTERM_AT.load(SeqCst)) {
+        log!("pg_argus test: launcher SIGTERM at {at}");
+    }
+}
+
 /// Holds a new launcher before it publishes its PID and epoch and before
 /// it counts its start, while `hold_start` is set: a test then sees the
 /// state between the old launcher's exit and the new one's start for as
@@ -196,6 +233,9 @@ pub(crate) fn hold_start() {
 }
 
 pub(crate) fn started(epoch: u64) {
+    // SAFETY: on the launcher's only thread, outside shmem_exit; the
+    // callback is guarded and has the type of pg_on_exit_callback.
+    unsafe { pg_sys::before_shmem_exit(Some(log_sigterm), pg_sys::Datum::from(0)) };
     let c = control();
     record_timeouts();
     c.epoch.store(epoch, SeqCst);
