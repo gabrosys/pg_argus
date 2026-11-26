@@ -398,10 +398,7 @@ struct Resident {
 }
 
 impl Resident {
-    /// Starts at the resident memory now and prints the page size, which the
-    /// figures are multiples of.
     fn start() -> Self {
-        println!("page size: {} B", page_size());
         Self {
             start: resident(),
             highest: 0,
@@ -857,6 +854,8 @@ fn wide_histograms() {
 }
 
 fn main() {
+    // The figures are multiples of the page size.
+    println!("page size: {} B", page_size());
     let arg = std::env::args().skip(1).find(|a| !a.starts_with("--"));
     match arg.as_deref() {
         Some("bytes") => bytes(),
