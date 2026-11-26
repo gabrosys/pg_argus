@@ -13,7 +13,7 @@ pub(super) const EVENT: Duration = Duration::from_secs(10);
 pub(super) const ROLE: &str = "CREATE ROLE argus_monitor; GRANT pg_monitor TO argus_monitor;";
 
 pub(super) fn observed(server: &Server) -> String {
-    fs::read_to_string(server.data().join("pg_argus_test_launcher.txt")).unwrap_or_default()
+    fs::read_to_string(server.data().join("../pg_argus_test_launcher.txt")).unwrap_or_default()
 }
 
 pub(super) fn wait_observed(

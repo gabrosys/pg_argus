@@ -455,9 +455,14 @@ pub(crate) fn observe(launcher: &Launcher) {
         }
         changed
     });
+    // Beside the data directory, not in it: on ntfs3 a rename in a directory can make a
+    // concurrent readdir return an entry twice, and a base backup then fails on `base`.
     if changed {
-        let _ = std::fs::write("pg_argus_test_launcher.tmp", &text).and_then(|()| {
-            std::fs::rename("pg_argus_test_launcher.tmp", "pg_argus_test_launcher.txt")
+        let _ = std::fs::write("../pg_argus_test_launcher.tmp", &text).and_then(|()| {
+            std::fs::rename(
+                "../pg_argus_test_launcher.tmp",
+                "../pg_argus_test_launcher.txt",
+            )
         });
     }
 }

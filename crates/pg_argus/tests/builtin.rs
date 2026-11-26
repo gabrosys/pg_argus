@@ -44,7 +44,7 @@ fn sql(server: &Server, text: &str) -> String {
 }
 
 fn observed(server: &Server) -> String {
-    fs::read_to_string(server.data().join("pg_argus_test_launcher.txt")).unwrap_or_default()
+    fs::read_to_string(server.data().join("../pg_argus_test_launcher.txt")).unwrap_or_default()
 }
 
 fn wait_observed(server: &Server, what: &str, condition: impl Fn(&str) -> bool) -> String {
