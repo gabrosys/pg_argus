@@ -170,11 +170,25 @@ fn finished(server: &Server, run: u32) -> Run {
         .iter()
         .find_map(|line| line.split_once("collector pid "))
         .map(|(_, pid)| pid.trim().to_owned());
+    // The launcher learns of the exit before the postmaster logs it: read the
+    // line only once the collector is reaped.
     let exit = pid.and_then(|pid| {
         let pattern = format!("background worker \"pg_argus collector\" (PID {pid}) exited");
-        log.lines()
-            .find(|line| line.contains(&pattern))
-            .map(str::to_owned)
+        harness::wait_until_within(Duration::from_secs(60), "the collector is reaped", || {
+            !Path::new(&format!("/proc/{pid}")).exists()
+        });
+        let logged = Instant::now();
+        loop {
+            let line = server
+                .log()
+                .lines()
+                .find(|line| line.contains(&pattern))
+                .map(str::to_owned);
+            if line.is_some() || logged.elapsed() > Duration::from_secs(1) {
+                break line;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     });
     Run { lines, exit }
 }
