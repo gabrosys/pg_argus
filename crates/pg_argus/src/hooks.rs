@@ -63,6 +63,10 @@ pub(crate) mod launcher {
     #[inline]
     pub(crate) fn round_ended(_launcher: &Launcher, _result: &Result<Catalogs, Failure>) {}
     #[inline]
+    pub(crate) fn run_started(_database: &str) {}
+    #[inline]
+    pub(crate) fn observe(_launcher: &Launcher) {}
+    #[inline]
     pub(crate) fn on_wake() {}
     #[inline]
     pub(crate) fn logged(_took: Duration) {}

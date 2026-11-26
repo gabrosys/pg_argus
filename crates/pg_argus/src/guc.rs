@@ -450,7 +450,6 @@ pub(crate) fn text(setting: &Text) -> CString {
 }
 
 /// The elements of a list setting, which its check hook keeps UTF-8.
-#[expect(dead_code, reason = "planning reads it, from task T6 on")]
 pub(crate) fn list_of(setting: &Text) -> Vec<String> {
     check::elements(&text(setting).to_string_lossy())
         .map(str::to_owned)
@@ -458,7 +457,6 @@ pub(crate) fn list_of(setting: &Text) -> Vec<String> {
 }
 
 /// `pg_argus.query_intervals` as (pattern, interval), in order.
-#[expect(dead_code, reason = "planning reads it, from task T6 on")]
 pub(crate) fn query_intervals() -> Vec<(String, Duration)> {
     check::elements(&text(&QUERY_INTERVALS).to_string_lossy())
         .filter_map(|rule| {

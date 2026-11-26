@@ -1,9 +1,5 @@
 //! The launcher's side of a collector run (design section 3.3): the
 //! segment, the dynamic worker and the queue, read without blocking.
-#![cfg_attr(
-    not(feature = "test-hooks"),
-    expect(dead_code, reason = "the launcher starts runs from task T6 on")
-)]
 #![expect(unsafe_code, reason = "dynamic workers and shm_mq through pg_sys")]
 
 use std::ffi::CStr;
@@ -68,6 +64,11 @@ impl Run {
         }
     }
 
+    /// The worker's handle, null before `start` succeeds.
+    pub(crate) fn worker(&self) -> *mut pg_sys::BackgroundWorkerHandle {
+        self.worker
+    }
+
     pub(crate) fn connected(&self) -> Option<Mono> {
         self.segment.connected()
     }
@@ -109,6 +110,10 @@ impl Run {
     }
 
     /// The results and the end markers received.
+    #[cfg_attr(
+        not(feature = "test-hooks"),
+        expect(dead_code, reason = "only the test launcher reports it")
+    )]
     pub(crate) fn received(&self) -> (u32, u32) {
         self.received
     }

@@ -661,7 +661,9 @@ fn restart_launcher(server: &Server) -> State {
 mod abort;
 mod barrier;
 mod drain;
+mod plan;
 mod roles;
+mod runs;
 
 /// Design 3.1: FATAL and an ERROR (a panic), the two ways a process ends.
 #[test]

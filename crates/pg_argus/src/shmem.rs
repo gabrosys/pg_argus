@@ -76,6 +76,8 @@ struct ExporterEntry {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Block {
     epoch: u64,
+    /// The configuration generation: one more at each SIGHUP of the launcher.
+    generation: u64,
     launcher: Process,
     exporters: [ExporterEntry; 2],
 }
@@ -84,6 +86,7 @@ impl Block {
     const fn new() -> Block {
         Block {
             epoch: 0,
+            generation: 0,
             launcher: Process::NONE,
             exporters: [ExporterEntry {
                 process: Process::NONE,
@@ -238,6 +241,14 @@ pub(crate) fn launcher_start() -> u64 {
         block.epoch = block.epoch.saturating_add(1);
         block.launcher = Process::me();
         block.epoch
+    })
+}
+
+/// A reload of the launcher starts a new configuration generation.
+pub(crate) fn new_generation() -> u64 {
+    with_block(|block| {
+        block.generation = block.generation.saturating_add(1);
+        block.generation
     })
 }
 

@@ -4,18 +4,35 @@
     reason = "signal handlers, timeouts, catalogs and the latch of PostgreSQL"
 )]
 
+mod catalog;
+mod fs;
+mod runs;
+
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::ffi::c_int;
 use std::panic::AssertUnwindSafe;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use argus_core::clock::Mono;
+use argus_core::convert::LabelSet;
+use argus_core::definition::{CompileOptions, Kind, MetricDef};
+use argus_core::files::{FileSet, QueryTable};
+use argus_core::pattern::Pattern;
+use argus_core::plan::{self, Connect, Job, Plan, Schedule, Settings, SkipReason, Start};
+use argus_core::result::{Dropped, RunResult, SampleValue, Series};
+use argus_core::snapshot::{Applied, EntryKey, QueryDef, Snapshot};
+use argus_core::wire::{JobDef, Outcome, RunDef, RunLimits, SkipReason as WireSkip};
 use pgrx::bgworkers::{BackgroundWorkerBuilder, BgWorkerStartTime};
 use pgrx::pg_sys::panic::CaughtError;
 use pgrx::prelude::*;
 
 use crate::hooks::launcher as hooks;
 use crate::{guc, shmem, signals};
+pub(crate) use catalog::Catalogs;
+use runs::{Finished, Runs};
 
 pub(crate) const NAME: &str = "pg_argus launcher";
 
@@ -189,107 +206,6 @@ impl RoundTimer {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-#[cfg_attr(
-    not(feature = "test-hooks"),
-    expect(dead_code, reason = "planning reads it; only the tests do so far")
-)]
-pub(crate) struct Catalogs {
-    pub(crate) databases: u32,
-    pub(crate) role: Option<RoleCheck>,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-#[cfg_attr(
-    not(feature = "test-hooks"),
-    expect(dead_code, reason = "planning reads it; only the tests do so far")
-)]
-pub(crate) struct RoleCheck {
-    pub(crate) superuser: bool,
-    pub(crate) superuser_privileges: bool,
-    pub(crate) monitor: bool,
-}
-
-/// # Safety
-/// In a transaction; `f` receives a tuple that is valid until it returns.
-unsafe fn scan(relation: pg_sys::Oid, mut f: impl FnMut(pg_sys::HeapTuple)) {
-    // SAFETY: the caller is in a transaction; the relation is a catalog, and
-    // the scan is closed before the relation.
-    unsafe {
-        let rel = pg_sys::table_open(relation, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
-        let scan = pg_sys::systable_beginscan(
-            rel,
-            pg_sys::InvalidOid,
-            false,
-            std::ptr::null_mut(),
-            0,
-            std::ptr::null_mut(),
-        );
-        loop {
-            let tuple = pg_sys::systable_getnext(scan);
-            if tuple.is_null() {
-                break;
-            }
-            f(tuple);
-        }
-        pg_sys::systable_endscan(scan);
-        pg_sys::table_close(rel, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
-    }
-}
-
-fn read_catalogs() -> Catalogs {
-    let mut databases: u32 = 0;
-    let mut first = true;
-    // SAFETY: in the round's transaction; the tuple is a pg_database row.
-    unsafe {
-        scan(pg_sys::DatabaseRelationId, |tuple| {
-            if std::mem::take(&mut first) {
-                hooks::in_scan();
-            }
-            let form = pg_sys::GETSTRUCT(tuple).cast::<pg_sys::FormData_pg_database>();
-            if (*form).datallowconn
-                && !(*form).datistemplate
-                && !pg_sys::database_is_invalid_form(form)
-            {
-                databases = databases.saturating_add(1);
-            }
-        });
-    }
-    let name = guc::text(&guc::ROLE);
-    // SAFETY: in the transaction; missing_ok, so a missing role is no ERROR.
-    let role = unsafe { pg_sys::get_role_oid(name.as_ptr(), true) };
-    if role == pg_sys::InvalidOid {
-        return Catalogs {
-            databases,
-            role: None,
-        };
-    }
-    let mut superusers = Vec::new();
-    // SAFETY: in the transaction; the tuple is a pg_authid row.
-    unsafe {
-        scan(pg_sys::AuthIdRelationId, |tuple| {
-            let form = pg_sys::GETSTRUCT(tuple).cast::<pg_sys::FormData_pg_authid>();
-            if (*form).rolsuper {
-                superusers.push((*form).oid);
-            }
-        });
-    }
-    // SAFETY: in the transaction, with OIDs of roles read above.
-    let check = unsafe {
-        RoleCheck {
-            superuser: pg_sys::superuser_arg(role),
-            superuser_privileges: superusers
-                .iter()
-                .any(|su| *su != role && pg_sys::has_privs_of_role(role, *su)),
-            monitor: pg_sys::has_privs_of_role(role, pg_sys::Oid::from(pg_sys::ROLE_PG_MONITOR)),
-        }
-    };
-    Catalogs {
-        databases,
-        role: Some(check),
-    }
-}
-
 /// Waits on the latch for at most `timeout`, without sleeping when work is
 /// pending: a wait inside PostgreSQL may have consumed the latch of a signal.
 fn sleep(timeout: Duration) {
@@ -314,6 +230,80 @@ fn pending() -> bool {
     reload || (interrupt && hooks::checks_interrupts()) || hooks::pending()
 }
 
+/// Self-metric series that planning reserves per job (design section 6.9).
+const SELF_SERIES_PER_JOB: u64 = 8;
+
+/// The key of the launcher's own self-metric entry: no query has an empty
+/// database name.
+const SELF_KEY: &str = "argus_self_check";
+
+fn patterns(entries: Vec<String>) -> Vec<Pattern> {
+    entries
+        .iter()
+        .filter_map(|e| Pattern::new(e).ok())
+        .collect()
+}
+
+fn usize_of(n: u32) -> usize {
+    usize::try_from(n).unwrap_or(usize::MAX)
+}
+
+fn plan_settings() -> Settings {
+    Settings {
+        default_database: guc::text(&guc::DEFAULT_DATABASE)
+            .to_string_lossy()
+            .into_owned(),
+        exclude_queries: patterns(guc::list_of(&guc::EXCLUDE_QUERIES)),
+        exclude_databases: patterns(guc::list_of(&guc::EXCLUDE_DATABASES)),
+        max_databases: usize_of(guc::count(&guc::MAX_DATABASES)),
+        query_intervals: guc::query_intervals()
+            .into_iter()
+            .filter_map(|(p, i)| Some((Pattern::new(&p).ok()?, i)))
+            .collect(),
+        default_interval: guc::seconds(&guc::DEFAULT_INTERVAL),
+        max_series_total: u64::from(guc::count(&guc::MAX_SERIES_TOTAL)),
+        self_series_per_job: SELF_SERIES_PER_JOB,
+    }
+}
+
+/// The limits and the role of a run, as the settings are when it starts.
+fn run_def(database: &str, jobs: Vec<JobDef>) -> RunDef {
+    RunDef {
+        database: database.to_owned(),
+        role: guc::text(&guc::ROLE).to_string_lossy().into_owned(),
+        application_name: guc::text(&guc::APPLICATION_NAME)
+            .to_string_lossy()
+            .into_owned(),
+        limits: RunLimits {
+            query_timeout: guc::millis(&guc::QUERY_TIMEOUT),
+            lock_timeout: guc::millis(&guc::LOCK_TIMEOUT),
+            run_budget: guc::millis(&guc::COLLECTOR_RUN_BUDGET),
+            max_rows: u64::from(guc::count(&guc::MAX_ROWS_PER_QUERY)),
+            max_bytes: u64::from(guc::count(&guc::MAX_BYTES_PER_QUERY)),
+            max_series: u64::from(guc::count(&guc::MAX_SERIES_PER_QUERY)),
+            max_label_len: u64::from(guc::count(&guc::MAX_LABEL_VALUE_LENGTH)),
+        },
+        jobs,
+    }
+}
+
+fn reads_settings(sql: &str) -> bool {
+    let sql = sql.to_ascii_lowercase();
+    sql.contains("pg_settings") || sql.contains("pg_show_all_settings")
+}
+
+fn outcome_name(outcome: Outcome) -> &'static str {
+    match outcome {
+        Outcome::Ok => "ok",
+        Outcome::Error { .. } => "error",
+        Outcome::Timeout { .. } => "timeout",
+        Outcome::Capped => "capped",
+        Outcome::Denied => "denied",
+        Outcome::Skipped(WireSkip::RunBudget) => "skipped run_budget",
+        Outcome::Skipped(WireSkip::Superuser) => "skipped superuser",
+    }
+}
+
 pub(crate) struct Launcher {
     timer: RoundTimer,
     acl_ready: bool,
@@ -321,10 +311,31 @@ pub(crate) struct Launcher {
     failed_rounds: u64,
     last: Option<Catalogs>,
     role_missing: bool,
+    superuser: bool,
+    files: FileSet,
+    table: QueryTable,
+    schedule: Schedule,
+    jobs: Vec<Job>,
+    snapshot: Snapshot,
+    self_def: Arc<QueryDef>,
+    runs: Runs,
+    /// Databases whose collector ended before it connected, with the last
+    /// start there: one run per plan interval until one connects (B108).
+    denied: BTreeMap<String, Mono>,
+    /// The last outcome of each job, by (query, database).
+    outcomes: BTreeMap<(String, String), &'static str>,
 }
 
 impl Launcher {
     fn new(timer: RoundTimer) -> Launcher {
+        let self_def = Arc::new(QueryDef::self_metrics(
+            vec![MetricDef {
+                name: SELF_KEY.to_owned(),
+                kind: Kind::Gauge,
+                description: Arc::from("1 when the check fails"),
+            }],
+            vec!["check".to_owned()],
+        ));
         Launcher {
             timer,
             acl_ready: false,
@@ -332,6 +343,16 @@ impl Launcher {
             failed_rounds: 0,
             last: None,
             role_missing: false,
+            superuser: false,
+            files: FileSet::new(),
+            table: QueryTable::new(),
+            schedule: Schedule::new(usize_of(guc::count(&guc::MAX_COLLECTORS))),
+            jobs: Vec::new(),
+            snapshot: Snapshot::new(usize_of(guc::count(&guc::MAX_SERIES_TOTAL))),
+            self_def,
+            runs: Runs::default(),
+            denied: BTreeMap::new(),
+            outcomes: BTreeMap::new(),
         }
     }
 
@@ -339,11 +360,59 @@ impl Launcher {
         not(feature = "test-hooks"),
         expect(dead_code, reason = "planning reads it; only the tests do so far")
     )]
-    pub(crate) fn last(&self) -> Option<Catalogs> {
-        self.last
+    pub(crate) fn last(&self) -> Option<&Catalogs> {
+        self.last.as_ref()
+    }
+
+    /// What the export tick encodes (task T7).
+    #[cfg_attr(
+        not(feature = "test-hooks"),
+        expect(dead_code, reason = "the export tick reads it, from task T7 on")
+    )]
+    pub(crate) fn snapshot(&self) -> &Snapshot {
+        &self.snapshot
+    }
+
+    #[cfg_attr(
+        not(feature = "test-hooks"),
+        expect(dead_code, reason = "the self-metrics read them, from task T9 on")
+    )]
+    pub(crate) fn jobs(&self) -> &[Job] {
+        &self.jobs
+    }
+
+    #[cfg_attr(
+        not(feature = "test-hooks"),
+        expect(dead_code, reason = "the self-metrics read them, from task T9 on")
+    )]
+    pub(crate) fn outcomes(&self) -> &BTreeMap<(String, String), &'static str> {
+        &self.outcomes
+    }
+
+    #[cfg_attr(
+        not(feature = "test-hooks"),
+        expect(dead_code, reason = "the self-metrics read them, from task T9 on")
+    )]
+    pub(crate) fn counters(&self) -> runs::Counters {
+        self.runs.counters
     }
 
     fn round(&mut self) -> Result<Catalogs, Failure> {
+        // Step 1 reads files, not catalogs: it runs before the timer.
+        let entries: Vec<PathBuf> = guc::list_of(&guc::METRICS_FILES)
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        let loaded = self.files.refresh(&mut fs::Disk, &entries, Mono::now());
+        for error in &loaded.log {
+            logged(|| {
+                log!(
+                    "pg_argus: query file \"{}\" not loaded: {}",
+                    error.path.display(),
+                    error.reason
+                );
+            });
+        }
         let acl_ready = Cell::new(self.acl_ready);
         let result = self.timer.run(|| {
             hooks::in_round();
@@ -351,12 +420,13 @@ impl Launcher {
                 init_acl();
                 acl_ready.set(true);
             }
-            read_catalogs()
+            catalog::read()
         });
         self.acl_ready = acl_ready.get();
         match &result {
             Ok(catalogs) => {
-                self.last = Some(*catalogs);
+                self.plan(catalogs);
+                self.last = Some(catalogs.clone());
                 let missing = catalogs.role.is_none();
                 if missing && !self.role_missing {
                     let role = guc::text(&guc::ROLE);
@@ -399,6 +469,233 @@ impl Launcher {
         result
     }
 
+    /// Step 5 and the snapshot entries of the plan (design sections 6.5, 6.9).
+    fn plan(&mut self, catalogs: &Catalogs) {
+        let now = Mono::now();
+        let options = CompileOptions {
+            prefix: guc::text(&guc::METRIC_PREFIX)
+                .to_string_lossy()
+                .into_owned(),
+            exclude_metrics: patterns(guc::list_of(&guc::EXCLUDE_METRICS)),
+            max_labels: usize_of(guc::count(&guc::MAX_LABELS_PER_SERIES)),
+        };
+        let diff = self.table.reload(&self.files.merged(), &options);
+        let superuser = catalogs.superuser();
+        if superuser != self.superuser {
+            let role = guc::text(&guc::ROLE);
+            logged(|| {
+                if superuser {
+                    log!(
+                        "pg_argus: role \"{}\" is a superuser or has the privileges of one: no query runs",
+                        role.to_string_lossy()
+                    );
+                } else {
+                    log!(
+                        "pg_argus: role \"{}\" is no longer a superuser",
+                        role.to_string_lossy()
+                    );
+                }
+            });
+            self.superuser = superuser;
+        }
+        let plan = match catalogs.server {
+            Some(server) if !superuser && catalogs.role.is_some() => {
+                plan::plan(&self.table, &catalogs.databases, &server, &plan_settings())
+            }
+            _ => Plan::default(),
+        };
+        self.schedule
+            .set_max_collectors(usize_of(guc::count(&guc::MAX_COLLECTORS)));
+        self.schedule.set_plan(&plan.jobs, now);
+        self.schedule.run_once(diff.run_once(), now);
+        let s = &mut self.snapshot;
+        s.set_max_series_total(usize_of(guc::count(&guc::MAX_SERIES_TOTAL)));
+        s.set_max_bytes(usize_of(guc::count(&guc::MAX_SNAPSHOT_BYTES)));
+        s.set_reserved(usize::try_from(plan.reserved_series).unwrap_or(usize::MAX));
+        let planned: BTreeMap<(&str, &str), [u8; 32]> = plan
+            .jobs
+            .iter()
+            .map(|j| ((j.query.as_str(), j.database.as_str()), j.version))
+            .collect();
+        s.retain(&|key, fingerprint| {
+            planned.get(&(&*key.query, &*key.database)) == Some(fingerprint)
+        });
+        for job in &plan.jobs {
+            if let Some(loaded) = self.table.get(&job.query) {
+                s.hold(
+                    EntryKey::new(job.query.as_str(), job.database.as_str()),
+                    Arc::new(QueryDef::new(&loaded.compiled)),
+                );
+            }
+        }
+        let key = EntryKey::new(SELF_KEY, "");
+        s.hold(key.clone(), Arc::clone(&self.self_def));
+        let check = RunResult {
+            series: vec![Series {
+                metric: 0,
+                labels: Arc::new(LabelSet::new(["superuser"])),
+                value: SampleValue::Number(if superuser { 1.0 } else { 0.0 }),
+            }],
+            dropped: Dropped::default(),
+            capped_series: None,
+        };
+        let _ = s.apply(&key, &self.self_def.fingerprint, runs::unix_nanos(), check);
+        self.outcomes
+            .retain(|(q, d), _| planned.contains_key(&(q.as_str(), d.as_str())));
+        self.jobs = plan.jobs;
+    }
+
+    /// Takes what the collectors sent and starts the runs that are due.
+    fn work(&mut self) {
+        let now = Mono::now();
+        for finished in self.runs.poll(now) {
+            self.finish(finished, now);
+        }
+        let polled = self.schedule.poll(now);
+        for skip in polled.skipped {
+            let key = (skip.query, skip.database);
+            if skip.reason == SkipReason::NoSlot {
+                let _ = self.snapshot.fail(
+                    &EntryKey::new(key.0.as_str(), key.1.as_str()),
+                    &self.version(&key.0),
+                );
+                self.outcomes.insert(key, "skipped no_slot");
+            } else {
+                self.outcomes.insert(key, "skipped in_progress");
+            }
+        }
+        for start in polled.started {
+            self.start(start, now);
+        }
+    }
+
+    fn version(&self, query: &str) -> [u8; 32] {
+        self.table
+            .get(query)
+            .map_or([0; 32], |l| l.compiled.fingerprint)
+    }
+
+    fn start(&mut self, mut start: Start, now: Mono) {
+        let plan_interval = guc::seconds(&guc::PLAN_INTERVAL);
+        if let Some(last) = self.denied.get_mut(&start.database) {
+            if now.saturating_since(*last) < plan_interval {
+                self.schedule.finished(start.id, now);
+                return;
+            }
+            *last = now;
+        }
+        // Only the versions that the table still holds: a changed query runs
+        // again once this run ends.
+        let table = &self.table;
+        start
+            .jobs
+            .retain(|(q, v)| table.get(q).is_some_and(|l| l.compiled.fingerprint == *v));
+        let jobs: Vec<JobDef> = start
+            .jobs
+            .iter()
+            .filter_map(|(q, _)| {
+                let loaded = table.get(q)?;
+                Some(JobDef {
+                    name: q.clone(),
+                    sql: loaded.query.sql.to_string(),
+                    predicate: loaded.query.predicate.to_string(),
+                    reads_settings: reads_settings(&loaded.query.sql),
+                    query: loaded.compiled.clone(),
+                })
+            })
+            .collect();
+        if jobs.is_empty() {
+            self.schedule.finished(start.id, now);
+            return;
+        }
+        let unchecked = self.last.as_ref().is_some_and(|c| {
+            c.databases
+                .iter()
+                .any(|d| d.name == start.database.as_bytes() && d.connect == Connect::Unknown)
+        });
+        let def = run_def(&start.database, jobs);
+        let database = start.database.clone();
+        match self.runs.start(start, &def, unchecked) {
+            Ok(()) => hooks::run_started(&database),
+            Err(start) => {
+                for (q, v) in &start.jobs {
+                    let _ = self
+                        .snapshot
+                        .fail(&EntryKey::new(q.as_str(), start.database.as_str()), v);
+                    self.outcomes
+                        .insert((q.clone(), start.database.clone()), "skipped no_slot");
+                }
+                self.schedule.finished(start.id, now);
+            }
+        }
+    }
+
+    /// Applies each outcome to the snapshot (the table of design section 6.9).
+    fn finish(&mut self, finished: runs::Finished, now: Mono) {
+        let Finished {
+            start,
+            results,
+            observed_unix_nanos,
+            connected,
+        } = finished;
+        self.schedule.finished(start.id, now);
+        let database = start.database.as_str();
+        let denied = !results.is_empty() && results.iter().all(|r| r.outcome == Outcome::Denied);
+        if connected {
+            if self.denied.remove(database).is_some() {
+                logged(|| {
+                    log!("pg_argus: a collector connected to database \"{database}\" again");
+                });
+            }
+        } else if denied && !self.denied.contains_key(database) {
+            logged(|| {
+                log!(
+                    "pg_argus: the collector of database \"{database}\" ended before it connected: the role may lack CONNECT"
+                );
+            });
+            self.denied.insert(database.to_owned(), now);
+        }
+        for result in results {
+            let Some((query, version)) = usize::try_from(result.job)
+                .ok()
+                .and_then(|j| start.jobs.get(j))
+            else {
+                continue;
+            };
+            let key = EntryKey::new(query.as_str(), database);
+            let mut name = outcome_name(result.outcome);
+            match result.outcome {
+                Outcome::Ok => {
+                    let applied =
+                        self.snapshot
+                            .apply(&key, version, observed_unix_nanos, result.result);
+                    if applied == Applied::Capped {
+                        name = "capped";
+                    }
+                }
+                Outcome::Skipped(WireSkip::RunBudget) => {}
+                _ => {
+                    let _ = self.snapshot.fail(&key, version);
+                }
+            }
+            self.outcomes
+                .insert((query.clone(), database.to_owned()), name);
+        }
+    }
+
+    /// The next event besides a signal: a round, a start, a deadline.
+    fn next_wake(&self, next_round: Mono) -> Mono {
+        [
+            Some(next_round),
+            self.schedule.next_due(),
+            self.runs.next_deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(next_round)
+    }
+
     fn run(&mut self) -> ! {
         let mut next_round = Mono::now();
         loop {
@@ -406,8 +703,13 @@ impl Launcher {
                 // SAFETY: on the process's only thread, outside a
                 // transaction, as every backend does after SIGHUP.
                 unsafe { pg_sys::ProcessConfigFile(pg_sys::GucContext::PGC_SIGHUP) };
+                shmem::new_generation();
                 hooks::reloaded();
                 next_round = Mono::now();
+            }
+            // The second check of a changed file is a round of its own.
+            if let Some(check) = self.files.next_check() {
+                next_round = next_round.min(check);
             }
             if Mono::now() >= next_round {
                 // A skipped round is rescheduled, so that the wait does not
@@ -419,9 +721,15 @@ impl Launcher {
                 let interval =
                     hooks::plan_interval().unwrap_or_else(|| guc::seconds(&guc::PLAN_INTERVAL));
                 next_round = Mono::now().saturating_add(interval);
+                if let Some(check) = self.files.next_check() {
+                    next_round = next_round.min(check);
+                }
             }
+            self.work();
             hooks::on_wake();
-            sleep(hooks::tick(next_round.saturating_since(Mono::now())));
+            hooks::observe(self);
+            let wake = self.next_wake(next_round);
+            sleep(hooks::tick(wake.saturating_since(Mono::now())));
         }
     }
 }
@@ -453,5 +761,6 @@ pub extern "C-unwind" fn pg_argus_launcher_main(_arg: pg_sys::Datum) {
     let timer = RoundTimer::register();
     hooks::hold_start();
     hooks::started(shmem::launcher_start());
+    runs::register_exit();
     Launcher::new(timer).run()
 }

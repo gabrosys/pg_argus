@@ -289,7 +289,13 @@ pub(crate) fn round_ended(launcher: &Launcher, result: &Result<Catalogs, Failure
     match result {
         Ok(catalogs) => {
             c.acl_ready.store(true, SeqCst);
-            c.databases.store(catalogs.databases.into(), SeqCst);
+            let usable = catalogs
+                .databases
+                .iter()
+                .filter(|d| d.connectable && !d.template)
+                .count();
+            c.databases
+                .store(u64::try_from(usable).unwrap_or(u64::MAX), SeqCst);
             let role = catalogs.role.unwrap_or_default();
             c.role_exists.store(catalogs.role.is_some(), SeqCst);
             c.role_super.store(role.superuser, SeqCst);
@@ -355,8 +361,83 @@ pub(crate) fn on_wake() {
                 "pg_argus test launcher: FATAL as asked"
             );
         }
+        2 => {
+            ereport!(
+                ERROR,
+                PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+                "pg_argus test launcher: ERROR as asked"
+            );
+        }
         4 => rust_panic(),
         _ => {}
+    }
+}
+
+pub(crate) fn run_started(database: &str) {
+    log!(
+        "pg_argus test: run started in {database} at {} ms",
+        Mono::now().as_nanos() / 1_000_000
+    );
+}
+
+thread_local! {
+    static OBSERVED: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// The plan, the outcomes and the exported snapshot, as a file in the data
+/// directory that the tests read; written when it changes.
+pub(crate) fn observe(launcher: &Launcher) {
+    use argus_core::snapshot::SampleRef;
+    let mut text = String::new();
+    for job in launcher.jobs() {
+        let _ = writeln!(text, "job {} {}", job.query, job.database);
+    }
+    for ((query, database), outcome) in launcher.outcomes() {
+        let _ = writeln!(text, "outcome {query} {database} {outcome}");
+    }
+    for series in launcher.snapshot().iter() {
+        let labels: Vec<String> = series
+            .labels
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        let value = match series.value {
+            SampleRef::Number(n) => n.to_string(),
+            SampleRef::Histogram(_) => "histogram".to_owned(),
+        };
+        let _ = writeln!(
+            text,
+            "series {} {} {} {{{}}} {value} start={}",
+            series.key.query,
+            series.key.database,
+            series.metric.name,
+            labels.join(","),
+            series.start_unix_nanos.unwrap_or(0)
+        );
+    }
+    if let Some(catalogs) = launcher.last() {
+        for (name, value) in &catalogs.reported {
+            let _ = writeln!(text, "reported {name}={value}");
+        }
+    }
+    let c = launcher.counters();
+    let _ = writeln!(
+        text,
+        "counters started={} no_slot={} failed={} deadline_connect={} deadline_run={} exits={}",
+        c.started, c.no_slot, c.failed, c.deadline_connect, c.deadline_run, c.exits
+    );
+    let changed = OBSERVED.with(|o| {
+        let mut o = o.borrow_mut();
+        let changed = *o != text;
+        if changed {
+            o.clone_from(&text);
+        }
+        changed
+    });
+    if changed {
+        let _ = std::fs::write("pg_argus_test_launcher.tmp", &text).and_then(|()| {
+            std::fs::rename("pg_argus_test_launcher.tmp", "pg_argus_test_launcher.txt")
+        });
     }
 }
 
