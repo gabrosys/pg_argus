@@ -36,7 +36,6 @@ use std::time::{Duration, Instant};
 use harness::{Options, Server, kill, runs_in, start_worker, wait_log, wait_until};
 
 const EXPORTER: &str = "pg_argus metrics exporter";
-const LAUNCHER: &str = "pg_argus test launcher";
 const SIGTERM: i32 = 15;
 const SIGKILL: i32 = 9;
 const EXITED: &str = "background worker \"pg_argus metrics exporter\" (PID";
@@ -153,6 +152,18 @@ fn descriptors(pid: i32) -> Vec<(i32, String)> {
     out
 }
 
+/// The settings of the test exporter: `url`, the hang script of `dir` as
+/// `getent`, attempts of 60 s.
+fn exporter_conf(dir: &Path, url: &str) -> Vec<String> {
+    let getent = hang_script(dir);
+    vec![
+        "pg_argus.test_exporter = on".to_owned(),
+        format!("pg_argus.test_exporter_url = '{url}'"),
+        format!("pg_argus.test_exporter_getent = '{}'", getent.display()),
+        "pg_argus.test_exporter_timeout = 60000".to_owned(),
+    ]
+}
+
 /// A server with the exporter and the test launcher.
 struct Bench {
     server: Server,
@@ -162,13 +173,7 @@ struct Bench {
 impl Bench {
     fn start(name: &str, url: &str, extra: &[&str]) -> Bench {
         let dir = directory(name);
-        let getent = hang_script(&dir);
-        let mut lines = vec![
-            "pg_argus.test_exporter = on".to_owned(),
-            format!("pg_argus.test_exporter_url = '{url}'"),
-            format!("pg_argus.test_exporter_getent = '{}'", getent.display()),
-            "pg_argus.test_exporter_timeout = 60000".to_owned(),
-        ];
+        let mut lines = exporter_conf(&dir, url);
         lines.extend(extra.iter().map(|line| (*line).to_owned()));
         let opts = Options {
             conf: lines,
@@ -230,6 +235,17 @@ impl Bench {
                     == Some(i32::try_from(s.n("exporter_pid")).unwrap())
         });
         i32::try_from(state.n("exporter_pid")).unwrap()
+    }
+
+    /// The child of the lookup that runs, once it has executed `sleep`, so
+    /// that its descriptors are final.
+    fn lookup_child(&self) -> i32 {
+        wait_until("a lookup runs", || !children(&self.dir).is_empty());
+        let child = children(&self.dir)[0];
+        wait_until("the child runs sleep", || {
+            fs::read_to_string(format!("/proc/{child}/comm")).is_ok_and(|c| c.trim() == "sleep")
+        });
+        child
     }
 
     /// Offers a request, without a deadline when `deadline_ms` is 0.
@@ -556,6 +572,132 @@ fn fifty_requests_go_through_getent_and_the_client() {
     assert_eq!(state.n("cloexec_failed"), 0);
 }
 
+/// Waits at most `limit` for `text` in the log.
+fn logged_within(server: &Server, text: &str, limit: Duration) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < limit {
+        if server.log().contains(text) {
+            return true;
+        }
+        sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+const FAILED: &str = "pg_argus: metric export failed: ";
+const AGAIN: &str = "pg_argus: metric export works again";
+
+/// A status of the last row of design 9.3 drops the request: it is a
+/// failure, logged when it starts (10.2) and not again, and no recovery.
+/// The next delivered request logs that it works again.
+#[test]
+fn a_refused_request_is_logged_as_a_failure_and_its_end_too() {
+    let refusing = Endpoint::start(Mode::Answer(404));
+    let ok = Endpoint::start(Mode::Answer(200));
+    let bench = Bench::start("refused", &refusing.url("127.0.0.1", "http"), &[]);
+    for _ in 0..2 {
+        let before = bench.request(5_000);
+        let after = bench.outcome(&before);
+        assert_eq!(after.n("last_outcome"), 3, "rejected: {after:?}");
+    }
+    assert_eq!(refusing.requests.load(Ordering::SeqCst), 2);
+    let log = bench.server.log();
+    let text = format!("{FAILED}the endpoint answered with status 404");
+    assert_eq!(log.matches(&text).count(), 1, "{log}");
+    assert!(!log.contains(AGAIN), "{log}");
+    let state = bench.state();
+    assert_eq!(state.n("undelivered"), 2, "{state:?}");
+    bench.reload(&format!(
+        "pg_argus.test_exporter_url = '{}'",
+        ok.url("127.0.0.1", "http")
+    ));
+    let before = bench.request(5_000);
+    assert_eq!(bench.outcome(&before).n("last_outcome"), 1);
+    wait_log(&bench.server, AGAIN);
+    assert_eq!(bench.server.log().matches(AGAIN).count(), 1);
+}
+
+/// A point alone above the request size limit is dropped without a post,
+/// and logged with that reason (design 9.2, 10.2). Control: the same point
+/// under the default limit is accepted.
+#[test]
+fn a_point_alone_above_the_limit_is_dropped_and_logged() {
+    let ok = Endpoint::start(Mode::Answer(200));
+    let bench = Bench::start("too-large", &ok.url("127.0.0.1", "http"), &[]);
+    bench.set("single_point", 1);
+    bench.set("max_bytes", 10);
+    let before = bench.request(5_000);
+    let after = bench.outcome(&before);
+    assert_eq!(after.n("last_outcome"), 3, "rejected: {after:?}");
+    assert_eq!(ok.requests.load(Ordering::SeqCst), 0, "nothing posted");
+    wait_log(
+        &bench.server,
+        &format!("{FAILED}a point is above the request size limit"),
+    );
+    assert_eq!(bench.state().n("undelivered"), 1);
+    bench.set("max_bytes", 0);
+    let before = bench.request(5_000);
+    assert_eq!(bench.outcome(&before).n("last_outcome"), 1);
+    assert_eq!(ok.requests.load(Ordering::SeqCst), 1);
+    wait_log(&bench.server, AGAIN);
+}
+
+/// A reload is looked at during a send (design 9.3): a request held by an
+/// endpoint that does not answer goes to the new endpoint after the current
+/// attempt, not at its deadline.
+#[test]
+fn a_reload_during_a_send_moves_the_request_to_the_new_endpoint() {
+    let hold = Endpoint::start(Mode::Hold);
+    let ok = Endpoint::start(Mode::Answer(200));
+    let bench = Bench::start(
+        "reload-send",
+        &hold.url("127.0.0.1", "http"),
+        &["pg_argus.test_exporter_timeout = 1000"],
+    );
+    let before = bench.request(60_000);
+    wait_until("the held endpoint has the request", || {
+        hold.accepted.load(Ordering::SeqCst) > 0
+    });
+    let start = Instant::now();
+    bench.reload(&format!(
+        "pg_argus.test_exporter_url = '{}'",
+        ok.url("127.0.0.1", "http")
+    ));
+    let after = bench.outcome(&before);
+    let took = start.elapsed();
+    assert_eq!(after.n("last_outcome"), 1, "accepted: {after:?}");
+    assert_eq!(ok.requests.load(Ordering::SeqCst), 1);
+    // One attempt of 1 s and a backoff of at most 1 s, far from the 60 s
+    // deadline.
+    assert!(took < Duration::from_secs(20), "{took:?}");
+}
+
+/// An outage is logged when it starts (design 10.2), while the request
+/// still runs, not when it ends.
+#[test]
+fn an_outage_is_logged_while_the_request_runs() {
+    let hold = Endpoint::start(Mode::Hold);
+    let bench = Bench::start(
+        "outage",
+        &hold.url("127.0.0.1", "http"),
+        &["pg_argus.test_exporter_timeout = 1000"],
+    );
+    let before = bench.request(0);
+    assert!(
+        logged_within(
+            &bench.server,
+            &format!("{FAILED}request timed out"),
+            Duration::from_secs(20)
+        ),
+        "{}",
+        bench.server.log()
+    );
+    let now = bench.handoff();
+    assert_eq!(now.n("last_id"), before.n("last_id") + 1, "{now:?}");
+    assert_eq!(now.n("last_outcome"), 0, "the request still runs: {now:?}");
+    assert_eq!(bench.server.log().matches(FAILED).count(), 1);
+}
+
 // -------------------------------------------------------------- SIGTERM
 
 /// SIGTERM in each phase of a send: exit code 1 within 500 ms, no child
@@ -618,7 +760,13 @@ fn sigterm_during(phase: &str) {
                     && (phase == "tls" || sockets_to(pid, port).iter().any(|s| s.1 > 0))
             }
             "receive" => endpoint.as_ref().unwrap().requests.load(Ordering::SeqCst) > run as u64,
-            "backoff" => endpoint.as_ref().unwrap().requests.load(Ordering::SeqCst) > run as u64,
+            // The backoff starts after the failed attempt is logged: a log
+            // write can wait for the disk, which no SIGTERM shortens (design
+            // 3.1), and it is not the wait this test measures.
+            "backoff" => {
+                endpoint.as_ref().unwrap().requests.load(Ordering::SeqCst) > run as u64
+                    && bench.server.log().matches(FAILED).count() > run
+            }
             _ => unreachable!(),
         };
         let offered = Instant::now();
@@ -832,12 +980,12 @@ fn an_exporter_that_dies_with_a_request_loses_that_request_only() {
                 assert_eq!(bench.server.segments(), baseline + 1, "{stage}");
                 kill(pid, SIGTERM);
                 let after = bench.outcome(&before);
-                check_death(&bench, &before_handoff, &after, kind, stage);
+                check_death(&before_handoff, &after, kind, stage);
             } else {
                 bench.fault(&format!("{stage}:{kind}"), 0);
                 let before = bench.request(0);
                 let after = bench.outcome(&before);
-                check_death(&bench, &before_handoff, &after, kind, stage);
+                check_death(&before_handoff, &after, kind, stage);
             }
             wait_until("the exit is logged", || bench.exits() == exits + 1);
             wait_until("the segment is gone", || {
@@ -850,7 +998,7 @@ fn an_exporter_that_dies_with_a_request_loses_that_request_only() {
     bench.server.assert_no_crash_restart();
 }
 
-fn check_death(bench: &Bench, before: &State, after: &State, kind: &str, stage: &str) {
+fn check_death(before: &State, after: &State, kind: &str, stage: &str) {
     let case = format!("{kind} after {stage}: {after:?}");
     assert_eq!(after.n("last_outcome"), 2, "failed, {case}");
     assert_eq!(
@@ -869,7 +1017,6 @@ fn check_death(bench: &Bench, before: &State, after: &State, kind: &str, stage: 
         before.n("failed_by_new_exporter"),
         "{case}"
     );
-    let _ = bench;
 }
 
 // ------------------------------------------------------------ descriptors
@@ -900,9 +1047,6 @@ impl Drop for Stray {
 /// Serializes the starts that a stray descriptor must reach.
 static STRAY: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Starts a bench whose postmaster inherits a stray descriptor, offers a
-/// request whose lookup hangs, and returns the descriptors of the exporter
-/// and of the child.
 /// What `stray_bench` found.
 struct StrayRun {
     bench: Bench,
@@ -912,19 +1056,17 @@ struct StrayRun {
     child: Vec<(i32, String)>,
 }
 
-fn stray_bench(name: &str, extra: &[&str]) -> StrayRun {
+/// Starts a bench whose postmaster inherits a stray descriptor, with the
+/// logging collector when `collector`, offers a request whose lookup hangs,
+/// and returns the descriptors of the exporter and of the child.
+fn stray_bench(name: &str, extra: &[&str], collector: bool) -> StrayRun {
     let dir = directory(name);
-    let getent = hang_script(&dir);
     let file = dir.join("stray.txt");
-    let mut lines = vec![
-        "pg_argus.test_exporter = on".to_owned(),
-        "pg_argus.test_exporter_url = 'http://collector.test:4318/v1/metrics'".to_owned(),
-        format!("pg_argus.test_exporter_getent = '{}'", getent.display()),
-        "pg_argus.test_exporter_timeout = 60000".to_owned(),
-    ];
+    let mut lines = exporter_conf(&dir, "http://collector.test:4318/v1/metrics");
     lines.extend(extra.iter().map(|l| (*l).to_owned()));
     let opts = Options {
         conf: lines,
+        collector,
         ..Options::default()
     };
     let (server, fd) = {
@@ -937,12 +1079,7 @@ fn stray_bench(name: &str, extra: &[&str]) -> StrayRun {
     let bench = Bench::with(server, dir);
     let pid = bench.exporter();
     bench.request(0);
-    wait_until("a lookup runs", || !children(&bench.dir).is_empty());
-    let child = children(&bench.dir)[0];
-    // The child has executed sleep once its descriptors are final.
-    wait_until("the child runs sleep", || {
-        fs::read_to_string(format!("/proc/{child}/comm")).is_ok_and(|c| c.trim() == "sleep")
-    });
+    let child = bench.lookup_child();
     let target = file.display().to_string();
     let exporter = descriptors(pid);
     let of_child = descriptors(child);
@@ -971,7 +1108,7 @@ fn a_stray_descriptor_of_the_starter_reaches_no_child() {
         target,
         exporter,
         child,
-    } = stray_bench("stray", &[]);
+    } = stray_bench("stray", &[], false);
     // The exporter inherited it: the descriptor reached the process.
     assert!(
         exporter.iter().any(|(n, t)| *n == fd && *t == target),
@@ -987,7 +1124,11 @@ fn a_stray_descriptor_of_the_starter_reaches_no_child() {
 fn control_without_close_on_exec_the_child_gets_the_stray_descriptor() {
     let StrayRun {
         fd, target, child, ..
-    } = stray_bench("control", &["pg_argus.test_exporter_skip_cloexec = on"]);
+    } = stray_bench(
+        "control",
+        &["pg_argus.test_exporter_skip_cloexec = on"],
+        false,
+    );
     assert!(
         child.iter().any(|(n, t)| *n == fd && *t == target),
         "{child:?}"
@@ -995,36 +1136,41 @@ fn control_without_close_on_exec_the_child_gets_the_stray_descriptor() {
 }
 
 #[test]
-fn with_the_logging_collector_the_child_gets_only_its_own_descriptors() {
-    let opts_line = "logging_collector = on";
-    let dir = directory("collector");
-    let getent = hang_script(&dir);
-    let opts = Options {
-        conf: vec![
-            "pg_argus.test_exporter = on".to_owned(),
-            "pg_argus.test_exporter_url = 'http://collector.test:4318/v1/metrics'".to_owned(),
-            format!("pg_argus.test_exporter_getent = '{}'", getent.display()),
-            "pg_argus.test_exporter_timeout = 60000".to_owned(),
-        ],
-        collector: true,
-        ..Options::default()
-    };
-    let bench = Bench::with(Server::start(&opts), dir);
-    let pid = bench.exporter();
-    // The exporter writes to the collector's pipe.
-    let exporter = descriptors(pid);
+fn with_the_logging_collector_a_stray_descriptor_reaches_no_child() {
+    let StrayRun {
+        bench,
+        fd,
+        target,
+        exporter,
+        child,
+    } = stray_bench("collector", &[], true);
+    // The exporter writes to the collector's pipe, and it inherited the
+    // stray descriptor.
     assert!(
         exporter[1].1.starts_with("pipe:") && exporter[2].1.starts_with("pipe:"),
-        "{opts_line}: {exporter:?}"
+        "{exporter:?}"
     );
-    bench.request(0);
-    wait_until("a lookup runs", || !children(&bench.dir).is_empty());
-    let child = children(&bench.dir)[0];
-    wait_until("the child runs sleep", || {
-        fs::read_to_string(format!("/proc/{child}/comm")).is_ok_and(|c| c.trim() == "sleep")
-    });
-    only_standard(&descriptors(child));
+    assert!(
+        exporter.iter().any(|(n, t)| *n == fd && *t == target),
+        "{exporter:?}"
+    );
+    only_standard(&child);
     bench.server.assert_no_crash_restart();
+}
+
+#[test]
+fn control_with_the_logging_collector_and_without_close_on_exec_the_child_gets_it() {
+    let StrayRun {
+        fd, target, child, ..
+    } = stray_bench(
+        "collector-control",
+        &["pg_argus.test_exporter_skip_cloexec = on"],
+        true,
+    );
+    assert!(
+        child.iter().any(|(n, t)| *n == fd && *t == target),
+        "{child:?}"
+    );
 }
 
 #[test]
@@ -1046,11 +1192,7 @@ fn a_descriptor_opened_later_reaches_no_child() {
                 .any(|(n, t)| *n == fd && t == "/dev/null")
         );
         bench.request(0);
-        wait_until("a lookup runs", || !children(&bench.dir).is_empty());
-        let child = children(&bench.dir)[0];
-        wait_until("the child runs sleep", || {
-            fs::read_to_string(format!("/proc/{child}/comm")).is_ok_and(|c| c.trim() == "sleep")
-        });
+        let child = bench.lookup_child();
         let of_child = descriptors(child);
         if control {
             assert!(
@@ -1071,11 +1213,7 @@ fn the_listing_sets_the_flag_when_close_range_fails() {
     bench.wait_state("the exporter opens a descriptor", |s| s.n("stray_fd") > 2);
     bench.fault("cloexec:enosys", 0);
     bench.request(0);
-    wait_until("a lookup runs", || !children(&bench.dir).is_empty());
-    let child = children(&bench.dir)[0];
-    wait_until("the child runs sleep", || {
-        fs::read_to_string(format!("/proc/{child}/comm")).is_ok_and(|c| c.trim() == "sleep")
-    });
+    let child = bench.lookup_child();
     only_standard(&descriptors(child));
     let state = bench.state();
     assert_eq!(state.n("by_listing"), 1, "{state:?}");
@@ -1140,16 +1278,15 @@ fn the_exporter_keeps_the_default_signal_actions_it_needs() {
     assert_ne!(mask("SigCgt:") & bit(1), 0, "{status}");
     assert_eq!(mask("SigBlk:") & (bit(15) | bit(1)), 0, "{status}");
     // A SIGHUP reloads and ends nothing.
+    let reloads = bench.state().n("reloads");
     kill(pid, 1);
-    sleep(Duration::from_millis(300));
+    bench.wait_state("the exporter reloads", |s| s.n("reloads") > reloads);
     assert!(alive(pid));
     // One thread.
     assert_eq!(
         fs::read_dir(format!("/proc/{pid}/task")).unwrap().count(),
         1
     );
-    let _ = SIGKILL;
-    let _ = LAUNCHER;
 }
 
 // ------------------------------------------------------------------ S2
@@ -1286,7 +1423,7 @@ fn with_io_uring_the_child_gets_only_its_own_descriptors() {
         exporter,
         child,
         ..
-    } = stray_bench("uring", &["io_method = io_uring"]);
+    } = stray_bench("uring", &["io_method = io_uring"], false);
     assert_eq!(
         bench.server.psql("SHOW io_method").as_deref(),
         Ok("io_uring")
@@ -1348,11 +1485,7 @@ fn an_immediate_stop_during_a_lookup_writes_no_core_file() {
     });
     let mut bench = Bench::start("cores", "http://collector.test:4318/v1/metrics", &[]);
     bench.request(0);
-    wait_until("a lookup runs", || !children(&bench.dir).is_empty());
-    let child = children(&bench.dir)[0];
-    wait_until("the child runs sleep", || {
-        fs::read_to_string(format!("/proc/{child}/comm")).is_ok_and(|c| c.trim() == "sleep")
-    });
+    let child = bench.lookup_child();
     let child_limits = fs::read_to_string(format!("/proc/{child}/limits")).unwrap();
     assert_eq!(soft(&child_limits), "0", "{child_limits}");
     bench.server.stop("immediate");

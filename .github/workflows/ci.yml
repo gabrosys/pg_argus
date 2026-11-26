@@ -481,8 +481,10 @@ jobs:
           check() {
             "$@" || { failed=$((failed + 1)); echo "::error::failed: $*"; }
           }
-          # For the core file test: the servers may write core files.
-          ulimit -c unlimited
+          # For the core file test: the servers may write core files. A
+          # failure is counted like any other and the commands still run; the
+          # core file test then fails on its own check of the limit.
+          check ulimit -c unlimited
           for major in 18 19; do
             config=PG${major}_CONFIG
             export PGRX_PG_CONFIG_PATH=${!config}
@@ -497,14 +499,18 @@ jobs:
             # The tests start servers with the library of their own profile,
             # and with the package for those that are ignored without it.
             export PG_ARGUS_PG_CONFIG=$PGRX_PG_CONFIG_PATH PG_ARGUS_PACKAGE=$CARGO_TARGET_DIR/package
-            # 19 of the amd64 job is built with liburing.
+            # 19 of the amd64 job is built with liburing. The other servers
+            # have no io_uring, so the test of the io_uring descriptors, which
+            # fails without PG_ARGUS_IO_URING, is skipped for them by name.
+            skip=()
             if [[ $major == 19 && $ARCH == amd64 ]]; then
               export PG_ARGUS_IO_URING=1
             else
               unset PG_ARGUS_IO_URING
+              skip=(--skip with_io_uring_the_child_gets_only_its_own_descriptors)
             fi
-            check cargo test "${build[@]}" --no-fail-fast -- --include-ignored
-            check cargo test "${build[@]}" --no-fail-fast --release -- --include-ignored
+            check cargo test "${build[@]}" --no-fail-fast -- --include-ignored "${skip[@]}"
+            check cargo test "${build[@]}" --no-fail-fast --release -- --include-ignored "${skip[@]}"
           done
           check git diff --exit-code -- Cargo.lock
           [[ $failed -eq 0 ]] || { echo "::error::$failed commands failed"; exit 1; }

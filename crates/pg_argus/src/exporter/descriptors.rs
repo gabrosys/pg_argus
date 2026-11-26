@@ -49,10 +49,32 @@ pub(crate) fn close_on_exec_with(
     };
     by_listing(listing).map(|()| Method::Listing).map_err(|e| {
         format!(
-            "could not set close-on-exec on the file descriptors: close_range failed: {first}; {}: {e}",
-            listing.display()
+            "could not set close-on-exec on the file descriptors: close_range failed: {}; could not read \"{}\": {}",
+            os_text(&first),
+            listing.display(),
+            os_text(&e)
         )
     })
+}
+
+/// The text of an error as PostgreSQL's `%m` gives it: `strerror` alone,
+/// without the "(os error N)" of Rust.
+pub(crate) fn os_text(error: &io::Error) -> String {
+    let Some(code) = error.raw_os_error() else {
+        return error.to_string();
+    };
+    // SAFETY: the process has one thread, so the string that strerror
+    // returns is not overwritten before it is copied here; it is a
+    // NUL-terminated string that the C library owns.
+    unsafe {
+        let text = libc::strerror(code);
+        if text.is_null() {
+            return error.to_string();
+        }
+        std::ffi::CStr::from_ptr(text)
+            .to_string_lossy()
+            .into_owned()
+    }
 }
 
 /// `close_range(3, ~0, CLOSE_RANGE_CLOEXEC)`.

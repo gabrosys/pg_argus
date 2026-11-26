@@ -9,7 +9,7 @@
 
 use std::ffi::{c_int, c_long};
 use std::io;
-use std::os::fd::{AsRawFd, BorrowedFd};
+use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 use std::thread::{self, ThreadId};
 use std::time::Duration;
 
@@ -66,19 +66,48 @@ fn socket_events(interest: Interest) -> u32 {
 }
 
 /// The error that `epoll_ctl` would raise for `fd`, before PostgreSQL raises
-/// it as an ERROR: a descriptor that is not open (EBADF), and a regular file
-/// or a directory, which epoll refuses (EPERM).
-fn unwaitable(fd: BorrowedFd<'_>) -> Option<io::Error> {
+/// it as an ERROR (`AddWaitEventToSet`, waiteventset.c, 18 and 19): EBADF for
+/// a descriptor that is not open, and EPERM for one that does not support
+/// epoll. Regular files, directories and block devices never do; a character
+/// device does when its driver can poll (a terminal) and does not otherwise
+/// (`/dev/null`), so it is tried on an epoll set of its own.
+pub(crate) fn unwaitable(fd: RawFd) -> Option<io::Error> {
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
     // SAFETY: fstat writes the structure when it returns 0 and reads nothing
-    // but the descriptor.
-    if unsafe { libc::fstat(fd.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+    // but the descriptor, which needs not be open.
+    if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
         return Some(io::Error::last_os_error());
     }
     // SAFETY: fstat returned 0, so it filled the structure.
     let mode = unsafe { stat.assume_init() }.st_mode & libc::S_IFMT;
-    (mode == libc::S_IFREG || mode == libc::S_IFDIR)
-        .then(|| io::Error::from_raw_os_error(libc::EPERM))
+    match mode {
+        libc::S_IFREG | libc::S_IFDIR | libc::S_IFBLK => {
+            Some(io::Error::from_raw_os_error(libc::EPERM))
+        }
+        libc::S_IFCHR => epoll_refuses(fd),
+        _ => None,
+    }
+}
+
+/// Adds `fd` to a new epoll set and closes the set: the error of the add.
+fn epoll_refuses(fd: RawFd) -> Option<io::Error> {
+    // SAFETY: epoll_create1 takes no pointer and returns a new descriptor or
+    // -1.
+    let set = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+    if set < 0 {
+        return Some(io::Error::last_os_error());
+    }
+    let mut event = libc::epoll_event {
+        events: u32::try_from(libc::EPOLLIN).unwrap_or(0),
+        u64: 0,
+    };
+    // SAFETY: `set` is the epoll descriptor made above and `event` lives for
+    // the call; the add only records `fd` in that set.
+    let added = unsafe { libc::epoll_ctl(set, libc::EPOLL_CTL_ADD, fd, &raw mut event) };
+    let error = (added != 0).then(io::Error::last_os_error);
+    // SAFETY: `set` is open and owned here; closing it drops `fd` from it.
+    unsafe { libc::close(set) };
+    error
 }
 
 /// Milliseconds for one call: rounded up, so that a wait never ends early or
@@ -98,13 +127,13 @@ impl Wait for PgWait {
     ) -> io::Result<Woken> {
         if thread::current().id() != self.thread {
             return Err(io::Error::other(
-                "a wait on another thread than the one of the process",
+                "wait called on a thread other than the process's own",
             ));
         }
         let events = socket_events(interest);
         let (socket, events) = match fd {
             Some(fd) if events != 0 => {
-                if let Some(error) = unwaitable(fd) {
+                if let Some(error) = unwaitable(fd.as_raw_fd()) {
                     return Err(error);
                 }
                 (fd.as_raw_fd(), events)

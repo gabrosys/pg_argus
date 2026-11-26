@@ -153,6 +153,10 @@ pub(crate) struct Counters {
     pub(crate) failed_by_launcher: [AtomicU64; 2],
     /// Requests of a dead exporter that its successor failed.
     pub(crate) failed_by_new_exporter: [AtomicU64; 2],
+    /// Points or records an exporter did not deliver: left unsent at the
+    /// deadline, alone above the size limit, refused alone, or dropped with
+    /// a request (`argus_self_export_dropped_points_total`, design 10.1).
+    pub(crate) undelivered: [AtomicU64; 2],
 }
 
 impl Counters {
@@ -162,7 +166,12 @@ impl Counters {
     }
 
     fn add(counter: &[AtomicU64; 2], exporter: Exporter) {
-        Self::cell(counter, exporter).fetch_add(1, Relaxed);
+        Self::add_n(counter, exporter, 1);
+    }
+
+    /// Adds `n` to `counter` for `exporter`.
+    pub(crate) fn add_n(counter: &[AtomicU64; 2], exporter: Exporter, n: u64) {
+        Self::cell(counter, exporter).fetch_add(n, Relaxed);
     }
 
     fn cell(counter: &[AtomicU64; 2], exporter: Exporter) -> &AtomicU64 {

@@ -750,7 +750,9 @@ fsync = {}
     for line in &opts.conf {
         writeln!(conf, "{line}").expect("write to a string");
     }
-    append(&base.join("data/postgresql.conf"), &conf);
+    // The lines of `opts.conf` were checked by `create`; the collector's
+    // are the harness's own, and `log` reads its file.
+    append_unchecked(&base.join("data/postgresql.conf"), &conf);
 }
 
 /// Appends to a file. A line that hides crashes is refused, as in
@@ -761,6 +763,11 @@ pub fn append(path: &Path, text: &str) {
             panic!("the line \"{line}\" hides crashes from the log: {why}");
         }
     }
+    append_unchecked(path, text);
+}
+
+/// Appends to a file without the check of `append`.
+fn append_unchecked(path: &Path, text: &str) {
     fs::OpenOptions::new()
         .append(true)
         .open(path)
