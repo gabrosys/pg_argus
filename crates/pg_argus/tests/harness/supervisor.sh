@@ -11,6 +11,9 @@
 # the shared memory of a killed postmaster could not be removed.
 bin=${1:?} base=${2:?} limit=${3:?} wait=${4:?}
 data=$base/data
+# A test that ends leaves this process's pipes without a reader: a write
+# to them must fail, not end the process before the server is stopped.
+trap '' PIPE
 
 # A process of the cluster is known by its working directory, which is also
 # the proof that a PID was not given to another process.
@@ -29,8 +32,8 @@ running() {
 }
 # What went wrong on the way, for the test and on standard error.
 say() {
-    echo "harness: $1" >&2
     echo "$1" >>"$base/supervisor"
+    echo "harness: $1" >&2
 }
 stop() { # MODE SECONDS
     "$bin/pg_ctl" -D "$data" -m "$1" -t "$2" -w stop >>"$base/stop" 2>&1

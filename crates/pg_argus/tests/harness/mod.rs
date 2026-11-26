@@ -166,19 +166,7 @@ impl Server {
         run(&mut cluster(bin, &base.join("data")));
         configure(&base, port, opts);
 
-        // A process group of its own: a signal to the group of the tests does
-        // not reach it.
-        let mut supervisor = command("/bin/sh")
-            .args(["-c", include_str!("supervisor.sh"), "supervisor.sh"])
-            .args([bin, &base])
-            .arg("30")
-            .arg(LIMIT.as_secs().to_string())
-            .envs(opts.env.iter().map(|(name, value)| (name, value)))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .process_group(0)
-            .spawn()
-            .expect("start the supervisor");
+        let mut supervisor = spawn_supervisor(bin, &base, opts, Stdio::piped(), Stdio::piped());
         let stdout = supervisor.stdout.take().expect("a piped stdout");
         let mut server = Server {
             bin: bin.to_owned(),
@@ -222,7 +210,8 @@ impl Server {
     }
 
     /// Runs `sql` in one session of psql, as a script that ends at the first
-    /// error. Err has what psql wrote to its standard error.
+    /// error. Err has what psql wrote to its standard error, and after a
+    /// connection that timed out what the processes wait for.
     pub fn psql(&self, sql: &str) -> Result<String, String> {
         let mut psql = command(self.bin.join("psql"))
             .args(["-X", "-At", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1"])
@@ -245,7 +234,12 @@ impl Server {
         if output.status.success() {
             Ok(text(&output.stdout).trim_end().to_owned())
         } else {
-            Err(text(&output.stderr).trim_end().to_owned())
+            let error = text(&output.stderr).trim_end().to_owned();
+            if error.contains("timeout expired") {
+                Err(format!("{error}\n{}", diagnosis()))
+            } else {
+                Err(error)
+            }
         }
     }
 
@@ -502,7 +496,7 @@ fn setting(line: &str) -> Option<(String, String)> {
 /// on 19 the setting is a list by process type, which is refused as a whole.
 /// `lc_messages` other than C translates the lines where the server has NLS.
 /// `include` directives are refused: nothing follows them. `log_line_prefix`
-/// stays, because tests match the process name it puts in front.
+/// stays, because tests match the process name and PID it puts in front.
 pub fn hides_crashes(line: &str) -> Option<String> {
     const LEVELS: [&str; 9] = [
         "debug5", "debug4", "debug3", "debug2", "debug1", "info", "notice", "warning", "error",
@@ -512,7 +506,7 @@ pub fn hides_crashes(line: &str) -> Option<String> {
         "logging_collector" => !matches!(value.as_str(), "off" | "false" | "no" | "0"),
         "log_destination" => value != "stderr",
         "log_min_messages" => !LEVELS.contains(&value.as_str()),
-        "log_line_prefix" => value != "%b [%p]",
+        "log_line_prefix" => value != "%m %b [%p]",
         "include" | "include_if_exists" | "include_dir" => true,
         "lc_messages" => !matches!(value.as_str(), "c" | "posix"),
         _ => false,
@@ -586,6 +580,13 @@ pub fn diagnosis() -> String {
             let value = fs::read_to_string(dir.join(file)).unwrap_or_default();
             let _ = writeln!(out, "  {file}: {}", value.replace('\n', "; "));
         }
+        // The dirty pages that throttle every writer of the scope.
+        let stat = fs::read_to_string(dir.join("memory.stat")).unwrap_or_default();
+        let dirty: Vec<&str> = stat
+            .lines()
+            .filter(|line| line.starts_with("file_dirty ") || line.starts_with("file_writeback "))
+            .collect();
+        let _ = writeln!(out, "  memory.stat: {}", dirty.join("; "));
     }
     out
 }
@@ -863,6 +864,43 @@ pub fn new_directory() -> PathBuf {
     }
 }
 
+/// Starts the supervisor of the server in `base`, in a process group of its
+/// own, so that a signal to the group of the tests does not reach it.
+fn spawn_supervisor(bin: &Path, base: &Path, opts: &Options, stdin: Stdio, stdout: Stdio) -> Child {
+    command("/bin/sh")
+        .args(["-c", include_str!("supervisor.sh"), "supervisor.sh"])
+        .arg(bin)
+        .arg(base)
+        .arg("30")
+        .arg(LIMIT.as_secs().to_string())
+        .envs(opts.env.iter().map(|(name, value)| (name, value)))
+        .stdin(stdin)
+        .stdout(stdout)
+        .process_group(0)
+        .spawn()
+        .expect("start the supervisor")
+}
+
+/// A new cluster under its supervisor, with the given ends of its standard
+/// input and output, for the harness's own tests. Returns the supervisor and
+/// the directory of the server.
+pub fn supervise(opts: &Options, stdin: Stdio, stdout: Stdio) -> (Child, PathBuf) {
+    let bin = bin_dir(opts.major);
+    let base = new_directory();
+    let mut initdb = command(bin.join("initdb"));
+    initdb
+        .args(["-A", "trust", "-U", "postgres", "--no-sync", "-D"])
+        .arg(base.join("data"));
+    run(&mut initdb);
+    configure(&base, free_port(), opts);
+    (spawn_supervisor(&bin, &base, opts, stdin, stdout), base)
+}
+
+/// The directory of the server's programs, for the harness's own tests.
+pub fn programs(major: u32) -> PathBuf {
+    bin_dir(major)
+}
+
 fn configure(base: &Path, port: u16, opts: &Options) {
     let (library, share) = if opts.package {
         let (library, share) = package();
@@ -874,7 +912,10 @@ fn configure(base: &Path, port: u16, opts: &Options) {
     fs::create_dir(&lib).expect("create a directory");
     fs::copy(&library, lib.join("pg_argus.so")).expect("copy the library");
 
-    // log_min_messages = log would hide ERROR lines.
+    // log_min_messages = log would hide ERROR lines. %m is when a process
+    // started to write a line: a stall in the write shows as a gap before its
+    // next one. The replication timeouts are off: a stream that the storage
+    // holds is not cut (stalled storage is no failure of the tests).
     let mut conf = format!(
         "shared_preload_libraries = 'pg_argus'
 dynamic_library_path = '{}:$libdir'
@@ -885,9 +926,11 @@ dynamic_shared_memory_type = posix
 log_destination = stderr
 logging_collector = off
 log_min_messages = warning
-log_line_prefix = '%b [%p] '
+log_line_prefix = '%m %b [%p] '
 restart_after_crash = on
 fsync = off
+wal_sender_timeout = 0
+wal_receiver_timeout = 0
 ",
         lib.display(),
     );

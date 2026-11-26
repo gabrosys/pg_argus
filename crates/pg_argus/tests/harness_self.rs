@@ -27,6 +27,8 @@ use harness::{
 };
 
 const SIGTERM: i32 = 15;
+const SIGCONT: i32 = 18;
+const SIGSTOP: i32 = 19;
 
 /// What the code panicked with.
 fn panic_of(code: impl FnOnce()) -> Option<String> {
@@ -500,4 +502,124 @@ fn start_test_launcher_waits_for_both_launchers() {
     let test = server.titled_pid(name).expect("the test launcher");
     assert_eq!(block(), Ok(test));
     assert_ne!(server.titled_pid(harness::LAUNCHER), Some(test));
+}
+
+/// A test process that ends while its server starts leaves the supervisor
+/// pipes without a reader: the supervisor must still stop the server and
+/// remove it, not die by SIGPIPE on its report. Both ends are dead from the
+/// start, so no timing decides it.
+#[test]
+fn a_test_that_ends_during_the_start_still_stops_its_server() {
+    let (out_reader, out_writer) = std::io::pipe().unwrap();
+    drop(out_reader);
+    let (in_reader, in_writer) = std::io::pipe().unwrap();
+    drop(in_writer);
+    let (mut supervisor, base) =
+        harness::supervise(&Options::default(), in_reader.into(), out_writer.into());
+    let data = base.join("data");
+    let mut status = None;
+    wait_until("the supervisor ends", || {
+        status = supervisor.try_wait().unwrap();
+        status.is_some()
+    });
+    let status = status.unwrap();
+    let left = any_runs_in(&data);
+    if left || data.exists() {
+        // Leave nothing running behind the failure.
+        let _ = Command::new(harness::programs(MAJOR).join("pg_ctl"))
+            .args(["-m", "immediate", "-w", "stop", "-D"])
+            .arg(&data)
+            .status();
+    }
+    assert!(status.success(), "{status:?}");
+    assert!(base.join("stop").exists(), "the stop ran");
+    assert!(!data.exists(), "the data directory is removed");
+    assert!(!left, "a process of the server is left");
+    fs::remove_dir_all(base).unwrap();
+}
+
+/// A base backup whose WAL stream is held, as storage that stalls holds it,
+/// is cut by a walsender with a replication timeout, and is not cut under the
+/// harness's setting of 0. The child of pg_basebackup that streams the WAL
+/// is stopped with SIGSTOP; the cut is an event of the log.
+#[test]
+fn a_held_base_backup_stream_is_not_cut() {
+    let server = Server::start(&Options::default());
+    for timeout in [Some("1s"), None] {
+        let dir = harness::new_directory().join("backup");
+        let mut backup = Command::new(server.bin().join("pg_basebackup"));
+        backup
+            .args([
+                "-h",
+                "127.0.0.1",
+                "-U",
+                "postgres",
+                "-X",
+                "stream",
+                "--no-sync",
+            ])
+            .args(["-p", &port_of(&server), "-D"])
+            .arg(&dir)
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        if let Some(timeout) = timeout {
+            backup.env("PGOPTIONS", format!("-c wal_sender_timeout={timeout}"));
+        }
+        let backup = backup.spawn().unwrap();
+        let parent = i32::try_from(backup.id()).unwrap();
+        let mut child = None;
+        wait_until("the WAL child of pg_basebackup streams", || {
+            child = harness::processes().find(|pid| harness::parent(*pid) == Some(parent));
+            child.is_some()
+                && server
+                    .psql("SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming'")
+                    .as_deref()
+                    == Ok("1")
+        });
+        let child = child.unwrap();
+        kill(child, SIGSTOP);
+        if timeout.is_some() {
+            harness::wait_log(
+                &server,
+                "terminating walsender process due to replication timeout",
+            );
+        } else {
+            // Longer than the 1 s of the control, and the walsender saw no
+            // reply in that time.
+            wait_until("no reply for 3 s", || {
+                server
+                    .psql(
+                        "SELECT count(*) FROM pg_stat_replication
+                          WHERE reply_time < now() - interval '3 s'",
+                    )
+                    .as_deref()
+                    == Ok("1")
+            });
+        }
+        kill(child, SIGCONT);
+        let output = backup.wait_with_output().unwrap();
+        let errors = String::from_utf8_lossy(&output.stderr).into_owned();
+        if timeout.is_some() {
+            assert!(!output.status.success(), "the control is cut: {errors}");
+            assert!(
+                errors.contains("could not receive data from WAL stream"),
+                "{errors}"
+            );
+        } else {
+            assert!(output.status.success(), "{errors}");
+        }
+        let _ = fs::remove_dir_all(dir.parent().unwrap());
+    }
+    let cut = server
+        .log()
+        .matches("terminating walsender process due to replication timeout")
+        .count();
+    assert_eq!(cut, 1, "only the control is cut");
+}
+
+/// The port of a running server, from its configuration.
+fn port_of(server: &Server) -> String {
+    server.psql("SHOW port").unwrap()
 }
