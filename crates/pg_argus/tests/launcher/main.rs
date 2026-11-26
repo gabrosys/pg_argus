@@ -314,6 +314,8 @@ const ROLNAME_INDEX: u32 = 2676;
 /// `before`: its exit callback cleared the PID. The caller set `hold_start`,
 /// so the new launcher, which the postmaster starts 10 s later, publishes
 /// nothing until `cleared` releases it: no load moves the read past it.
+/// The hold is checked: once the new launcher's process runs, the state
+/// still has neither its PID nor its start.
 fn cleared(server: &Server, before: &State) -> State {
     let cleared = wait_state(server, "the PID changes", |s| {
         s.n("block_pid") != before.n("pid")
@@ -322,6 +324,16 @@ fn cleared(server: &Server, before: &State) -> State {
         cleared.n("starts"),
         before.n("starts"),
         "before the restart: {cleared:?}"
+    );
+    let old = before.pid("pid");
+    wait_until("the new launcher's process", || {
+        server.worker_pid(NAME).is_some_and(|new| new != old)
+    });
+    let held = state(server);
+    assert_eq!(
+        (held.n("block_pid"), held.n("starts")),
+        (0, before.n("starts")),
+        "held: {held:?}"
     );
     set(server, "hold_start", 0);
     cleared
