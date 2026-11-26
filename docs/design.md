@@ -676,7 +676,7 @@ Every attempt is bounded by `pg_argus.otlp_timeout` and by the time left to the 
 
 An answer that a server sends before it has read the request can be lost when the server closes the connection with that answer still unsent, as a server that keeps Nagle's algorithm on can do. The client then sees a reset, and the request is retried as after a connection error, also where the answer was a 413. A 2xx that a server sends before it has read the request is accepted when the kernel had already taken the whole request: the client cannot see what the server read.
 
-A body above `pg_argus.otlp_max_request_bytes` is split in the same way before it is sent. Before each such split the deadline, a shutdown and a reload are looked at, and the request ends as it does in a wait. A request that the server refused is not split once its deadline has passed or a shutdown is pending; it counts as not sent, except a single point or record, whose refusal stands unless a reload is pending: that one is kept and sent again after the reload. One split is not interrupted.
+The halving keeps every point of a request that pg_argus encoded. A body above `pg_argus.otlp_max_request_bytes` is split in the same way before it is sent. Before each such split the deadline, a shutdown and a reload are looked at, and the request ends as it does in a wait. A request that the server refused is not split once its deadline has passed or a shutdown is pending; it counts as not sent, except a single point or record, whose refusal stands unless a reload is pending: that one is kept and sent again after the reload. One split is not interrupted.
 
 A metric export that reaches its deadline before its last request stops there. The next export starts with the first series that was not sent and wraps around, so a slow endpoint delays each series instead of always cutting the same ones. An export whose first request was not delivered is followed by one that starts after that request, so a request that always fails does not keep the other series from being sent. The unsent points are counted, and the export counts as `partial`.
 
@@ -942,7 +942,7 @@ A run compares the server with and without pg_argus on the same machine, in alte
 | Longest query of pg_argus (age of `query_start` in `pg_stat_activity`, rows with `state = 'active'`) | `query_timeout` + 1 s | `query_timeout` + 1 s | `query_timeout` + 1 s |
 | Transaction IDs used by pg_argus, with queries that call no function that assigns one (section 6.8) | 0 | 0 | 0 |
 
-The launcher figure for tiers M and L follows from at most 669 bytes of resident memory per series (appendix B.7; 255 MiB for tier M, 319 MiB for tier L), plus room for the event queue. pg_argus writes no WAL of its own, but its reads can prune pages or set hint bits, as any read does, so WAL has no target. Tier XL has no target: it finds the load at which runs are skipped. Past that point the server must behave as in tier L, skips must be counted, no queue may grow without limit, and pg_argus must recover within two intervals after the load drops.
+The launcher figure for tiers M and L follows from at most 720 bytes of resident memory per series (appendix B.7, measured on 2026-11-26 at commit c1443e8; 275 MiB for tier M, 343 MiB for tier L), plus room for the event queue. pg_argus writes no WAL of its own, but its reads can prune pages or set hint bits, as any read does, so WAL has no target. Tier XL has no target: it finds the load at which runs are skipped. Past that point the server must behave as in tier L, skips must be counted, no queue may grow without limit, and pg_argus must recover within two intervals after the load drops.
 
 A soak test runs tier M for 24 hours and tier S for 7 days. After the first hour, the private memory of every process may grow by at most 1 MiB in 24 hours. The number of file descriptors, `/dev/shm` segments, child processes and zombies must stay constant.
 
@@ -1207,14 +1207,14 @@ A dynamic worker sends to a receiver that polls `shm_mq_receive` without blockin
 
 ### B.7 Snapshot memory and encoding
 
-The core crate, glibc malloc, `opentelemetry-proto` 0.33.1 and prost 0.14.6; 50 000 series encoded into 25 requests of 2 000 points (`cargo bench --bench snapshot_memory`, AMD Ryzen 7 5800X, Linux 7.0, release build; median of five exports, encoding only). Resident memory is after a second round of results. The second number is the highest one: after every series was replaced by another during an export.
+The core crate, glibc malloc, `opentelemetry-proto` 0.33.1 and prost 0.14.6; 50 000 series encoded into 25 requests of 2 000 points (`cargo bench --bench snapshot_memory`, AMD Ryzen 7 5800X, Linux 7.0, release build; median of five exports, encoding only; measured on 2026-11-26 at commit c1443e8). Resident memory is after a second round of results. The second number is the highest one: after every series was replaced by another during an export.
 
 | Shape | Allocated per series | Resident per series | Encoded per point | Export | Largest request | Extra memory during export |
 |---|---|---|---|---|---|---|
-| CNPG-like mix: table rows with 2 labels and 20 counters, backend rows with 4 labels, histograms with 15 bounds | 68 B | 128 B, 177 B | 101 B | 34 ms | 680 KB | 1.3 MB |
-| Every series with its own 4 labels of about 32 bytes | 224 B | 561 B, 669 B | 230 B | 46 ms | 460 KB | 1.1 MB |
+| CNPG-like mix: table rows with 2 labels and 20 counters, backend rows with 4 labels, histograms with 15 bounds | 76 B | 144 B, 184 B | 101 B | 29 ms | 680 KB | 1.5 MB |
+| Every series with its own 4 labels of about 32 bytes | 232 B | 603 B, 720 B | 230 B | 39 ms | 460 KB | 1.3 MB |
 
-The second shape takes 27 MiB for 50 000 series, 32 MiB at the highest. An export of more than one request keeps 12 bytes per series for its winners (section 6.3). If every series is replaced by another during the export, it keeps at most 1.7 MB for the winners and the added series.
+The second shape takes 29 MiB for 50 000 series, 34 MiB at the highest. An export of more than one request keeps 16 bytes per series for its winners (section 6.3). If every series is replaced by another during the export, it keeps at most 1.9 MB for the winners and the added series.
 
 ### B.8 Shutdown, DNS and hand-off
 
