@@ -20,10 +20,10 @@ mod harness;
 mod receiver;
 
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use harness::{Options, Server, State};
-use receiver::{Receiver, Reply};
+use receiver::{Received, Receiver, Reply};
 
 const LAUNCHER: &str = "pg_argus test export launcher";
 
@@ -34,7 +34,13 @@ CREATE FUNCTION export_state() RETURNS text LANGUAGE c STRICT
     AS 'pg_argus', 'pg_argus_test_export_state_wrapper';
 CREATE FUNCTION fault(text, int) RETURNS bool LANGUAGE c STRICT
     AS 'pg_argus', 'pg_argus_test_exporter_fault_wrapper';
+CREATE FUNCTION export_self_metrics(bool) RETURNS bool LANGUAGE c STRICT
+    AS 'pg_argus', 'pg_argus_test_export_self_metrics_wrapper';
+CREATE FUNCTION exporter_set(text, bigint) RETURNS bool LANGUAGE c STRICT
+    AS 'pg_argus', 'pg_argus_test_exporter_set_wrapper';
 ";
+
+const EXPORTED: &str = "otel.sdk.exporter.metric_data_point.exported";
 
 /// A server whose exporter sends to `receiver`, and a test launcher that
 /// exports `series` gauges.
@@ -86,6 +92,41 @@ fn labels(receiver: &Receiver, request: usize) -> Vec<String> {
     receiver.received()[request].attribute("l")
 }
 
+/// N2: a test waits at most 10 s for one event.
+fn wait_received(receiver: &Receiver, what: &str, condition: impl Fn(&[Received]) -> bool) {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(10) {
+        if condition(&receiver.received()) {
+            return;
+        }
+        sleep(Duration::from_millis(50));
+    }
+    panic!("{what} within 10 s: {:?}", receiver.received());
+}
+
+/// The value of the series of `metric` whose attribute `key` is `value`, or
+/// that has no `key` when `value` is `None`.
+fn number(r: &Received, metric: &str, key: &str, value: Option<&str>) -> Option<f64> {
+    r.numbers(metric)
+        .into_iter()
+        .find(|(attributes, _)| {
+            attributes
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.as_str())
+                == value
+        })
+        .map(|(_, v)| v)
+}
+
+/// The points of `EXPORTED` that a request reports: without and with `error.type`.
+fn exported(r: &Received) -> (Option<f64>, Option<f64>) {
+    (
+        number(r, EXPORTED, "error.type", None),
+        number(r, EXPORTED, "error.type", Some("rejected")),
+    )
+}
+
 #[test]
 fn every_request_of_an_export_has_the_tick_deadline() {
     let receiver = Receiver::start(|_, _| Reply::Status(200));
@@ -119,32 +160,73 @@ fn every_request_of_an_export_has_the_tick_deadline() {
 
 #[test]
 fn the_slot_carries_the_point_count() {
-    let receiver = Receiver::start(|_, _| Reply::Partial(2));
-    let server = start(&receiver, 7, &["pg_argus.export_interval = '1s'"], "");
-    let s = wait_state(&server, "one export ended", |s| {
-        s.n("partial") >= 1 && s.n("exported") >= 5
+    // The request of the gauges is answered with 2 points rejected, that of
+    // the self-metrics is accepted.
+    let receiver = Receiver::start(|_, request| {
+        let gauges = request
+            .resource_metrics
+            .iter()
+            .flat_map(|r| &r.scope_metrics)
+            .flat_map(|s| &s.metrics)
+            .any(|m| m.name.starts_with("test_"));
+        if gauges {
+            Reply::Partial(2)
+        } else {
+            Reply::Status(200)
+        }
     });
-    assert_eq!(receiver.received()[0].points(), 7);
-    let exports = s.n("partial");
-    assert_eq!(s.n("exported"), 5 * exports, "{s:?}");
-    assert_eq!(s.n("not_exported"), 2 * exports, "{s:?}");
+    let server = start(
+        &receiver,
+        7,
+        &[
+            "pg_argus.export_interval = '1s'",
+            "pg_argus.otlp_max_points_per_request = 7",
+        ],
+        "SELECT export_self_metrics(true)",
+    );
+    wait_received(&receiver, "two exports", |r| r.len() >= 4);
+    let r = receiver.received();
+    assert_eq!(r[0].points(), 7, "the gauges: {:?}", r[0]);
+    assert_eq!(r[0].attribute("l").len(), 7, "the gauges: {:?}", r[0]);
+    assert_eq!(exported(&r[1]), (Some(5.0), Some(2.0)), "{:?}", r[1]);
+    // Cumulative: the second export adds 5 and 2 again, after the points of
+    // the accepted self-metrics.
+    let accepted = r[1].points() as f64;
+    assert_eq!(r[2].attribute("l").len(), 7, "the gauges: {:?}", r[2]);
+    assert_eq!(
+        exported(&r[3]),
+        (Some(10.0 + accepted), Some(4.0)),
+        "{:?}",
+        r[3]
+    );
     server.assert_no_crash_restart();
 }
 
 #[test]
 fn a_busy_slot_skips_the_tick() {
-    let receiver = Receiver::start(|_, _| Reply::Hang);
+    let receiver = Receiver::start(|_, _| Reply::Status(200));
     // The exporter holds the request it took, as a hung exporter would.
     let server = start(
         &receiver,
         5,
         &["pg_argus.export_interval = '1s'"],
-        "SELECT fault('send:pause', 0)",
+        "SELECT fault('send:pause', 0) AND export_self_metrics(true)",
     );
     sleep(Duration::from_secs(3));
     let s = state(&server).unwrap();
-    assert!(s.n("skipped") >= 1, "{s:?}");
     assert_eq!(s.n("offset_2"), 0, "a second request was offered: {s:?}");
+    assert_eq!(receiver.count(), 0, "the paused exporter sent: {s:?}");
+    // The skips reach the receiver once the exporter goes on.
+    assert_eq!(
+        server.psql("SELECT exporter_set('resume', 1)").as_deref(),
+        Ok("t")
+    );
+    let skipped = |r: &Received| {
+        number(r, "argus_self_exports_total", "outcome", Some("skipped")).is_some_and(|v| v >= 1.0)
+    };
+    wait_received(&receiver, "skipped >= 1 exported", |r| {
+        r.iter().any(skipped)
+    });
     assert!(receiver.max_in_flight() <= 1);
     server.assert_no_crash_restart();
 }

@@ -59,6 +59,42 @@ impl Received {
             .sum()
     }
 
+    /// The number points of the metrics named `name`: their string attributes
+    /// and value.
+    pub fn numbers(&self, name: &str) -> Vec<(Vec<(String, String)>, f64)> {
+        use opentelemetry_proto::tonic::common::v1::any_value::Value;
+        use opentelemetry_proto::tonic::metrics::v1::metric::Data;
+        use opentelemetry_proto::tonic::metrics::v1::number_data_point::Value as Number;
+        self.request
+            .resource_metrics
+            .iter()
+            .flat_map(|r| &r.scope_metrics)
+            .flat_map(|s| &s.metrics)
+            .filter(|m| m.name == name)
+            .flat_map(|m| match &m.data {
+                Some(Data::Gauge(g)) => g.data_points.as_slice(),
+                Some(Data::Sum(s)) => s.data_points.as_slice(),
+                _ => &[],
+            })
+            .map(|p| {
+                let attributes = p
+                    .attributes
+                    .iter()
+                    .filter_map(|kv| match kv.value.as_ref()?.value.as_ref()? {
+                        Value::StringValue(s) => Some((kv.key.clone(), s.clone())),
+                        _ => None,
+                    })
+                    .collect();
+                let value = match p.value {
+                    Some(Number::AsDouble(v)) => v,
+                    Some(Number::AsInt(v)) => v as f64,
+                    None => f64::NAN,
+                };
+                (attributes, value)
+            })
+            .collect()
+    }
+
     /// The value of attribute `key` of every number point, in order.
     pub fn attribute(&self, key: &str) -> Vec<String> {
         use opentelemetry_proto::tonic::common::v1::any_value::Value;

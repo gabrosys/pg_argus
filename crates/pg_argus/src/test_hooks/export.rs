@@ -3,21 +3,23 @@
 
 use std::fmt::Write as _;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::time::Duration;
 
 use argus_core::clock::{Deadline, Mono};
 use argus_core::definition::{CompileOptions, compile, parse_file};
 use argus_core::result::{Limits, RunBuilder};
+use argus_core::selfmetrics::{self as selfm, Table};
 use argus_core::snapshot::{EntryKey, QueryDef, Snapshot};
 use argus_core::value::Value;
 use pgrx::prelude::*;
 use pgrx::{PGRXSharedMemory, PgAtomic, pg_shmem_init};
 
 use crate::launcher::export::ExportState;
+use crate::selfmetrics::{self, Endpoints, Inputs};
 use crate::shmem::{self, Counters, Exporter};
-use crate::signals;
 use crate::wait::latch_wait;
+use crate::{exporter, signals};
 
 /// Requests whose deadline is recorded, by request ID from 1.
 const RECORDED: usize = 16;
@@ -25,6 +27,7 @@ const RECORDED: usize = 16;
 #[derive(Debug, Default)]
 pub(crate) struct Control {
     series: AtomicU64,
+    self_metrics: AtomicBool,
     ok: AtomicU64,
     partial: AtomicU64,
     error: AtomicU64,
@@ -50,6 +53,13 @@ fn pg_argus_test_export_series(series: i64) -> bool {
         .get()
         .series
         .store(u64::try_from(series).unwrap_or(0), SeqCst);
+    true
+}
+
+/// Adds the launcher's export self-metrics to the snapshot.
+#[pg_extern(sql = false)]
+fn pg_argus_test_export_self_metrics(on: bool) -> bool {
+    CONTROL.get().self_metrics.store(on, SeqCst);
     true
 }
 
@@ -114,10 +124,33 @@ fn synthetic(n: u64) -> Snapshot {
         let _ = run.row(&[Value::Text(&label), Value::Float(1.0)]);
     }
     let def = Arc::new(QueryDef::new(&compiled));
-    let key = EntryKey::new("q", "postgres");
+    // Before the self-metric entries, so that a request holds the gauges alone.
+    let key = EntryKey::new("0q", "postgres");
     snapshot.hold(key.clone(), Arc::clone(&def));
     let _ = snapshot.apply(&key, &def.fingerprint, 1, run.finish());
     snapshot
+}
+
+/// The self-metrics of the export, as the launcher publishes them.
+fn publish(snapshot: &mut Snapshot, table: &Table, state: &ExportState, endpoints: &Endpoints) {
+    let c = state.counts();
+    let inputs = Inputs {
+        exports: [
+            ("ok", c.ok),
+            ("partial", c.partial),
+            ("error", c.error),
+            ("skipped", c.skipped),
+        ],
+        ..Inputs::default()
+    };
+    let points = selfmetrics::self_points(&inputs, endpoints)
+        .into_iter()
+        .filter(|p| p.id == "argus_self_exports_total" || p.id.starts_with("otel."))
+        .collect();
+    for b in table.build(points) {
+        snapshot.hold(b.key.clone(), Arc::clone(&b.def));
+        let _ = snapshot.apply(&b.key, &b.def.fingerprint, 1, b.result);
+    }
 }
 
 fn record(state: &ExportState, epoch: u64) {
@@ -153,9 +186,15 @@ pub extern "C-unwind" fn pg_argus_test_export_launcher_main(_arg: pg_sys::Datum)
         pg_sys::BackgroundWorkerUnblockSignals();
     }
     let epoch = shmem::launcher_start();
-    let snapshot = synthetic(CONTROL.get().series.load(SeqCst));
+    let mut snapshot = synthetic(CONTROL.get().series.load(SeqCst));
+    let self_metrics = CONTROL.get().self_metrics.load(SeqCst);
+    let table = Table::new(&selfm::self_descs(), "");
+    let endpoints = Endpoints::of(&exporter::resolve());
     let mut state = ExportState::new(epoch, Mono::now());
     loop {
+        if self_metrics {
+            publish(&mut snapshot, &table, &state, &endpoints);
+        }
         let next = state.wake(&snapshot, Mono::now());
         record(&state, epoch);
         let timeout = next.map(|at| {
