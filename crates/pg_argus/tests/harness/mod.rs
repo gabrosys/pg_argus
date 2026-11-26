@@ -40,6 +40,9 @@ pub struct Options {
     pub defaults: Vec<String>,
     pub package: bool,
     pub env: Vec<(String, String)>,
+    /// A file that only the supervisor's child opens, at 9 or above without close-on-exec,
+    /// so that no other server of the test binary inherits it.
+    pub stray: Option<PathBuf>,
 }
 
 impl Default for Options {
@@ -50,6 +53,7 @@ impl Default for Options {
             defaults: Vec::new(),
             package: false,
             env: Vec::new(),
+            stray: None,
         }
     }
 }
@@ -751,9 +755,28 @@ pub fn new_directory() -> PathBuf {
 
 /// In a process group of its own, so that a signal to the group of the tests does not
 /// reach it.
+#[allow(
+    unsafe_code,
+    reason = "the stray descriptor is opened between fork and exec"
+)]
 fn spawn_supervisor(bin: &Path, base: &Path, opts: &Options, stdin: Stdio, stdout: Stdio) -> Child {
-    command("/bin/sh")
-        .args(["-c", include_str!("supervisor.sh"), "supervisor.sh"])
+    let mut sh = command("/bin/sh");
+    if let Some(path) = &opts.stray {
+        let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: the closure runs in the child between fork and exec and calls only
+        // open, fcntl and close, which are async-signal-safe; it allocates nothing.
+        unsafe {
+            sh.pre_exec(move || {
+                let fd = libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CREAT, 0o600);
+                if fd < 0 || libc::fcntl(fd, libc::F_DUPFD, 9) < 9 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                libc::close(fd);
+                Ok(())
+            });
+        }
+    }
+    sh.args(["-c", include_str!("supervisor.sh"), "supervisor.sh"])
         .arg(bin)
         .arg(base)
         .arg("30")

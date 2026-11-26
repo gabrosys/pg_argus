@@ -938,34 +938,8 @@ fn check_death(before: &State, after: &State, kind: &str, stage: &str) {
     );
 }
 
-/// At 9 or above, without close-on-exec, so that a server started now inherits it.
-struct Stray(i32);
-
-impl Stray {
-    fn open(path: &Path) -> Stray {
-        let file = fs::File::create(path).unwrap();
-        use std::os::fd::AsRawFd;
-        // SAFETY: duplicates an open descriptor; F_DUPFD leaves the copy
-        // without close-on-exec.
-        let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, 9) };
-        assert!(fd >= 9);
-        Stray(fd)
-    }
-}
-
-impl Drop for Stray {
-    fn drop(&mut self) {
-        // SAFETY: the descriptor that `open` made, closed once.
-        unsafe { libc::close(self.0) };
-    }
-}
-
-/// Serializes the starts that a stray descriptor must reach.
-static STRAY: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 struct StrayRun {
     bench: Bench,
-    fd: i32,
     target: String,
     exporter: Vec<(i32, String)>,
     child: Vec<(i32, String)>,
@@ -978,16 +952,10 @@ fn stray_bench(name: &str, extra: &[&str]) -> StrayRun {
     lines.extend(extra.iter().map(|l| (*l).to_owned()));
     let opts = Options {
         conf: lines,
+        stray: Some(file.clone()),
         ..Options::default()
     };
-    let (server, fd) = {
-        let _lock = STRAY
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let stray = Stray::open(&file);
-        (Server::start(&opts), stray.0)
-    };
-    let bench = Bench::with(server, dir);
+    let bench = Bench::with(Server::start(&opts), dir);
     let pid = bench.exporter();
     bench.request(0);
     let child = bench.lookup_child();
@@ -996,7 +964,6 @@ fn stray_bench(name: &str, extra: &[&str]) -> StrayRun {
     let of_child = descriptors(child);
     StrayRun {
         bench,
-        fd,
         target,
         exporter,
         child: of_child,
@@ -1015,14 +982,13 @@ fn only_standard(of_child: &[(i32, String)]) {
 fn a_stray_descriptor_of_the_starter_reaches_no_child() {
     let StrayRun {
         bench,
-        fd,
         target,
         exporter,
         child,
     } = stray_bench("stray", &[]);
     // The exporter inherited it: the descriptor reached the process.
     assert!(
-        exporter.iter().any(|(n, t)| *n == fd && *t == target),
+        exporter.iter().any(|(n, t)| *n > 2 && *t == target),
         "{exporter:?}"
     );
     only_standard(&child);
@@ -1033,12 +999,31 @@ fn a_stray_descriptor_of_the_starter_reaches_no_child() {
 
 #[test]
 fn control_without_close_on_exec_the_child_gets_the_stray_descriptor() {
-    let StrayRun {
-        fd, target, child, ..
-    } = stray_bench("control", &["pg_argus.test_exporter_skip_cloexec = on"]);
+    let StrayRun { target, child, .. } =
+        stray_bench("control", &["pg_argus.test_exporter_skip_cloexec = on"]);
     assert!(
-        child.iter().any(|(n, t)| *n == fd && *t == target),
+        child.iter().any(|(n, t)| *n > 2 && *t == target),
         "{child:?}"
+    );
+}
+
+/// A592: a server started while a stray test starts its own does not inherit its file.
+#[test]
+fn a_server_started_beside_a_stray_test_inherits_nothing() {
+    let stray = thread::spawn(|| stray_bench("beside", &[]));
+    // Its supervisor starts after its initdb, inside the start of the stray server.
+    let server = Server::start(&Options::default());
+    let fds = descriptors(server.postmaster());
+    let run = stray.join().unwrap();
+    assert!(
+        run.exporter.iter().any(|(_, t)| *t == run.target),
+        "the control: {:?}",
+        run.exporter
+    );
+    // The postmaster's own descriptors above 2 are pipes, sockets and anonymous inodes.
+    assert!(
+        !fds.iter().any(|(n, t)| *n > 2 && t.starts_with('/')),
+        "{fds:?}"
     );
 }
 
