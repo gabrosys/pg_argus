@@ -29,6 +29,8 @@ fn barrier_wait(name: &str) -> String {
              n := n + 1;
              IF n > 24000 THEN RAISE EXCEPTION 'no session {name} in 120 s'; END IF;
            END LOOP;
+           -- The command starts only once this name shows: a fast one cannot end unseen.
+           PERFORM set_config('application_name', 'barrier_sampling', false);
            LOOP
              PERFORM pg_stat_clear_snapshot();
              SELECT wait_event INTO w FROM pg_stat_activity WHERE application_name = '{name}';
@@ -81,7 +83,7 @@ fn barrier(case: &Barrier<'_>) {
                 "SET application_name = 'barrier_cmd'; {}SET statement_timeout = '120s'; {}",
                 until(
                     "EXISTS (SELECT 1 FROM pg_stat_activity
-                                WHERE application_name = 'barrier_sampler')"
+                                WHERE application_name = 'barrier_sampling')"
                 ),
                 case.command
             ),
