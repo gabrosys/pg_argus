@@ -1,7 +1,7 @@
 //! Collector runs of the launcher (design sections 3.2, 3.3, 6.8, 6.9).
 
 use super::plan::{
-    EVENT, cluster, gauge, outcome, query_dir, reload, series, wait_observed, write,
+    EVENT, cluster, gauge, observed, outcome, query_dir, reload, series, wait_observed, write,
 };
 use super::*;
 use harness::wait_until_within;
@@ -98,39 +98,46 @@ fn deadlines_use_the_values_the_run_started_with() {
         &dir.join("a.yaml"),
         &gauge("stubborn", "SELECT stubborn() AS v", ""),
     );
-    let collector = sleeping_collector(server);
+    sleeping_collector(server);
     reload(
         server,
         "ALTER SYSTEM SET pg_argus.query_timeout = '60s';
          ALTER SYSTEM SET pg_argus.collector_run_budget = '60s';",
     );
-    let age = format!(
-        "SELECT extract(epoch FROM clock_timestamp() - backend_start) FROM pg_stat_activity WHERE pid = {collector}"
-    );
-    let mut lifetime = 0.0_f64;
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(30) {
-        match sql(server, &age).parse::<f64>() {
-            Ok(seconds) => lifetime = seconds,
-            Err(_) => break,
-        }
-        sleep(Duration::from_millis(100));
-    }
-    assert!(
-        (12.0..=14.2).contains(&lifetime),
-        "1 + 2 x 1 + 10 s after the connection: {lifetime} s"
-    );
-    let text = wait_observed(server, "the deadline counted", |t| {
-        t.contains("deadline_run=1")
+    // Both from the launcher, measured from the connected mark in the segment.
+    let after = |what: &str| -> Option<u64> {
+        let line = format!("pg_argus test: collector {what} ");
+        server.log().lines().find_map(|l| {
+            let (_, rest) = l.split_once(line.as_str())?;
+            rest.strip_suffix(" ms after it connected")?.parse().ok()
+        })
+    };
+    wait_until_within(Duration::from_secs(30), "the collector ended", || {
+        after("ended").is_some()
     });
-    assert!(text.contains("deadline_connect=0 deadline_run=1"), "{text}");
+    let bounds = 12_000..=14_000;
+    for what in ["terminated", "ended"] {
+        let ms = after(what).unwrap();
+        assert!(
+            bounds.contains(&ms),
+            "{what} {ms} ms after it connected, not 1 + 2 x 1 + 10 s"
+        );
+    }
+    let deadline = "series argus_self_collector_deadlines_total  argus_self_collector_deadlines_total {phase=run} ";
+    let text = wait_observed(server, "the deadline counted", |t| {
+        t.lines()
+            .any(|l| l.starts_with(deadline) && !l.starts_with(&format!("{deadline}0 ")))
+    });
+    let line = text.lines().find(|l| l.starts_with(deadline)).unwrap();
+    assert!(line.starts_with(&format!("{deadline}1 ")), "{text}");
 }
 
-/// One query whose behaviour the table `t6` picks.
+/// One query whose behaviour the table `t6` picks; `a_pre`, which runs before
+/// it in the same collector, spends the run budget in mode `budget`.
 const CASES: &str = "CREATE TABLE t6 (mode text, val int);
 INSERT INTO t6 VALUES ('ok', 5);
 GRANT SELECT ON t6 TO PUBLIC;
-CREATE FUNCTION t6_case() RETURNS TABLE (c int, v int) LANGUAGE plpgsql AS $$
+CREATE FUNCTION t6_case() RETURNS TABLE (l text, c int, v int) LANGUAGE plpgsql AS $$
 DECLARE m text; x int;
 BEGIN
   SELECT mode, val INTO m, x FROM t6;
@@ -138,9 +145,13 @@ BEGIN
   IF m = 'denied' THEN RAISE EXCEPTION 'asked' USING ERRCODE = '42501'; END IF;
   IF m = 'timeout' THEN PERFORM pg_sleep(5); END IF;
   IF m = 'slow' THEN PERFORM pg_sleep(1.6); END IF;
-  IF m = 'capped' THEN RETURN QUERY SELECT 5, g FROM generate_series(1, 100) g; RETURN; END IF;
-  RETURN QUERY SELECT 5, x;
-END $$;";
+  IF m = 'capped' THEN RETURN QUERY SELECT 'a', 5, g FROM generate_series(1, 100) g; RETURN; END IF;
+  IF m = 'total' THEN
+    RETURN QUERY SELECT repeat('x', 1000) || g, 5, g FROM generate_series(1, 9) g; RETURN;
+  END IF;
+  RETURN QUERY SELECT 'a', 5, x;
+END $$;
+CREATE DATABASE hog_db;";
 
 fn mode(server: &Server, mode: &str, val: i32) {
     sql(
@@ -149,19 +160,43 @@ fn mode(server: &Server, mode: &str, val: i32) {
     );
 }
 
+/// The collector of `hog_db` holds the only slot for `seconds`, longer than
+/// the interval of `t6`.
+fn hog(server: &Server, seconds: f64) {
+    reload(
+        server,
+        &format!("ALTER SYSTEM SET argus_test.hog = '{seconds}';"),
+    );
+}
+
 #[test]
 fn outcomes_reach_the_snapshot() {
     let dir = query_dir();
     write(
         &dir.join("a.yaml"),
-        "t6:\n  query: \"SELECT c, v FROM t6_case()\"\n  metrics:\n    - c: {usage: COUNTER}\n    - v: {usage: GAUGE}\n",
+        &format!(
+            "t6:\n  query: \"SELECT l, c, v FROM t6_case()\"\n  metrics:\n    - l: {{usage: LABEL}}\n    - c: {{usage: COUNTER}}\n    - v: {{usage: GAUGE}}\n{}{}",
+            gauge(
+                "a_pre",
+                "SELECT 1 AS v FROM t6, pg_sleep(CASE WHEN mode = 'budget' THEN 1.2 ELSE 0 END)",
+                ""
+            ),
+            gauge(
+                "hog",
+                "SELECT 1 AS v FROM pg_sleep(coalesce(nullif(current_setting('argus_test.hog', true), ''), '0')::float8)",
+                "  target_databases: ['hog_db']\n"
+            ),
+        ),
     );
     let cluster = cluster(
         false,
         &dir,
         &[
             "pg_argus.query_timeout = '2s'",
+            "pg_argus.collector_run_budget = '1s'",
             "pg_argus.max_rows_per_query = 10",
+            "pg_argus.max_snapshot_bytes = '4kB'",
+            "pg_argus.max_collectors = 1",
         ],
     );
     let server = &cluster.primary;
@@ -174,40 +209,73 @@ fn outcomes_reach_the_snapshot() {
             .unwrap_or_else(|| panic!("{text}"));
         counter.rsplit_once("start=").unwrap().1.to_owned()
     };
-    // ok replaces.
-    let text = wait_observed(server, "ok", |t| {
+    let has_v = |t: &str, v: i32| {
         series(t, "t6", "postgres")
             .iter()
-            .any(|l| l.contains("_v {} 5 "))
-    });
+            .any(|l| l.contains(&format!("_v {{l=a}} {v} ")))
+    };
+    // ok replaces.
+    let text = wait_observed(server, "ok", |t| has_v(t, 5));
     let start = start_of(&text);
     mode(server, "ok", 7);
-    wait_observed(server, "ok replaced", |t| {
-        series(t, "t6", "postgres")
-            .iter()
-            .any(|l| l.contains("_v {} 7 "))
-    });
-    for case in ["error", "timeout", "capped", "denied"] {
-        mode(server, case, 7);
-        let text = wait_observed(server, case, |t| outcome(t, "t6", "postgres") == Some(case));
-        let text = if series(&text, "t6", "postgres").is_empty() {
-            text
-        } else {
-            // A result of the run before may have come in between.
-            wait_observed(server, "the entry stopped", |t| {
-                series(t, "t6", "postgres").is_empty()
-            })
-        };
-        assert_eq!(outcome(&text, "t6", "postgres"), Some(case), "{text}");
-        mode(server, "ok", 7);
-        let text = wait_observed(server, "ok again", |t| {
-            !series(t, "t6", "postgres").is_empty()
+    wait_observed(server, "ok replaced", |t| has_v(t, 7) && !has_v(t, 5));
+    // Each case stops the entry, and the outcome and the stop are seen in one
+    // snapshot; `total` is an ok result over max_snapshot_bytes.
+    let cases = [
+        ("error", "error"),
+        ("timeout", "timeout"),
+        ("capped", "capped"),
+        ("denied", "denied"),
+        ("total", "capped"),
+        ("no_slot", "skipped no_slot"),
+        ("superuser", "skipped superuser"),
+    ];
+    for (case, expected) in cases {
+        match case {
+            "no_slot" => hog(server, 1.8),
+            "superuser" => {
+                // No round until the case ends: the collector, not planning,
+                // finds the superuser.
+                let before = state(server);
+                set(server, "round_ms", 60_000);
+                reload(server, "");
+                wait_state(server, "a round after the reload", |s| {
+                    s.n("reloads") > before.n("reloads")
+                        && s.n("last_ok_round") > before.n("rounds_started")
+                });
+                sql(server, "ALTER ROLE argus_monitor SUPERUSER");
+            }
+            _ => mode(server, case, 7),
+        }
+        let text = wait_observed(server, case, |t| {
+            outcome(t, "t6", "postgres") == Some(expected) && series(t, "t6", "postgres").is_empty()
         });
+        assert_eq!(outcome(&text, "t6", "postgres"), Some(expected), "{text}");
+        match case {
+            "no_slot" => hog(server, 0.0),
+            "superuser" => {
+                sql(server, "ALTER ROLE argus_monitor NOSUPERUSER");
+            }
+            _ => mode(server, "ok", 7),
+        }
+        let text = wait_observed(server, "ok again", |t| has_v(t, 7));
         assert_eq!(start_of(&text), start, "{case}: the start time is kept");
     }
-    mode(server, "slow", 7);
-    let text = wait_observed(server, "skipped in_progress", |t| {
-        outcome(t, "t6", "postgres") == Some("skipped in_progress")
-    });
-    assert_eq!(series(&text, "t6", "postgres").len(), 2, "kept: {text}");
+    // These keep the entry as it was.
+    for (case, expected) in [
+        ("slow", "skipped in_progress"),
+        ("budget", "skipped run_budget"),
+    ] {
+        let held = series(&observed(server), "t6", "postgres")
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        assert_eq!(held.len(), 2, "{held:?}");
+        mode(server, case, 7);
+        let text = wait_observed(server, expected, |t| {
+            outcome(t, "t6", "postgres") == Some(expected)
+        });
+        assert_eq!(series(&text, "t6", "postgres"), held, "{case}: no change");
+        mode(server, "ok", 7);
+    }
 }

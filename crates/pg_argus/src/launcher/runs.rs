@@ -130,6 +130,7 @@ impl Runs {
                 {
                     a.run.terminate();
                     a.terminated = true;
+                    crate::hooks::launcher::collector_ended(a.run.connected(), true, now);
                     let counter = match phase {
                         Phase::Connect => &mut self.counters.deadline_connect,
                         Phase::Run => &mut self.counters.deadline_run,
@@ -145,6 +146,9 @@ impl Runs {
             let handle = a.run.worker() as usize;
             RUNNING.with(|r| r.borrow_mut().retain(|h| *h != handle));
             let connected = a.run.connected().is_some();
+            if a.terminated {
+                crate::hooks::launcher::collector_ended(a.run.connected(), false, Mono::now());
+            }
             if a.terminated || !a.run.complete() {
                 self.counters.exits_failed = self.counters.exits_failed.saturating_add(1);
             }

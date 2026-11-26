@@ -44,6 +44,17 @@ pub(super) fn jobs(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// The launcher's count of started rounds and the end of the last one (`Mono`
+/// nanoseconds), as of the plan in `text`.
+pub(super) fn round(text: &str) -> (u64, u64) {
+    let line = text
+        .lines()
+        .find_map(|l| l.strip_prefix("round "))
+        .unwrap_or_else(|| panic!("no round: {text}"));
+    let (n, ended) = line.split_once(" ended=").unwrap();
+    (n.parse().unwrap(), ended.parse().unwrap())
+}
+
 pub(super) fn outcome<'a>(text: &'a str, query: &str, database: &str) -> Option<&'a str> {
     let prefix = format!("outcome {query} {database} ");
     text.lines().find_map(|l| l.strip_prefix(prefix.as_str()))
@@ -253,23 +264,38 @@ fn reload_and_swap() {
     let dup = series(&text, "dup", "postgres");
     assert!(dup.len() == 1 && dup[0].contains("} 2 "), "{text}");
 
-    let changed = Instant::now();
+    // Rounds that start after the rename: the second one plans the query,
+    // and its run exports it before the third.
+    let before = state(server).n("rounds_started");
     replace(&dir.join("a.yaml"), &gauge("qa2", "SELECT 1 AS v", ""));
-    wait_observed(server, "the renamed file's query", |t| {
+    let text = wait_observed(server, "the renamed file's query", |t| {
         exported(t, "qa2") && !exported(t, "qa")
     });
-    let took = changed.elapsed();
-    assert!(took < Duration::from_secs(3), "two rounds of 1 s: {took:?}");
+    let (rounds, _) = round(&text);
+    assert!(
+        rounds <= before + 2,
+        "exported after round {rounds}, renamed after {before}"
+    );
 
     reload(server, "ALTER SYSTEM SET pg_argus.plan_interval = '30s';");
     sleep(Duration::from_secs(2));
     write(&dir.join("c.yaml"), &gauge("qc", "SELECT 1 AS v", ""));
-    let changed = Instant::now();
-    reload(server, "");
-    wait_observed(server, "the query after SIGHUP", |t| exported(t, "qc"));
-    let took = changed.elapsed();
+    // The launcher's clock just before the SIGHUP.
+    let sent: u64 = sql(
+        server,
+        "SELECT launcher_value('now'); SELECT pg_reload_conf();",
+    )
+    .lines()
+    .next()
+    .unwrap()
+    .parse()
+    .unwrap();
+    let text = wait_observed(server, "the query after SIGHUP", |t| {
+        jobs(t).contains(&"qc postgres".to_owned())
+    });
+    let took = Duration::from_nanos(round(&text).1.saturating_sub(sent));
     assert!(
-        took < Duration::from_millis(2500),
+        took <= Duration::from_secs(2),
         "at once plus the second check: {took:?}"
     );
 }
@@ -344,8 +370,14 @@ fn a_superuser_role_plans_nothing() {
     let cluster = cluster(false, &dir, &[]);
     let server = &cluster.primary;
     wait_observed(server, "the query exported", |t| exported(t, "q"));
-    sql(server, "ALTER ROLE argus_monitor SUPERUSER");
+    // The round under way when the grant commits may miss it; the next may not.
+    let granted = rounds_after(server, "ALTER ROLE argus_monitor SUPERUSER");
     let text = wait_observed(server, "no job", |t| jobs(t).is_empty());
+    let (rounds, _) = round(&text);
+    assert!(
+        rounds <= granted + 1,
+        "no job from round {rounds}, granted in {granted}"
+    );
     // Self-metrics only (tests/builtin.rs checks their names).
     let all: Vec<&str> = text.lines().filter(|l| l.starts_with("series ")).collect();
     assert!(
@@ -356,10 +388,30 @@ fn a_superuser_role_plans_nothing() {
         all.contains(&"series argus_self_check  argus_self_check {check=superuser} 1 start=0"),
         "{text}"
     );
-    sql(server, "ALTER ROLE argus_monitor NOSUPERUSER");
-    let text = wait_observed(server, "jobs again", |t| exported(t, "q"));
+    let revoked = rounds_after(server, "ALTER ROLE argus_monitor NOSUPERUSER");
+    let text = wait_observed(server, "jobs again", |t| !jobs(t).is_empty());
+    let (rounds, _) = round(&text);
+    assert!(
+        rounds <= revoked + 1,
+        "jobs from round {rounds}, revoked in {revoked}"
+    );
+    assert_eq!(jobs(&text), ["q postgres"], "{text}");
+    let text = wait_observed(server, "exported again", |t| exported(t, "q"));
     assert!(
         text.contains("argus_self_check {check=superuser} 0 "),
         "{text}"
     );
+}
+
+/// Runs `statement` and reads the started rounds right after its commit.
+fn rounds_after(server: &Server, statement: &str) -> u64 {
+    sql(
+        server,
+        &format!("{statement}; SELECT launcher_value('rounds_started');"),
+    )
+    .lines()
+    .last()
+    .unwrap()
+    .parse()
+    .unwrap()
 }

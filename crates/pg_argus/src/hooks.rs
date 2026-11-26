@@ -65,6 +65,13 @@ pub(crate) mod launcher {
     #[inline]
     pub(crate) fn run_started(_database: &str) {}
     #[inline]
+    pub(crate) fn collector_ended(
+        _connected: Option<argus_core::clock::Mono>,
+        _terminated: bool,
+        _at: argus_core::clock::Mono,
+    ) {
+    }
+    #[inline]
     pub(crate) fn observe(_launcher: &Launcher) {}
     #[inline]
     pub(crate) fn on_wake() {}

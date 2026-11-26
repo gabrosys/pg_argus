@@ -58,6 +58,7 @@ pub(crate) struct Control {
     max_gap_us: AtomicU64,
     log_since_wake: AtomicU64,
     round_start: AtomicU64,
+    round_end: AtomicU64,
     log_in_round: AtomicU64,
     round_faults: AtomicU64,
     max_round_less_log_us: AtomicU64,
@@ -277,6 +278,7 @@ pub(crate) fn round_ended(launcher: &Launcher, result: &Result<Catalogs, Failure
         .as_nanos()
         .saturating_sub(c.round_start.load(SeqCst))
         / 1000;
+    c.round_end.store(Mono::now().as_nanos(), SeqCst);
     let log = c.log_in_round.load(SeqCst);
     let less = took.saturating_sub(log);
     if c.max_round_less_log_us.fetch_max(less, SeqCst) < less {
@@ -380,6 +382,18 @@ pub(crate) fn run_started(database: &str) {
     );
 }
 
+/// The time from the collector's own mark in the segment header, for the
+/// deadline test; a collector that never connected has no line.
+pub(crate) fn collector_ended(connected: Option<Mono>, terminated: bool, at: Mono) {
+    if let Some(connected) = connected {
+        let what = if terminated { "terminated" } else { "ended" };
+        log!(
+            "pg_argus test: collector {what} {} ms after it connected",
+            at.saturating_since(connected).as_millis()
+        );
+    }
+}
+
 thread_local! {
     static OBSERVED: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
@@ -420,6 +434,13 @@ pub(crate) fn observe(launcher: &Launcher) {
             let _ = writeln!(text, "reported {name}={value}");
         }
     }
+    let round = control();
+    let _ = writeln!(
+        text,
+        "round {} ended={}",
+        round.rounds_started.load(SeqCst),
+        round.round_end.load(SeqCst)
+    );
     let c = launcher.counters();
     let _ = writeln!(
         text,
