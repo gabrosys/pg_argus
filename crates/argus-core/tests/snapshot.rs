@@ -914,6 +914,21 @@ fn model_view(model: &BTreeMap<(String, String), ModelEntry>) -> (Vec<Line>, usi
     let mut lines = Vec::new();
     let mut dropped = 0;
     for ((q, db), e) in model.iter().filter(|(_, e)| e.exported) {
+        // The series of self-metric entries are not listed, but they are
+        // duplicates of each other: the walk gives them the same labels.
+        if e.class == EntryClass::SelfMetrics {
+            for label in &["a", "b"][..e.self_series] {
+                let attributes = BTreeMap::from([("query".to_owned(), (*label).to_owned())]);
+                let kind = *kinds.entry(RUNS.to_owned()).or_insert(Kind::Counter);
+                let id = (RUNS.to_owned(), attributes);
+                if kind != Kind::Counter || seen.contains(&id) {
+                    dropped += 1;
+                } else {
+                    seen.push(id);
+                }
+            }
+            continue;
+        }
         for s in e.series.values() {
             let kind = *kinds.entry(s.metric.name.clone()).or_insert(s.metric.kind);
             let id = (s.metric.name.clone(), s.attributes.clone());
