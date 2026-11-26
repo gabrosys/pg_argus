@@ -384,7 +384,7 @@ fn read_only_jobs() -> Vec<Job> {
     ]
 }
 
-/// Step 1 of the plan: the cases of 6.8 that run and refuse.
+/// Design 6.8: the jobs that run and those that are refused.
 #[test]
 fn jobs_read_and_refuse_on_a_primary_and_a_standby() {
     let (primary, standby) = servers(&options(&[]));
@@ -430,7 +430,8 @@ fn jobs_read_and_refuse_on_a_primary_and_a_standby() {
             run.assert_ran("search_path", "ok").values,
             "pg_catalog, public, pg_temp"
         );
-        // Step 2, with the transaction timeout at twice the query timeout.
+        // Design 6.8 step 2, with the transaction timeout at twice the query
+        // timeout.
         assert_eq!(
             run.assert_ran("job_settings", "ok").values,
             "off|0|700ms|6s"
@@ -493,8 +494,8 @@ fn hold_table_lock<'s>(
     wait_until("the lock is seen", || held(seen_on));
 }
 
-/// Step 1: the statement timer, the lock timeout, the server's transaction
-/// timeout, and the next job after each.
+/// Design 6.8: the statement timer, the lock timeout, the server's
+/// transaction timeout, and the next job after each.
 #[test]
 fn timeouts_end_a_job_and_the_next_one_runs() {
     let (primary, standby) = servers(&options(&["transaction_timeout = '1s'"]));
@@ -542,8 +543,9 @@ fn timeouts_end_a_job_and_the_next_one_runs() {
     }
 }
 
-/// Steps 2 and 3: conversion to text, the cap, the predicate, the memory of
-/// a million rows, and the interrupt checks of a large row.
+/// Design 6.8 steps 4 and 5 and 6.9: the predicate, conversion to text, the
+/// cap, the memory of a million rows, and the interrupt checks of a large
+/// row.
 #[test]
 fn rows_are_converted_in_bounded_memory() {
     let (primary, standby) = servers(&options(&[]));
@@ -568,7 +570,16 @@ fn rows_are_converted_in_bounded_memory() {
             job("predicate_false", "SELECT 1 / 0").predicate("SELECT false"),
             job("predicate_null", "SELECT 1 / 0").predicate("SELECT NULL::bool"),
             job("predicate_error", "SELECT 'not run'").predicate("SELECT 1 / 0"),
-            job("predicate_type", "SELECT 'not run'").predicate("SELECT 1"),
+            // Design 6.1: the value is read as CNPG reads it.
+            job("predicate_no_row", "SELECT 1 / 0").predicate("SELECT true WHERE false"),
+            job("predicate_int_one", "SELECT 'ran'").predicate("SELECT 1"),
+            job("predicate_int_zero", "SELECT 1 / 0").predicate("SELECT 0::int8"),
+            job("predicate_int_null", "SELECT 1 / 0").predicate("SELECT NULL::int"),
+            job("predicate_int_two", "SELECT 'not run'").predicate("SELECT 2"),
+            job("predicate_text_true", "SELECT 'ran'").predicate("SELECT 'True'::text"),
+            job("predicate_text_f", "SELECT 1 / 0").predicate("SELECT 'f'::varchar"),
+            job("predicate_text_yes", "SELECT 'not run'").predicate("SELECT 'yes'"),
+            job("predicate_type", "SELECT 'not run'").predicate("SELECT 1.0::float8"),
             job("last", "SELECT 'last'"),
         ];
         let run = finished(server, collect(server, &Request::jobs(jobs)));
@@ -596,6 +607,14 @@ fn rows_are_converted_in_bounded_memory() {
         assert_eq!(skipped.rows, 0);
         assert_eq!(run.assert_ran("predicate_null", "ok").rows, 0);
         run.assert_ran("predicate_error", "error 22012");
+        assert_eq!(run.assert_ran("predicate_no_row", "ok").rows, 0);
+        assert_eq!(run.assert_ran("predicate_int_one", "ok").values, "ran");
+        assert_eq!(run.assert_ran("predicate_int_zero", "ok").rows, 0);
+        assert_eq!(run.assert_ran("predicate_int_null", "ok").rows, 0);
+        run.assert_ran("predicate_int_two", "error 22P02");
+        assert_eq!(run.assert_ran("predicate_text_true", "ok").values, "ran");
+        assert_eq!(run.assert_ran("predicate_text_f", "ok").rows, 0);
+        run.assert_ran("predicate_text_yes", "error 22P02");
         run.assert_ran("predicate_type", "error 42804");
         run.assert_ran("last", "ok");
         assert_eq!(run.exit_code(), 0, "{context}");
@@ -603,8 +622,8 @@ fn rows_are_converted_in_bounded_memory() {
     }
 }
 
-/// Step 3: SIGTERM while the row loop runs Rust code that checks nothing
-/// itself ends the collector at the loop's own check.
+/// Design 3.3: SIGTERM while the row loop runs Rust code that checks
+/// nothing itself ends the collector at the loop's own check.
 #[test]
 fn sigterm_in_the_row_loop_ends_the_collector() {
     let (primary, standby) = servers(&options(&[]));
@@ -663,8 +682,8 @@ fn sleeping_job() -> Vec<Job> {
     vec![job("sleep", "SELECT pg_sleep(60)").timeouts(600_000, 1_000)]
 }
 
-/// Step 4: a collector that hangs in its connection or in a job is ended at
-/// the deadline.
+/// Design 3.3: a collector that hangs in its connection or in a job is
+/// ended at the deadline.
 #[test]
 fn the_deadlines_end_the_collector() {
     let (primary, standby) = servers(&options(&[]));
@@ -697,11 +716,12 @@ fn the_deadlines_end_the_collector() {
     });
     assert_ended_at(&run, "connect", 1_500);
     assert!(!run.ran("never"));
-    // Control: without the lock the collector connects. The default connect
-    // deadline: a first connection can take longer than 1.5 s on a loaded
-    // machine.
+    // Control: without the lock the collector connects within a deadline of
+    // 10 s, which a lock held for 6 s would pass and a first connection on a
+    // loaded machine does not.
     let request = Request {
         db: "hang",
+        connect_ms: 10_000,
         ..Request::jobs(vec![job("after", "SELECT current_database()")])
     };
     let run = finished(&primary, collect(&primary, &request));
@@ -746,6 +766,17 @@ fn clock_shim() -> PathBuf {
     shim
 }
 
+/// Removes its files when dropped, on success and failure alike.
+struct Remove(Vec<PathBuf>);
+
+impl Drop for Remove {
+    fn drop(&mut self) {
+        for file in &self.0 {
+            let _ = fs::remove_file(file);
+        }
+    }
+}
+
 /// A file of 8 bytes, the shift of the wall clock in seconds.
 fn clock_file() -> PathBuf {
     static COUNT: AtomicU32 = AtomicU32::new(0);
@@ -764,13 +795,19 @@ fn shift_clock(file: &Path, seconds: i64) {
     file.write_all_at(&seconds.to_ne_bytes(), 0).unwrap();
 }
 
-/// Step 4: a wall clock set back an hour postpones PostgreSQL's statement
-/// timer and moves neither deadline.
+/// Design 3.4 (CLOCK_MONOTONIC) and 3.3: a wall clock set back an hour
+/// postpones PostgreSQL's statement timer and moves neither deadline.
 #[test]
 fn a_wall_clock_set_back_moves_no_deadline() {
     let shim = clock_shim();
     let primary_clock = clock_file();
     let standby_clock = clock_file();
+    // Declared first, so dropped last: after the servers that map the files.
+    let _files = Remove(vec![
+        shim.clone(),
+        primary_clock.clone(),
+        standby_clock.clone(),
+    ]);
     let with_clock = |file: &Path| Options {
         env: vec![
             ("LD_PRELOAD".to_owned(), shim.display().to_string()),
@@ -818,20 +855,32 @@ fn a_wall_clock_set_back_moves_no_deadline() {
         let run = finished(server, run);
         assert!(!run.ran("sleep"), "{}", run.lines.join("\n"));
         assert_ended_at(&run, "run", 8_000);
+        shift_clock(clock, 0);
 
+        // The shift comes during the held connection, after the start: a
+        // deadline taken from the wall clock would then be an hour away.
         let held = Request {
             connect_ms: 3_000,
             hold_ms: 60_000,
             ..Request::jobs(vec![job("never", "SELECT 'never'")])
         };
-        let run = finished(server, collect(server, &held));
+        let run = collect(server, &held);
+        let asked = Instant::now();
+        wait_log(server, &format!("{}collector pid", prefix(run)));
+        shift_clock(clock, -3_600);
+        assert!(
+            asked.elapsed() < Duration::from_secs(3),
+            "the shift came {:?} after the start",
+            asked.elapsed()
+        );
+        let run = finished(server, run);
         assert_ended_at(&run, "connect", 3_000);
         shift_clock(clock, 0);
         server.assert_no_crash_restart();
     }
 }
 
-/// Step 5: a superuser session role runs nothing.
+/// Design S7: a superuser session role runs nothing.
 #[test]
 fn a_superuser_session_role_runs_nothing() {
     let (primary, standby) = servers(&options(&[]));
@@ -849,7 +898,7 @@ fn a_superuser_session_role_runs_nothing() {
     }
 }
 
-/// An error in step 6 ends the collector with exit code 1.
+/// Design 6.8: an error in step 6 ends the collector with exit code 1.
 #[test]
 fn an_error_at_commit_ends_the_collector() {
     let (primary, standby) = servers(&options(&[]));

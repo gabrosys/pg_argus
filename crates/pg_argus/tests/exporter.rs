@@ -620,10 +620,8 @@ fn fifty_requests_go_through_getent_and_the_client() {
     // One lookup, then the cache; no hang script ran.
     assert_eq!(state.n("spawns"), 1, "{state:?}");
     assert!(children(&bench.dir).is_empty());
-    assert!(
-        state.n("by_close_range") >= 2,
-        "at start and before the spawn: {state:?}"
-    );
+    // Design 9.1: before each spawn, and only then.
+    assert_eq!(state.n("by_close_range"), 1, "{state:?}");
     assert_eq!(state.n("cloexec_failed"), 0);
 }
 
@@ -827,6 +825,8 @@ fn alternating_502_and_503_are_one_condition() {
         flapping.requests.load(Ordering::SeqCst) >= 3,
         "both statuses were answered"
     );
+    // The point left at the deadline is undelivered (design 10.1).
+    assert_eq!(bench.state().n("undelivered"), 1);
     let log = bench.server.log();
     assert_eq!(log.matches(FAILED).count(), 1, "{log}");
     bench.reload(&format!(
@@ -839,6 +839,11 @@ fn alternating_502_and_503_are_one_condition() {
     let log = bench.server.log();
     assert_eq!(log.matches(FAILED).count(), 1, "{log}");
     assert_eq!(log.matches(AGAIN).count(), 1, "{log}");
+    // A request that cannot be set up is no undelivered point of 10.1.
+    bench.reload("pg_argus.test_exporter_url = 'not a url'");
+    let before = bench.request(6_000);
+    assert_eq!(bench.outcome(&before).n("last_outcome"), 2);
+    assert_eq!(bench.state().n("undelivered"), 1);
 }
 
 /// Design 9.3: a point refused alone is kept while a reload is pending, also
@@ -861,6 +866,10 @@ fn a_point_refused_alone_is_kept_when_a_reload_is_pending() {
         "sent again after the reload"
     );
     assert_eq!(bench.state().n("undelivered"), 1);
+    // One warning: for the drop, none for the kept first refusal.
+    let log = bench.server.log();
+    let text = format!("{FAILED}the endpoint answered with status 413");
+    assert_eq!(log.matches(&text).count(), 1, "{log}");
 }
 
 /// A SIGTERM while the failure warning is written: the write does not end
@@ -1321,7 +1330,7 @@ fn a_stray_descriptor_of_the_starter_reaches_no_child() {
     );
     only_standard(&child);
     let state = bench.state();
-    assert!(state.n("by_close_range") >= 2, "{state:?}");
+    assert!(state.n("by_close_range") >= 1, "{state:?}");
     bench.server.assert_no_crash_restart();
 }
 

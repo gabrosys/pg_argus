@@ -15,7 +15,7 @@
 )]
 
 use std::cell::Cell;
-use std::ffi::{CStr, c_int, c_long};
+use std::ffi::{CStr, c_int};
 use std::panic::AssertUnwindSafe;
 use std::time::Duration;
 
@@ -256,6 +256,11 @@ impl RoundTimer {
         })
         // The caught error stays as pgrx made it; this crate's own copy is
         // made after the abort, which releases what the ERROR left held.
+        // pgrx itself copies the ERROR into Rust strings inside `execute`,
+        // before this abort (`ErrorDataCopy::new`, pgrx-pg-sys 0.20.1
+        // `panic.rs`): a failed allocation there is a FATAL with an LWLock
+        // of the ERROR still held, which ShutdownPostgres then releases.
+        // Only a catch without pgrx (sigsetjmp of its own) would avoid it.
         .catch_others(Err)
         .execute();
         // SAFETY: the timeout is this process's; the flag is a sig_atomic_t
@@ -423,7 +428,11 @@ impl Loop {
     /// wait; when something is pending, the wait does not sleep.
     pub(crate) fn wait(&mut self, timeout: Duration) -> Wake {
         let pending = pending();
-        let millis = if pending { 0 } else { millis(timeout) };
+        let millis = if pending {
+            0
+        } else {
+            crate::wait::whole_ms(timeout)
+        };
         let events = pg_sys::WL_LATCH_SET | pg_sys::WL_TIMEOUT | pg_sys::WL_EXIT_ON_PM_DEATH;
         // SAFETY: MyLatch is this process's latch; the wait watches it and
         // the postmaster, and ends the process when the postmaster dies.
@@ -481,13 +490,6 @@ fn checks_interrupts() -> bool {
     {
         true
     }
-}
-
-/// `timeout` in whole milliseconds, rounded up, so that a wait never ends
-/// before it.
-fn millis(timeout: Duration) -> c_long {
-    let nanos = timeout.as_nanos().saturating_add(999_999);
-    c_long::try_from(nanos / 1_000_000).unwrap_or(c_long::MAX)
 }
 
 // --------------------------------------------------------------- launcher
@@ -561,7 +563,7 @@ impl Launcher {
                 if !self.failing {
                     logged(|| {
                         if failure.is_timeout() {
-                            log!("pg_argus: planning round timed out waiting for a catalog lock");
+                            log!("pg_argus: planning round timed out");
                         } else {
                             log!("pg_argus: planning round failed: {}", failure.message);
                         }

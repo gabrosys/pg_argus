@@ -110,9 +110,10 @@ fn epoll_refuses(fd: RawFd) -> Option<io::Error> {
     error
 }
 
-/// Milliseconds for one call: rounded up, so that a wait never ends early or
-/// spins on a rest below 1 ms, and at most `INT_MAX`.
-fn whole_ms(left: Duration) -> c_long {
+/// Milliseconds for one wait of PostgreSQL: rounded up, so that a wait never
+/// ends early or spins on a rest below 1 ms, and at most `INT_MAX`, which
+/// `WaitEventSetWait` asserts (waiteventset.c, 18 and 19).
+pub(crate) fn whole_ms(left: Duration) -> c_long {
     let ms = left.as_nanos().div_ceil(1_000_000).min(MAX_MS);
     c_long::try_from(ms).unwrap_or(c_long::from(i32::MAX))
 }

@@ -477,3 +477,52 @@ fn a_request_discarded_by_a_newer_launcher_is_missing() {
     );
     server.assert_no_crash_restart();
 }
+
+/// Design 3.4: the launcher fails a taken request whose exporter PID is
+/// cleared, also one of an older epoch, and then discards it. Here the
+/// launcher restarts while the exporter holds a request, then the exporter
+/// dies: the new launcher frees the slot before any exporter starts again.
+#[test]
+fn a_new_launcher_fails_an_older_taken_request_when_its_exporter_dies() {
+    let server = server();
+    start_launcher(&server, 1);
+    start_exporter(&server);
+    deliver(&server);
+    request(&server, "take:pause", 0);
+    let taken = wait_state(&server, "the exporter pauses", |s| s.n("paused_at") == 1);
+    kill(taken.pid("launcher_pid"), SIGTERM);
+    let new = wait_state(&server, "a new launcher", |s| {
+        s.n("launcher_starts") == taken.n("launcher_starts") + 1 && s.n("launcher_pid") != 0
+    });
+    assert_eq!(new.text("state"), "taken", "{new:?}");
+    assert!(new.n("slot_epoch") < new.n("epoch"), "{new:?}");
+    // The exporter dies; it is restarted only after 10 s.
+    kill(taken.pid("exporter_pid"), SIGTERM);
+    let start = std::time::Instant::now();
+    let freed = wait_state(&server, "the slot is freed", |s| {
+        s.text("state") == "free" && s.n("exporter_pid") == 0
+    });
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert_eq!(
+        freed.n("failed_by_launcher"),
+        taken.n("failed_by_launcher") + 1,
+        "{freed:?}"
+    );
+    assert_eq!(
+        freed.n("failed_by_new_exporter"),
+        taken.n("failed_by_new_exporter"),
+        "{freed:?}"
+    );
+    assert_eq!(
+        freed.n("exporter_starts"),
+        taken.n("exporter_starts"),
+        "{freed:?}"
+    );
+    assert_eq!(
+        freed.n("stale_discards"),
+        new.n("stale_discards") + 1,
+        "{freed:?}"
+    );
+    server.assert_no_crash_restart();
+}

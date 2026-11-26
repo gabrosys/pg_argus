@@ -21,7 +21,7 @@
     not(feature = "test-hooks"),
     expect(
         dead_code,
-        reason = "the launcher and the exporters, which use it, are not built yet; the test workers are"
+        reason = "without the test hooks nothing offers a request yet: the launcher side of the hand-off (offer, launcher_check, Created) has only the test launcher as its user"
     )
 )]
 
@@ -327,6 +327,9 @@ pub(crate) enum Own {
 pub(crate) struct Checked {
     /// It freed a ready or done request of an older epoch.
     pub(crate) discarded_stale: bool,
+    /// It failed a taken request of an older epoch first, because no
+    /// exporter PID was published.
+    pub(crate) failed_stale: bool,
     /// Whether an exporter PID was published.
     pub(crate) exporter_alive: bool,
     /// It failed the own request, because no exporter ran.
@@ -336,8 +339,10 @@ pub(crate) struct Checked {
 }
 
 /// The launcher's work on `exporter`'s slot at every wake while the slot is
-/// not free: discard a stale request, fail its own request when nobody else
-/// would end it, read the outcome and free the slot.
+/// not free: fail a taken request of an older epoch whose exporter is gone,
+/// discard a stale request, fail its own request when nobody else would end
+/// it, read the outcome and free the slot (design 3.4: the launcher marks a
+/// taken request failed when it finds the exporter PID cleared).
 pub(crate) fn launcher_check(
     exporter: Exporter,
     epoch: u64,
@@ -346,8 +351,14 @@ pub(crate) fn launcher_check(
 ) -> Checked {
     let checked = with_block(|block| {
         let entry = block.entry(exporter);
-        let discarded_stale = entry.slot.discard_stale(epoch);
         let exporter_alive = entry.process.pid != 0;
+        let failed_stale = match entry.slot.key() {
+            Some(key) if key.epoch < epoch && entry.slot.state() == SlotState::Taken => {
+                entry.slot.fail_dead(key, exporter_alive, now) != Failed::No
+            }
+            _ => false,
+        };
+        let discarded_stale = entry.slot.discard_stale(epoch);
         let (failed, own) = match own {
             None => (Failed::No, None),
             Some(key) => {
@@ -362,12 +373,13 @@ pub(crate) fn launcher_check(
         };
         Checked {
             discarded_stale,
+            failed_stale,
             exporter_alive,
             failed,
             own,
         }
     });
-    if checked.failed != Failed::No {
+    if checked.failed != Failed::No || checked.failed_stale {
         Counters::add(&COUNTERS.get().failed_by_launcher, exporter);
     }
     checked

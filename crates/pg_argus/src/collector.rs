@@ -9,7 +9,7 @@
     not(feature = "test-hooks"),
     expect(
         dead_code,
-        reason = "the collector's main and the launcher come with the segment"
+        reason = "nothing starts a collector without the test hooks yet: the launcher does not plan runs, and the collector's main comes with its segment"
     )
 )]
 #![expect(

@@ -109,6 +109,11 @@ pub(crate) fn run_job(job: &JobSpec<'_>, sink: &mut dyn RowSink) -> JobResult {
     let in_step_6 = Cell::new(false);
     // SAFETY: a plain read of a pointer that only this thread writes.
     let context = unsafe { pg_sys::CurrentMemoryContext };
+    // pgrx copies the caught ERROR into Rust strings inside `execute`,
+    // before `abort` runs (`ErrorDataCopy::new`, pgrx-pg-sys 0.20.1
+    // `panic.rs`): a failed allocation there is a FATAL with an LWLock of the
+    // ERROR still held, which ShutdownPostgres then releases. Only a catch
+    // without pgrx (sigsetjmp of its own) would avoid it.
     let result = PgTryBuilder::new(AssertUnwindSafe(|| Ok(body(job, sink, &in_step_6))))
         .catch_others(|error| {
             abort();
@@ -197,30 +202,81 @@ fn body(job: &JobSpec<'_>, sink: &mut dyn RowSink, in_step_6: &Cell<bool>) -> Ou
     outcome
 }
 
-/// Whether the predicate's first value is true. It must be a boolean.
+/// Whether the predicate holds, read as CNPG reads it (design 6.1): the
+/// first column of the first row through Go's `driver.Bool` rules. No row
+/// and NULL are false; a boolean is itself; an integer is true for 1 and
+/// false for 0; text is one of `1 t T TRUE true True` or `0 f F FALSE false
+/// False`. Any other value or type is an ERROR, as CNPG fails the query
+/// then (`isCollectable` in `pkg/management/postgres/metrics/parser.go`).
 fn predicate_holds(predicate: &CStr) -> bool {
     let mut holds = false;
     with_cursor(predicate, |tuples, tupdesc, _count| {
         // SAFETY: `tupdesc` is the descriptor of the fetched rows. A query
         // without columns gives InvalidOid, which is refused below.
         let column_type = unsafe { pg_sys::SPI_gettypeid(tupdesc, 1) };
-        if column_type != pg_sys::BOOLOID {
-            pgrx::ereport!(
-                ERROR,
-                pgrx::PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
-                "predicate query must return a boolean"
-            );
+        if column_type == pg_sys::InvalidOid {
+            predicate_type_error();
         }
         let mut null = false;
-        // SAFETY: `batch` is called with one row at least, and column 1 is
-        // a boolean.
-        holds = unsafe {
-            let datum = pg_sys::SPI_getbinval(*tuples, tupdesc, 1, &mut null);
-            !null && datum.value() != 0
+        // SAFETY: `batch` is called with one row at least, and column 1
+        // exists.
+        let datum = unsafe { pg_sys::SPI_getbinval(*tuples, tupdesc, 1, &mut null) };
+        holds = if null {
+            false
+        } else if column_type == pg_sys::BOOLOID {
+            datum.value() != 0
+        } else {
+            let integer =
+                [pg_sys::INT2OID, pg_sys::INT4OID, pg_sys::INT8OID].contains(&column_type);
+            let text = [
+                pg_sys::TEXTOID,
+                pg_sys::VARCHAROID,
+                pg_sys::BPCHAROID,
+                pg_sys::NAMEOID,
+            ]
+            .contains(&column_type);
+            if !integer && !text {
+                predicate_type_error();
+            }
+            // SAFETY: the same row and column; SPI_getvalue returns the
+            // output of the type's output function in the current context,
+            // and a value that is not NULL gives a string.
+            let value = unsafe {
+                let value = pg_sys::SPI_getvalue(*tuples, tupdesc, 1);
+                if value.is_null() {
+                    predicate_value_error();
+                }
+                CStr::from_ptr(value).to_bytes().to_vec()
+            };
+            match (integer, value.as_slice()) {
+                (true, b"1") => true,
+                (true, b"0") => false,
+                (false, b"1" | b"t" | b"T" | b"TRUE" | b"true" | b"True") => true,
+                (false, b"0" | b"f" | b"F" | b"FALSE" | b"false" | b"False") => false,
+                _ => predicate_value_error(),
+            }
         };
         Flow::Cap
     });
     holds
+}
+
+/// The ERROR of a predicate whose column has a type that no rule reads.
+fn predicate_type_error() -> ! {
+    pgrx::ereport!(
+        ERROR,
+        pgrx::PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
+        "predicate query must return a boolean, an integer or text"
+    );
+}
+
+/// The ERROR of a predicate whose value is not one of the forms of a boolean.
+fn predicate_value_error() -> ! {
+    pgrx::ereport!(
+        ERROR,
+        pgrx::PgSqlErrorCode::ERRCODE_INVALID_TEXT_REPRESENTATION,
+        "invalid boolean value returned by the predicate query"
+    );
 }
 
 /// Runs `query` and passes its rows to the sink.

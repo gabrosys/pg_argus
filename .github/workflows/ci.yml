@@ -5,6 +5,8 @@ name: ci
 on:
   pull_request:
   workflow_call:
+  # A run of a branch with the arm64 entries, which pull requests skip.
+  workflow_dispatch:
 
 permissions: {}
 
@@ -242,8 +244,8 @@ jobs:
 
   # "timing" enforces the upper time limits of the tests, which bound for
   # example a shutdown; its wide factor absorbs the noise of a hosted runner. The
-  # arm64 entry runs on a push only, to spare the minutes of pull requests (a
-  # called workflow has the event of its caller).
+  # arm64 entry runs on a push and on a manual run only, to spare the minutes
+  # of pull requests (a called workflow has the event of its caller).
   test:
     name: test (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
@@ -254,7 +256,7 @@ jobs:
       fail-fast: false
       matrix:
         include: >-
-          ${{ fromJSON(github.event_name == 'push'
+          ${{ fromJSON((github.event_name == 'push' || github.event_name == 'workflow_dispatch')
           && '[{"name":"amd64","os":"ubuntu-24.04","timing":"","factor":"5"},{"name":"timing","os":"ubuntu-24.04","timing":"1","factor":"10"},{"name":"arm64","os":"ubuntu-24.04-arm","timing":"","factor":"5"}]'
           || '[{"name":"amd64","os":"ubuntu-24.04","timing":"","factor":"5"},{"name":"timing","os":"ubuntu-24.04","timing":"1","factor":"10"}]') }}
     steps:
@@ -335,22 +337,28 @@ jobs:
   # amd64: PostgreSQL built from source with assertions. `cargo pgrx init` would
   # take the newest minor release, unchecked, so the sources are pinned here and
   # built with its flags. arm64: the PGDG packages, without assertions, on
-  # a push only, like the job test.
+  # a push and on a manual run only, like the job test.
   extension:
-    name: extension (${{ matrix.name }})
-    runs-on: ${{ matrix.os }}
+    # One entry per architecture, major and profile, so that each fits the
+    # time limit and a cold entry builds one server.
+    name: extension (${{ matrix.arch }}, ${{ matrix.major }}, ${{ matrix.profile }})
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 60
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
-        include: >-
-          ${{ fromJSON(github.event_name == 'push'
-          && '[{"name":"amd64","os":"ubuntu-24.04","assertions":"on"},{"name":"arm64","os":"ubuntu-24.04-arm","assertions":"off"}]'
-          || '[{"name":"amd64","os":"ubuntu-24.04","assertions":"on"}]') }}
+        arch: >-
+          ${{ fromJSON((github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+          && '["amd64", "arm64"]' || '["amd64"]') }}
+        major: ["18", "19"]
+        profile: [debug, release]
     env:
       CARGO_PGRX_VERSION: 0.20.1
+      MAJOR: ${{ matrix.major }}
+      PROFILE: ${{ matrix.profile }}
+      ARCH: ${{ matrix.arch }}
       PG18_VERSION: "18.7"
       PG19_VERSION: "19.0"
       # sha256 of postgresql-<version>.tar.bz2, as published next to it.
@@ -374,7 +382,7 @@ jobs:
       - name: Install the toolchain
         run: rustup toolchain install --profile minimal
       - name: Install the build dependencies
-        if: matrix.name == 'amd64'
+        if: matrix.arch == 'amd64'
         run: |
           set -euo pipefail
           sudo apt-get update -qq
@@ -382,15 +390,16 @@ jobs:
             bison flex libclang-18-dev libicu-dev liburing-dev libreadline-dev pkg-config \
             strace zlib1g-dev
       - name: Cache PostgreSQL
-        if: matrix.name == 'amd64'
+        if: matrix.arch == 'amd64'
         id: cache-postgres
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.local/postgres
-          # 2: 19 is built with liburing, for the tests with io_method = io_uring.
-          key: postgres-cassert-${{ runner.os }}-${{ runner.arch }}-${{ env.PG18_SHA256 }}-${{ env.PG19_SHA256 }}-2
+          path: ~/.local/postgres/${{ matrix.major }}
+          # One server per key. 2: 19 is built with liburing, for the tests
+          # with io_method = io_uring.
+          key: postgres-cassert-${{ runner.os }}-${{ runner.arch }}-${{ matrix.major }}-${{ matrix.major == '18' && env.PG18_SHA256 || env.PG19_SHA256 }}-2
       - name: Build PostgreSQL
-        if: matrix.name == 'amd64' && steps.cache-postgres.outputs.cache-hit != 'true'
+        if: matrix.arch == 'amd64' && steps.cache-postgres.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           build() { # VERSION SHA256 [CONFIGURE OPTION...]
@@ -407,10 +416,13 @@ jobs:
             make --silent -j"$(nproc)"
             make --silent install
           }
-          (build "$PG18_VERSION" "$PG18_SHA256")
-          (build "$PG19_VERSION" "$PG19_SHA256" --with-liburing)
+          if [[ $MAJOR == 18 ]]; then
+            (build "$PG18_VERSION" "$PG18_SHA256")
+          else
+            (build "$PG19_VERSION" "$PG19_SHA256" --with-liburing)
+          fi
       - name: Install PostgreSQL from PGDG
-        if: matrix.name == 'arm64'
+        if: matrix.arch == 'arm64'
         run: |
           set -euo pipefail
           dir=$(mktemp -d)
@@ -426,27 +438,24 @@ jobs:
           echo 'create_main_cluster = false' | sudo tee /etc/postgresql-common/createcluster.d/ci.conf
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends libclang-18-dev strace \
-            postgresql-18 postgresql-server-dev-18 postgresql-19 postgresql-server-dev-19
-      - name: Choose the servers
+            "postgresql-$MAJOR" "postgresql-server-dev-$MAJOR"
+      - name: Choose the server
         env:
-          ARCH: ${{ matrix.name }}
-          ASSERTIONS: ${{ matrix.assertions }}
+          ASSERTIONS: ${{ matrix.arch == 'amd64' && 'on' || 'off' }}
         run: |
           set -euo pipefail
-          for major in 18 19; do
-            if [[ $ARCH == amd64 ]]; then
-              pg_config=$HOME/.local/postgres/$major/bin/pg_config
-            else
-              pg_config=/usr/lib/postgresql/$major/bin/pg_config
-            fi
-            "$pg_config" --version
-            bin=$("$pg_config" --bindir)
-            # A server that is not what the job says it tests.
-            [[ $("$bin/postgres" --version) == "postgres (PostgreSQL) $major."* ]]
-            "$bin/initdb" -D "$RUNNER_TEMP/probe-$major" --no-sync >/dev/null
-            [[ $("$bin/postgres" -D "$RUNNER_TEMP/probe-$major" -C debug_assertions) == "$ASSERTIONS" ]]
-            echo "PG${major}_CONFIG=$pg_config" >> "$GITHUB_ENV"
-          done
+          if [[ $ARCH == amd64 ]]; then
+            pg_config=$HOME/.local/postgres/$MAJOR/bin/pg_config
+          else
+            pg_config=/usr/lib/postgresql/$MAJOR/bin/pg_config
+          fi
+          "$pg_config" --version
+          bin=$("$pg_config" --bindir)
+          # A server that is not what the job says it tests.
+          [[ $("$bin/postgres" --version) == "postgres (PostgreSQL) $MAJOR."* ]]
+          "$bin/initdb" -D "$RUNNER_TEMP/probe" --no-sync >/dev/null
+          [[ $("$bin/postgres" -D "$RUNNER_TEMP/probe" -C debug_assertions) == "$ASSERTIONS" ]]
+          echo "PG_CONFIG=$pg_config" >> "$GITHUB_ENV"
       - name: Cache cargo-pgrx
         id: cache-pgrx
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -469,7 +478,6 @@ jobs:
           echo "PG_ARGUS_CORE_DIR=$RUNNER_TEMP/cores" >> "$GITHUB_ENV"
       - name: Lint, build, load and test
         env:
-          ARCH: ${{ matrix.name }}
           PGRX_HOME: ${{ runner.temp }}/pgrx-home
           RUSTDOCFLAGS: -D warnings
         run: |
@@ -485,32 +493,34 @@ jobs:
           # failure is counted like any other and the commands still run; the
           # core file test then fails on its own check of the limit.
           check ulimit -c unlimited
-          for major in 18 19; do
-            config=PG${major}_CONFIG
-            export PGRX_PG_CONFIG_PATH=${!config}
-            # Separate, so that the bindings of one major are never reused.
-            export CARGO_TARGET_DIR=$PWD/target/pg$major
-            build=(-p pg_argus --locked --features "pg$major,test-hooks")
-            check cargo clippy -p pg_argus --all-targets --locked --features "pg$major" -- -D warnings
+          export PGRX_PG_CONFIG_PATH=$PG_CONFIG
+          export CARGO_TARGET_DIR=$PWD/target/pg$MAJOR
+          build=(-p pg_argus --locked --features "pg$MAJOR,test-hooks")
+          profile=()
+          [[ $PROFILE == release ]] && profile=(--release)
+          # The lints, the documentation and the package do not depend on the
+          # profile: the debug entry checks them.
+          if [[ $PROFILE == debug ]]; then
+            check cargo clippy -p pg_argus --all-targets --locked --features "pg$MAJOR" -- -D warnings
             check cargo clippy "${build[@]}" --all-targets -- -D warnings
             check cargo doc "${build[@]}" --no-deps
-            check cargo pgrx package -p pg_argus --pg-config "$PGRX_PG_CONFIG_PATH" --no-default-features \
-              --features "pg$major" --out-dir "$CARGO_TARGET_DIR/package" --cargo=--locked
-            # The tests start servers with the library of their own profile,
-            # and with the package for those that are ignored without it.
-            export PG_ARGUS_PG_CONFIG=$PGRX_PG_CONFIG_PATH PG_ARGUS_PACKAGE=$CARGO_TARGET_DIR/package
-            # 19 of the amd64 job is built with liburing. The other servers
-            # have no io_uring, so the test of the io_uring descriptors, which
-            # fails without PG_ARGUS_IO_URING, is skipped for them by name.
-            skip=()
-            if [[ $major == 19 && $ARCH == amd64 ]]; then
-              export PG_ARGUS_IO_URING=1
-            else
-              unset PG_ARGUS_IO_URING
-              skip=(--skip with_io_uring_the_child_gets_only_its_own_descriptors)
-            fi
-            check cargo test "${build[@]}" --no-fail-fast -- --include-ignored "${skip[@]}"
-            check cargo test "${build[@]}" --no-fail-fast --release -- --include-ignored "${skip[@]}"
-          done
+          fi
+          # The tests that need the package run in both profiles.
+          check cargo pgrx package -p pg_argus --pg-config "$PGRX_PG_CONFIG_PATH" --no-default-features \
+            --features "pg$MAJOR" --out-dir "$CARGO_TARGET_DIR/package" --cargo=--locked
+          # The tests start servers with the library of their own profile,
+          # and with the package for those that are ignored without it.
+          export PG_ARGUS_PG_CONFIG=$PGRX_PG_CONFIG_PATH PG_ARGUS_PACKAGE=$CARGO_TARGET_DIR/package
+          # 19 of amd64 is built with liburing. The other servers have no
+          # io_uring, so the test of the io_uring descriptors, which fails
+          # without PG_ARGUS_IO_URING, is skipped for them by name.
+          skip=()
+          if [[ $MAJOR == 19 && $ARCH == amd64 ]]; then
+            export PG_ARGUS_IO_URING=1
+          else
+            unset PG_ARGUS_IO_URING
+            skip=(--skip with_io_uring_the_child_gets_only_its_own_descriptors)
+          fi
+          check cargo test "${build[@]}" "${profile[@]}" --no-fail-fast -- --include-ignored "${skip[@]}"
           check git diff --exit-code -- Cargo.lock
           [[ $failed -eq 0 ]] || { echo "::error::$failed commands failed"; exit 1; }

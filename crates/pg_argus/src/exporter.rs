@@ -457,9 +457,9 @@ impl Worker {
         crate::test_hooks::exporter::finished(outcome);
     }
 
-    /// Sends `payload` until its deadline. A reload that changes the settings
-    /// ends a send; what it left is sent again with the new settings, within
-    /// the same deadline (design 9.3).
+    /// Sends `payload` until its deadline. A pending reload ends a send; what
+    /// it left is sent again after the reload, within the same deadline
+    /// (design 9.3).
     fn send(&mut self, payload: &[u8], deadline: Deadline) -> Outcome {
         #[cfg(feature = "test-hooks")]
         crate::test_hooks::exporter::at(crate::test_hooks::exporter::Stage::Send);
@@ -625,11 +625,6 @@ unsafe fn exit() {
 pub extern "C-unwind" fn pg_argus_metrics_exporter_main(_arg: pg_sys::Datum) {
     // SAFETY: first thing in the worker's main function, signals blocked.
     unsafe { install_handlers() };
-    // Descriptors that the postmaster inherited from its starter; checked
-    // again before each start of a child.
-    if let Err(why) = close_on_exec() {
-        warning!("pg_argus: {why}");
-    }
     // SAFETY: on the only thread, before any child exists; the callback is
     // guarded and has the signature of pg_on_exit_callback.
     unsafe { pg_sys::on_proc_exit(Some(kill_child), pg_sys::Datum::from(0_usize)) };
