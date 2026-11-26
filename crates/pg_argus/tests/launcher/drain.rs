@@ -48,9 +48,13 @@ fn check_drain(server: &Server, output: &str) {
     eprintln!(
         "drain gap {gap} us under the lock, {gap_less_log} us without log writes \
          (open {open}, {open_less_log}), {timed_out} rounds timed out, waits {:?}; \
-         up to the first round after it: gap {} us, load {}",
+         up to the first round after it: gap {} us, longest round less its log writes {} us \
+         ({} us of log writes, {} major faults), load {}",
         found["waits"],
         after.n("max_gap_us"),
+        after.n("max_round_less_log_us"),
+        after.n("max_round_log_us"),
+        after.n("max_round_faults"),
         load()
     );
     assert!(timed_out >= 3, "{after:?}");
@@ -60,6 +64,9 @@ fn check_drain(server: &Server, output: &str) {
         "{gap_less_log} {open_less_log} (with log writes {gap} {open})"
     );
     assert!(gap >= 100_000, "a round waited: {gap}");
+    // The 100 ms timer bounds the whole round (3.2), with the slack of the
+    // drain bound; the log writes in it are the storage's (3.1).
+    assert!(after.n("max_round_less_log_us") < 250_000, "{after:?}");
     assert_eq!(after.n("starts"), before.n("starts"), "{after:?}");
 }
 

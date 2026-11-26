@@ -300,8 +300,9 @@ const PG_DATABASE: u32 = 1262;
 const ROLNAME_INDEX: u32 = 2676;
 
 /// The first state in which the block no longer has the launcher of
-/// `before`: its exit callback cleared the PID, before the restart 10 s later
-/// publishes another.
+/// `before`: its exit callback cleared the PID. The caller set `hold_start`,
+/// so the new launcher, which the postmaster starts 10 s later, publishes
+/// nothing until `cleared` releases it: no load moves the read past it.
 fn cleared(server: &Server, before: &State) -> State {
     let cleared = wait_state(server, "the PID changes", |s| {
         s.n("block_pid") != before.n("pid")
@@ -311,6 +312,7 @@ fn cleared(server: &Server, before: &State) -> State {
         before.n("starts"),
         "before the restart: {cleared:?}"
     );
+    set(server, "hold_start", 0);
     cleared
 }
 
@@ -393,6 +395,7 @@ fn terminate(standby: bool) {
     let before = running(server);
     let pid = before.pid("pid");
     let data = server.data();
+    set(server, "hold_start", 1);
     let (signalled, gone_at, cleared) = scope(|s| {
         let watch = s.spawn(|| {
             let start = Instant::now();
@@ -689,6 +692,7 @@ fn a_launcher_that_dies_is_restarted_with_a_new_epoch() {
             server.postmaster(),
             now()
         );
+        set(server, "hold_start", 1);
         set(server, "die", kind);
         let cleared = cleared(server, &before);
         eprintln!("deaths: case {kind} cleared at {:.3}", now());

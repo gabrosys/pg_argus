@@ -55,6 +55,8 @@ pub(crate) struct Control {
     skip_acl: AtomicBool,
     /// A new launcher keeps the timeouts of the server.
     keep_timeouts: AtomicBool,
+    /// A new launcher waits before it publishes itself, until cleared.
+    hold_start: AtomicBool,
     // Written by the launcher.
     starts: AtomicU32,
     pid: AtomicI32,
@@ -87,6 +89,16 @@ pub(crate) struct Control {
     max_gap_us: AtomicU64,
     /// Time spent writing log lines since the last wake, in us.
     log_since_wake: AtomicU64,
+    /// The current round: when it started, its log writes in us, and the
+    /// major page faults of the process then.
+    round_start: AtomicU64,
+    log_in_round: AtomicU64,
+    round_faults: AtomicU64,
+    /// The longest round less its log writes since the gap reset, in us,
+    /// and the log writes and major faults of that round.
+    max_round_less_log_us: AtomicU64,
+    max_round_log_us: AtomicU64,
+    max_round_faults: AtomicU64,
     /// The largest gap between two wakes less the log writes inside it,
     /// since the gap reset, in us.
     max_gap_less_log_us: AtomicU64,
@@ -171,6 +183,18 @@ fn record_timeouts() {
     control().timeouts_zero.store(zero, SeqCst);
 }
 
+/// Holds a new launcher before it publishes its PID and epoch and before
+/// it counts its start, while `hold_start` is set: a test then sees the
+/// state between the old launcher's exit and the new one's start for as
+/// long as it needs. The launcher's latch is not published yet, so the
+/// wait looks at the flag every 100 ms.
+pub(crate) fn hold_start() {
+    while control().hold_start.load(SeqCst) {
+        latch_wait(Some(Duration::from_millis(100)), pg_sys::PG_WAIT_EXTENSION);
+        pgrx::check_for_interrupts();
+    }
+}
+
 pub(crate) fn started(epoch: u64) {
     let c = control();
     record_timeouts();
@@ -193,7 +217,20 @@ pub(crate) fn reloaded() {
 
 pub(crate) fn logged(took: Duration) {
     let us = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
-    control().log_since_wake.fetch_add(us, SeqCst);
+    let c = control();
+    c.log_since_wake.fetch_add(us, SeqCst);
+    c.log_in_round.fetch_add(us, SeqCst);
+}
+
+/// The major page faults of this process, field 12 of `/proc/self/stat`;
+/// 0 when it cannot be read.
+fn major_faults() -> u64 {
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    // The fields after the command name, which ends with the last ')',
+    // start at field 3.
+    stat.rsplit_once(')')
+        .and_then(|(_, rest)| rest.split_whitespace().nth(9)?.parse().ok())
+        .unwrap_or(0)
 }
 
 pub(crate) fn acl_called() {
@@ -202,6 +239,9 @@ pub(crate) fn acl_called() {
 
 pub(crate) fn in_round() {
     let c = control();
+    c.round_start.store(Mono::now().as_nanos(), SeqCst);
+    c.log_in_round.store(0, SeqCst);
+    c.round_faults.store(major_faults(), SeqCst);
     c.rounds_started.fetch_add(1, SeqCst);
     if c.term_on_abort.swap(false, SeqCst) {
         super::abort::arm();
@@ -243,6 +283,21 @@ pub(crate) fn in_scan() {
 
 pub(crate) fn round_ended(launcher: &Launcher, result: &Result<Catalogs, Failure>) {
     let c = control();
+    // The round's time less its log writes, which a stalled disk holds and
+    // no timer bounds (3.1); its condition line is written in the round.
+    let took = Mono::now()
+        .as_nanos()
+        .saturating_sub(c.round_start.load(SeqCst))
+        / 1000;
+    let log = c.log_in_round.load(SeqCst);
+    let less = took.saturating_sub(log);
+    if c.max_round_less_log_us.fetch_max(less, SeqCst) < less {
+        c.max_round_log_us.store(log, SeqCst);
+        c.max_round_faults.store(
+            major_faults().saturating_sub(c.round_faults.load(SeqCst)),
+            SeqCst,
+        );
+    }
     match result {
         Ok(catalogs) => {
             c.acl_ready.store(true, SeqCst);
@@ -281,6 +336,9 @@ pub(crate) fn on_wake() {
     if c.gap_reset_seen.swap(reset, SeqCst) != reset {
         c.max_gap_us.store(0, SeqCst);
         c.max_gap_less_log_us.store(0, SeqCst);
+        c.max_round_less_log_us.store(0, SeqCst);
+        c.max_round_log_us.store(0, SeqCst);
+        c.max_round_faults.store(0, SeqCst);
     } else if last != 0 {
         let gap = now.saturating_sub(last) / 1000;
         c.max_gap_us.fetch_max(gap, SeqCst);
@@ -374,6 +432,7 @@ fn pg_argus_test_launcher_set(name: &str, value: i64) -> bool {
         "scan_ms" => c.scan_ms.store(value, SeqCst),
         "skip_acl" => c.skip_acl.store(value != 0, SeqCst),
         "keep_timeouts" => c.keep_timeouts.store(value != 0, SeqCst),
+        "hold_start" => c.hold_start.store(value != 0, SeqCst),
         "inner_ms" => c.inner_ms.store(value, SeqCst),
         "probe" => {
             c.probes.fetch_add(1, SeqCst);
@@ -389,7 +448,7 @@ fn pg_argus_test_launcher_set(name: &str, value: i64) -> bool {
 }
 
 /// The values of the state.
-fn values() -> [(&'static str, u64); 39] {
+fn values() -> [(&'static str, u64); 42] {
     let block = shmem::snapshot(shmem::Exporter::Metrics);
     let (block_pid, block_epoch) = (block.launcher_pid, block.epoch);
     let c = control();
@@ -425,6 +484,12 @@ fn values() -> [(&'static str, u64); 39] {
         ("scans_held", c.scans_held.load(SeqCst)),
         ("conflicts", c.conflicts.load(SeqCst)),
         ("log_since_wake", c.log_since_wake.load(SeqCst)),
+        (
+            "max_round_less_log_us",
+            c.max_round_less_log_us.load(SeqCst),
+        ),
+        ("max_round_log_us", c.max_round_log_us.load(SeqCst)),
+        ("max_round_faults", c.max_round_faults.load(SeqCst)),
         ("inner_active", c.inner_active.load(SeqCst).into()),
         ("inner_end", c.inner_end.load(SeqCst)),
         ("nocheck", c.nocheck.load(SeqCst).into()),

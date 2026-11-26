@@ -550,6 +550,7 @@ pub extern "C-unwind" fn pg_argus_launcher_main(_arg: pg_sys::Datum) {
     install_signals();
     connect();
     let timer = RoundTimer::register();
+    hooks::hold_start();
     hooks::started(shmem::launcher_start());
     Launcher::new(timer).run()
 }

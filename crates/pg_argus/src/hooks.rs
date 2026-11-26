@@ -51,6 +51,8 @@ pub(crate) mod launcher {
     #[inline]
     pub(crate) fn started(_epoch: u64) {}
     #[inline]
+    pub(crate) fn hold_start() {}
+    #[inline]
     pub(crate) fn reloaded() {}
     #[inline]
     pub(crate) fn in_round() {}
