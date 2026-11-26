@@ -113,6 +113,18 @@ pub(crate) fn whole_ms(left: Duration) -> c_long {
     c_long::from(argus_core::clock::whole_ms(left))
 }
 
+/// `left` rounded up to a whole millisecond.
+fn rounded_up(left: Duration) -> Duration {
+    let rest = left.subsec_nanos().checked_rem(1_000_000).unwrap_or(0);
+    if rest == 0 {
+        left
+    } else {
+        left.saturating_add(Duration::from_nanos(u64::from(
+            1_000_000_u32.saturating_sub(rest),
+        )))
+    }
+}
+
 impl Wait for PgWait {
     fn wait(
         &self,
@@ -139,7 +151,11 @@ impl Wait for PgWait {
         let flags =
             pg_sys::WL_LATCH_SET | pg_sys::WL_TIMEOUT | pg_sys::WL_EXIT_ON_PM_DEATH | events;
         let flags = c_int::try_from(flags).unwrap_or(c_int::MAX);
-        let deadline = Mono::now().saturating_add(timeout);
+        // The deadline of the rounded timeout: `WaitLatchOrSocket` can end
+        // before its timeout, by a latch event or early, and the wait goes on
+        // until this deadline, never ending before the whole milliseconds
+        // that `whole_ms` gives.
+        let deadline = Mono::now().saturating_add(rounded_up(timeout));
         // `WaitLatchOrSocket` reports one event: a set latch hides a ready
         // descriptor. After a latch event at or past the deadline one more
         // call looks at the descriptor, with no time left.
