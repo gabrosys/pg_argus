@@ -889,9 +889,14 @@ struct ModelSeries {
 
 struct ModelEntry {
     series: BTreeMap<(u32, Vec<String>), ModelSeries>,
+    /// The series of an entry of self-metrics.
+    self_series: usize,
+    /// The time of the last run that replaced the series.
     observed: u64,
     exported: bool,
     fingerprint: [u8; 32],
+    class: EntryClass,
+    bytes: usize,
 }
 
 type Line = (
@@ -930,9 +935,16 @@ fn model_view(model: &BTreeMap<(String, String), ModelEntry>) -> (Vec<Line>, usi
     (lines, dropped)
 }
 
+/// One random walk over every change of a snapshot: runs of four queries of
+/// one name (labels in two orders, one kind apart, one definition changed),
+/// failures, removals, holds without a run, self-metrics, and changes of the
+/// limits of series, of bytes and of the reserve. After each step the series,
+/// the bytes and the bytes of what is exported equal those of a naive model;
+/// after most steps the exported series, their values and start times and the
+/// duplicates do too.
 #[test]
+#[allow(clippy::too_many_lines, reason = "one random walk")]
 fn random_runs_match_a_naive_model() {
-    const MAX: usize = 30;
     // Three queries of one name, with labels in two orders and one kind apart.
     let queries: Vec<Compiled> = [
         "a:\n  query: q\n  name: n\n  metrics:\n  - l: {usage: LABEL}\n  - m: {usage: LABEL}\n  - c: {usage: COUNTER}\n  - g: {usage: GAUGE}\n",
@@ -944,19 +956,59 @@ fn random_runs_match_a_naive_model() {
     .map(|y| built(y))
     .collect();
     let keys = ["a", "b", "c", "a"];
+    let self_d = self_def(&[(RUNS, Kind::Counter)], &["query"]);
     // Seeded: the same runs every time.
     let mut rng = fastrand::Rng::with_seed(7);
-    let mut snapshot = Snapshot::new(MAX);
+    let mut pick = |n: usize| usize::try_from(rng.u64(..n as u64)).unwrap();
+    let mut snapshot = Snapshot::new(60);
+    let (mut max_bytes, mut max_series, mut reserved) = (6_000, 60, 0);
+    snapshot.set_max_bytes(max_bytes);
     let mut model: BTreeMap<(String, String), ModelEntry> = BTreeMap::new();
-    let (mut capped, mut duplicates) = (0, 0);
-    for step in 1..2000_u64 {
-        let which = usize::try_from(rng.u64(..4)).unwrap();
+    let (mut by_bytes, mut by_series, mut shrunk, mut outdated, mut replaced) = (0, 0, 0, 0, 0);
+    let mut duplicates = 0;
+    for step in 1..=20_000_u64 {
+        let which = pick(4);
         let c = &queries[which];
-        let db = ["x", "y", "z"][usize::try_from(rng.u64(..3)).unwrap()];
+        let db = ["x", "y", "z"][pick(3)];
         let id = (keys[which].to_owned(), db.to_owned());
+        let k = key(&id.0, &id.1);
         let at = step * 10;
-        match rng.u64(..10) {
-            0 => {
+        let query_series = |m: &BTreeMap<(String, String), ModelEntry>| -> usize {
+            m.values()
+                .filter(|e| e.class == EntryClass::Query)
+                .map(|e| e.series.len())
+                .sum()
+        };
+        let self_series = |m: &BTreeMap<(String, String), ModelEntry>| -> usize {
+            m.values()
+                .filter(|e| e.class == EntryClass::SelfMetrics)
+                .map(|e| e.self_series)
+                .sum()
+        };
+        let held_bytes = |m: &BTreeMap<(String, String), ModelEntry>| -> usize {
+            m.values().map(|e| e.bytes).sum()
+        };
+        // An entry of another definition starts again, empty and not exported.
+        let hold =
+            |s: &mut Snapshot, m: &mut BTreeMap<(String, String), ModelEntry>, d: Arc<QueryDef>| {
+                if m.get(&id).is_none_or(|e| e.fingerprint != d.fingerprint) {
+                    m.insert(
+                        id.clone(),
+                        ModelEntry {
+                            series: BTreeMap::new(),
+                            self_series: 0,
+                            observed: 0,
+                            exported: false,
+                            fingerprint: d.fingerprint,
+                            class: d.class,
+                            bytes: 0,
+                        },
+                    );
+                }
+                s.hold(k.clone(), d);
+            };
+        match pick(20) {
+            0 | 1 => {
                 // Of an older definition, a failure changes nothing.
                 let same = model
                     .get_mut(&id)
@@ -968,21 +1020,43 @@ fn random_runs_match_a_naive_model() {
                     }
                     None => Failed::Outdated,
                 };
-                let failed = snapshot.fail(&key(&id.0, &id.1), &c.fingerprint);
-                assert_eq!(failed, want);
+                assert_eq!(snapshot.fail(&k, &c.fingerprint), want, "step {step}");
             }
-            1 if rng.u64(..4) == 0 => {
-                snapshot.retain(&|k, _| *k != key(&id.0, &id.1));
-                model.remove(&id);
+            2 => hold(&mut snapshot, &mut model, def(c)),
+            3 => {
+                // Self-metrics are not removed with the queries.
+                snapshot.retain(&|key, _| *key != k);
+                model.retain(|key, e| *key != id || e.class == EntryClass::SelfMetrics);
+            }
+            4 => {
+                max_bytes = pick(12_000);
+                snapshot.set_max_bytes(max_bytes);
+            }
+            5 => {
+                max_series = 20 + pick(60);
+                snapshot.set_max_series_total(max_series);
+            }
+            6 => {
+                reserved = pick(10);
+                snapshot.set_reserved(reserved);
+            }
+            7 => {
+                hold(&mut snapshot, &mut model, Arc::clone(&self_d));
+                let n = pick(3);
+                let rows = [(0, &["a"][..], f64::NAN), (0, &["b"][..], 1.0)];
+                let done = snapshot.apply(&k, &self_d.fingerprint, at, self_result(&rows[..n]));
+                assert_eq!(done, Applied::Replaced, "step {step}");
+                let e = model.get_mut(&id).unwrap();
+                (e.self_series, e.exported) = (n, true);
             }
             _ => {
-                let n = rng.u64(..7);
+                let n = pick(7);
                 let cells: Vec<[String; 2]> = (0..n)
-                    .map(|_| [rng.u64(..3).to_string(), rng.u64(..3).to_string()])
+                    .map(|_| [pick(3).to_string(), pick(3).to_string()])
                     .collect();
                 let values: Vec<[f64; 2]> = (0..n)
                     .map(|_| {
-                        [0; 2].map(|_| match rng.u64(..8) {
+                        [0; 2].map(|_| match pick(8) {
                             0 => f64::NAN,
                             v => v as f64,
                         })
@@ -1001,68 +1075,77 @@ fn random_runs_match_a_naive_model() {
                     })
                     .collect();
                 let names: Vec<&str> = c.columns.iter().map(|x| &*x.name).collect();
-                let r = run(c, &names, &rows);
-                let old = model.remove(&id).filter(|e| e.fingerprint == c.fingerprint);
-                let total: usize = model.values().map(|e| e.series.len()).sum();
-                let over = total + r.series.len() > MAX;
-                let series = r.series.iter().map(|s: &Series| {
-                    let MetricValue(value) = MetricValue::of(s);
-                    let labels: Vec<String> = s.labels.iter().map(str::to_owned).collect();
-                    let before = old.as_ref().and_then(|e| {
-                        Some((e.observed, e.series.get(&(s.metric, labels.clone()))?))
-                    });
-                    let (start, last) = match before {
-                        None => (at, value),
-                        Some((observed, b)) => (
-                            if value < b.last { observed } else { b.start },
-                            if value.is_nan() { b.last } else { value },
-                        ),
-                    };
-                    let attributes = c.labels.iter().cloned().zip(labels.clone()).collect();
-                    (
-                        (s.metric, labels),
-                        ModelSeries {
-                            metric: c.metrics[s.metric as usize].clone(),
-                            attributes,
-                            value,
-                            start,
-                            last,
-                        },
-                    )
-                });
-                let new = ModelEntry {
-                    series: series.collect(),
-                    observed: at,
-                    exported: true,
-                    fingerprint: c.fingerprint,
-                };
-                if over {
-                    capped += 1;
-                    let mut e = old.unwrap_or(ModelEntry {
-                        series: BTreeMap::new(),
-                        ..new
-                    });
-                    e.exported = false;
-                    model.insert(id.clone(), e);
-                } else {
-                    model.insert(id.clone(), new);
+                let mut r = run(c, &names, &rows);
+                if pick(20) == 0 {
+                    r.series.reverse();
                 }
-                let want = if over {
-                    Applied::Capped
-                } else {
-                    Applied::Replaced
+                if pick(4) == 0 && !r.series.is_empty() {
+                    r.series.remove(pick(r.series.len()));
+                }
+                if pick(30) == 0 {
+                    r.capped_series = Some(9);
+                    r.series.clear();
+                }
+                if pick(10) != 0 {
+                    hold(&mut snapshot, &mut model, def(c));
+                }
+                let (series, bytes) = (r.series.len(), bytes_of(&r.series));
+                let self_total = self_series(&model);
+                let series_limit = max_series - reserved.max(self_total).min(max_series);
+                let others = query_series(&model);
+                let total_bytes = held_bytes(&model);
+                let want = match model.get_mut(&id) {
+                    Some(e) if e.fingerprint == c.fingerprint => {
+                        let held = e.series.len();
+                        let over_series = series > held && others - held + series > series_limit;
+                        let over_bytes =
+                            bytes > e.bytes && total_bytes - e.bytes + bytes > max_bytes;
+                        by_series += usize::from(over_series && !over_bytes);
+                        by_bytes += usize::from(over_bytes && !over_series);
+                        if r.capped_series.is_none() && !over_series && !over_bytes {
+                            shrunk += usize::from(bytes < e.bytes && total_bytes > max_bytes);
+                            e.series = model_series(c, &r, e, at);
+                            (e.observed, e.bytes, e.exported) = (at, bytes, true);
+                            replaced += 1;
+                            Applied::Replaced
+                        } else {
+                            e.exported = false;
+                            Applied::Capped
+                        }
+                    }
+                    _ => {
+                        outdated += 1;
+                        Applied::Outdated
+                    }
                 };
                 assert_eq!(
-                    snapshot.hold_and_apply(key(&id.0, &id.1), def(c), at, r),
-                    want
+                    snapshot.apply(&k, &c.fingerprint, at, r),
+                    want,
+                    "step {step}"
                 );
             }
         }
+        assert_eq!(snapshot.bytes_total(), held_bytes(&model), "step {step}");
+        assert_eq!(snapshot.series_total(), query_series(&model), "step {step}");
+        // The bytes of what is exported, counted afresh, where no series of
+        // the entry is dropped as a duplicate.
+        let mut fresh = exported_bytes(&snapshot);
+        for ((q, db), e) in &model {
+            let k = key(q, db);
+            if e.class == EntryClass::Query && e.exported && snapshot.dropped_duplicates(&k) == 0 {
+                assert_eq!(fresh.remove(&k).unwrap_or(0), e.bytes, "step {step} {k:?}");
+            }
+        }
         // Not read after every step, so that changes also add up.
-        if rng.u64(..3) != 0 {
+        if pick(3) != 0 {
             let (lines, dropped) = model_view(&model);
             let got: Vec<Line> = snapshot
                 .iter()
+                .filter(|e| {
+                    model
+                        .get(&(e.key.query.to_string(), e.key.database.to_string()))
+                        .is_some_and(|m| m.class == EntryClass::Query)
+                })
                 .map(|e| {
                     (
                         e.key.query.to_string(),
@@ -1086,12 +1169,52 @@ fn random_runs_match_a_naive_model() {
             assert_eq!(by_entry, dropped, "step {step}");
             duplicates += dropped;
         }
-        let total: usize = model.values().map(|e| e.series.len()).sum();
-        assert_eq!(snapshot.series_total(), total, "step {step}");
     }
-    // The run reached what it is for.
-    assert!(capped > 50, "{capped}");
+    // The walk reached what it is for.
+    for n in [by_bytes, by_series, shrunk, outdated] {
+        assert!(n > 100, "{by_bytes} {by_series} {shrunk} {outdated}");
+    }
+    assert!(replaced > 5000, "{replaced}");
     assert!(duplicates > 1000, "{duplicates}");
+}
+
+/// The series of the model after `r` replaced those of `old`: a counter keeps
+/// its start unless it went down, and its last value unless it is NaN.
+fn model_series(
+    c: &Compiled,
+    r: &RunResult,
+    old: &ModelEntry,
+    at: u64,
+) -> BTreeMap<(u32, Vec<String>), ModelSeries> {
+    r.series
+        .iter()
+        .map(|s: &Series| {
+            let MetricValue(value) = MetricValue::of(s);
+            let labels: Vec<String> = s.labels.iter().map(str::to_owned).collect();
+            let (start, last) = match old.series.get(&(s.metric, labels.clone())) {
+                None => (at, value),
+                Some(b) => (
+                    if value < b.last {
+                        old.observed
+                    } else {
+                        b.start
+                    },
+                    if value.is_nan() { b.last } else { value },
+                ),
+            };
+            let attributes = c.labels.iter().cloned().zip(labels.clone()).collect();
+            (
+                (s.metric, labels),
+                ModelSeries {
+                    metric: c.metrics[s.metric as usize].clone(),
+                    attributes,
+                    value,
+                    start,
+                    last,
+                },
+            )
+        })
+        .collect()
 }
 
 struct MetricValue(f64);
@@ -1360,6 +1483,39 @@ fn the_default_limit_is_32_mib() {
     );
 }
 
+/// The bytes of a histogram, of a NaN and of an entry that is not exported,
+/// which the random walk has not.
+#[test]
+fn the_bytes_are_those_of_what_is_stored() {
+    let c = built(ROW);
+    let d = def(&c);
+    let mut s = Snapshot::new(1000);
+    assert_eq!(s.bytes_total(), 0);
+    // Three series of one row share a set of 2 labels of 6 bytes together;
+    // the histogram has 3 bounds (and 4 buckets).
+    let r = row_run(&c, &labels("row_", 1), 1.0, 3);
+    s.hold_and_apply(key("q", "a"), Arc::clone(&d), 1, r);
+    let row = 3 * 40 + (48 + 6 + 8) + (48 + 24 + 32);
+    assert_eq!(s.bytes_total(), row);
+    // A NaN counter or gauge takes nothing more.
+    let r = row_run(&c, &labels("row_", 1), f64::NAN, 3);
+    s.hold_and_apply(key("q", "a"), Arc::clone(&d), 2, r);
+    assert_eq!(s.bytes_total(), row);
+    // An entry that is not exported keeps its bytes.
+    s.fail(&key("q", "a"), &c.fingerprint);
+    assert_eq!(s.bytes_total(), row);
+    // Ten rows elsewhere, then nothing.
+    let r = row_run(&c, &labels("row_", 10), 1.0, 0);
+    s.hold_and_apply(key("q", "b"), Arc::clone(&d), 2, r);
+    let no_bounds = 3 * 40 + (48 + 6 + 8) + (48 + 8);
+    assert_eq!(s.bytes_total(), row + 10 * no_bounds);
+    let r = row_run(&c, &[], 1.0, 0);
+    s.hold_and_apply(key("q", "b"), Arc::clone(&d), 3, r);
+    assert_eq!(s.bytes_total(), row);
+    s.retain(&|k, _| &*k.database != "a");
+    assert_eq!(s.bytes_total(), 0);
+}
+
 #[test]
 fn long_labels_are_limited_by_bytes() {
     let c = built(COUNTER);
@@ -1464,165 +1620,6 @@ fn self_metrics_have_no_bytes() {
     assert_eq!(o.s.bytes_total(), 40 + 48 + 4 + 1);
     o.s.hold(k, d);
     assert_eq!(o.s.bytes_total(), 0);
-}
-
-struct Held {
-    fingerprint: [u8; 32],
-    class: EntryClass,
-    series: usize,
-    bytes: usize,
-    exported: bool,
-}
-
-#[test]
-#[allow(clippy::too_many_lines, reason = "one random walk")]
-fn the_bytes_equal_a_fresh_count_after_any_change() {
-    let queries: Vec<Compiled> = [
-        ROW.to_owned(),
-        ROW.replace("query: q", "query: changed"),
-        ROW.replace("q:\n", "r:\n"),
-    ]
-    .iter()
-    .map(|y| built(y))
-    .collect();
-    let names = ["q", "q", "r"];
-    let self_d = self_def(&[(RUNS, Kind::Counter)], &["query"]);
-    // Seeded: the same runs every time.
-    let mut rng = fastrand::Rng::with_seed(11);
-    let mut pick = |n: usize| usize::try_from(rng.u64(..n as u64)).unwrap();
-    let mut s = Snapshot::new(60);
-    let (mut max_bytes, mut max_series, mut reserved) = (20_000, 60, 0);
-    s.set_max_bytes(max_bytes);
-    let mut model: BTreeMap<EntryKey, Held> = BTreeMap::new();
-    let (mut by_bytes, mut by_series, mut shrunk, mut outdated, mut replaced) = (0, 0, 0, 0, 0);
-    for step in 1..=20_000_u64 {
-        let which = pick(3);
-        let c = &queries[which];
-        let k = key(names[which], ["x", "y", "z"][pick(3)]);
-        let held_series = |m: &BTreeMap<EntryKey, Held>, class| -> usize {
-            m.values()
-                .filter(|e| e.class == class)
-                .map(|e| e.series)
-                .sum()
-        };
-        let held_bytes =
-            |m: &BTreeMap<EntryKey, Held>| -> usize { m.values().map(|e| e.bytes).sum() };
-        let hold = |s: &mut Snapshot, m: &mut BTreeMap<EntryKey, Held>, d: Arc<QueryDef>| {
-            let fresh = Held {
-                fingerprint: d.fingerprint,
-                class: d.class,
-                series: 0,
-                bytes: 0,
-                exported: false,
-            };
-            if m.get(&k).is_none_or(|e| e.fingerprint != d.fingerprint) {
-                m.insert(k.clone(), fresh);
-            }
-            s.hold(k.clone(), d);
-        };
-        match pick(20) {
-            0 | 1 => {
-                s.fail(&k, &c.fingerprint);
-                if let Some(e) = model.get_mut(&k)
-                    && e.fingerprint == c.fingerprint
-                {
-                    e.exported = false;
-                }
-            }
-            2 => hold(&mut s, &mut model, def(c)),
-            3 => {
-                s.retain(&|key, _| *key != k);
-                model.retain(|key, e| *key != k || e.class == EntryClass::SelfMetrics);
-            }
-            4 => {
-                max_bytes = pick(30_000);
-                s.set_max_bytes(max_bytes);
-            }
-            5 => {
-                max_series = 20 + pick(60);
-                s.set_max_series_total(max_series);
-            }
-            6 => {
-                reserved = pick(10);
-                s.set_reserved(reserved);
-            }
-            7 => {
-                hold(&mut s, &mut model, Arc::clone(&self_d));
-                let n = pick(3);
-                let rows = [(0, &["a"][..], f64::NAN), (0, &["b"][..], 1.0)];
-                let r = self_result(&rows[..n]);
-                let done = s.apply(&k, &self_d.fingerprint, step, r);
-                assert_eq!(done, Applied::Replaced, "step {step}");
-                let e = model.get_mut(&k).unwrap();
-                (e.series, e.exported) = (n, true);
-            }
-            _ => {
-                // Labels of the entry alone, so that no series is dropped as
-                // a duplicate.
-                let pad = "p".repeat(pick(60));
-                let labels = labels(&format!("{}{}{pad}", k.query, k.database), pick(8));
-                let counter = [1.0, f64::NAN][pick(2)];
-                let mut r = row_run(c, &labels, counter, pick(30));
-                if pick(20) == 0 {
-                    r.series.reverse();
-                }
-                if pick(4) == 0 && !r.series.is_empty() {
-                    r.series.remove(pick(r.series.len()));
-                }
-                if pick(30) == 0 {
-                    r.capped_series = Some(9);
-                    r.series.clear();
-                }
-                if pick(10) != 0 {
-                    hold(&mut s, &mut model, def(c));
-                }
-                let (series, bytes) = (r.series.len(), bytes_of(&r.series));
-                let self_total = held_series(&model, EntryClass::SelfMetrics);
-                let series_limit = max_series - reserved.max(self_total).min(max_series);
-                let others = held_series(&model, EntryClass::Query);
-                let total_bytes = held_bytes(&model);
-                let want = match model.get_mut(&k) {
-                    Some(e) if e.fingerprint == c.fingerprint => {
-                        let over_series =
-                            series > e.series && others - e.series + series > series_limit;
-                        let over_bytes =
-                            bytes > e.bytes && total_bytes - e.bytes + bytes > max_bytes;
-                        by_series += usize::from(over_series && !over_bytes);
-                        by_bytes += usize::from(over_bytes && !over_series);
-                        e.exported = r.capped_series.is_none() && !over_series && !over_bytes;
-                        if e.exported {
-                            shrunk += usize::from(bytes < e.bytes && total_bytes > max_bytes);
-                            (e.series, e.bytes) = (series, bytes);
-                            replaced += 1;
-                            Applied::Replaced
-                        } else {
-                            Applied::Capped
-                        }
-                    }
-                    _ => {
-                        outdated += 1;
-                        Applied::Outdated
-                    }
-                };
-                let done = s.apply(&k, &c.fingerprint, step, r);
-                assert_eq!(done, want, "step {step}");
-            }
-        }
-        assert_eq!(s.bytes_total(), held_bytes(&model), "step {step}");
-        let series = held_series(&model, EntryClass::Query);
-        assert_eq!(s.series_total(), series, "step {step}");
-        let mut fresh = exported_bytes(&s);
-        for (k, e) in &model {
-            if e.class == EntryClass::Query && e.exported {
-                assert_eq!(fresh.remove(k).unwrap_or(0), e.bytes, "step {step} {k:?}");
-            }
-        }
-    }
-    // The walk reached what it is for.
-    for n in [by_bytes, by_series, shrunk, outdated] {
-        assert!(n > 100, "{by_bytes} {by_series} {shrunk} {outdated}");
-    }
-    assert!(replaced > 5000, "{replaced}");
 }
 
 // --- definitions -------------------------------------------------------------
