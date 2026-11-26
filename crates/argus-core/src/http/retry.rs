@@ -19,26 +19,13 @@
 //! | TLS failure | [`Action::Retry`] | [`Action::Block`] |
 //! | shutdown | [`Action::Stop`] | same |
 //!
-//! The failures of [`PostError`] that have no row of their own are decided
-//! as follows.
-//!
-//! - `Lookup` is a connection error: section 9.1 says that with no
-//!   previous address "the attempt fails as a connection error".
-//! - `LookupUnavailable` (no `getent`, or the postmaster is PID 1) is also
-//!   retried, by the same sentence, which does not tell the two apart. The
-//!   condition is one of the configuration, and the exporter logs it with
-//!   its own [`Reason`]; nothing is lost, because the data stays queued until
-//!   an operator fixes it. A reload ends the send through [`Watch`], so the
-//!   caller picks a new endpoint up within a second and an attempt.
-//! - `Tls` is a configuration error in the sense of the last row: an
-//!   expired certificate or a wrong CA is repaired by an operator, and
-//!   section 13.5 has the logs resume without loss "within
-//!   `pg_argus.otlp_blocked_retry`", the bound of a blocked export, which
-//!   is also left right after a reload. So for logs it blocks, and nothing is
-//!   dropped. Metrics retry it as a connection error until the deadline.
-//! - `Protocol` (the answer is not HTTP/1.1, or the request cannot be made)
-//!   is retried as a connection error: a proxy or a server that is being
-//!   replaced answers this way for a while.
+//! The failures of [`PostError`] without a row of their own: `Lookup` and
+//! `LookupUnavailable` are connection errors (section 9.1: with no previous
+//! address "the attempt fails as a connection error"); the exporter logs the
+//! second with its own [`Reason`], and a reload ends the send through
+//! [`Watch`]. `Tls` is a configuration error: logs block, as section 13.5
+//! has them resume within `pg_argus.otlp_blocked_retry`, and metrics retry it
+//! until the deadline. `Protocol` is retried as a connection error.
 //!
 //! # Retry-After and the backoff
 //!
@@ -47,48 +34,23 @@
 //! past. Text that is neither is ignored. The wait is the larger of it and the
 //! backoff, which advances either way, so a `Retry-After` of zero never
 //! causes a retry without a wait. The backoff starts at 1 s, doubles up to
-//! 60 s and is multiplied by a factor from 0.5 (included) to 1 (excluded).
-//!
-//! The factor only spreads the retries of many servers, so it needs no
-//! strong randomness. The crate links no source of it, and the production
-//! source is [`Xorshift`], seeded from the monotonic clock and the process
-//! ID, so that the two exporters of one server and the servers of one
-//! cluster draw different factors. Phase 2 may give another [`Random`].
+//! 60 s and is multiplied by a factor from 0.5 (included) to 1 (excluded),
+//! from [`Jitter`].
 //!
 //! # Splitting
 //!
 //! A refused body is halved with [`halve_metrics`] or [`halve_logs`] and
-//! each half is sent, the first one first, all inside the one deadline. No
-//! call recurses: the halves that wait are on a stack, and each halving at
-//! least halves the points or records of the half that is sent next, so the
-//! stack holds at most `1 + log2(n)` bodies for `n` items, and the bytes
-//! kept are at most those of the request plus the bodies of one halving. A
-//! single point or record that is still refused is dropped and counted; a
-//! body that cannot be decoded is dropped as a whole.
+//! each half is sent, the first one first, all inside the one deadline. The
+//! halves that wait are on a stack, not in a recursion, so it holds at most
+//! `1 + log2(n)` bodies for `n` items. A body above [`Request::max_bytes`] is
+//! halved in the same way before it is posted (section 9.2). Before each
+//! halving the deadline, a shutdown and [`Watch::cancelled`] are looked at.
 //!
-//! A body above [`Request::max_bytes`] is halved in the same way before it is
-//! posted, so that a single record above the limit does not hold up the rest
-//! (section 9.2). Before each of these halvings the deadline, a shutdown and
-//! [`Watch::cancelled`] are looked at, and the send ends as it does in a wait.
-//! A body that the server refused is not halved after the deadline or with a
-//! shutdown pending, and the refusal of a single point or record stands. One
-//! halving is not interrupted.
-//!
-//! # What the caller learns
-//!
-//! [`SendOutcome`] counts the items accepted, rejected (by
-//! `partial_success`, and the single logs record that a server refused),
-//! dropped and not sent. When a request ends before all of it was
-//! dealt with (a block, the deadline, a shutdown, a cancel), [`Leftover`] says
-//! what is left: the caller's own body when nothing was split off, else the bodies
-//! of the parts that were not delivered, in order. Parts that were delivered
-//! are not among them, so the caller never sends a record twice.
-//!
-//! A send of logs has no deadline and can take hours, so the caller passes a
-//! [`Watch`]: it is told of each failed attempt, to log when an outage starts
-//! (section 10.2), and asked after each post and at least once a second in a
-//! wait whether to end, so that a reload applies. A send that it ends is
-//! [`State::Cancelled`], with the same [`Leftover`].
+//! [`SendOutcome`] counts what was accepted, rejected, dropped and not sent;
+//! [`Leftover`] holds the parts that were not delivered, so the caller never
+//! sends a record twice. A send of logs has no deadline: its [`Watch`] is
+//! told of each failed attempt (section 10.2) and asked at least once a
+//! second whether to end, so that a reload applies.
 //!
 //! [`Client::post`]: super::client::Client::post
 //! [`halve_metrics`]: crate::otlp::split::halve_metrics
@@ -96,6 +58,7 @@
 
 use std::borrow::Cow;
 use std::fmt;
+use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -103,7 +66,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use super::client::{Client, PostError, Prepared, Response};
 use super::endpoint::{Headers, Signal};
 use super::wait::{Interest, Interrupt, Wait, Woken};
-use crate::clock::{Clock, Deadline, Mono, SystemClock};
+use crate::clock::{Clock, Deadline, SystemClock};
 use crate::otlp::split::{Halves, halve_logs, halve_metrics};
 
 /// The longest wait that a `Retry-After` can ask for.
@@ -116,9 +79,6 @@ const BACKOFF_MAX: Duration = Duration::from_secs(60);
 const BACKOFF_STEPS: u32 = 6;
 /// The longest wait between two questions whether the send is cancelled.
 const CANCEL_CHECK: Duration = Duration::from_secs(1);
-/// The longest text that is read as a date; the longest of the three
-/// formats is 33 bytes.
-const MAX_DATE_TEXT: usize = 64;
 
 // ---- classification ----
 
@@ -246,154 +206,10 @@ pub fn parse_retry_after(text: &str, now_unix: u64) -> Option<Duration> {
         let secs = text.parse::<u64>().unwrap_or(u64::MAX);
         return Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER));
     }
-    let at = parse_http_date(text, now_unix)?;
-    let now = i64::try_from(now_unix).unwrap_or(i64::MAX);
-    let wait = at.saturating_sub(now).max(0);
-    Some(Duration::from_secs(u64::try_from(wait).unwrap_or(0)).min(MAX_RETRY_AFTER))
-}
-
-/// The latest year that a two-digit year is resolved against.
-const MAX_CLOCK_YEAR: i64 = 9900;
-
-const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-const LONG_WEEKDAYS: [&str; 7] = [
-    "Monday",
-    "Tuesday",
-    "Wednesday",
-    "Thursday",
-    "Friday",
-    "Saturday",
-    "Sunday",
-];
-const MONTHS: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
-
-/// The date of one of the three formats of RFC 9110 section 5.6.7, as
-/// seconds since the epoch.
-fn parse_http_date(text: &str, now_unix: u64) -> Option<i64> {
-    if text.len() > MAX_DATE_TEXT {
-        return None;
-    }
-    let parts: Vec<&str> = text.split_ascii_whitespace().collect();
-    match parts.as_slice() {
-        // Sun, 06 Nov 1994 08:49:37 GMT
-        [wd, day, month, year, time, "GMT"] => {
-            weekday(wd.strip_suffix(',')?, &WEEKDAYS)?;
-            instant(
-                digits(year, 4, 4)?,
-                month_number(month)?,
-                digits(day, 2, 2)?,
-                time,
-            )
-        }
-        // Sunday, 06-Nov-94 08:49:37 GMT
-        [wd, date, time, "GMT"] => {
-            weekday(wd.strip_suffix(',')?, &LONG_WEEKDAYS)?;
-            let mut it = date.split('-');
-            let (day, month, year) = (it.next()?, it.next()?, it.next()?);
-            if it.next().is_some() {
-                return None;
-            }
-            let year = resolve_two_digit_year(digits(year, 2, 2)?, now_unix);
-            instant(year, month_number(month)?, digits(day, 2, 2)?, time)
-        }
-        // Sun Nov  6 08:49:37 1994
-        [wd, month, day, time, year] => {
-            weekday(wd, &WEEKDAYS)?;
-            instant(
-                digits(year, 4, 4)?,
-                month_number(month)?,
-                digits(day, 1, 2)?,
-                time,
-            )
-        }
-        _ => None,
-    }
-}
-
-fn weekday(text: &str, names: &[&str; 7]) -> Option<()> {
-    names
-        .iter()
-        .any(|n| n.eq_ignore_ascii_case(text))
-        .then_some(())
-}
-
-fn month_number(text: &str) -> Option<i64> {
-    let at = MONTHS.iter().position(|m| m.eq_ignore_ascii_case(text))?;
-    i64::try_from(at).ok()?.checked_add(1)
-}
-
-/// `min` to `max` ASCII digits as a number.
-fn digits(text: &str, min: usize, max: usize) -> Option<i64> {
-    if text.len() < min || text.len() > max || !text.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    text.parse().ok()
-}
-
-/// A year of two digits, which RFC 9110 reads as the one in the past that
-/// has the same last two digits when it would be more than 50 years ahead.
-fn resolve_two_digit_year(yy: i64, now_unix: u64) -> i64 {
-    // The mean year is 31 556 952 s; the error is a day over 50 years, which
-    // matters for a date in the very week where the rule turns.
-    let years = i64::try_from(now_unix / 31_556_952).unwrap_or(0);
-    // A clock past the year 9900 is no clock: the date arithmetic below
-    // holds for years under 10 000.
-    let now_year = years.saturating_add(1970).min(MAX_CLOCK_YEAR);
-    let century = now_year.saturating_sub(now_year.rem_euclid(100));
-    let year = century.saturating_add(yy);
-    if year > now_year.saturating_add(50) {
-        year.saturating_sub(100)
-    } else {
-        year
-    }
-}
-
-/// `08:49:37` of a date, with the date, as seconds since the epoch; `None`
-/// for a time or a date that does not exist.
-fn instant(year: i64, month: i64, day: i64, time: &str) -> Option<i64> {
-    let mut it = time.split(':');
-    let (h, m, s) = (it.next()?, it.next()?, it.next()?);
-    if it.next().is_some() {
-        return None;
-    }
-    let (h, m, s) = (digits(h, 2, 2)?, digits(m, 2, 2)?, digits(s, 2, 2)?);
-    if h > 23 || m > 59 || s > 60 || day < 1 || day > days_in_month(year, month) {
-        return None;
-    }
-    Some(seconds_from_civil(year, month, day, h, m, s))
-}
-
-#[allow(
-    clippy::arithmetic_side_effects,
-    reason = "every operand is range-checked by the callers: a year below 10 000, a month 1 to 12, a day 1 to 31"
-)]
-fn days_in_month(year: i64, month: i64) -> i64 {
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    match month {
-        2 if leap => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
-    }
-}
-
-/// Days from 1970-01-01 to a civil date, by Howard Hinnant's algorithm, as
-/// seconds with the time of day.
-#[allow(
-    clippy::arithmetic_side_effects,
-    reason = "every operand is range-checked by the callers: a year below 10 000, a month 1 to 12, a day 1 to 31"
-)]
-fn seconds_from_civil(year: i64, month: i64, day: i64, h: i64, m: i64, s: i64) -> i64 {
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let shifted = if month > 2 { month - 3 } else { month + 9 };
-    let doy = (153 * shifted + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    days * 86_400 + h * 3_600 + m * 60 + s
+    let at = httpdate::parse_http_date(text).ok()?;
+    // A date before 1970 has passed too.
+    let at = at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    Some(Duration::from_secs(at.saturating_sub(now_unix)).min(MAX_RETRY_AFTER))
 }
 
 // ---- backoff ----
@@ -442,55 +258,20 @@ pub trait Random: fmt::Debug + Send + Sync {
     fn unit(&self) -> f64;
 }
 
-/// xorshift64* behind an atomic: the production [`Random`]. It is not
-/// secure, and needs not be: it only spreads retries in time.
-#[derive(Debug)]
-pub struct Xorshift {
-    state: AtomicU64,
+/// The production [`Random`]: a counter hashed with the keys of a
+/// [`RandomState`], which the standard library draws from the system. It is
+/// not secure, and needs not be: it only spreads retries in time.
+#[derive(Debug, Default)]
+pub struct Jitter {
+    keys: RandomState,
+    count: AtomicU64,
 }
 
-impl Xorshift {
-    /// A source with this seed. Seeds that differ in one bit still give
-    /// unlike sequences, and 0 is a valid seed.
-    #[must_use]
-    pub fn seeded(seed: u64) -> Self {
-        // splitmix64, so that near seeds are far apart, and never 0, which
-        // would stay 0.
-        let mut z = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^= z >> 31;
-        Self {
-            state: AtomicU64::new(if z == 0 { 0x2545_f491_4f6c_dd1d } else { z }),
-        }
-    }
-
-    /// A source seeded from the monotonic clock and the process ID: no
-    /// system randomness is read, and two processes started together differ.
-    #[must_use]
-    pub fn from_clock() -> Self {
-        let pid = u64::from(std::process::id());
-        Self::seeded(Mono::now().as_nanos() ^ pid.rotate_left(32))
-    }
-}
-
-impl Random for Xorshift {
+impl Random for Jitter {
     fn unit(&self) -> f64 {
-        let step = |mut x: u64| {
-            x ^= x >> 12;
-            x ^= x << 25;
-            x ^= x >> 27;
-            x
-        };
-        // The closure always returns Some, so the update cannot fail; the
-        // previous value is in both arms.
-        let previous = match self
-            .state
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |x| Some(step(x)))
-        {
-            Ok(x) | Err(x) => x,
-        };
-        let out = step(previous).wrapping_mul(0x2545_f491_4f6c_dd1d);
+        let out = self
+            .keys
+            .hash_one(self.count.fetch_add(1, Ordering::Relaxed));
         // The top 53 bits, which an f64 holds exactly, over 2^53.
         #[allow(clippy::cast_precision_loss, reason = "53 bits fit an f64")]
         let mantissa = (out >> 11) as f64;
@@ -774,7 +555,7 @@ struct Part<'a> {
 }
 
 impl Sender<Client> {
-    /// A sender on the real clocks, with [`Xorshift`] for the jitter.
+    /// A sender on the real clocks, with [`Jitter`] for the factor.
     /// `wait` is the one the client was made with, and `otlp_timeout` is
     /// `pg_argus.otlp_timeout`.
     #[must_use]
@@ -783,7 +564,7 @@ impl Sender<Client> {
             client,
             wait,
             Arc::new(SystemClock),
-            Arc::new(Xorshift::from_clock()),
+            Arc::new(Jitter::default()),
             Arc::new(|| {
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)

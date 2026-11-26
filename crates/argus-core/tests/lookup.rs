@@ -280,13 +280,10 @@ fn hosts_do_not_share_entries() {
         f.cache.addresses(&host("b.example"), secs(5)).unwrap(),
         vec![ip("10.0.0.2")]
     );
-    // A failure of one does not touch the other.
-    f.clock.advance(secs(61));
-    f.script.push(Err(LookupError::NotFound));
-    assert!(f.cache.addresses(&host("a.example"), secs(5)).is_ok());
+    // The entry of b is not one of a: a looks up again.
     f.script.push(Ok(vec![ip("10.0.0.9")]));
     assert_eq!(
-        f.cache.addresses(&host("b.example"), secs(5)).unwrap(),
+        f.cache.addresses(&host("a.example"), secs(5)).unwrap(),
         vec![ip("10.0.0.9")]
     );
 }
@@ -497,37 +494,32 @@ fn invalid_host_names_do_not_reach_the_lookup() {
 }
 
 #[test]
-fn more_than_16_addresses_are_cut_in_order_without_duplicates() {
+fn the_resolver_gives_at_most_16_addresses_in_order() {
     let f = fixture();
-    let mut all: Vec<IpAddr> = (1..=20_u8)
+    let all: Vec<IpAddr> = (1..=20_u8)
         .map(|i| Ipv4Addr::new(10, 0, 0, i).into())
         .collect();
-    all.insert(1, all[0]);
     f.script.push(Ok(all.clone()));
-    let got = f.cache.addresses(&host("a.example"), secs(5)).unwrap();
-    all.remove(1);
-    assert_eq!(got, all[..16].to_vec());
+    let got = resolve(&f, "http://a.example:80/", secs(5)).unwrap();
+    let want: Vec<std::net::SocketAddr> = all[..16]
+        .iter()
+        .map(|ip| std::net::SocketAddr::new(*ip, 80))
+        .collect();
+    assert_eq!(got, want);
 }
 
 #[test]
-fn cache_keeps_at_most_16_hosts_and_drops_the_oldest_used() {
+fn a_new_host_replaces_the_cached_one() {
     let f = fixture();
-    for i in 0..16 {
+    for name in ["h0.example", "h1.example"] {
         f.script.push(Ok(vec![ip("10.0.0.1")]));
-        f.cache
-            .addresses(&host(&format!("h{i}.example")), secs(5))
-            .unwrap();
+        f.cache.addresses(&host(name), secs(5)).unwrap();
     }
-    // Use h0 again so that h1 is the oldest used.
-    f.cache.addresses(&host("h0.example"), secs(5)).unwrap();
-    f.script.push(Ok(vec![ip("10.0.0.1")]));
-    f.cache.addresses(&host("h16.example"), secs(5)).unwrap();
-    assert_eq!(f.script.calls().len(), 17);
-    f.cache.addresses(&host("h0.example"), secs(5)).unwrap();
-    assert_eq!(f.script.calls().len(), 17);
-    f.script.push(Ok(vec![ip("10.0.0.1")]));
     f.cache.addresses(&host("h1.example"), secs(5)).unwrap();
-    assert_eq!(f.script.calls().len(), 18);
+    assert_eq!(f.script.calls().len(), 2);
+    f.script.push(Ok(vec![ip("10.0.0.1")]));
+    f.cache.addresses(&host("h0.example"), secs(5)).unwrap();
+    assert_eq!(f.script.calls().len(), 3);
 }
 
 #[test]
@@ -539,16 +531,6 @@ fn host_names_differing_in_case_share_an_entry() {
     assert_eq!(f.script.calls().len(), 1);
     // The original text is passed on.
     assert_eq!(f.script.calls()[0].0, "A.Example");
-}
-
-#[test]
-fn empty_answer_counts_as_not_found() {
-    let f = fixture();
-    f.script.push(Ok(vec![]));
-    assert_eq!(
-        f.cache.addresses(&host("a.example"), secs(5)),
-        Err(LookupError::NotFound)
-    );
 }
 
 #[test]

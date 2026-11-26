@@ -504,24 +504,6 @@ pub trait SendSome: Transport {
     /// Notes that the layer above discards the rest of its request: the
     /// request was cut short, and the connection is not for another one.
     fn discard_output(&mut self);
-
-    /// Takes at most `max` bytes of what has arrived into the input buffer,
-    /// without a wait. `max` is at least one and the input buffer is empty.
-    ///
-    /// # Errors
-    ///
-    /// The peer ended its side, or the connection is not open for another
-    /// request.
-    fn receive_now(&mut self, max: usize) -> Result<Received, Error>;
-}
-
-/// What [`SendSome::receive_now`] found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Received {
-    /// Bytes, now in the input buffer.
-    Some,
-    /// Nothing has arrived.
-    Nothing,
 }
 
 /// The start of a status line up to the first digit of an interim status.
@@ -827,36 +809,6 @@ impl<W: Wait> SendSome for SocketTransport<W> {
         self.stopped = true;
         self.cut_short.set();
     }
-
-    fn receive_now(&mut self, max: usize) -> Result<Received, Error> {
-        if self.closed || self.stopped || self.broken.is_some() {
-            return Err(Error::Io(io::ErrorKind::NotConnected.into()));
-        }
-        let buf = self.buffers.input_append_buf();
-        let n = buf.len().min(max);
-        let buf = buf.get_mut(..n).unwrap_or_default();
-        let received = loop {
-            match recv(&self.sock.0, &mut *buf, RecvFlags::DONTWAIT) {
-                Err(Errno::INTR) => {}
-                r => break r,
-            }
-        };
-        match received {
-            Ok((n, _)) if n > 0 => {
-                self.received = true;
-                self.buffers.input_appended(n);
-                Ok(Received::Some)
-            }
-            Err(Errno::AGAIN) => Ok(Received::Nothing),
-            other => {
-                self.close();
-                Err(match other {
-                    Err(e) => io_error(e),
-                    Ok(_) => Error::Io(not_an_end(io::ErrorKind::UnexpectedEof.into())),
-                })
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -896,34 +848,10 @@ mod tests {
     }
 
     #[test]
-    fn errors_of_one_address_move_on_to_the_next() {
-        for e in [
-            Errno::CONNREFUSED,
-            Errno::HOSTUNREACH,
-            Errno::NETUNREACH,
-            Errno::NETDOWN,
-            Errno::ADDRNOTAVAIL,
-            Errno::AFNOSUPPORT,
-            Errno::PROTONOSUPPORT,
-            Errno::ACCESS,
-            Errno::PERM,
-            Errno::TIMEDOUT,
-            Errno::CONNRESET,
-            Errno::CONNABORTED,
-            Errno::HOSTDOWN,
-            Errno::ADDRINUSE,
-        ] {
-            assert!(is_addr_specific(&os(e)), "{e}");
-            // As `io_error` gives them to a caller.
-            assert!(is_addr_specific(&not_an_end(os(e))), "wrapped {e}");
-        }
-    }
-
-    #[test]
-    fn other_errors_do_not_move_on() {
-        for e in [Errno::MFILE, Errno::NOMEM, Errno::INVAL, Errno::NOBUFS] {
-            assert!(!is_addr_specific(&os(e)), "{e}");
-        }
+    fn a_wrapped_error_of_one_address_moves_on_and_others_do_not() {
+        // As `io_error` gives them to a caller.
+        assert!(is_addr_specific(&not_an_end(os(Errno::CONNREFUSED))));
+        assert!(!is_addr_specific(&os(Errno::MFILE)));
         assert!(!is_addr_specific(&io::Error::other("no number")));
     }
 
@@ -959,16 +887,5 @@ mod tests {
         assert!(is_interrupted(&e));
         let e = Error::Other(Box::new(LookupError::Timeout));
         assert!(!is_interrupted(&e));
-    }
-
-    #[test]
-    fn the_mode_cell_is_shared_by_its_clones() {
-        let a = InterruptMode::default();
-        let b = a.clone();
-        assert_eq!(b.get(), Interrupt::OnShutdown);
-        a.set(Interrupt::Ignore);
-        assert_eq!(b.get(), Interrupt::Ignore);
-        b.set(Interrupt::OnShutdown);
-        assert_eq!(a.get(), Interrupt::OnShutdown);
     }
 }

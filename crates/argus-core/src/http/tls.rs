@@ -64,16 +64,14 @@ use std::sync::Arc;
 
 use rustls::pki_types::pem::{self, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use rustls::{
-    ClientConfig, ClientConnection, ProtocolVersion, RootCertStore, SupportedProtocolVersion,
-};
+use rustls::{ClientConfig, ClientConnection, RootCertStore, SupportedProtocolVersion};
 use ureq::unversioned::transport::time::{Duration as UDuration, Instant as UInstant};
 use ureq::unversioned::transport::{
     Buffers, ConnectionDetails, Connector, Either, LazyBuffers, NextTimeout, Transport,
 };
 use ureq::{Error, Timeout};
 
-use super::socket::{Received, SendSome, Sent, elapsed, is_interim, not_an_end};
+use super::socket::{SendSome, Sent, elapsed, is_interim, not_an_end};
 
 /// The oldest TLS version the client offers (`pg_argus.otlp_tls_min_version`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -626,11 +624,6 @@ impl<In: SendSome> Write for Stream<In> {
     }
 }
 
-/// The most that a look at an idle connection reads of session tickets and
-/// key updates: 16 KiB, where a ticket is mostly below 1 KiB. A connection on
-/// which more has arrived is not reused.
-const IDLE_INPUT: usize = 16 * 1024;
-
 /// A transport in TLS, over the transport of the connector before.
 ///
 /// After an error it is closed for good.
@@ -720,42 +713,6 @@ impl<In: SendSome> TlsTransport<In> {
             self.conn.reader().read(&mut [0_u8; 1]),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock
         ) && self.sock.records.whole()
-    }
-
-    /// Reads and processes what has arrived on an idle connection, without a
-    /// wait, and tells whether all of it was whole records of session tickets
-    /// and key updates. The answer to a key update goes with the next send:
-    /// rustls keeps it until then.
-    fn settle(&mut self) -> bool {
-        let mut left = IDLE_INPUT;
-        loop {
-            let waiting = self.sock.inner.buffers().input();
-            if waiting.is_empty() {
-                if left == 0 {
-                    return false;
-                }
-                match self.sock.inner.receive_now(left) {
-                    Ok(Received::Some) => continue,
-                    Ok(Received::Nothing) => return self.nothing_pending(),
-                    Err(_) => return false,
-                }
-            }
-            if waiting.len() > left {
-                return false;
-            }
-            // From the buffer, not through the `Read` of the stream, which
-            // can wait.
-            let n = match self.conn.read_tls(&mut &*waiting) {
-                Ok(n) if n > 0 => n,
-                _ => return false,
-            };
-            self.sock.records.feed(waiting.get(..n).unwrap_or_default());
-            self.sock.inner.buffers().input_consume(n);
-            left = left.saturating_sub(n);
-            if self.conn.process_new_packets().is_err() {
-                return false;
-            }
-        }
     }
 
     fn receive(&mut self) -> Result<bool, Error> {
@@ -867,30 +824,16 @@ impl<In: SendSome> Transport for TlsTransport<In> {
     /// part of a record. Anything there is not the answer to the next request,
     /// so the connection is not reused.
     ///
-    /// A TLS 1.3 server may send session tickets and key updates at any time.
-    /// They are read here, without a wait and at most 16 KiB a call, and do
-    /// not end the connection, with one exception: a record of which only a
-    /// part has arrived does, when the connection goes back to the pool as
-    /// when it is taken from it. What the rest will be cannot be known before
-    /// it can be decrypted, so it could be an answer that nobody asked for,
-    /// and the next request makes a handshake instead. A ticket in several
-    /// records of which some have arrived whole does not show, so the
-    /// connection stays open. That is safe: rustls takes no data before the
-    /// rest of the ticket, and fails the read otherwise.
-    ///
-    /// Before TLS 1.3 nothing is due on an idle connection, so any byte ends
-    /// it, also one of a `HelloRequest` or of a warning.
+    /// A TLS 1.3 server may send a session ticket or a key update after a
+    /// response: the connection then is not reused either, and the next
+    /// request makes a handshake, as ureq's own TLS transport does.
     fn is_open(&mut self) -> bool {
         if self.closed || self.stopped {
             return false;
         }
-        let open = if self.conn.protocol_version() == Some(ProtocolVersion::TLSv1_3) {
-            self.settle()
-        } else {
-            self.sock.inner.buffers().input().is_empty()
-                && self.sock.inner.is_open()
-                && self.nothing_pending()
-        };
+        let open = self.sock.inner.buffers().input().is_empty()
+            && self.sock.inner.is_open()
+            && self.nothing_pending();
         if !open {
             self.closed = true;
         }

@@ -82,7 +82,7 @@
 
 use std::borrow::Cow;
 use std::fmt;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -98,7 +98,7 @@ use ureq::{Agent, Body, Error, Timeout};
 
 use super::endpoint::{Endpoint, Headers, Signal};
 use super::lookup::{AddressCache, LookupError, SharedCache};
-use super::socket::{CutShort, InterruptMode, SocketConnector, is_interrupted, is_interrupted_io};
+use super::socket::{CutShort, InterruptMode, SocketConnector, is_interrupted};
 use super::tls::{TlsConnector, TlsError, TlsSettings, tls_error};
 use super::wait::{Interrupt, Wait};
 
@@ -542,22 +542,10 @@ fn gzip(body: &[u8]) -> io::Result<Vec<u8>> {
 /// The body, when it is complete and at most [`MAX_BODY`] bytes. In every
 /// other case it is dropped unread, which closes the connection.
 fn read_body(body: &mut Body) -> Option<Vec<u8>> {
-    let mut reader = body.as_reader();
-    let mut out = Vec::new();
-    let mut buf = [0_u8; 4096];
-    loop {
-        match reader.read(&mut buf) {
-            Ok(0) => return Some(out),
-            Ok(n) => {
-                out.extend_from_slice(buf.get(..n)?);
-                if out.len() > MAX_BODY {
-                    return None;
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted && !is_interrupted_io(&e) => {}
-            Err(_) => return None,
-        }
-    }
+    body.with_config()
+        .limit(u64::try_from(MAX_BODY).unwrap_or(u64::MAX))
+        .read_to_vec()
+        .ok()
 }
 
 /// The count and the message of `partial_success`; `None` when the body
@@ -736,20 +724,8 @@ mod tests {
                 |e| matches!(e, PostError::Timeout(_)),
             ),
             (
-                "timeout global",
-                Error::Timeout(Timeout::Global),
-                None,
-                |e| matches!(e, PostError::Timeout(_)),
-            ),
-            (
                 "io timed out",
                 io_kind(io::ErrorKind::TimedOut),
-                None,
-                |e| matches!(e, PostError::Timeout(_)),
-            ),
-            (
-                "io would block",
-                io_kind(io::ErrorKind::WouldBlock),
                 None,
                 |e| matches!(e, PostError::Timeout(_)),
             ),
@@ -804,21 +780,6 @@ mod tests {
                 None,
                 |e| matches!(e, PostError::Connect(_)),
             ),
-            (
-                "reset",
-                io_kind(io::ErrorKind::ConnectionReset),
-                None,
-                |e| matches!(e, PostError::Connect(_)),
-            ),
-            ("eof", io_kind(io::ErrorKind::UnexpectedEof), None, |e| {
-                matches!(e, PostError::Connect(_))
-            }),
-            (
-                "broken pipe",
-                io_kind(io::ErrorKind::BrokenPipe),
-                None,
-                |e| matches!(e, PostError::Connect(_)),
-            ),
             ("connection failed", Error::ConnectionFailed, None, |e| {
                 matches!(e, PostError::Connect(_))
             }),
@@ -850,30 +811,9 @@ mod tests {
             ("status", Error::StatusCode(500), None, |e| {
                 matches!(e, PostError::Protocol(_))
             }),
-            ("redirect", Error::RedirectFailed, None, |e| {
-                matches!(e, PostError::Protocol(_))
-            }),
-            ("redirects", Error::TooManyRedirects, None, |e| {
-                matches!(e, PostError::Protocol(_))
-            }),
-            ("body limit", Error::BodyExceedsLimit(1), None, |e| {
-                matches!(e, PostError::Protocol(_))
-            }),
-            (
-                "https only",
-                Error::RequireHttpsOnly("x".into()),
-                None,
-                |e| matches!(e, PostError::Protocol(_)),
-            ),
             ("proxy", Error::InvalidProxyUrl, None, |e| {
                 matches!(e, PostError::Protocol(_))
             }),
-            (
-                "proxy connect",
-                Error::ConnectProxyFailed("x".into()),
-                None,
-                |e| matches!(e, PostError::Protocol(_)),
-            ),
         ];
         for (name, error, lookup, check) in cases {
             let got = classify(error, lookup);

@@ -32,8 +32,8 @@ use argus_core::http::client::{
 use argus_core::http::endpoint::{Endpoint, Headers, Signal};
 use argus_core::http::lookup::{AddressCache, HostName, Lookup, LookupError};
 use argus_core::http::retry::{
-    Action, Backoff, Class, Failure, LeftPart, Leftover, Poster, Random, Reason, Request,
-    SendOutcome, Sender, State, Watch, Xorshift, classify, parse_retry_after,
+    Action, Backoff, Class, Failure, Jitter, LeftPart, Leftover, Poster, Random, Reason, Request,
+    SendOutcome, Sender, State, Watch, classify, parse_retry_after,
 };
 use argus_core::http::tls::TlsSettings;
 use argus_core::http::wait::{Interest, Interrupt, TestWait, Wait, Woken};
@@ -320,8 +320,7 @@ fn retry_after_as_an_rfc_850_date() {
     let d = "Sunday, 06-Nov-94 08:49:37 GMT";
     assert_eq!(parse_retry_after(d, AT - 90), Some(secs(90)));
     assert_eq!(parse_retry_after(d, AT + 90), Some(Duration::ZERO));
-    // A two-digit year that would be more than 50 years ahead is in the
-    // last century (section 5.6.7 of RFC 9110): in 2026, 94 is 1994.
+    // A two-digit year from 70 is of the last century: 94 is 1994.
     let now_2026 = 1_780_000_000;
     assert_eq!(parse_retry_after(d, now_2026), Some(Duration::ZERO));
     // And 30 is 2030.
@@ -427,21 +426,20 @@ fn the_factor_stays_in_its_range_whatever_the_source_says() {
 }
 
 #[test]
-fn the_xorshift_source_is_in_range_and_moves() {
-    for seed in [0, 1, u64::MAX, 0x2545_f491_4f6c_dd1d] {
-        let x = Xorshift::seeded(seed);
-        let mut seen = std::collections::BTreeSet::new();
-        for _ in 0..10_000 {
-            let u = x.unit();
-            assert!((0.0..1.0).contains(&u), "{u}");
-            seen.insert(u.to_bits());
-        }
-        assert!(seen.len() > 9_990, "{}", seen.len());
+fn the_jitter_is_in_range_and_moves() {
+    let x = Jitter::default();
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..10_000 {
+        let u = x.unit();
+        assert!((0.0..1.0).contains(&u), "{u}");
+        seen.insert(u.to_bits());
     }
-    let (a, b) = (Xorshift::seeded(1), Xorshift::seeded(2));
-    assert_ne!(a.unit().to_bits(), b.unit().to_bits());
-    let c = Xorshift::from_clock();
-    assert!((0.0..1.0).contains(&c.unit()));
+    assert!(seen.len() > 9_990, "{}", seen.len());
+    // Two sources, as two exporters have, differ.
+    assert_ne!(
+        Jitter::default().unit().to_bits(),
+        Jitter::default().unit().to_bits()
+    );
 }
 
 // ---- the scripted poster ----
@@ -2664,8 +2662,8 @@ fn end_to_end_a_shutdown_in_a_backoff_ends_it_within_20_ms() {
     assert!(best < within(ms(20)), "{best:?}");
 }
 
-// A clock far in the future must not overflow the date arithmetic: found by
-// fuzzing, which gives any u64 as the time.
+// A clock far in the future gives no overflow: found by fuzzing, which gives
+// any u64 as the time.
 #[test]
 fn retry_after_with_a_two_digit_year_survives_a_far_clock() {
     for now in [u64::MAX, u64::MAX / 2, 1 << 50, 400_000_000_000] {

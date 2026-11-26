@@ -29,8 +29,6 @@ const FRESH: Duration = Duration::from_secs(60);
 const FAILURE_MEMORY: Duration = Duration::from_secs(10);
 /// Previous addresses are used up to this age after a failure.
 const MAX_AGE: Duration = Duration::from_secs(3600);
-/// Hosts kept; the least recently used one is dropped beyond this.
-const MAX_HOSTS: usize = 16;
 /// Addresses kept per host, as many as ureq's resolver holds.
 const MAX_ADDRESSES: usize = 16;
 /// Longest host name in bytes (DNS limit in presentation form).
@@ -152,7 +150,8 @@ impl std::error::Error for LookupError {}
 /// [`super::getent::Getent`] implements it with `getent ahosts` in a child
 /// process.
 pub trait Lookup: fmt::Debug + Send + Sync + 'static {
-    /// Looks `host` up, taking at most `limit`.
+    /// Looks `host` up, taking at most `limit`: at least one address, each
+    /// once, in the order of the answer.
     ///
     /// # Errors
     ///
@@ -241,29 +240,19 @@ impl Entry {
     }
 }
 
-/// Hosts in order of use, the least recently used first.
+/// The one host that the cache knows: an exporter talks to one endpoint.
 #[derive(Debug, Default)]
 struct State {
-    entries: Vec<Entry>,
+    entry: Option<Entry>,
 }
 
 impl State {
-    /// The entry of `key`, made the most recently used. A new entry drops
-    /// the least recently used one when the cache is full.
-    ///
-    /// `None` cannot happen: the entry was pushed last.
-    fn touch(&mut self, key: &str) -> Option<&mut Entry> {
-        let entry = match self.entries.iter().position(|e| e.key == key) {
-            Some(i) => self.entries.remove(i),
-            None => {
-                if self.entries.len() >= MAX_HOSTS {
-                    self.entries.remove(0);
-                }
-                Entry::new(key.to_owned())
-            }
-        };
-        self.entries.push(entry);
-        self.entries.last_mut()
+    /// The entry of `key`; another host's entry is dropped for it.
+    fn touch(&mut self, key: &str) -> &mut Entry {
+        if self.entry.as_ref().is_some_and(|e| e.key != key) {
+            self.entry = None;
+        }
+        self.entry.get_or_insert_with(|| Entry::new(key.to_owned()))
     }
 }
 
@@ -283,9 +272,8 @@ impl State {
 ///   address.
 ///
 /// "For 60 s", "for 10 s" and "at most one hour" include their last
-/// instant. The cache holds at most 16 hosts, dropping the least recently
-/// used, and at most 16 addresses per host, in the order the lookup gave
-/// them. Host names that differ only in case share an entry. As a
+/// instant. The cache holds one host: a lookup of another one drops it.
+/// Host names that differ only in case share an entry. As a
 /// [`Resolver`], it never looks up an IP address.
 #[derive(Debug)]
 pub struct AddressCache {
@@ -352,7 +340,7 @@ impl AddressCache {
         let now = self.clock.now();
         let previous = {
             let mut state = lock(&self.state);
-            let entry = state.touch(&key).ok_or_else(state_lost)?;
+            let entry = state.touch(&key);
             let previous = entry.within(now, MAX_AGE);
             if self.wait.shutdown_requested() {
                 return previous.ok_or(LookupError::Shutdown);
@@ -376,14 +364,11 @@ impl AddressCache {
             None => limit,
         };
         // The lock is not held during the lookup.
-        let answer = self
-            .lookup
-            .lookup(host, limit)
-            .and_then(|found| clean(&found));
+        let answer = self.lookup.lookup(host, limit);
 
         let now = self.clock.now();
         let mut state = lock(&self.state);
-        let entry = state.touch(&key).ok_or_else(state_lost)?;
+        let entry = state.touch(&key);
         match answer {
             Ok(found) => {
                 entry.addresses.clone_from(&found);
@@ -510,26 +495,6 @@ impl Resolver for SharedCache {
     ) -> Result<ResolvedSocketAddrs, Error> {
         self.0.resolve(uri, config, timeout)
     }
-}
-
-/// Removes duplicates, keeps 16 and turns no address into `NotFound`.
-fn clean(found: &[IpAddr]) -> Result<Vec<IpAddr>, LookupError> {
-    let mut seen = HashSet::new();
-    let out: Vec<IpAddr> = found
-        .iter()
-        .copied()
-        .filter(|ip| seen.insert(*ip))
-        .take(MAX_ADDRESSES)
-        .collect();
-    if out.is_empty() {
-        Err(LookupError::NotFound)
-    } else {
-        Ok(out)
-    }
-}
-
-fn state_lost() -> LookupError {
-    LookupError::Failed("address cache lost its entry".to_owned())
 }
 
 /// Locks, ignoring poison: the data holds no invariant that a panic in
