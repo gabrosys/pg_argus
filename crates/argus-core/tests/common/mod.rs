@@ -380,6 +380,58 @@ pub const SEPARATOR: &str = "appendix D: U+2028 and U+2029 are refused";
 pub const MARK: &str = "appendix D: a byte order mark outside quoted and block text is refused";
 pub const ABSENT: &str = "appendix D: the line number of a left-out node";
 pub const NEXT_DOCUMENT: &str = "appendix D: the start of the document after the first";
+pub const ANCHOR_COLON: &str = "appendix D: an anchor or alias name that ends in : is refused";
+pub const PROPERTY_COLON: &str = "appendix D: a tag or an anchor before plain text that starts with : in a flow collection is refused";
+pub const AFTER_END: &str =
+    "appendix D: a directive after ... with no document after it is refused in some forms";
+pub const ENCODING: &str = "section 5 and appendix D: UTF-16, a control character, a noncharacter, U+2028 and U+2029 are refused anywhere in the file";
+
+/// Groups of documents of `yaml.json`, named by a prefix and a number, that
+/// the reader refuses, with the error when the group has one, without its
+/// line: where Go reads one, it is a difference that the design states.
+pub const READER_REFUSES_GROUPS: &[(&str, &str, &str)] = &[
+    ("edge/anchor_alias_key_", "", ANCHOR_COLON),
+    (
+        "edge/anchor_name_",
+        "invalid anchor or alias name",
+        ANCHOR_COLON,
+    ),
+    ("edge/bom_misplaced_", "", MARK),
+    ("edge/encoding_", "", ENCODING),
+    ("edge/encoding_far_", "", CONTROL),
+    (
+        "edge/property_colon_",
+        "plain scalar after an anchor or tag starts with \":\" in a flow collection",
+        PROPERTY_COLON,
+    ),
+];
+
+/// The group of [`READER_REFUSES_GROUPS`] that `name` belongs to: its error
+/// and its section.
+pub fn reader_group(name: &str) -> Option<(&'static str, &'static str)> {
+    READER_REFUSES_GROUPS
+        .iter()
+        .find_map(|&(prefix, error, section)| {
+            let number = name.strip_prefix(prefix)?;
+            (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+                .then_some((error, section))
+        })
+}
+
+/// Checks that the reader refused a document of a group: `None` when it did,
+/// with the error of the group if it has one, or what is wrong.
+pub fn group_refusal(error: &str, ours: Result<(), String>) -> Option<String> {
+    match ours {
+        Ok(()) => Some("read, the group is refused".to_owned()),
+        Err(e) => {
+            let text = e
+                .strip_prefix("line ")
+                .and_then(|rest| rest.split_once(": "))
+                .map_or(&*e, |(_, text)| text);
+            (!error.is_empty() && text != error).then(|| format!("refused with {e:?}"))
+        }
+    }
+}
 
 /// The documents of `yaml.json` that Go reads and CNPG decodes, and that the
 /// reader refuses: the error, and where the design states it.

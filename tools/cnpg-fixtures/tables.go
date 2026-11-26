@@ -110,29 +110,32 @@ type pathMatchRecord struct {
 
 func (r pathMatchRecord) key() string { return fmt.Sprintf("%q %q", r.Pattern, r.Name) }
 
+// pathPatterns are matched against each of pathNames.
+var pathPatterns = []string{
+	"", "*", "**", "***", "?", "??", "*?", "?*", "a", "abc", "ABC", "a*", "*a", "*c", "a*c", "a**c",
+	"a*b*c", "a?c", "a?", "?bc", "*b*", "app_*", "app_?", "app_[0-9]", "app_[0-9]*", "template[01]",
+	"postgres", "/", "*/", "/*", "a/b", "a/*", "*/b", "a*/b", "a?b", "a[/]b", "a[^x]b", "a[^/]b",
+	"*/*", "a*b?c*x", "a*b*c*d*e*/f", "[abc]", "[a-c]", "[c-a]", "[a-a]", "[^abc]", "[^a-c]", "[!abc]",
+	"[^]", "[]", "[]a]", "[^]a]", "[a", "[a-", "[a-]", "[-a]", "[-]", "[a-b-c]", "[^-]", "[x-]", "[-x]",
+	"[", "[^", "[^^]", "[^a^]", "[a^]", "[^bc", "a[", "a[b", "a[]", "ab[c]", "ab[b-d]", "ab[e-g]",
+	"ab[^c]", "ab[^b-d]", "ab[^e-g]", "[a-ζ]*", "[é]", "[^é]", "[a-é]", "é", "é*", "?é", "日*", "[日本]",
+	"\\", "a\\", "\\a", "\\*", "\\?", "\\[", "\\]", "\\\\", "a\\*", "a\\*b", "a\\?c", "[\\]a]", "[\\-x]",
+	"[x\\-]", "[\\-]", "[\\^a]", "[\\", "[\\]", "[a\\", "[a-\\", "[\\a-\\c]", "[a\\-c]", "[\\\\]",
+	"]", "a]", "]a", "^a", "a-c", "-", "*[", "*[a", "a*[", "a*[]", "a*[b-a]", "x*[", "*x[", "**[a-c]**",
+	"*\\", "a*\\", "*a*a*a*b", "[[]", "[[a]", "[a[]", "[a][b][c]", "[a-c]?[c]", "*.sql", "cnpg_*_total",
+	"a\nb", "a*\n", " ", "* ", "a b", "'a'", "%", "_", "a\x00", "[\x00]", "😀", "[😀-😂]", "[a-z0-9_]*",
+}
+
+var pathNames = []string{
+	"", "a", "b", "c", "A", "ab", "ac", "abc", "ABC", "abcd", "aabc", "abbc", "bc", "a/b", "/", "a/", "/a",
+	"a/b/c", "axb", "axbxcxdxexxx/f", "app_1", "app_a", "app_10", "template0", "template1", "postgres",
+	"-", "a-c", "x", "]", "]a", "[", "^", "\\", "*", "?", "a*", "a*b", "a?c", "a[", "a\\b", "é", "aé",
+	"α", "日本", "日", "😁", "a\nb", "a\n", " ", "a b", "'a'", "%", "_", "a\x00", "\x00", "aaaaaaaaab",
+	"aaaaaaaaaa", "test.sql", "cnpg_backends_total",
+}
+
 func pathMatchRecords() ([]record, error) {
-	patterns := []string{
-		"", "*", "**", "***", "?", "??", "*?", "?*", "a", "abc", "ABC", "a*", "*a", "*c", "a*c", "a**c",
-		"a*b*c", "a?c", "a?", "?bc", "*b*", "app_*", "app_?", "app_[0-9]", "app_[0-9]*", "template[01]",
-		"postgres", "/", "*/", "/*", "a/b", "a/*", "*/b", "a*/b", "a?b", "a[/]b", "a[^x]b", "a[^/]b",
-		"*/*", "a*b?c*x", "a*b*c*d*e*/f", "[abc]", "[a-c]", "[c-a]", "[a-a]", "[^abc]", "[^a-c]", "[!abc]",
-		"[^]", "[]", "[]a]", "[^]a]", "[a", "[a-", "[a-]", "[-a]", "[-]", "[a-b-c]", "[^-]", "[x-]", "[-x]",
-		"[", "[^", "[^^]", "[^a^]", "[a^]", "[^bc", "a[", "a[b", "a[]", "ab[c]", "ab[b-d]", "ab[e-g]",
-		"ab[^c]", "ab[^b-d]", "ab[^e-g]", "[a-ζ]*", "[é]", "[^é]", "[a-é]", "é", "é*", "?é", "日*", "[日本]",
-		"\\", "a\\", "\\a", "\\*", "\\?", "\\[", "\\]", "\\\\", "a\\*", "a\\*b", "a\\?c", "[\\]a]", "[\\-x]",
-		"[x\\-]", "[\\-]", "[\\^a]", "[\\", "[\\]", "[a\\", "[a-\\", "[\\a-\\c]", "[a\\-c]", "[\\\\]",
-		"]", "a]", "]a", "^a", "a-c", "-", "*[", "*[a", "a*[", "a*[]", "a*[b-a]", "x*[", "*x[", "**[a-c]**",
-		"*\\", "a*\\", "*a*a*a*b", "[[]", "[[a]", "[a[]", "[a][b][c]", "[a-c]?[c]", "*.sql", "cnpg_*_total",
-		"a\nb", "a*\n", " ", "* ", "a b", "'a'", "%", "_", "a\x00", "[\x00]", "😀", "[😀-😂]", "[a-z0-9_]*",
-	}
-	names := []string{
-		"", "a", "b", "c", "A", "ab", "ac", "abc", "ABC", "abcd", "aabc", "abbc", "bc", "a/b", "/", "a/", "/a",
-		"a/b/c", "axb", "axbxcxdxexxx/f", "app_1", "app_a", "app_10", "template0", "template1", "postgres",
-		"-", "a-c", "x", "]", "]a", "[", "^", "\\", "*", "?", "a*", "a*b", "a?c", "a[", "a\\b", "é", "aé",
-		"α", "日本", "日", "😁", "a\nb", "a\n", " ", "a b", "'a'", "%", "_", "a\x00", "\x00", "aaaaaaaaab",
-		"aaaaaaaaaa", "test.sql", "cnpg_backends_total",
-	}
-	return pathMatches(patterns, names)
+	return pathMatches(pathPatterns, pathNames)
 }
 
 // pathMatches gives a row per pattern and name, and one row with an empty name

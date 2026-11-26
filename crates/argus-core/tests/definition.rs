@@ -20,7 +20,10 @@ use argus_core::definition::{
     Column, Query, QueryFile, Usage, Warning, WarningKind, merge, parse_file,
 };
 use argus_core::yaml::events;
-use common::{DEPTH, NODES, READER_REFUSES, input, on_small_stack, within, yaml_documents};
+use common::{
+    DEPTH, NODES, READER_REFUSES, group_refusal, input, on_small_stack, reader_group, within,
+    yaml_documents,
+};
 
 /// How pg_argus differs from CNPG on a document.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -241,9 +244,9 @@ fn compare(d: &Document, ours: &Result<QueryFile, String>) -> String {
 #[test]
 fn definitions_match_go() {
     let documents = documents();
-    assert_eq!(documents.len(), 2947, "fixture size changed");
+    assert_eq!(documents.len(), 3868, "fixture size changed");
     let known = known();
-    let (mut accepted, mut refused, mut differing, mut cache_seconds) = (0, 0, 0, 0);
+    let (mut accepted, mut refused, mut differing, mut cache_seconds, mut groups) = (0, 0, 0, 0, 0);
     let mut report = String::new();
     for d in &documents {
         match d.result {
@@ -259,7 +262,22 @@ fn definitions_match_go() {
                 let without = parse_file(&without_cache_seconds(d)).unwrap();
                 format!("{:?}", Difference::Accepted(without.queries.len()))
             }
-            None => "same".to_owned(),
+            None => match reader_group(&d.name) {
+                Some((error, _)) => {
+                    if let Some(wrong) =
+                        group_refusal(error, ours.as_ref().map(|_| ()).map_err(Clone::clone))
+                    {
+                        writeln!(report, "{}: {wrong}", d.name).unwrap();
+                    }
+                    groups += usize::from(found != "same");
+                    if d.result.is_ok() {
+                        found.clone()
+                    } else {
+                        "same".to_owned()
+                    }
+                }
+                None => "same".to_owned(),
+            },
         };
         if found != "same" {
             differing += 1;
@@ -274,9 +292,13 @@ fn definitions_match_go() {
         }
     }
     assert!(report.is_empty(), "{report}");
-    assert_eq!(accepted, 1460, "documents that CNPG accepts");
-    assert_eq!(refused, 1487, "documents that CNPG refuses");
-    assert_eq!(differing, known.len() + cache_seconds, "differences");
+    assert_eq!(accepted, 1612, "documents that CNPG accepts");
+    assert_eq!(refused, 2256, "documents that CNPG refuses");
+    assert_eq!(
+        differing,
+        known.len() + cache_seconds + groups,
+        "differences"
+    );
     assert_eq!(
         cache_seconds, CACHE_SECONDS_COUNT,
         "refused for cache_seconds only"
@@ -284,7 +306,7 @@ fn definitions_match_go() {
 }
 
 /// The documents that CNPG refuses for `cache_seconds` only.
-const CACHE_SECONDS_COUNT: usize = 35;
+const CACHE_SECONDS_COUNT: usize = 46;
 
 /// Whether CNPG refuses the document for `cache_seconds` only: a value there,
 /// or errors that each are a value that is not a `uint64`. Section 6.1 states
@@ -293,6 +315,7 @@ const CACHE_SECONDS_COUNT: usize = 35;
 fn refused_for_cache_seconds(d: &Document) -> bool {
     d.result.as_ref().is_err_and(|errors| {
         d.name.starts_with("scalar/cache_seconds/")
+            || d.name.starts_with("edge/cache_seconds_value_")
             || errors.iter().all(|e| e.ends_with(" into uint64"))
     })
 }
@@ -353,8 +376,13 @@ fn accepted_files_read_as_without_cache_seconds() {
         );
     }
     // The ones without a fixture: `edge/cache_seconds_bad_merge`,
-    // `edge/cache_seconds_bad_two` and `edge/cache_seconds_bad_only`.
-    assert_eq!((recorded, own), (32, 3), "references of the stripped texts");
+    // `edge/cache_seconds_bad_two`, `edge/cache_seconds_bad_only` and the 11
+    // of `edge/cache_seconds_value_*` that CNPG refuses.
+    assert_eq!(
+        (recorded, own),
+        (32, 14),
+        "references of the stripped texts"
+    );
     let d = documents
         .iter()
         .find(|d| d.name == "edge/alias_ratio_above_99")
@@ -394,7 +422,7 @@ fn warnings_of_the_fixtures() {
             assert!((1..=lines).contains(&usize::try_from(w.line()).unwrap()));
         }
     }
-    assert_eq!((warnings, unmapped), (295, 293));
+    assert_eq!((warnings, unmapped), (347, 345));
 }
 
 fn file(input: &str) -> QueryFile {
@@ -503,196 +531,6 @@ fn a_file_without_queries() {
     assert_eq!(query("a:\n", "a"), Query::default());
 }
 
-#[test]
-fn booleans_are_those_of_go() {
-    for text in [
-        "true",
-        "True",
-        "TRUE",
-        "y",
-        "Y",
-        "yes",
-        "Yes",
-        "YES",
-        "on",
-        "On",
-        "ON",
-        "\"yes\"",
-        "'on'",
-        "\"y\"",
-        "!!str yes",
-        "!!bool true",
-        "!!bool \"true\"",
-        "! \"yes\"",
-    ] {
-        assert!(
-            query(&format!("a: {{primary: {text}}}"), "a").primary,
-            "{text}"
-        );
-    }
-    for text in [
-        "false",
-        "False",
-        "FALSE",
-        "n",
-        "N",
-        "no",
-        "No",
-        "NO",
-        "off",
-        "Off",
-        "OFF",
-        "\"no\"",
-        "~",
-        "",
-        "null",
-        "<<",
-        "!!merge x",
-    ] {
-        assert!(
-            !query(&format!("a: {{primary: {text}}}"), "a").primary,
-            "{text}"
-        );
-    }
-    for text in [
-        "\"true\"",
-        "'false'",
-        "!!str true",
-        "1",
-        "0",
-        "yEs",
-        "t",
-        "1.0",
-        "[]",
-        "{}",
-        "foo",
-        "!foo yes",
-        "! yes",
-        "!!binary eWVz",
-        "!!bool yes",
-        "!!bool \"yes\"",
-        "2001-01-01",
-    ] {
-        error_text(&format!("a: {{primary: {text}}}"));
-    }
-}
-
-#[test]
-fn numbers_are_those_of_go() {
-    let value = |text: &str| mapping(&format!("{{metric_mapping: {{k: {text}}}}}"));
-    for (text, number) in [
-        ("1", 1.0),
-        ("+1", 1.0),
-        ("-1", -1.0),
-        ("0x1F", 31.0),
-        ("0X1f", 31.0),
-        ("-0x10", -16.0),
-        ("0o17", 15.0),
-        ("017", 15.0),
-        ("0b101", 5.0),
-        // Not octal, so a float.
-        ("018", 18.0),
-        ("00.5", 0.5),
-        ("1_000", 1000.0),
-        ("1__0", 10.0),
-        ("1_", 1.0),
-        ("0x_1_0", 16.0),
-        ("1_0.5", 10.5),
-        (".5", 0.5),
-        (".5_0", 0.5),
-        ("-._5", -0.5),
-        ("5.", 5.0),
-        ("+.5", 0.5),
-        ("1e3", 1000.0),
-        ("1E+3", 1000.0),
-        ("1e-400", 0.0),
-        ("-0", -0.0),
-        ("-0.0", -0.0),
-        ("-00", 0.0),
-        ("-0x0", 0.0),
-        ("-0.00", -0.0),
-        ("9223372036854775807", 9_223_372_036_854_775_807.0),
-        ("18446744073709551615", 18_446_744_073_709_551_615.0),
-        ("18446744073709551616", 18_446_744_073_709_551_616.0),
-        ("-9223372036854775808", -9_223_372_036_854_775_808.0),
-        ("-9223372036854775809", -9_223_372_036_854_775_809.0),
-        ("+18446744073709551615", 18_446_744_073_709_551_615.0),
-        ("0xFFFFFFFFFFFFFFFF", 18_446_744_073_709_551_615.0),
-        (".inf", f64::INFINITY),
-        ("+.INF", f64::INFINITY),
-        ("-.Inf", f64::NEG_INFINITY),
-        ("!!float 1", 1.0),
-        ("!!float 0x10", 16.0),
-        ("!!float \"1.5\"", 1.5),
-        ("!!int \"1\"", 1.0),
-        ("~", 0.0),
-        ("", 0.0),
-        ("!!null ~", 0.0),
-    ] {
-        let found = value(text);
-        assert_eq!(found.len(), 1, "{text}");
-        assert_eq!(found[0].1.to_bits(), number.to_bits(), "{text}");
-    }
-    for text in [".nan", ".NaN", ".NAN"] {
-        assert!(value(text)[0].1.is_nan(), "{text}");
-    }
-    // A merge key as a value is nothing, and the entry is left out.
-    assert!(value("<<").is_empty());
-    for text in [
-        "\"1\"",
-        "'1.5'",
-        "!!str 1",
-        "true",
-        "x",
-        "1e400",
-        "-1e400",
-        ".iNf",
-        ".nAn",
-        "+.nan",
-        "inf",
-        "NaN",
-        "0x",
-        "0o18",
-        "0b2",
-        "0x1p-2",
-        "0x1.8",
-        "0xFFFFFFFFFFFFFFFFF",
-        "-0xFFFFFFFFFFFFFFFF",
-        ".",
-        "-",
-        "+",
-        "--1",
-        "++1",
-        "1e",
-        "1e+",
-        ".e1",
-        "1.2.3",
-        "1:30",
-        "._5",
-        ".5_",
-        "_1",
-        "1 2",
-        "2001-01-01",
-        "!!int 1.0",
-        "!!int x",
-        "!!float x",
-        "!!int ~",
-        "!!float \"\"",
-        "!!null 1",
-        "!!timestamp 1",
-        "!foo 1",
-        "! 1",
-        "!!binary MQ==",
-        "[1]",
-        "{a: 1}",
-        "\u{661}",
-    ] {
-        error_text(&format!(
-            "q:\n  metrics: [c: {{metric_mapping: {{k: {text}}}}}]\n"
-        ));
-    }
-}
-
 /// `unstated`: section 6.3 states this difference for the values of a result,
 /// and nothing states it for the numbers of a file. Go reads a number of more
 /// than 800 digits before the point as a power of ten too small.
@@ -704,40 +542,10 @@ fn a_number_of_more_than_800_digits_is_read_correctly() {
     assert_ne!(value.to_bits(), 0x61b7_a3cd_b9a7_75e7, "Go's value");
 }
 
+/// The text of `edge/text_*` and `edge/usage_*` is compared with Go; these
+/// are the errors of pg_argus.
 #[test]
 fn text_is_taken_as_written() {
-    let name = |text: &str| {
-        query(&format!("a:\n  name: {text}\n"), "a")
-            .name
-            .to_string()
-    };
-    for (text, expected) in [
-        ("1", "1"),
-        ("0x1F", "0x1F"),
-        ("1.50", "1.50"),
-        (".inf", ".inf"),
-        ("true", "true"),
-        ("yes", "yes"),
-        ("2001-01-01", "2001-01-01"),
-        ("<<", "<<"),
-        ("!!merge x", "x"),
-        ("!foo x", "x"),
-        ("! 1", "1"),
-        ("!!seq x", "x"),
-        ("\"~\"", "~"),
-        ("!!str ~", "~"),
-        ("!!str", ""),
-        ("~", ""),
-        ("!!null \"\"", ""),
-        ("!!binary aGk=", "hi"),
-        ("!!binary \"aG\\nk=\"", "hi"),
-        ("!!binary AA==", "\0"),
-        ("\"a\\0b\"", "a\0b"),
-        ("!!timestamp 2001-01-01", "2001-01-01"),
-        ("!!bool true", "true"),
-    ] {
-        assert_eq!(name(text), expected, "{text}");
-    }
     for (text, message) in [
         ("[]", "expected text for \"name\", found a list"),
         ("{}", "expected text for \"name\", found a mapping"),
@@ -754,78 +562,6 @@ fn text_is_taken_as_written() {
             error_text(&format!("a:\n  name: {text}\n")),
             format!("line 2: {message}")
         );
-    }
-    // A usage is a type of its own, which takes no unknown tag and no merge key.
-    assert_eq!(
-        columns("[c: {usage: !!str GAUGE}]")[0].usage,
-        Some(Usage::Gauge)
-    );
-    assert_eq!(
-        columns("[c: {usage: !!binary R0FVR0U=}]")[0].usage,
-        Some(Usage::Gauge)
-    );
-    assert_eq!(columns("[c: {usage: !!merge GAUGE}]")[0].usage, None);
-    for text in ["!foo GAUGE", "! GAUGE", "!!seq GAUGE", "[GAUGE]"] {
-        error_text(&format!("q: {{metrics: [c: {{usage: {text}}}]}}"));
-    }
-    // `pg_version` is ignored, but it is text.
-    assert_eq!(columns("[c: {pg_version: '<10'}]").len(), 1);
-    error_text("q: {metrics: [c: {pg_version: []}]}");
-}
-
-#[test]
-fn explicit_timestamps_are_those_of_go() {
-    for (text, valid) in [
-        ("2001-01-01", true),
-        ("2001-1-1", true),
-        ("2000-02-29", true),
-        ("2001-02-29", false),
-        ("1900-02-29", false),
-        ("0000-02-29", true),
-        ("2001-04-31", false),
-        ("2001-04-30", true),
-        ("2001-12-31", true),
-        ("2001-13-01", false),
-        ("2001-00-01", false),
-        ("2001-01-00", false),
-        ("2001-012-1", false),
-        ("201-01-01", false),
-        ("20010-01-01", false),
-        ("2001-01-01 ", false),
-        ("2001-01-01T00:00:00Z", true),
-        ("2001-01-01t0:0:0Z", true),
-        ("2001-01-01T00:00:00z", false),
-        ("2001-01-01T00:00:00", false),
-        ("2001-01-01T00:00Z", false),
-        ("2001-01-01T24:00:00Z", false),
-        ("2001-01-01T23:60:00Z", false),
-        ("2001-01-01T23:59:60Z", false),
-        ("2001-01-01T23:59:59.123456789123Z", true),
-        ("2001-01-01T23:59:59,5Z", true),
-        ("2001-01-01T23:59:59.Z", false),
-        ("2001-01-01T23:59:59+02:00", true),
-        ("2001-01-01T23:59:59-24:60", true),
-        ("2001-01-01T23:59:59+25:00", false),
-        ("2001-01-01T23:59:59+00:61", false),
-        ("2001-01-01T23:59:59+0200", false),
-        ("2001-01-01T23:59:59+2:00", false),
-        ("2001-01-01T23:59:59+02:00x", false),
-        ("2001-01-01 23:59:59", true),
-        ("2001-01-01   3:9:9.5", true),
-        ("2001-01-01 23:59:59Z", false),
-        ("2001-01-01 23:59:59.", false),
-        ("2001-01-01 23:59:59 ", false),
-        ("2001-01-01 23:59:59.x", false),
-        ("2001-12-14 21:59:43.10 -5", false),
-        ("2001-01-01 23:59", false),
-        ("2001-01-01T 23:59:59Z", false),
-        ("2001-01-01é", false),
-        ("x", false),
-        ("2001", false),
-        ("", false),
-    ] {
-        let input = format!("a: {{name: !!timestamp '{text}'}}");
-        assert_eq!(parse_file(input.as_bytes()).is_ok(), valid, "{text}");
     }
 }
 
@@ -986,71 +722,6 @@ fn a_usage_that_is_unknown_gives_a_warning() {
             "x".repeat(40)
         )]
     );
-}
-
-#[test]
-fn target_databases_are_a_list_of_text() {
-    let databases = |body: &str| -> Vec<String> {
-        let q = query(&format!("a:\n  target_databases: {body}\n"), "a");
-        q.target_databases.iter().map(|d| d.to_string()).collect()
-    };
-    assert_eq!(
-        databases("[1, true, ~, 1.50, \"x\", yes, <<]"),
-        ["1", "true", "1.50", "x", "yes", "<<"]
-    );
-    for body in ["", "~", "[]", "[~]", "<<"] {
-        assert!(databases(body).is_empty(), "{body}");
-    }
-    for body in ["x", "\"*\"", "{x: y}", "[[x]]", "[{}]"] {
-        error_text(&format!("a:\n  target_databases: {body}\n"));
-    }
-}
-
-#[test]
-fn cache_seconds_is_not_read() {
-    for value in [
-        "30",
-        "30s",
-        "-1",
-        "~",
-        "",
-        "x",
-        "true",
-        "1.5",
-        "[1]",
-        "{a: 1, a: 2}",
-        "!!int x",
-        "!!binary '*'",
-        "{<<: 1}",
-        "!foo x",
-    ] {
-        let q = query(&format!("a:\n  cache_seconds: {value}\n  name: n\n"), "a");
-        assert_eq!(&*q.name, "n", "{value}");
-    }
-    // It is still a key, which is there once.
-    error_text("a: {cache_seconds: 1, cache_seconds: 1}");
-    error_text("a: {name: &c cache_seconds, cache_seconds: 1, *c : 1}");
-    // No other error hides behind it.
-    error_text("a: {cache_seconds: 30s, primary: 1}");
-}
-
-#[test]
-fn unknown_keys_are_ignored() {
-    let input = "a:\n  foo: {x: 1, x: 2}\n  bar: !!int x\n  Query: q\n  baz: {<<: 1}\n  name: n\n  \
-                 metrics: [c: {foo: [[]], usage: GAUGE}]\n";
-    let q = query(input, "a");
-    assert_eq!((&*q.name, &*q.sql, q.columns.len()), ("n", "", 1));
-    assert!(warnings(input).is_empty());
-    // The key itself is read.
-    for input in [
-        "a: {foo: 1, foo: 2}",
-        "a: {!!int foo: 1}",
-        "a: {!!binary '*': 1}",
-        "a: {[foo]: 1}",
-        "a: {? {foo: bar} : 1}",
-    ] {
-        error_text(input);
-    }
 }
 
 /// The order of errors that the documentation of the module states.
@@ -1347,7 +1018,7 @@ fn error_messages_follow_the_style_guide() {
             None => assert_eq!(text, "UTF-16 is not supported", "{}", d.name),
         }
     }
-    assert_eq!(seen, 1518);
+    assert_eq!(seen, 2282);
     let long = "é".repeat(100);
     assert_eq!(
         error_text(&format!("a: {{primary: {long}}}")),

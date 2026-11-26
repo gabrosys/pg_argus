@@ -17,8 +17,9 @@ mod common;
 
 use argus_core::yaml::{Event, Node, events, parse};
 use common::{
-    ABSENT, BINARY, BLOCK_SCALAR, DEPTH, KEY, READER_REFUSES, TAB, input, on_small_stack,
-    thread_cpu, within, yaml_documents,
+    ABSENT, AFTER_END, ANCHOR_COLON, BINARY, BLOCK_SCALAR, DEPTH, KEY, READER_REFUSES, TAB,
+    VERSION, group_refusal, input, on_small_stack, reader_group, thread_cpu, within,
+    yaml_documents,
 };
 
 /// How the reader differs from Go on a document.
@@ -36,6 +37,26 @@ use Difference::{Lines, Refused};
 /// [`READER_REFUSES`], with what differs and where the specification states
 /// it.
 const KNOWN_DIFFERENCES: &[(&str, Difference, &str)] = &[
+    (
+        "edge/anchor_graphic_3a_3",
+        Refused("line 1: invalid anchor or alias name"),
+        ANCHOR_COLON,
+    ),
+    (
+        "edge/directive_26",
+        Refused("line 3: %YAML directive is not 1.1"),
+        VERSION,
+    ),
+    (
+        "edge/directive_32",
+        Refused("line 3: %YAML directive is not 1.1"),
+        AFTER_END,
+    ),
+    (
+        "edge/directive_34",
+        Refused("line 4: expected the start of a document"),
+        AFTER_END,
+    ),
     (
         "edge/deep_block_and_flow",
         Refused("line 1: collections are nested deeper than 255 levels"),
@@ -293,7 +314,7 @@ fn check_targets(name: &str, events: &[Event]) {
 #[test]
 fn tree_matches_go() {
     let documents = documents();
-    assert_eq!(documents.len(), 2947, "fixture size changed");
+    assert_eq!(documents.len(), 3868, "fixture size changed");
     let known: BTreeMap<&str, Difference> = READER_REFUSES
         .iter()
         .map(|&(name, error, _)| (name, Refused(error)))
@@ -336,9 +357,23 @@ fn tree_matches_go() {
                 format!("event {at}: Go {:?}, ours {:?}", go.get(at), ours.get(at))
             }
         };
-        let expected = known
-            .get(&*d.name)
-            .map_or("same".to_owned(), |difference| format!("{difference:?}"));
+        let expected = match (known.get(&*d.name), reader_group(&d.name)) {
+            (Some(difference), _) => format!("{difference:?}"),
+            (None, Some((error, _))) => {
+                if let Some(wrong) = group_refusal(
+                    error,
+                    ours.as_ref().map(|_| ()).map_err(ToString::to_string),
+                ) {
+                    writeln!(report, "{}: {wrong}", d.name).unwrap();
+                }
+                if d.tree.is_some() {
+                    found.clone()
+                } else {
+                    "same".to_owned()
+                }
+            }
+            (None, None) => "same".to_owned(),
+        };
         if found != "same" {
             differing += 1;
         }
@@ -352,9 +387,9 @@ fn tree_matches_go() {
         }
     }
     assert!(report.is_empty(), "{report}");
-    assert_eq!(go_errors, 299, "documents that Go refuses");
-    assert_eq!(go_empty, 14, "empty documents");
-    assert_eq!(differing, 97, "differences");
+    assert_eq!(go_errors, 414, "documents that Go refuses");
+    assert_eq!(go_empty, 24, "empty documents");
+    assert_eq!(differing, 178, "differences");
 }
 
 fn error_text(input: &[u8]) -> String {
@@ -399,55 +434,10 @@ fn root(input: &str) -> Node {
         .unwrap()
 }
 
+/// The directives of `edge/directive_*` are compared with Go; these are the
+/// errors of the reader.
 #[test]
 fn directives() {
-    for input in [
-        "%YAML 1.1\n---\na: b\n",
-        "%YAML 1.01\n---\na: b\n",
-        "%TAG !e! tag:example.com,2000:\n---\na: !e!x b\n",
-        "# %FOO\n---\na: b\n",
-        "a: |\n  %FOO\n",
-        "a\n%FOO\n",
-        "---\n|\n%FOO\n",
-        "\"a\n%FOO\"\n",
-        // Directives after `...` that no document follows.
-        "a: b\n...\n%YAML 1.1\n",
-        "a: b\n...\n%YAML 1.1",
-        "a: b\n...\n%TAG ! x\n",
-        "a: b\n... # x\n# y\n%TAG ! x\n%YAML 1.1 # z\n\n",
-        "a: b\n...\n%TAG ! x\n%TAG !b! y\n%FOO\n",
-        // The `%YAML` directive of a third document is not read.
-        "a: b\n---\n...\n%YAML 1.2\n---\nc: d\n",
-    ] {
-        assert!(parse(input.as_bytes()).is_ok(), "{input:?}");
-    }
-    for input in [
-        "%YAML 1.2\n---\na: b\n",
-        "%YAML 1.0\n---\na: b\n",
-        "%YAML 2.0\n---\na: b\n",
-        "%YAML 1.1\n%YAML 1.1\n---\na: b\n",
-        "%FOO\n---\na: b\n",
-        "%FOO bar\n---\na: b\n",
-        "%yaml 1.1\n---\na: b\n",
-        "%YAML1.1\n---\na: b\n",
-        "% YAML 1.1\n---\na: b\n",
-        "# x\r%FOO\r---\ra: b\r",
-        "\u{feff}%FOO\n---\na: b\n",
-        "a: b\n...\n%YAML 1.2\n---\nc: d\n",
-        "a: b\n...\n%FOO\n---\nc: d\n",
-        "a: b\n... # x\n# y\n\n%FOO\n---\nc: d\n",
-        "a: b\n---\n...\n%FOO\n---\nc: d\n",
-        "a: b\n%FOO\n---\nc: d\n",
-        "a: b\n%YAML 1.1\n---\nc: d\n",
-        "a: b\n...\n%YAML 1.2\n",
-        "a: b\n...\n%FOO\n",
-        "a: b\n...\n%TAG ! x\nfoo\n",
-        "a: b\n...\n%TAG ! x\n%FOO\n",
-        "a: b\n%YAML 1.1\n",
-        "%YAML 1.1\n",
-    ] {
-        error_text(input.as_bytes());
-    }
     assert_eq!(
         error_text(b"# x\n%YAML 1.2\n# %YAML\n---\na: b\n"),
         "line 2: %YAML directive is not 1.1"
@@ -458,95 +448,10 @@ fn directives() {
     );
 }
 
-#[test]
-fn only_the_first_document_is_read() {
-    let first = root("a: b\n");
-    for input in [
-        "a: b\n---\nc: d\n",
-        "a: b\n---\n",
-        "a: b\n...\n",
-        "a: b\n...\n...\n",
-        "a: b\n...\nc: d\n",
-        "a: b\n...\n# c\n%YAML 1.1\n---\nc: d\n",
-        // Beyond the start of the second document nothing is read: the rule
-        // on directives covers the prefixes of the first two documents.
-        "a: b\n---\nc: d\n  e: [\n",
-        "a: b\n---\nc: *nope\n",
-        "a: b\n---\n? &é c\n",
-        "a: b\n---\nc: &é d\n",
-        "a: b\n---\n- &é d\n",
-        "a: b\n...\n---\n&a &é c: d\n",
-        "a: b\n...\n---\n? &é c\n",
-        "a: b\n--- [a, &é c: d]\n",
-        "a: b\n--- [? &é c]\n",
-        "a: b\n--- [: &é c]\n",
-        "a: b\n--- [[&é c]: d]\n",
-        "a: b\n---\n[[&é c]]: d\n",
-        "a: b\n...\n---\n[&é c]: d\n",
-        "a: b\n...\n---\n{&é c: d}\n",
-        "a: b\n---\nc: d\n...\n%FOO\n---\ne: f\n",
-    ] {
-        assert_eq!(root(input), first, "{input:?}");
-    }
-    for input in [
-        "{a: b}\nc: d\n",
-        "{a: b} {c: d}\n",
-        "'a'\nb\n",
-        "a: b\n... c: d\n",
-        "a: b\n---\n@x\n",
-        "a: b\n---\n\"\\ud83d\\ude00\"\n",
-        "a: b\n---\n\"x\" \"\\uD83D\"\n",
-        "a: b\n---\n\"\\ud83d\\ude00\": c\n",
-        "a: b\n---\n...\n\"\\ud83d\\ude00\": c\n",
-        "a: b\n...\n---\n\"\\ud83d\\ude00\": c\n",
-        "a: b\n--- [\"\\ud83d\\ude00\": c]\n",
-    ] {
-        error_text(input.as_bytes());
-    }
-    for input in ["", "\n", "# x\n", "\u{feff}", "...\n"] {
-        assert_eq!(parse(input.as_bytes()), Ok(None), "{input:?}");
-    }
-    assert!(scalar(&root("---\n")).is_empty());
-}
-
+/// The inputs of `edge/encoding_*` are compared with Go; these are the
+/// errors of the reader.
 #[test]
 fn encodings_and_control_characters() {
-    let good = root("a: b\n");
-    assert_eq!(root("\u{feff}a: b\n"), good);
-    for input in [
-        &b"a: \xff\n"[..],
-        b"# \xc3\n",
-        b"a: b\n---\nc: \xff\n",
-        b"a: \xed\xa0\x80\n",
-        b"\xff\xfea\0:\0 \0b\0",
-        b"\xfe\xff\0a\0:\0 \0b",
-        b"\xff\xfe",
-        b"a\0:\0 \0b\0",
-        b"a: b\0",
-        b"a: \x01\n",
-        b"# \x1b\n",
-        b"a: \"\x07\"\n",
-        b"a: b\n---\nc: d\n\x01",
-        b"a: \x7f\n",
-        "a: \u{80}\n".as_bytes(),
-        "a: \u{85}\n".as_bytes(),
-        "a: \u{9f}\n".as_bytes(),
-        "a: \u{fffe}\n".as_bytes(),
-        "a: \u{ffff}\n".as_bytes(),
-        "a: \u{2028}\n".as_bytes(),
-        "a: |\n  x\u{2029}\n".as_bytes(),
-        "# \u{2028}\n".as_bytes(),
-        "a: b\n---\nc: d\n---\n\u{2029}".as_bytes(),
-    ] {
-        error_text(input);
-    }
-    // Beyond the part of a later document that is read.
-    let mut far = b"a: b\n---\nc: d\n".to_vec();
-    far.extend(std::iter::repeat_n(b"e\n", 5_000).flatten());
-    assert!(parse(&far).is_ok());
-    far.push(1);
-    error_text(&far);
-
     assert_eq!(error_text(b"a: b\nc: \xff\n"), "line 2: invalid UTF-8");
     assert_eq!(
         error_text(b"a: b\r\n\x01"),
@@ -658,319 +563,49 @@ fn alias_chain_is_limited_after_expansion() {
     }
 }
 
+/// The names of `edge/anchor_*` are compared with Go; this is the error of
+/// the reader.
 #[test]
 fn anchor_names_are_those_of_go() {
-    let error = "invalid anchor or alias name";
-    for input in [
-        // Go: the name ends before the colons, which stay for what follows.
-        "&a: x",
-        "&a: x\n",
-        "? &a: x\n",
-        "a: &b: c\n",
-        "- &a: [x]\n",
-        "- &a:b: x\n",
-        "- &a:: x\n",
-        "- &a:\n",
-        "[&a:, b]",
-        "- &a:é x\n",
-        "- &a::é x\n",
-        "- &a:b:é x\n",
-        // Go: an error.
-        "- &: x\n",
-        "- &:: x\n",
-        "- &é x\n",
-        "- &:é x\n",
-        "- &aé x\n",
-        "- &a\u{a0}b x\n",
-        "- &a😀\n",
-        "é: &a x\nb: &é y\n",
-        "a: b\n---\n&é c\n",
-        "a: b\n---\n*aé\n",
-        "a: b\n---\n&: c\n",
-        "a: b\n---\n&:é c\n",
-        "[&a[]]",
-        "{a: &b{}}",
-        "a: b\n---\n[&a[]]\n",
-        "a: b\n---\n*a{}\n",
-        "a: b\n---\n&a[]\n",
-        "a: b\n---\n&a\u{feff} c\n",
-        // Go scans an implicit key before it knows that it is one.
-        "a: b\n---\n&aé c: d\n",
-        "a: b\n---\n*aé : d\n",
-        "a: b\n---\n&a\u{feff}: d\n",
-        "a: b\n---\n!t &é c: d\n",
-        "a: b\n---\n[&é c]: d\n",
-        "a: b\n--- {&é c: d}\n",
-        "a: b\n--- [&é c: d]\n",
-        "a: b\n...\n---\n&é c: d\n",
-    ] {
-        let text = error_text(input.as_bytes());
-        assert!(text.ends_with(error), "{input:?}: {text}");
-    }
-    // Go: an alias key or an error. No anchor has the name of these aliases.
-    for input in [
-        "x: &a k\n*a: v\n",
-        "x: &a k\ny: {*a:, b}\n",
-        "- &a x\n- *a:\n",
-        "- &a x\n- *a:é\n",
-        "- &a x\n- [*a:é]\n",
-        "- &a x\n- *aé\n",
-    ] {
-        error_text(input.as_bytes());
-    }
-    // Go's names have any ASCII character that is printable, but no flow
-    // indicator, and a colon where a name character follows.
-    let graphic: Vec<char> = ('!'..='~').filter(|c| !",[]{}".contains(*c)).collect();
-    assert_eq!(graphic.len(), 89);
-    for c in graphic {
-        for name in [format!("{c}x"), format!("x{c}y"), format!("x:{c}y")] {
-            let tree = root(&format!("- &{name} v\n- *{name}\n"));
-            assert_eq!(alias(&items(&tree)[1]), Some((&*name, 2)), "{name}");
-        }
-        let last = format!("x{c}");
-        let input = format!("- &{last} v\n- *{last}\n");
-        assert_eq!(parse(input.as_bytes()).is_ok(), c != ':', "{last}");
-    }
-    for input in [
-        "- &:a x\n- *:a\n",
-        "x: &a k\n*a : v\n",
-        "- &a::b x\n- *a::b\n",
-    ] {
-        assert!(parse(input.as_bytes()).is_ok(), "{input:?}");
-    }
-    // Go reads the names `x` here, in the tokens after the first document.
-    for input in ["a: b\n---\n&x: c\n", "a: b\n---\n&x:é c\n"] {
-        assert_eq!(root(input), root("a: b\n"), "{input:?}");
-    }
+    assert_eq!(error_text(b"&a: x"), "line 1: invalid anchor or alias name");
 }
 
+/// The inputs of `edge/property_colon_*` are compared with Go; this is the
+/// error of the reader.
 #[test]
 fn a_colon_after_a_property_in_a_flow_collection_is_refused() {
-    let error =
-        "line 1: plain scalar after an anchor or tag starts with \":\" in a flow collection";
-    for input in [
-        // Go: a mapping, whose key is the empty node with the property.
-        "[!!str :x]",
-        "[!foo :x]",
-        "[! :x]",
-        "[!<!x> :y]",
-        "[&a :x]",
-        "[!!str &a :x]",
-        "[&a !!str :x]",
-        "[!!str ::1/128]",
-        "[!!str :x y]",
-        "{!!str :x}",
-        "{? !!str :x}",
-        "a: [!!str :x]",
-        "{a: [!!str :x]}",
-        "[{a: b}, [c], !!str :x]",
-        // Go: an error.
-        "{b: !!str :x}",
-        "{b: &a :x}",
-        "{!!str :x: y}",
-        "{&a :x: y}",
-        "{? !!str :x : y}",
-        "[a: !!str :x]",
-        "[!!str\n:x]",
-        "[!!str # c\n :x]",
-    ] {
-        assert_eq!(
-            error_text(input.as_bytes()).replace("line 2", "line 1"),
-            error,
-            "{input:?}"
-        );
-    }
-    // Go reads these as the reader does.
-    for (input, text) in [
-        ("[:x]", ":x"),
-        ("[a, :x]", "a"),
-        ("[!!str a:x]", "a:x"),
-        ("[!!str \":x\"]", ":x"),
-        ("[!!str ':x']", ":x"),
-        ("[!!str a, :x]", "a"),
-        ("- !!str :x", ":x"),
-        ("- &a :x", ":x"),
-        ("- [a]\n- !!str :x", ":x"),
-        ("- {a: b}\n- !!str :x", ":x"),
-        ("- [[a], {b: c}]\n- !!str :x", ":x"),
-    ] {
-        let tree = root(input);
-        let found = items(&tree)
-            .iter()
-            .any(|node| matches!(node, Node::Scalar { value, .. } if **value == *text));
-        assert!(found, "{input:?}: {tree:?}");
-    }
-    for input in [
-        "{:x}",
-        "{a: :x}",
-        "{a: b, :x: c}",
-        "!!str :x",
-        "a: !!str :x",
-        "!!str :x: y",
-        "a: [b]\nc: !!str :x",
-        // The property belongs to an empty key, as for Go.
-        "[!!str : x]",
-        "[!!str :, a]",
-        "{!!str : x}",
-    ] {
-        assert!(parse(input.as_bytes()).is_ok(), "{input:?}");
-    }
+    assert_eq!(
+        error_text(b"[!!str :x]"),
+        "line 1: plain scalar after an anchor or tag starts with \":\" in a flow collection"
+    );
 }
 
+/// The inputs of `edge/plain_comment_*` are compared with Go; this is the
+/// error of the reader, at the line of the comment.
 #[test]
 fn a_comment_inside_plain_text_is_refused() {
     for (input, line) in [
         ("a: x\n\t# c\n  y", 2),
-        ("a: x\n\t#\n  y", 2),
-        ("a: x\n\t \t# c\n  y", 2),
         ("a: x\n\n\t# c\n\n  y", 3),
-        ("a: x\n\t# c\n\t# d\n  y", 2),
-        ("a: x\n  y\n\t# c\n  z", 3),
-        ("a: x\n\t# - y\n  - z", 2),
-        ("a: x\r\t# c\r  y", 2),
-        ("a: x\r\n\t# c\r\n  y", 2),
-        ("- x\n\t# c\n  y", 2),
-        ("a:\n- x\n\t# c\n  y", 3),
-        ("a:\n  b: x\n \t# c\n     y", 3),
-        ("? x\n\t# c\n  y\n: z", 2),
-        ("a: &b !t x\n\t# c\n  y", 2),
         ("a: [x\n\t# c\n  y]", 2),
-        ("a: [x\n\t# c\n :y]", 2),
-        ("a: {x: y\n\t# c\n z}", 2),
-        ("a: {x y\n\t# c\n  z: w}", 2),
-        // The parser refuses these itself.
         ("a: x # c\n  y", 1),
-        ("a: x\t# c\n  y", 1),
     ] {
-        let text = error_text(input.as_bytes());
         assert_eq!(
-            text,
+            error_text(input.as_bytes()),
             format!("line {line}: comment inside a scalar"),
             "{input:?}"
         );
     }
-    // The text ends before the comment, and more text cannot follow.
-    for input in [
-        "a: x\n  # c\n  y",
-        "a: x\n \t# c\n  y",
-        "a: x\n# c\n  y",
-        "a: x\n\t# c\n  # d\n  y",
-        "a: [x # c\n  y]",
-        "x\n\t# c\n y",
-    ] {
-        error_text(input.as_bytes());
-    }
-    // A comment after the text, and a `#` that is text.
-    for (input, text) in [
-        ("a: x\n\t# c\n", "x"),
-        ("a: x\n\t# c", "x"),
-        ("a: x\n\t# c\nb: y", "x"),
-        ("a: x\n\t# c\n...\n", "x"),
-        ("a: x\n  y\n\t# c\n\t# d\n\nb: z", "x y"),
-        ("a:\n\t# c\n  x", "x"),
-        ("a: !t\n\t# c\n  x", "x"),
-        ("a: x#c\n  y#d\n  -#z", "x#c y#d -#z"),
-        ("a: x\n\t\n  y#", "x\ny#"),
-        ("a: \"x\n\t# c\n  y\"", "x # c y"),
-        ("a: 'x\n  # c\n  y'", "x # c y"),
-        ("a: |\n  x\n  \t# c\n  y", "x\n\t# c\ny"),
-        ("a: >\n  x\n  # c\n  y", "x # c y"),
-    ] {
-        assert_eq!(scalar(&entries(&root(input))[0].1), text, "{input:?}");
-    }
-    for input in [
-        "a: [x\n\t# c\n ]",
-        "a: [x\n\t# c\n , y]",
-        "a: {x\n\t# c\n : y}",
-        "a:\n- x\n\t# c\n- y",
-    ] {
-        let tree = root(input);
-        assert_eq!(entries(&tree).len(), 1, "{input:?}");
-    }
 }
 
+/// The inputs of `edge/bom_*` are compared with Go; this is the error of the
+/// reader.
 #[test]
 fn a_byte_order_mark_is_at_the_start_or_in_quoted_or_block_text() {
-    for input in [
-        // Go: the text "\u{feff}", which is no query file.
-        "\u{feff}\u{feff}\u{feff}",
-        "\n\u{feff}",
-        "# c\n\u{feff}",
-        "\u{feff}\n\u{feff}",
-        "...\n\u{feff}",
-        // Go: the key "\u{feff}a", or "\u{feff}c".
-        "\n\u{feff}a: b",
-        "\u{feff}\u{feff}\u{feff}a: b",
-        " \u{feff}a: b",
-        "---\n\u{feff}a: b",
-        "a: b\n\u{feff}c: d",
-        "{\u{feff}a: b}",
-        "a\u{feff}: b",
-        // Go: a part of plain text.
-        "a: x\u{feff}y",
-        "a: \u{feff}b",
-        "a: x\n  \u{feff}y",
-        "[a\u{feff}]",
-        "- \u{feff}\n- a",
-        "a:\u{feff} b",
-        "---\u{feff}\na",
-        // Go: ignored, or not read.
-        "# c\u{feff}\na: b",
-        "a: b\n# \u{feff}",
-        "a: # \u{feff}\n  b",
-        "a: | # \u{feff}\n  b",
-        "a: \"b\" # \u{feff}\nc: d",
-        "a: | # \u{feff}",
-        "a: | # \u{feff}\n",
-        "a: |+ # \u{feff}\n\n",
-        "a: | # \u{feff}\n# c\nb: c",
-        "a: |\n  x\u{feff}\n# \u{feff}\n",
-        "a: |\n  x\u{feff}\n\n # \u{feff}\nb: c\n",
-        "a: \"x\u{feff}\" # \u{feff}\n",
-        "a: b\n... #\u{feff}\n",
-        "a: b\n...\n\u{feff}",
-        "a: b\n...\n\u{feff}c: d",
-        "a: b\n...\n\u{feff}---\nc: d",
-        "a: b\n...\n%TAG ! x\n# \u{feff}\n",
-        "%YAML 1.1 #\u{feff}\n---\na",
-        // Go: an error.
-        "a: &x\u{feff} y",
-        "a: b\n\u{feff}",
-        "{a: b}\n\u{feff}",
-        "%YAML 1.1\n\u{feff}---\na",
-        "a: |\u{feff}\n  x",
-    ] {
-        error_text(input.as_bytes());
-    }
     assert_eq!(
         error_text("a: b\nc: 'd'\n\u{feff}e: f\n".as_bytes()),
         "line 3: byte order mark is not at the start of the file"
     );
-    // Go reads these as the reader does.
-    for (input, value) in [
-        ("\u{feff}a: b", "b"),
-        ("\u{feff}\u{feff}a: b", "b"),
-        ("\u{feff}---\na: b", "b"),
-        ("\u{feff}%YAML 1.1\n---\na: b", "b"),
-        ("a: \"x\u{feff}\"", "x\u{feff}"),
-        ("a: \"x\n  \u{feff}y\"", "x \u{feff}y"),
-        ("a: '\u{feff}'", "\u{feff}"),
-        ("a: |\n  x\u{feff}\n", "x\u{feff}\n"),
-        ("a: |\n  \u{feff}x\n", "\u{feff}x\n"),
-        ("a: |\n\n  \u{feff}x\n", "\n\u{feff}x\n"),
-        ("a: >\n  x\n  \u{feff}y\n", "x \u{feff}y\n"),
-        ("a: \"\\uFEFF\"", "\u{feff}"),
-        // Beyond the start of the second document nothing is read.
-        ("a: b\n---\nc: \"\u{feff}\"", "b"),
-        ("a: b\n---\n- c\n- d\n- \u{feff}", "b"),
-    ] {
-        assert_eq!(scalar(&entries(&root(input))[0].1), value, "{input:?}");
-    }
-    let key = root("\"\u{feff}a\": b");
-    assert_eq!(scalar(&entries(&key)[0].0), "\u{feff}a");
-    for input in ["\u{feff}", "\u{feff}\u{feff}", "\u{feff}# c\n"] {
-        assert_eq!(parse(input.as_bytes()), Ok(None), "{input:?}");
-    }
 }
 
 #[test]
@@ -1408,7 +1043,7 @@ fn every_document_parses_or_fails_as_its_events() {
             "edge/merge_self",
         ]
     );
-    assert_eq!((none, some), (13, 2543));
+    assert_eq!((none, some), (23, 3258));
 }
 
 #[test]
@@ -1455,5 +1090,5 @@ fn error_messages_follow_the_style_guide() {
             d.name
         );
     }
-    assert_eq!(errors, 382);
+    assert_eq!(errors, 578);
 }
