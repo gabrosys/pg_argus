@@ -1,11 +1,5 @@
-//! The deadlines of a collector (design section 3.3).
-//!
-//! PostgreSQL's own timers compare wall-clock times, so a clock set back
-//! postpones them, and the database lock that `InitPostgres` waits for has no
-//! timeout of its own by default. The launcher therefore ends a collector
-//! from outside at two deadlines on `CLOCK_MONOTONIC`: one for the
-//! connection, counted from the start, and one for the run, counted from the
-//! connection.
+//! The deadlines of a collector (design section 3.3), on `CLOCK_MONOTONIC`:
+//! PostgreSQL's timers compare wall-clock times, and a clock set back postpones them.
 
 use std::time::Duration;
 
@@ -49,10 +43,8 @@ impl Deadlines {
         }
     }
 
-    /// The deadline that applies, and its point, for a collector seen
-    /// started at `started` and marked connected at `connected`. None before
-    /// either: a collector that has not started has no deadline. A point
-    /// beyond the clock's range saturates at its end.
+    /// The deadline that applies, and its point; none for a collector that has
+    /// not started.
     #[must_use]
     pub fn next(&self, started: Option<Mono>, connected: Option<Mono>) -> Option<(Phase, Mono)> {
         match (started, connected) {

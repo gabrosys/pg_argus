@@ -1,20 +1,5 @@
-//! The fingerprint of a compiled query (design section 6.5).
-//!
-//! SHA-256 over a canonical encoding. Every field is a tag byte, the length
-//! of its bytes as a `u64` in little-endian order, and the bytes, so that
-//! two splits of the same text give different input. The width holds any
-//! length, so the encoding is injective for every input. The fields come in a
-//! fixed order: namespace, SQL, predicate, primary flag, the number of
-//! definitions, then each one in the order of the file with its name, usage,
-//! rename, description, the pairs of its mapping sorted by key (for
-//! `MAPPEDMETRIC` only) and its exclusion flag. A definition that a later one
-//! replaces is part of it, because what it leaves behind (the other names of
-//! a histogram, the list of labels) depends on it. A column without a known
-//! usage is not: it changes nothing.
-//!
-//! The version range, the target databases and the interval are not part of
-//! it, and neither is anything that does not change what a run does or
-//! exports.
+//! The fingerprint of a compiled query (design section 6.5). Each field has
+//! its tag and length, so that two splits of the same text differ.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

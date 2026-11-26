@@ -1,10 +1,4 @@
 //! Host names and their addresses (design section 9.1).
-//!
-//! A lookup runs `getent ahosts` in a child process that the exporter can
-//! kill ([`super::getent`]). This module holds what needs no process: the
-//! host name check, the parser of `getent`'s output, and [`AddressCache`],
-//! which keeps the addresses per host, decides when a lookup starts and which
-//! limit it gets, and plugs into ureq as its [`Resolver`].
 
 use std::collections::HashSet;
 use std::fmt;
@@ -63,18 +57,11 @@ impl fmt::Display for HostError {
 impl std::error::Error for HostError {}
 
 /// A host name that is safe to pass to `getent` as an argument.
-///
-/// It has 1 to 253 bytes, only ASCII letters, digits, `-`, `.` and `_`, does
-/// not start with `-`, and may end with a dot. The text is kept as given.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct HostName(String);
 
 impl HostName {
     /// Checks `s` and keeps it.
-    ///
-    /// # Errors
-    ///
-    /// Returns the [`HostError`] of the first rule that `s` breaks.
     pub fn parse(s: &str) -> Result<Self, HostError> {
         if s.is_empty() {
             return Err(HostError::Empty);
@@ -146,17 +133,9 @@ impl fmt::Display for LookupError {
 impl std::error::Error for LookupError {}
 
 /// Finds the addresses of a host name.
-///
-/// [`super::getent::Getent`] implements it with `getent ahosts` in a child
-/// process.
 pub trait Lookup: fmt::Debug + Send + Sync + 'static {
-    /// Looks `host` up, taking at most `limit`: at least one address, each
-    /// once, in the order of the answer.
-    ///
-    /// # Errors
-    ///
-    /// See [`LookupError`]. An implementation returns [`LookupError::Shutdown`]
-    /// when a shutdown ends the lookup.
+    /// Looks `host` up, taking at most `limit`. A shutdown that ends it is
+    /// [`LookupError::Shutdown`].
     fn lookup(&self, host: &HostName, limit: Duration) -> Result<Vec<IpAddr>, LookupError>;
 }
 
@@ -166,20 +145,8 @@ impl<L: Lookup + ?Sized> Lookup for Arc<L> {
     }
 }
 
-/// Reads the output of `getent ahosts <host>`.
-///
-/// Each line is `address  STREAM|DGRAM|RAW  name`, and the same address
-/// appears once per socket type. The result holds each address once, in the
-/// order of first appearance. An IPv4-mapped IPv6 address (`::ffff:a.b.c.d`)
-/// becomes the IPv4 address. A line that does not fit that form is skipped,
-/// including an IPv6 address with a `%scope`: `std::net::IpAddr` cannot hold
-/// a scope, and a scoped link-local address is no use to a remote endpoint.
-///
-/// The caller limits the size of `out` (64 KiB).
-///
-/// # Errors
-///
-/// [`LookupError::Failed`] when no line holds an address.
+/// Reads the output of `getent ahosts <host>`. A scoped IPv6 address is
+/// skipped: `IpAddr` cannot hold a scope.
 pub fn parse_getent(out: &[u8]) -> Result<Vec<IpAddr>, LookupError> {
     let mut seen = HashSet::new();
     let mut found = Vec::new();
@@ -256,25 +223,8 @@ impl State {
     }
 }
 
-/// Addresses per host, kept for 60 s, with the failures of lookups
-/// remembered (design section 9.1).
-///
-/// - Within 60 s of a successful lookup the addresses are used and no lookup
-///   starts.
-/// - A failed lookup is remembered for 10 s. In that time no lookup starts:
-///   the previous addresses are used when they are at most one hour old,
-///   else the failure is returned again.
-/// - After a shutdown (see [`Wait::shutdown_requested`]) no lookup starts and
-///   the previous addresses are used under the same one-hour rule.
-/// - A lookup gets the time left in the attempt as its limit, and at most a
-///   quarter of the OTLP timeout when previous addresses of that age exist,
-///   so that a slow name server leaves most of the attempt to a cached
-///   address.
-///
-/// "For 60 s", "for 10 s" and "at most one hour" include their last
-/// instant. The cache holds one host: a lookup of another one drops it.
-/// Host names that differ only in case share an entry. As a
-/// [`Resolver`], it never looks up an IP address.
+/// Addresses per host, with the failures of lookups remembered (design
+/// section 9.1).
 #[derive(Debug)]
 pub struct AddressCache {
     lookup: Box<dyn Lookup>,
@@ -306,9 +256,8 @@ impl AddressCache {
         }
     }
 
-    /// Sets `pg_argus.otlp_timeout` anew. A client that is rebuilt after a
-    /// change of the setting keeps this cache, so that it keeps the
-    /// addresses it has, and sets the new timeout on it.
+    /// Sets `pg_argus.otlp_timeout` anew, so that a rebuilt client keeps the
+    /// addresses of this cache.
     pub fn set_otlp_timeout(&self, otlp_timeout: Duration) {
         self.otlp_timeout
             .store(nanos(otlp_timeout), Ordering::Relaxed);
@@ -318,23 +267,15 @@ impl AddressCache {
         Duration::from_nanos(self.otlp_timeout.load(Ordering::Relaxed))
     }
 
-    /// The error of the last [`Resolver::resolve`] call, or `None` when it
-    /// succeeded. ureq reports a lookup that ended in shutdown as an
-    /// `Error::Other` that holds a [`LookupError`], and the others as
-    /// `HostNotFound` or `Timeout`; this gives the kind of every one.
+    /// The error of the last [`Resolver::resolve`] call: ureq reports the kinds
+    /// of lookup failure alike.
     #[must_use]
     pub fn last_error(&self) -> Option<LookupError> {
         lock(&self.last_error).clone()
     }
 
-    /// The addresses of `host`: from the cache, or from a lookup taking at
-    /// most `limit` (less with previous addresses, see the type's
-    /// documentation).
-    ///
-    /// # Errors
-    ///
-    /// The [`LookupError`] of the lookup, or the one remembered, when no
-    /// previous address can stand in for it.
+    /// The addresses of `host`, from the cache or from a lookup taking at most
+    /// `limit`.
     pub fn addresses(&self, host: &HostName, limit: Duration) -> Result<Vec<IpAddr>, LookupError> {
         let key = host.key();
         let now = self.clock.now();
@@ -463,12 +404,8 @@ fn nanos(d: Duration) -> u64 {
     u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// An [`AddressCache`] shared with the caller, as a ureq [`Resolver`].
-///
-/// An agent takes its resolver by value, so a cache that is the resolver
-/// cannot be asked for [`AddressCache::last_error`] or given a new timeout
-/// afterwards. The caller keeps the [`Arc`], and the agent gets a clone of
-/// this handle.
+/// An [`AddressCache`] shared with the caller, as a ureq [`Resolver`]: an
+/// agent takes its resolver by value.
 #[derive(Debug, Clone)]
 pub struct SharedCache(Arc<AddressCache>);
 

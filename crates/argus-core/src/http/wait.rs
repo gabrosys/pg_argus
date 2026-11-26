@@ -1,10 +1,5 @@
 //! Waiting on a descriptor and the shutdown signal (design sections 2 and
-//! 9.1).
-//!
-//! The transport, the name lookup and the retry loop wait through [`Wait`],
-//! never by blocking. Phase 2 implements it on PostgreSQL's latch
-//! (`WaitLatchOrSocket` with `WL_EXIT_ON_PM_DEATH`); this crate links no
-//! PostgreSQL, so tests use [`TestWait`].
+//! 9.1). This crate links no PostgreSQL, so tests use [`TestWait`].
 
 use std::io;
 use std::os::fd::BorrowedFd;
@@ -20,21 +15,16 @@ pub enum Interest {
     Write,
     /// Readable or writable.
     ReadWrite,
-    /// No descriptor event: the wait ends only at the timeout or a
-    /// shutdown, and the descriptor, hangup and error included, is ignored.
-    /// `WaitLatchOrSocket` adds the socket to its wait set only when a
-    /// `WL_SOCKET_*` bit is set (`backend/storage/ipc/latch.c`, PostgreSQL
-    /// 16 to 19: `if (wakeEvents & WL_SOCKET_MASK)`), and an event mask of
-    /// none is what this variant maps to.
+    /// No descriptor event, as `WaitLatchOrSocket` adds no socket without a
+    /// `WL_SOCKET_*` bit (latch.c, PostgreSQL 16 to 19).
     None,
 }
 
 /// Why a wait ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Woken {
-    /// The descriptor is ready for the interest. Hangup and error count as
-    /// ready, so the next read or write reports them. Never returned for
-    /// [`Interest::None`].
+    /// The descriptor is ready; hangup and error count as ready, so the next
+    /// read or write reports them.
     Ready,
     /// The timeout has passed on the monotonic clock.
     TimedOut,
@@ -47,56 +37,15 @@ pub enum Woken {
 pub enum Interrupt {
     /// A pending shutdown ends the wait with [`Woken::Shutdown`].
     OnShutdown,
-    /// A pending shutdown is ignored: the wait runs to readiness or the
-    /// timeout. Used to reap a child after SIGKILL and for the last send
-    /// after SIGTERM (design section 9.1).
+    /// A pending shutdown is ignored: for the reap after SIGKILL and the last
+    /// send after SIGTERM (design section 9.1).
     Ignore,
 }
 
-/// Waits for a descriptor, a timeout or a shutdown.
-///
-/// Contract of [`Wait::wait`]:
-///
-/// - It returns [`Woken::Ready`] when `fd` is ready for `interest`; hangup
-///   and error count as ready. With [`Interest::None`] the descriptor is
-///   ignored, as `WaitLatchOrSocket` ignores a socket without a `WL_SOCKET_*`
-///   bit.
-/// - It returns [`Woken::TimedOut`] only when `timeout` has passed on the
-///   monotonic clock.
-/// - With [`Interrupt::OnShutdown`] it returns [`Woken::Shutdown`] when a
-///   shutdown is pending on entry or arrives during the wait. A pending
-///   shutdown wins over a ready descriptor on every return, also when both
-///   are found by the same wake.
-/// - A wake without a shutdown, for example a reload, resets the latch and
-///   the wait goes on for the time that is left. A wait therefore consumes
-///   wakes meant for others, so phase 2 rechecks its state before each
-///   main-loop wait. The postmaster's death does not return; the
-///   implementation exits the process.
-/// - With [`Interrupt::Ignore`] a pending shutdown never ends the wait early
-///   and never makes it spin.
-/// - A zero timeout polls once. A timeout too long for the clock is waited
-///   as far as the clock goes, without overflow.
-/// - `fd` may be `None`: a pure wait for the timeout or a shutdown.
-/// - An interrupted system call is retried inside.
-///
-/// Notes for implementers. PostgreSQL waits in whole milliseconds: the
-/// `timeout` of `WaitLatchOrSocket` is a `long` between 0 and `INT_MAX`
-/// (`Assert(timeout >= 0 && timeout <= INT_MAX)` in `WaitEventSetWait`,
-/// `backend/storage/ipc/latch.c` and `waiteventset.c`). An implementation
-/// rounds the time left up to whole milliseconds (never down, which would
-/// return early or spin on a sub-millisecond rest), clamps it to `INT_MAX`
-/// and loops until the monotonic deadline has passed. The first call waits
-/// the whole requested timeout, rounded up: the time spent before it, between
-/// reading the clock and calling, is not taken off, or a 1 µs wait would
-/// become a 0 ms poll. A caller therefore cannot count on a wait finer than
-/// 1 ms.
+/// Waits for a descriptor, a timeout or a shutdown. A wake without a
+/// shutdown is consumed, so a caller rechecks its state before each wait.
 pub trait Wait: std::fmt::Debug + Send + Sync + 'static {
-    /// Waits as described in the trait documentation.
-    ///
-    /// # Errors
-    ///
-    /// Returns the error of the underlying wait, for example an invalid
-    /// descriptor.
+    /// Waits for `fd`, `timeout` or a shutdown.
     fn wait(
         &self,
         fd: Option<BorrowedFd<'_>>,
@@ -147,14 +96,8 @@ mod test_wait {
     /// clamps; the wait loops for the rest.
     const MAX_MS: u128 = i32::MAX as u128;
 
-    /// A [`Wait`] on `poll`, with a socket pair as its latch.
-    ///
-    /// Available with the `test-support` feature. It waits in whole
-    /// milliseconds rounded up, as PostgreSQL does, and ignores the
-    /// descriptor for [`Interest::None`]. [`TestWait::wake`] and
-    /// [`TestWait::request_shutdown`] may be called from another thread,
-    /// which is how tests play the signal handler. Threads are allowed in
-    /// test support only: no pg_argus process runs one (design S2).
+    /// A [`Wait`] on `poll`, with a socket pair as its latch. Its methods may be
+    /// called from another thread, which is how tests play the signal handler.
     #[derive(Debug)]
     pub struct TestWait {
         /// Read end of the latch; only `wait` drains it.
@@ -168,10 +111,6 @@ mod test_wait {
 
     impl TestWait {
         /// Creates a wait with no wake and no shutdown pending.
-        ///
-        /// # Errors
-        ///
-        /// Returns the error of the socket pair.
         pub fn new() -> io::Result<Self> {
             let (rx, tx) = UnixStream::pair()?;
             rx.set_nonblocking(true)?;
@@ -199,18 +138,14 @@ mod test_wait {
             self.wake();
         }
 
-        /// Marks a shutdown pending without setting the latch: a signal
-        /// handler that has set its flag and not yet reached `SetLatch`.
-        /// A test uses it to reach the ordering that `request_shutdown`
-        /// hides.
+        /// A signal handler that has set its flag and not yet reached `SetLatch`:
+        /// the ordering that `request_shutdown` hides.
         pub fn set_shutdown_without_wake(&self) {
             self.shutdown.store(true, Ordering::SeqCst);
         }
 
-        /// How many resets a wait has made: each time it found the latch
-        /// set it emptied it and counted once, however many
-        /// [`TestWait::wake`] calls came before. A return of
-        /// [`Woken::Shutdown`] on entry resets nothing and counts nothing.
+        /// How many resets a wait has made, however many [`TestWait::wake`] calls
+        /// came before each.
         #[must_use]
         pub fn wakes(&self) -> u64 {
             self.wakes.load(Ordering::SeqCst)

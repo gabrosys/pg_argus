@@ -52,12 +52,8 @@ pub(crate) enum PairError {
     Value(PercentError),
 }
 
-/// Reads `key=value` pairs separated by commas. Blanks around a key and a
-/// value are trimmed and a value is percent-decoded; a value may hold `=`. A
-/// list that is empty or only blanks gives no pair. `key` checks each trimmed
-/// key before its value is decoded, and `value` each decoded value. The
-/// first element that is refused refuses the list; `error` makes the error of
-/// its number, counted from 1.
+/// Reads `key=value` pairs separated by commas, as the headers and the
+/// resource attributes share them; `error` gets the number of the element.
 pub(crate) fn parse_pairs<E>(
     list: &str,
     error: impl Fn(usize, PairError) -> E,

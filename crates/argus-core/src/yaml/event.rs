@@ -22,11 +22,6 @@ const CORE_PREFIX: &str = "tag:yaml.org,2002:";
 const TOKENS_AFTER_FIRST_DOCUMENT: usize = 2;
 
 /// One step of a walk over the tree of a document, with aliases unexpanded.
-///
-/// The line of a node is that of its first property (anchor or tag), or else
-/// of its text; a node that the document leaves out has the line of what is
-/// before or after it. A tag is there when the document states it, in the
-/// short form (`!!int`) where there is one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     /// A scalar.
@@ -77,13 +72,8 @@ pub struct Alias {
     pub line: u32,
 }
 
-/// Reads the events of the first document of `input`. There are none when the
-/// input has no document.
-///
-/// # Errors
-///
-/// Returns an error when the input is not a file that pg_argus reads (design
-/// section 5), also when the reason is after the first document.
+/// Reads the events of the first document of `input`; the whole input is
+/// checked, also after the first document.
 pub fn events(input: &[u8]) -> Result<Vec<Event>, YamlError> {
     let text = check_text(input)?;
     let mut reader = Reader::new(text);
@@ -91,10 +81,8 @@ pub fn events(input: &[u8]) -> Result<Vec<Event>, YamlError> {
     Ok(reader.events)
 }
 
-/// Checks that `input` is UTF-8 with the characters that a file may contain.
-///
 /// The whole input is checked, so that it does not depend on how far the
-/// parser reads. The parser also takes a NUL for the end of the input.
+/// parser reads; the parser also takes a NUL for the end of the input.
 fn check_text(input: &[u8]) -> Result<&str, YamlError> {
     if input.starts_with(b"\xff\xfe") || input.starts_with(b"\xfe\xff") {
         return Err(YamlError::new(None, Reason::Utf16));
@@ -113,9 +101,8 @@ fn check_text(input: &[u8]) -> Result<&str, YamlError> {
     }
 }
 
-/// Tells whether a file may contain `c`: not a control character, apart from
-/// the tab and the line breaks, not one of the two noncharacters that YAML
-/// excludes, and not a separator that Go reads as a line break.
+/// Go reads two of the separators allowed here as line breaks, so they are
+/// refused.
 fn is_allowed(c: char) -> bool {
     matches!(c, '\t' | '\n' | '\r')
         || !(c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{fffe}' | '\u{ffff}'))
@@ -398,11 +385,8 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Refuses a block collection whose line has a tab before it. The parser
+    /// Refuses a block collection whose line has a tab before it: the parser
     /// accepts some of them, Go none.
-    ///
-    /// A sequence that is indented no more than its key has no start of its
-    /// own: its position is after the first `-`, where a tab is accepted.
     fn check_indentation(
         &mut self,
         style: StructureStyle,
@@ -422,9 +406,8 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    /// The line of a scalar. The position of a block scalar is that of its
-    /// content, when it has some; its line is that of its header, which
-    /// nothing but blanks separates from the content.
+    /// The line of a block scalar is that of its header, which nothing but
+    /// blanks separates from the content.
     fn scalar_line(&self, value: &str, style: ScalarStyle, span: &Span) -> Result<u32, YamlError> {
         let line = line_of(&span.start);
         if !matches!(style, ScalarStyle::Literal | ScalarStyle::Folded) {
@@ -458,12 +441,8 @@ impl<'a> Reader<'a> {
         self.flow_depth = self.flow_depth.saturating_sub(1);
     }
 
-    /// Refuses a byte order mark between the last quoted or block scalar and
-    /// the byte offset `to`.
-    ///
-    /// Go keeps a mark as text, also in front of a key, or loses it. Only the
-    /// text of a quoted or a block scalar may have one. The marks of a later
-    /// document are not searched: its scalars are not read.
+    /// Go keeps a byte order mark as text, also in front of a key, or loses it:
+    /// only the text of a quoted or a block scalar may have one.
     fn check_marks(&mut self, to: usize) -> Result<(), YamlError> {
         if let Some(at) = part(self.text, self.unmarked..to)?.find('\u{feff}') {
             let before = part(self.text, 0..self.unmarked.saturating_add(at))?;
@@ -507,17 +486,13 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Checks the tokens that Go scans after the first document. `rest` starts
-/// with the marker that ends it, and `followed` tells that a document follows,
-/// whose version is checked.
+/// Checks the tokens that Go scans after the first document.
 fn check_tokens(rest: &str, followed: bool) -> Result<(), YamlError> {
     let tokens = Scanner::with_options(StrInput::new(rest), parser_options(rest));
     // The start of the stream and the marker come first.
     let mut left = TOKENS_AFTER_FIRST_DOCUMENT.saturating_add(2);
-    // Go scans an implicit key before it knows that it is one. The parser
-    // gives the tokens that start the mapping and the key first, with an empty
-    // position, so they do not count. A start of a mapping counts until the
-    // next token is that of an implicit key.
+    // Go scans an implicit key before it knows that it is one; the parser gives
+    // the tokens that start it first, with an empty position.
     let mut mapping = false;
     for token in tokens {
         if left == 0 && !mapping {
@@ -561,13 +536,8 @@ fn check_tokens(rest: &str, followed: bool) -> Result<(), YamlError> {
     Ok(())
 }
 
-/// The name that Go reads for the anchor or the alias that the parser reads as
-/// `name`, with `after` behind it. `None` when Go refuses it.
-///
-/// The parser ends a name at a blank, a line break or a flow indicator. Go
-/// refuses one at an opening bracket or a byte order mark. It also ends a name
-/// at a character that is not ASCII, and before the colons that it then would
-/// end with; what follows has to be one of those colons.
+/// The name that Go reads for the anchor or alias that the parser reads as
+/// `name`; `None` when Go refuses it.
 fn go_name<'n>(name: &'n str, after: &str) -> Option<&'n str> {
     let ascii = name.split(|c: char| !c.is_ascii()).next()?;
     let read = ascii.trim_end_matches(':');
@@ -579,10 +549,8 @@ fn go_name<'n>(name: &'n str, after: &str) -> Option<&'n str> {
     (followed && !read.is_empty()).then_some(read)
 }
 
-/// Refuses a comment between the lines of the plain scalar at `span`.
-///
-/// Go ends the text before a comment. The parser reads over one whose line has
-/// a tab in the indentation of the text, and goes on with the next line.
+/// Go ends the text before a comment; the parser reads over one whose line
+/// has a tab in the indentation of the text.
 fn check_comments(text: &str, span: &Span) -> Result<(), YamlError> {
     let scalar = written(text, span)?;
     for (at, _) in scalar.match_indices(['\n', '\r']) {

@@ -1,8 +1,5 @@
 //! What the metrics exporter makes of the sends of one request (design
-//! sections 9.3, 10.1 and 10.2): the outcome for the hand-off slot, the
-//! points that count as undelivered, and the failure condition, which is
-//! logged when it starts or changes kind and when it clears, not at every
-//! attempt.
+//! sections 9.3, 10.1 and 10.2).
 
 use crate::handoff::Outcome;
 use crate::http::client::PostError;
@@ -19,9 +16,7 @@ pub fn describe(failure: &Failure) -> String {
     }
 }
 
-/// The condition of design 10.2 that a failure belongs to. Failures of one
-/// condition, such as 502 and 503 in turn, or a refused connection and a
-/// timeout, are logged once, when the condition starts.
+/// The condition of design 10.2 that a failure belongs to.
 #[must_use]
 pub fn kind(failure: &Failure) -> &'static str {
     match failure {
@@ -72,12 +67,8 @@ impl Condition {
         self.failing.take().map(|_| Log::Recovered)
     }
 
-    /// What the end of a request logs. A shutdown logs nothing. A request
-    /// that ended with nothing left is a recovery, unless points were
-    /// dropped for its last failure (a status of the last row of 9.3, or a
-    /// point alone above the limit); points that the endpoint listed in
-    /// `partial_success` are its verdict on the data, not a failure of the
-    /// export.
+    /// What the end of a request logs. Points listed in `partial_success` are
+    /// the endpoint's verdict on the data, not a failure of the export.
     pub fn ended(&mut self, totals: &Totals) -> Option<Log> {
         if totals.stopped {
             return None;
@@ -98,9 +89,8 @@ pub struct Totals {
     rejected: u64,
     dropped: u64,
     unsent: u64,
-    /// The part of `unsent` that the deadline left: of the unsent points,
-    /// only these are undelivered in the sense of design 10.1. Those of a
-    /// shutdown are sent again at the next start (9.3).
+    /// The part of `unsent` that the deadline left: those of a shutdown are
+    /// sent again at the next start, so they are not undelivered.
     expired: u64,
     /// Every send of the current round ended in `Done`.
     all_done: bool,
@@ -174,10 +164,6 @@ impl Totals {
     }
 
     /// The outcome for the slot, for a request of `items` points.
-    ///
-    /// `PartiallyAccepted` carries the points the endpoint rejected; the
-    /// dropped ones and those unsent at the deadline go to the counter of
-    /// undelivered points, which the slot has no field for.
     #[must_use]
     pub fn outcome(&self, items: u64) -> Outcome {
         let delivered =

@@ -1,84 +1,4 @@
 //! The OTLP HTTP client (design sections 4.6, 9.1, 9.3 and 9.4).
-//!
-//! [`Client::prepare`] encodes a body once, and [`Client::post`] sends the
-//! result and returns what the server answered, as often as the retry code
-//! needs, without compressing it again.
-//! It is a ureq agent on the connectors of this crate: [`SocketConnector`]
-//! for the socket, [`TlsConnector`] over it for `https`, and the
-//! [`AddressCache`] as the resolver. Nothing in it starts a thread (S2), and
-//! every wait ends on a shutdown (S3) unless the caller asks
-//! [`Interrupt::Ignore`] for the last send of the logs exporter.
-//!
-//! # Configuration of the agent
-//!
-//! - No proxy: the agent does not read `HTTP_PROXY`, `ALL_PROXY` and the
-//!   like, which ureq reads by default.
-//! - No redirect is followed, and a 3xx status is a response, not an error.
-//! - A 4xx or 5xx status is a response too: the caller decides (section 9.3).
-//! - `User-Agent: pg_argus/<version>` with the version of the options, no
-//!   `Accept-Encoding`, and the response header is limited to 16 KiB.
-//! - One idle connection is kept, for the endpoint, for [`MAX_IDLE_AGE`]
-//!   (ureq's default of 15 s is shorter than an export interval, which would
-//!   open a connection for every export); whether a kept connection is still
-//!   usable is decided by the connectors, which see a close by the peer,
-//!   and by the peer. One request is in flight per process (section 9.1).
-//!   The request has a `Content-Length`, never `Expect: 100-continue`, and
-//!   the connection is kept alive.
-//! - The time limit is set on each request from the `timeout` argument and
-//!   covers the lookup, the connection, the handshake, the send and the
-//!   whole response, including its body.
-//!
-//! # Body
-//!
-//! With [`Compression::Gzip`] the body is compressed with flate2 (the pure
-//! Rust backend) at level 1: the exporter has one thread and a deadline,
-//! and the OTLP data compresses well at any level. A body that does not
-//! shrink is sent as gzip all the same, which costs 18 bytes and five bytes
-//! per 16 KiB block; so the output never exceeds the input by more than 0.1%
-//! plus 64 bytes. [`Client::prepare`] does it once per request, outside the
-//! `timeout` of an attempt: the caller counts its time against the deadline.
-//! Should the encoder fail, which a write to memory does not, the request is
-//! sent plain, and its [`Prepared`] says so.
-//!
-//! # Response
-//!
-//! The status, the text of `Retry-After` (the retry code parses
-//! it) and, for a 2xx status, the count of rejected items of
-//! `partial_success` are returned. At most 64 KiB of the body are read. A
-//! longer body is not searched, and the connection is closed, as is one
-//! whose body ends early or cannot be read: once the status line is in, the
-//! server has answered, and the request is not repeated because its body was
-//! lost (a body that cannot be decoded counts as accepted, section 9.3).
-//! This holds for a shutdown that arrives while the body is read too. The
-//! body is decoded only when its `Content-Type` is missing or
-//! `application/x-protobuf`.
-//!
-//! A server may answer before it has read the whole body, for example with a
-//! 413 or a 401, and close the connection or read no further. The answer is
-//! read and returned like any other, the rest of the body is not sent, and the
-//! connection is not reused (see [`socket`](super::socket)). A 2xx status that
-//! comes this way is a `Protocol` error, and the request is repeated: a server
-//! that does not have the whole request does not have the data.
-//!
-//! # Errors
-//!
-//! [`PostError`] says what the caller does about a failure. After any
-//! `PostError` the connection is not reused: ureq returns a connection to
-//! its pool only after a complete exchange.
-//!
-//! | ureq error | [`PostError`] |
-//! |---|---|
-//! | a shutdown, in the lookup, connect, handshake, send or receive | `Shutdown` |
-//! | `Timeout` of any phase, or an I/O error of kind `TimedOut` | `Timeout` |
-//! | a rustls failure, `Tls`, `TlsRequired`, an invalid server name | `Tls` |
-//! | `HostNotFound`, a lookup that failed | `Lookup` |
-//! | a lookup that cannot run here (no `getent`, postmaster PID 1) | `LookupUnavailable` |
-//! | `Io` (refused, unreachable, reset, closed unanswered), `ConnectionFailed`, other | `Connect` |
-//! | `Protocol`, `Http`, `LargeResponseHeader`, `BadUri`, and the rest | `Protocol` |
-//! | a 2xx status before the whole request was sent | `Protocol` |
-//!
-//! The text of a cause never holds the URL, its path or a header value, and
-//! has no control character.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -108,11 +28,8 @@ const MAX_BODY: usize = 64 * 1024;
 const MAX_MESSAGE: usize = 256;
 /// The longest `Retry-After` text that is kept; a date is 29 bytes.
 const MAX_RETRY_AFTER: usize = 128;
-/// How long an idle connection is kept (ureq's default is 15 s). Metrics go
-/// out every export interval, which is longer than that, so the connection
-/// would be new for every export. Ten minutes covers the intervals that make
-/// sense; a peer that closes sooner is noticed when the connection is taken
-/// from the pool, and a new one is made.
+/// How long an idle connection is kept: ureq's default of 15 s is shorter
+/// than an export interval, so every export would make a new one.
 pub const MAX_IDLE_AGE: Duration = Duration::from_secs(600);
 /// The longest cause of a [`PostError`], in characters.
 const MAX_CAUSE: usize = 200;
@@ -137,11 +54,8 @@ pub enum Encoding {
     Identity,
 }
 
-/// A request body as it goes on the wire, made once by [`Client::prepare`]
-/// and sent as often as needed by [`Client::post`].
-///
-/// `Debug` prints the length of the body, which can hold query results and
-/// server log text.
+/// A request body as it goes on the wire. `Debug` prints only its length,
+/// as it can hold query results and log text.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Prepared<'a> {
     bytes: Cow<'a, [u8]>,
@@ -260,10 +174,6 @@ impl fmt::Display for Cause {
 }
 
 /// Why no response came back (section 9.3).
-///
-/// [`retry`](super::retry) decides what to do about it: `Shutdown` ends the
-/// request, `Tls` blocks the logs export and is retried for metrics, and every
-/// other kind is retried with a backoff, like a connection error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PostError {
@@ -277,10 +187,8 @@ pub enum PostError {
     Shutdown,
     /// The host name has no address.
     Lookup(Cause),
-    /// No lookup can run on this host: there is no `getent`, or the
-    /// postmaster is PID 1 (section 9.1). It is a condition of the
-    /// configuration, and the exporter treats it as a connection error all
-    /// the same, but its log line names the cause.
+    /// No lookup can run on this host; retried as a connection error, but its
+    /// log line names the cause.
     LookupUnavailable(Cause),
     /// The request cannot be made, the response is not HTTP/1.1, or a 2xx
     /// status came before the whole request was sent.
@@ -318,10 +226,8 @@ pub struct Response {
     pub message: Option<String>,
 }
 
-/// The client of one endpoint.
-///
-/// It is cheap to rebuild after a reload, and a new client given the same
-/// [`AddressCache`] keeps its addresses.
+/// The client of one endpoint; a new one given the same [`AddressCache`]
+/// keeps its addresses.
 pub struct Client {
     agent: Agent,
     endpoint: Endpoint,
@@ -344,17 +250,8 @@ impl fmt::Debug for Client {
 }
 
 impl Client {
-    /// A client that waits through `wait` and resolves through `cache`. It
-    /// sets `options.otlp_timeout` on the cache.
-    ///
-    /// The TLS connector is built for an `https` endpoint only, so that
-    /// settings that are wrong or roots that are missing do not stop an
-    /// `http` one.
-    ///
-    /// # Errors
-    ///
-    /// [`ClientError::Tls`] when the TLS settings cannot be used, and
-    /// [`ClientError::Version`] for a version that no header can hold.
+    /// A client that waits through `wait` and resolves through `cache`. TLS is
+    /// built for `https` only, so wrong TLS settings do not stop an `http` one.
     pub fn new(
         options: ClientOptions,
         wait: Arc<dyn Wait>,
@@ -422,19 +319,8 @@ impl Client {
         }
     }
 
-    /// Sends `body` with `headers` and gives the response.
-    ///
-    /// `timeout` is the smaller of `pg_argus.otlp_timeout` and the time left
-    /// to the export deadline: the caller works that out, and a zero
-    /// `timeout` returns [`PostError::Timeout`] without a connection. With
-    /// [`Interrupt::OnShutdown`] a shutdown that is pending returns
-    /// [`PostError::Shutdown`] before anything is sent, and one that
-    /// arrives ends the request at once. With [`Interrupt::Ignore`] the
-    /// request runs to its end or its `timeout`.
-    ///
-    /// # Errors
-    ///
-    /// [`PostError`]; see the module documentation for the mapping.
+    /// Sends `body` with `headers` and gives the response. A zero `timeout`
+    /// returns [`PostError::Timeout`] without a connection.
     pub fn post(
         &self,
         headers: &Headers,
@@ -607,9 +493,8 @@ fn phase(timeout: Timeout) -> &'static str {
     }
 }
 
-/// The [`PostError`] of a ureq error; `last_lookup` is what the address
-/// cache last failed with, which tells apart the failures of a lookup that
-/// ureq reports alike.
+/// `last_lookup` tells apart the failures of a lookup that ureq reports
+/// alike.
 fn classify(error: Error, last_lookup: Option<LookupError>) -> PostError {
     if is_interrupted(&error) {
         return PostError::Shutdown;
@@ -917,9 +802,8 @@ mod tests {
 
     #[test]
     fn idle_connections_are_kept_for_ten_minutes() {
-        // ureq's pool compares ages on its own clock, so a test cannot move
-        // it (and one that sleeps 16 s is not worth it); the age that the
-        // agent is built with is what is checked.
+        // ureq's pool compares ages on its own clock, which a test cannot move: the
+        // age the agent is built with is what is checked.
         assert_eq!(MAX_IDLE_AGE, Duration::from_secs(600));
         let wait: Arc<dyn Wait> = Arc::new(NoWait);
         let cache = Arc::new(AddressCache::new(

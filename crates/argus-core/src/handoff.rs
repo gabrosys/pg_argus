@@ -1,39 +1,5 @@
 //! The hand-off slot between the launcher and an exporter (design section
-//! 3.4).
-//!
-//! A [`Slot`] holds one request at a time. It is plain data without a
-//! pointer, so it can live in shared memory, and every method is one
-//! transition: it allocates nothing, never panics, and returns in constant
-//! time. The caller holds the LWLock in exclusive mode for a transition,
-//! and for whatever it decides on: the exporter's PID is read, cleared and
-//! published under that lock.
-//!
-//! | From | To | Method | Who |
-//! |---|---|---|---|
-//! | free | ready | [`offer`](Slot::offer) | launcher |
-//! | ready | taken | [`take`](Slot::take) | exporter |
-//! | taken | done | [`finish`](Slot::finish) | exporter, also when it cannot attach |
-//! | ready | done, failed | [`fail_dead`](Slot::fail_dead), deadline passed, no exporter | launcher |
-//! | taken | done, failed | [`fail_dead`](Slot::fail_dead), no exporter | launcher |
-//! | taken | done, failed | [`reap_by_new_exporter`](Slot::reap_by_new_exporter) | new exporter |
-//! | done | free | [`free`](Slot::free) | launcher |
-//! | ready, done | free | [`discard_stale`](Slot::discard_stale), older epoch | launcher |
-//!
-//! Every other call changes nothing and says so in its result.
-//!
-//! # Invariants
-//!
-//! They hold when the launcher never offers the same [`RequestKey`] twice.
-//!
-//! - A request gets at most one outcome, so at most one failure: both
-//!   failure paths and `finish` leave [`SlotState::Done`], which none of
-//!   them accepts, so the later one is a no-op.
-//! - A request is freed at most once: the slot forgets its key with it.
-//! - A request leaves [`SlotState::Taken`] only through `finish`,
-//!   `fail_dead` or `reap_by_new_exporter`, never straight to free.
-//! - A transition that names a request works on that request only: the epoch
-//!   and the ID must both match. IDs alone may repeat after a launcher
-//!   restart.
+//! 3.4). Plain data without a pointer, so it can live in shared memory.
 
 use crate::clock::{Deadline, Mono};
 
@@ -148,9 +114,8 @@ impl Slot {
         Deadline::from_raw(self.deadline)
     }
 
-    /// The outcome of `key`, or `None` when the slot holds another request
-    /// or `key` has not ended. A launcher asks for its own epoch, so the
-    /// outcome of an older one is never read.
+    /// The outcome of `key`, or `None` when the slot holds another request or
+    /// `key` has not ended.
     #[must_use]
     pub fn outcome(&self, key: RequestKey) -> Option<Outcome> {
         match self.state {
@@ -185,9 +150,7 @@ impl Slot {
         true
     }
 
-    /// The exporter writes the outcome of the request it took, with
-    /// [`Outcome::Failed`] when it could not attach the segment. Refused
-    /// when the slot no longer holds that request as taken.
+    /// The exporter writes the outcome of the request it took.
     #[must_use = "a refused outcome was not recorded"]
     pub fn finish(&mut self, key: RequestKey, outcome: Outcome) -> bool {
         if self.state != SlotState::Taken || self.key != key {
@@ -198,11 +161,7 @@ impl Slot {
     }
 
     /// The launcher fails a request that nobody else would end before the
-    /// exporter restarts: one that is taken, or one that is ready and past
-    /// its deadline, while no exporter PID is published.
-    ///
-    /// `exporter_alive` is whether a PID is published, read under the same
-    /// hold of the lock as this call.
+    /// exporter restarts. `exporter_alive` is read under the same hold of the lock.
     pub fn fail_dead(&mut self, key: RequestKey, exporter_alive: bool, now: Mono) -> Failed {
         if exporter_alive || self.key != key {
             return Failed::No;
@@ -216,13 +175,8 @@ impl Slot {
         failed
     }
 
-    /// A new exporter fails the request that its predecessor had taken; true
-    /// when there was one. It never touches another state: a ready request
-    /// is its own to take.
-    ///
-    /// The slot does not know who took the request, so the exporter calls
-    /// this once, under the hold of the lock in which it publishes its PID.
-    /// There, every taken request is a predecessor's.
+    /// A new exporter fails the request its predecessor had taken. Called once,
+    /// where it publishes its PID: the slot does not know who took a request.
     pub fn reap_by_new_exporter(&mut self) -> bool {
         if self.state != SlotState::Taken {
             return false;
@@ -242,12 +196,8 @@ impl Slot {
         true
     }
 
-    /// The launcher of `epoch` discards a request of an older one: a ready
-    /// request, whose segment went away with its creator, or the outcome of
-    /// one that ended. True when it freed the slot.
-    ///
-    /// A taken request stays until its exporter finishes it or is gone, so
-    /// the launcher calls this again whenever the slot is not free.
+    /// The launcher of `epoch` discards a request of an older one. A taken one
+    /// stays, so the launcher calls this whenever the slot is not free.
     pub fn discard_stale(&mut self, epoch: u64) -> bool {
         match self.state {
             SlotState::Ready | SlotState::Done(_) if self.key.epoch < epoch => {

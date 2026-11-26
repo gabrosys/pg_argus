@@ -1,14 +1,5 @@
-//! Halving a body that the endpoint refused (design section 9.3).
-//!
-//! On 400 or 413 the caller splits the request in two and sends each half,
-//! and again for a half that is refused, until one point or record remains.
-//! It does the same before the first post with a body above its byte limit
-//! (section 9.2). A step decodes the body with `prost`, moves the first half
-//! of the points or records into one request and the rest into another, and
-//! encodes each. Unknown fields and the order of fields are not kept, which
-//! changes nothing for the bodies of pg_argus' own encoders. On the heap a
-//! step takes the decoded request and the two halves, each in one allocation
-//! of its exact length. A step is not interrupted.
+//! Halving a body that the endpoint refused (design section 9.3). Unknown
+//! fields are not kept, which changes nothing for pg_argus' own bodies.
 
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
@@ -23,11 +14,8 @@ use prost::Message;
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use = "the halves are what the caller sends"]
 pub enum Halves {
-    /// Two bodies: the first has the first half of the points or records,
-    /// and the second the rest, which is the larger one for an odd number.
-    /// Both hold at least one, in the order of the body. Each half keeps the
-    /// resource, scope and metric metadata of its items; a resource, scope or
-    /// metric without one of its items is left out.
+    /// Two bodies, the second the larger for an odd number, each with at least
+    /// one item.
     Two(Vec<u8>, Vec<u8>),
     /// The body has no more than one point or record: it cannot be split,
     /// and the caller drops it, counted.
@@ -152,9 +140,7 @@ fn points(metric: &Metric) -> usize {
     }
 }
 
-/// The metric cut in two at the quota: each part keeps the name,
-/// description, unit and metadata, and what the instrument has besides its
-/// points. A part without points is `None`.
+/// A part without points is `None`.
 fn split_metric(metric: Metric, quota: &mut usize) -> [Option<Metric>; 2] {
     let Metric {
         name,

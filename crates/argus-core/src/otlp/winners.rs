@@ -9,12 +9,8 @@ use std::sync::Arc;
 use crate::definition::Kind;
 use crate::snapshot::{Exported, Snapshot, View};
 
-/// The winners of the snapshot as an export found it, kept until its end.
-///
-/// It holds hashes and no series, so nothing that leaves the snapshot stays
-/// in memory. A series takes 16 bytes, and so does a metric name. Two
-/// different series with the same 64-bit hash would count as the same: the
-/// later one would wait for the next export. The keys of the hash are random.
+/// The winners of the snapshot as an export found it. Hashes, not series,
+/// so nothing that leaves the snapshot stays in memory.
 #[derive(Debug, Clone)]
 pub(super) struct Winners {
     hasher: RandomState,
