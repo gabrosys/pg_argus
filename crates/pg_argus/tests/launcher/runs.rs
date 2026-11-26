@@ -82,10 +82,6 @@ END $$;";
 #[test]
 fn deadlines_use_the_values_the_run_started_with() {
     let dir = query_dir();
-    write(
-        &dir.join("a.yaml"),
-        &gauge("stubborn", "SELECT stubborn() AS v", ""),
-    );
     let cluster = cluster(
         false,
         &dir,
@@ -97,6 +93,11 @@ fn deadlines_use_the_values_the_run_started_with() {
     );
     let server = &cluster.primary;
     sql(server, STUBBORN);
+    // After the function: a first run without it waits 60 s for the next.
+    write(
+        &dir.join("a.yaml"),
+        &gauge("stubborn", "SELECT stubborn() AS v", ""),
+    );
     let collector = sleeping_collector(server);
     reload(
         server,

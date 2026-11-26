@@ -186,15 +186,25 @@ fn a_denied_database_runs_once_per_plan_interval() {
     );
     let cluster = cluster(false, &dir, &["pg_argus.plan_interval = 2s"]);
     let server = &cluster.primary;
+    let started = "the collector of database \"toast_db\" ended before it connected";
+    // The runs once the condition has started: a run can start before the
+    // first one has ended.
+    let denied = || {
+        let log = server.log();
+        log.split_once(started)
+            .map(|(_, after)| starts_in(after, "toast_db"))
+            .unwrap_or_default()
+    };
     toasted_database(server, "toast_db");
-    wait_until_within(Duration::from_secs(20), "four runs in toast_db", || {
-        starts_in(&server.log(), "toast_db").len() >= 4
-    });
-    let starts = starts_in(&server.log(), "toast_db");
+    wait_until_within(
+        Duration::from_secs(20),
+        "three runs of the denied database",
+        || denied().len() >= 3,
+    );
+    let starts = denied();
     for pair in starts.windows(2) {
         assert!(pair[1] - pair[0] >= 1800, "runs {starts:?}");
     }
-    let started = "the collector of database \"toast_db\" ended before it connected";
     let cleared = "a collector connected to database \"toast_db\" again";
     sql(
         server,
