@@ -21,11 +21,13 @@
     reason = "a test reports a failure by panicking"
 )]
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -44,6 +46,7 @@ use common::tls::{
 };
 use common::{lock, scaled, within};
 use rcgen::KeyPair;
+use rustix::fs::{CWD, FileType, Mode, mknodat};
 use rustls::crypto::cipher::{MessageEncrypter, OutboundChunks, OutboundPlainMessage};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{
@@ -335,6 +338,54 @@ fn a_key_that_does_not_match_the_certificate_is_a_tls_error() {
         ),
         "{e:?}"
     );
+}
+
+/// A FIFO as the CA file, the client certificate or its key: refused at
+/// once. A thread makes the connector, so a reader that blocks fails the test.
+#[test]
+fn ca_and_client_files_go_through_the_reader() {
+    let _l = lock();
+    let dir = scratch("fifo_files");
+    let cca = root("client-ca");
+    let key = KeyPair::generate().unwrap();
+    let key_pem = key.serialize_pem();
+    let cl = client_leaf(&cca, key);
+    let ca = root("ca");
+    let ca_file = Some(write(&dir, "ca.pem", &ca.pem));
+    let pipe = fifo(&dir.join("fifo.pem"));
+    let cases = [
+        TlsSettings {
+            ca_file: Some(pipe.clone()),
+            ..TlsSettings::default()
+        },
+        TlsSettings {
+            client_cert: Some(pipe.clone()),
+            ca_file: ca_file.clone(),
+            ..client_files(&dir, &cl, &key_pem)
+        },
+        TlsSettings {
+            client_key: Some(pipe),
+            ca_file,
+            ..client_files(&dir, &cl, &key_pem)
+        },
+    ];
+    for s in cases {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(TlsConnector::new(&s).map(|_| ()));
+        });
+        let e = rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the connector blocked on the FIFO")
+            .unwrap_err();
+        assert!(
+            matches!(
+                e,
+                TlsError::CaFile { .. } | TlsError::ClientCert { .. } | TlsError::ClientKey { .. }
+            ) && e.to_string().contains("not a regular file"),
+            "{e:?}"
+        );
+    }
 }
 
 #[test]
@@ -1227,7 +1278,21 @@ fn run_child(case: &str, files: &EnvFiles, envs: &[(&str, PathBuf)]) {
     for (k, v) in envs {
         cmd.env(k, v);
     }
-    let out = cmd.output().unwrap();
+    // A child blocked on a FIFO fails the case instead of hanging the test.
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("{case}: the child did not end within 20 s");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let out = child.wait_with_output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         out.status.success() && stdout.contains(&format!("CHILD-OK {case}")),
@@ -1298,6 +1363,48 @@ fn no_root_at_all_is_a_tls_error() {
     run_child("none", &f, &[("SSL_CERT_FILE", f.dir.join("absent.pem"))]);
 }
 
+fn fifo(path: &Path) -> PathBuf {
+    mknodat(CWD, path, FileType::Fifo, Mode::from_raw_mode(0o644), 0).unwrap();
+    path.to_path_buf()
+}
+
+#[test]
+fn ssl_cert_file_and_dir_go_through_the_reader() {
+    let _l = lock();
+    let f = env_files("env_reader");
+    let certs = f.dir.join("certs");
+    symlink(f.dir.join("nowhere.pem"), certs.join("dangling.pem")).unwrap();
+    fifo(&certs.join("fifo.pem"));
+    // A valid root past the size limit: refused, so it is no root.
+    let mut big = fs::read(f.dir.join("other.pem")).unwrap();
+    big.resize(2 << 20, b'\n');
+    write(&certs, "big.pem", big);
+    // A file that is no PEM, also named from a second directory: one warning.
+    write(
+        &certs,
+        "bad.pem",
+        "-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n",
+    );
+    let more = f.dir.join("more");
+    fs::create_dir(&more).unwrap();
+    symlink(certs.join("bad.pem"), more.join("bad-link.pem")).unwrap();
+    // The same root in a second file: one root.
+    write(
+        &more,
+        "copy.pem",
+        fs::read(certs.join("env-ca.pem")).unwrap(),
+    );
+    let dirs = std::env::join_paths([&certs, &more]).unwrap();
+    run_child(
+        "reader",
+        &f,
+        &[
+            ("SSL_CERT_FILE", fifo(&f.dir.join("fifo.pem"))),
+            ("SSL_CERT_DIR", PathBuf::from(dirs)),
+        ],
+    );
+}
+
 /// The body of the cases above, run in a process of its own: the roots are
 /// read from the environment of the process, and a test cannot set
 /// variables for the others. Without `ARGUS_TLS_CASE` it does nothing.
@@ -1321,6 +1428,22 @@ fn child_env_case() {
                 [RootErrorKind::Io(io::ErrorKind::NotFound)]
             );
             assert_eq!(c.roots_ignored(), 0);
+        }
+        "reader" => {
+            let asked = Instant::now();
+            let c = TlsConnector::new(&plain).unwrap();
+            assert!(asked.elapsed() < Duration::from_secs(1));
+            assert_eq!(c.root_count(), 1);
+            let mut errors = HashMap::new();
+            for e in c.root_errors() {
+                *errors.entry(*e).or_insert(0) += 1;
+            }
+            let want = HashMap::from([
+                (RootErrorKind::NotRegular, 1),
+                (RootErrorKind::TooLarge, 1),
+                (RootErrorKind::Pem, 1),
+            ]);
+            assert_eq!(errors, want);
         }
         "load_clean" => {
             let c = TlsConnector::new(&plain).unwrap();

@@ -1,10 +1,12 @@
 //! The TLS connector of the HTTP client (design sections 4.6 and 9.4). ureq's
 //! own cannot carry the settings and panics on a key that does not match.
 
-use std::fmt;
+use std::collections::HashSet;
 use std::io::{self, Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::{env, fmt, fs};
 
 use rustls::pki_types::pem::{self, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
@@ -14,6 +16,8 @@ use ureq::unversioned::transport::{
     Buffers, ConnectionDetails, Connector, Either, LazyBuffers, NextTimeout, Transport,
 };
 use ureq::{Error, Timeout};
+
+use crate::read::{self, ReadError};
 
 use super::socket::{SendSome, Sent, elapsed, is_interim, not_an_end};
 
@@ -136,6 +140,10 @@ pub enum RootErrorKind {
     Os,
     /// A PEM file was malformed.
     Pem,
+    /// A file named by `SSL_CERT_FILE` is not a regular file.
+    NotRegular,
+    /// A file is larger than [`crate::read::MAX_FILE_SIZE`].
+    TooLarge,
 }
 
 /// A ureq [`Connector`] that wraps an `https` connection in TLS, with the
@@ -179,17 +187,8 @@ impl TlsConnector {
         let mut roots = RootCertStore::empty();
         // A single certificate or directory that fails is not fatal; a store with
         // nothing is caught below.
-        let system = rustls_native_certs::load_native_certs();
-        let root_errors = system
-            .errors
-            .iter()
-            .map(|e| match &e.kind {
-                rustls_native_certs::ErrorKind::Io { inner, .. } => RootErrorKind::Io(inner.kind()),
-                rustls_native_certs::ErrorKind::Os(_) => RootErrorKind::Os,
-                _ => RootErrorKind::Pem,
-            })
-            .collect();
-        let (_, roots_ignored) = roots.add_parsable_certificates(system.certs);
+        let (system, root_errors) = system_roots();
+        let (_, roots_ignored) = roots.add_parsable_certificates(system);
         if let Some(path) = &settings.ca_file {
             add_ca_file(&mut roots, path)?;
         }
@@ -256,6 +255,109 @@ fn pem_reason(e: &pem::Error) -> String {
     }
 }
 
+fn root_error(e: &ReadError) -> RootErrorKind {
+    match e {
+        ReadError::Io(e) => RootErrorKind::Io(e.kind()),
+        ReadError::TooLarge => RootErrorKind::TooLarge,
+        _ => RootErrorKind::NotRegular,
+    }
+}
+
+/// The certificates of a PEM file; a malformed section ends the file.
+fn add_pem(
+    content: &[u8],
+    certs: &mut Vec<CertificateDer<'static>>,
+    errors: &mut Vec<RootErrorKind>,
+) {
+    for cert in CertificateDer::pem_slice_iter(content) {
+        match cert {
+            Ok(c) => certs.push(c),
+            Err(_) => {
+                errors.push(RootErrorKind::Pem);
+                break;
+            }
+        }
+    }
+}
+
+/// The system roots: those of `SSL_CERT_FILE` and `SSL_CERT_DIR`, read here
+/// with the rules of `rustls-native-certs` 0.8.5 for directory entries,
+/// because it opens files without `O_NONBLOCK` and without a size limit
+/// (design section 9.4); those of `rustls-native-certs` when neither is set.
+fn system_roots() -> (Vec<CertificateDer<'static>>, Vec<RootErrorKind>) {
+    let file = env::var_os("SSL_CERT_FILE").map(PathBuf::from);
+    let dirs: Vec<PathBuf> = env::var_os("SSL_CERT_DIR")
+        .map(|d| {
+            env::split_paths(&d)
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if file.is_none() && dirs.is_empty() {
+        let system = rustls_native_certs::load_native_certs();
+        let errors = system
+            .errors
+            .iter()
+            .map(|e| match &e.kind {
+                rustls_native_certs::ErrorKind::Io { inner, .. } => RootErrorKind::Io(inner.kind()),
+                rustls_native_certs::ErrorKind::Os(_) => RootErrorKind::Os,
+                _ => RootErrorKind::Pem,
+            })
+            .collect();
+        return (system.certs, errors);
+    }
+    let mut certs = Vec::new();
+    let mut errors = Vec::new();
+    // Hash links and named links reach one file: read it once.
+    let mut seen = HashSet::new();
+    if let Some(path) = &file {
+        match read::open_file(path).and_then(|mut f| {
+            seen.insert((f.status().dev, f.status().ino));
+            f.read()
+        }) {
+            Ok(content) => add_pem(&content, &mut certs, &mut errors),
+            Err(e) => errors.push(root_error(&e)),
+        }
+    }
+    for dir in &dirs {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                errors.push(RootErrorKind::Io(e.kind()));
+                continue;
+            }
+        };
+        for entry in entries {
+            let path = match entry {
+                Ok(entry) => entry.path(),
+                Err(e) => {
+                    errors.push(RootErrorKind::Io(e.kind()));
+                    continue;
+                }
+            };
+            // Links followed; a dangling link or a non-file is never opened.
+            let meta = match fs::metadata(&path) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    errors.push(RootErrorKind::Io(e.kind()));
+                    continue;
+                }
+            };
+            if !meta.is_file() || !seen.insert((meta.dev(), meta.ino())) {
+                continue;
+            }
+            match read::read_file(&path) {
+                Ok(content) => add_pem(&content, &mut certs, &mut errors),
+                Err(e) => errors.push(root_error(&e)),
+            }
+        }
+    }
+    certs.sort_unstable_by(|a, b| a.as_ref().cmp(b.as_ref()));
+    certs.dedup();
+    (certs, errors)
+}
+
 fn read_identity(
     cert: &Path,
     key: &Path,
@@ -264,19 +366,24 @@ fn read_identity(
         path: cert.to_path_buf(),
         reason,
     };
-    let chain = CertificateDer::pem_file_iter(cert)
-        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+    let content = read::read_file(cert).map_err(|e| cert_err(e.to_string()))?;
+    let chain = CertificateDer::pem_slice_iter(&content)
+        .collect::<Result<Vec<_>, _>>()
         .map_err(|e| cert_err(pem_reason(&e)))?;
     if chain.is_empty() {
         return Err(cert_err("no certificate found".to_owned()));
     }
     // The first key of the file, whatever its form.
-    let key = PrivateKeyDer::from_pem_file(key).map_err(|e| TlsError::ClientKey {
+    let key_err = |reason: String| TlsError::ClientKey {
         path: key.to_path_buf(),
-        reason: match e {
+        reason,
+    };
+    let content = read::read_file(key).map_err(|e| key_err(e.to_string()))?;
+    let key = PrivateKeyDer::from_pem_slice(&content).map_err(|e| {
+        key_err(match e {
             pem::Error::NoItemsFound => "no private key found".to_owned(),
             other => pem_reason(&other),
-        },
+        })
     })?;
     Ok((chain, key))
 }
@@ -286,8 +393,9 @@ fn add_ca_file(roots: &mut RootCertStore, path: &Path) -> Result<(), TlsError> {
         path: path.to_path_buf(),
         reason,
     };
-    let certs = CertificateDer::pem_file_iter(path)
-        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+    let content = read::read_file(path).map_err(|e| err(e.to_string()))?;
+    let certs = CertificateDer::pem_slice_iter(&content)
+        .collect::<Result<Vec<_>, _>>()
         .map_err(|e| err(pem_reason(&e)))?;
     if certs.is_empty() {
         return Err(err("no certificate found".to_owned()));
