@@ -16,9 +16,10 @@ use std::time::Duration;
 mod common;
 
 use argus_core::yaml::{Event, Node, events, parse};
-use common::{thread_cpu, within};
-
-const YAML: &str = include_str!("fixtures/yaml.json");
+use common::{
+    ABSENT, BINARY, BLOCK_SCALAR, DEPTH, KEY, READER_REFUSES, TAB, input, on_small_stack,
+    thread_cpu, within, yaml_documents,
+};
 
 /// How the reader differs from Go on a document.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -31,99 +32,10 @@ enum Difference {
 }
 use Difference::{Lines, Refused};
 
-const CONTROL: &str = "section 5: a control character anywhere in the file is refused";
-const UTF8: &str = "section 5: invalid UTF-8 anywhere in the file is refused";
-const UTF16: &str = "section 5: UTF-16 is refused";
-const BINARY: &str = "section 5: !!binary text that is not UTF-8 is refused";
-const DEPTH: &str = "section 5: nesting is limited to 255 levels";
-const VERSION: &str = "section 5: %YAML other than 1.1 before a later document is refused";
-const KEY: &str = "section 5: an implicit key of more than 1024 characters is refused";
-const BLOCK_SCALAR: &str =
-    "section 5: a block scalar with a blank line and then an indented # line is refused";
-const TAB: &str = "section 5: a tab as indentation inside a flow collection is refused";
-const SEPARATOR: &str = "appendix D: U+2028 and U+2029 are refused";
-const MARK: &str = "appendix D: a byte order mark outside quoted and block text is refused";
-const ABSENT: &str = "appendix D: the line number of a left-out node";
-const NEXT_DOCUMENT: &str = "appendix D: the start of the document after the first";
-
-/// The documents whose tree is not Go's, with what differs and where the
-/// specification states it.
+/// The documents whose tree is not Go's, besides those of
+/// [`READER_REFUSES`], with what differs and where the specification states
+/// it.
 const KNOWN_DIFFERENCES: &[(&str, Difference, &str)] = &[
-    (
-        "edge/bom_in_plain",
-        Refused("line 1: byte order mark is not at the start of the file"),
-        MARK,
-    ),
-    (
-        "edge/bom_inside",
-        Refused("line 2: byte order mark is not at the start of the file"),
-        MARK,
-    ),
-    (
-        "edge/control_2028",
-        Refused("line 1: line separator U+2028 is not allowed"),
-        SEPARATOR,
-    ),
-    (
-        "edge/control_2028_break",
-        Refused("line 1: line separator U+2028 is not allowed"),
-        SEPARATOR,
-    ),
-    (
-        "edge/control_2028_literal",
-        Refused("line 3: line separator U+2028 is not allowed"),
-        SEPARATOR,
-    ),
-    (
-        "edge/control_2028_quoted",
-        Refused("line 1: line separator U+2028 is not allowed"),
-        SEPARATOR,
-    ),
-    (
-        "edge/control_2029",
-        Refused("line 1: paragraph separator U+2029 is not allowed"),
-        SEPARATOR,
-    ),
-    (
-        "edge/control_7f",
-        Refused("line 1: control character U+007F is not allowed"),
-        CONTROL,
-    ),
-    (
-        "edge/control_80",
-        Refused("line 1: control character U+0080 is not allowed"),
-        CONTROL,
-    ),
-    (
-        "edge/control_85",
-        Refused("line 1: control character U+0085 is not allowed"),
-        CONTROL,
-    ),
-    (
-        "edge/control_85_break",
-        Refused("line 1: control character U+0085 is not allowed"),
-        CONTROL,
-    ),
-    (
-        "edge/control_85_quoted",
-        Refused("line 1: control character U+0085 is not allowed"),
-        CONTROL,
-    ),
-    (
-        "edge/control_9f",
-        Refused("line 1: control character U+009F is not allowed"),
-        CONTROL,
-    ),
-    (
-        "edge/deep_block_256",
-        Refused("line 256: collections are nested deeper than 255 levels"),
-        DEPTH,
-    ),
-    (
-        "edge/deep_block_300",
-        Refused("line 256: collections are nested deeper than 255 levels"),
-        DEPTH,
-    ),
     (
         "edge/deep_block_and_flow",
         Refused("line 1: collections are nested deeper than 255 levels"),
@@ -136,16 +48,6 @@ const KNOWN_DIFFERENCES: &[(&str, Difference, &str)] = &[
     ),
     (
         "edge/deep_dashes_256",
-        Refused("line 1: collections are nested deeper than 255 levels"),
-        DEPTH,
-    ),
-    (
-        "edge/deep_flow_map_1000",
-        Refused("line 1: collections are nested deeper than 255 levels"),
-        DEPTH,
-    ),
-    (
-        "edge/deep_flow_map_256",
         Refused("line 1: collections are nested deeper than 255 levels"),
         DEPTH,
     ),
@@ -170,156 +72,14 @@ const KNOWN_DIFFERENCES: &[(&str, Difference, &str)] = &[
         DEPTH,
     ),
     (
-        "edge/deep_unknown_1000",
-        Refused("line 1: collections are nested deeper than 255 levels"),
-        DEPTH,
-    ),
-    (
-        "edge/deep_unknown_254",
-        Refused("line 1: collections are nested deeper than 255 levels"),
-        DEPTH,
-    ),
-    (
-        "edge/key_1025",
-        Refused("line 1: mapping value is not allowed here"),
-        KEY,
-    ),
-    (
-        "edge/key_1025_multibyte",
-        Refused("line 1: mapping value is not allowed here"),
-        KEY,
-    ),
-    (
-        "edge/key_1200",
-        Refused("line 1: mapping value is not allowed here"),
-        KEY,
-    ),
-    (
-        "edge/key_binary_invalid_utf8",
-        Refused("line 1: !!binary text is not valid UTF-8"),
-        BINARY,
-    ),
-    (
-        "edge/key_flow_1200",
-        Refused("line 1: expected \",\" or \"}\""),
-        KEY,
-    ),
-    (
         "edge/key_flow_collection_1200",
         Refused("line 1: expected \",\" or \"}\""),
         KEY,
     ),
-    (
-        "edge/key_nested_1200",
-        Refused("line 4: mapping value is not allowed here"),
-        KEY,
-    ),
-    (
-        "edge/key_quoted_1023",
-        Refused("line 1: mapping value is not allowed here"),
-        KEY,
-    ),
-    (
-        "edge/key_quoted_1200",
-        Refused("line 1: mapping value is not allowed here"),
-        KEY,
-    ),
-    (
-        "edge/key_single_1200",
-        Refused("line 1: mapping value is not allowed here"),
-        KEY,
-    ),
-    (
-        "edge/key_spaces_1200",
-        Refused("line 1: mapping value is not allowed here"),
-        KEY,
-    ),
     ("edge/multi_first_empty", Lines, ABSENT),
-    (
-        "edge/multi_second_control_across_blocks_offset_1024",
-        Refused("line 5: control character U+0001 is not allowed"),
-        CONTROL,
-    ),
-    (
-        "edge/multi_second_control_block_100_lines",
-        Refused("line 103: control character U+0001 is not allowed"),
-        CONTROL,
-    ),
-    (
-        "edge/multi_second_control_far_document_offset_2048",
-        Refused("line 5: control character U+0001 is not allowed"),
-        CONTROL,
-    ),
-    (
-        "edge/multi_second_control_flow_80k",
-        Refused("line 20004: control character U+0001 is not allowed"),
-        CONTROL,
-    ),
-    (
-        "edge/multi_second_control_offset_512",
-        Refused("line 4: control character U+0001 is not allowed"),
-        CONTROL,
-    ),
-    (
-        "edge/multi_second_control_second_token_long",
-        Refused("line 4: control character U+0001 is not allowed"),
-        CONTROL,
-    ),
-    (
-        "edge/multi_second_control_sequence_100_lines",
-        Refused("line 104: control character U+0001 is not allowed"),
-        CONTROL,
-    ),
-    (
-        "edge/multi_second_directive_12",
-        Refused("line 3: %YAML directive is not 1.1"),
-        VERSION,
-    ),
-    (
-        "edge/multi_second_invalid_utf8_across_blocks_offset_1024",
-        Refused("line 5: invalid UTF-8"),
-        UTF8,
-    ),
-    (
-        "edge/multi_second_invalid_utf8_block_100_lines",
-        Refused("line 103: invalid UTF-8"),
-        UTF8,
-    ),
-    (
-        "edge/multi_second_invalid_utf8_far_document_offset_2048",
-        Refused("line 5: invalid UTF-8"),
-        UTF8,
-    ),
-    (
-        "edge/multi_second_invalid_utf8_flow_8k",
-        Refused("line 2004: invalid UTF-8"),
-        UTF8,
-    ),
-    (
-        "edge/multi_second_invalid_utf8_offset_512",
-        Refused("line 4: invalid UTF-8"),
-        UTF8,
-    ),
-    (
-        "edge/multi_second_invalid_utf8_sequence_100_lines",
-        Refused("line 104: invalid UTF-8"),
-        UTF8,
-    ),
     ("edge/only_start", Lines, ABSENT),
     ("edge/start_and_end", Lines, ABSENT),
     ("edge/start_comment", Lines, ABSENT),
-    (
-        "edge/trailing_after_end_bad",
-        Refused("line 3: bracket does not match the open one"),
-        NEXT_DOCUMENT,
-    ),
-    ("edge/utf16_be", Refused("UTF-16 is not supported"), UTF16),
-    (
-        "edge/utf16_bom_only",
-        Refused("UTF-16 is not supported"),
-        UTF16,
-    ),
-    ("edge/utf16_le", Refused("UTF-16 is not supported"), UTF16),
     ("scalar/column/", Lines, ABSENT),
     ("scalar/mapping_key/", Lines, ABSENT),
     ("scalar/query_key/", Lines, ABSENT),
@@ -351,33 +111,13 @@ const KNOWN_DIFFERENCES: &[(&str, Difference, &str)] = &[
         BINARY,
     ),
     (
-        r#"scalar/column/!!binary "/w==""#,
-        Refused("line 3: !!binary text is not valid UTF-8"),
-        BINARY,
-    ),
-    (
-        r#"scalar/column_name/!!binary "/w==""#,
-        Refused("line 4: !!binary text is not valid UTF-8"),
-        BINARY,
-    ),
-    (
         r#"scalar/columns/!!binary "/w==""#,
         Refused("line 3: !!binary text is not valid UTF-8"),
         BINARY,
     ),
     (
-        r#"scalar/description/!!binary "/w==""#,
-        Refused("line 4: !!binary text is not valid UTF-8"),
-        BINARY,
-    ),
-    (
         r#"scalar/mapping/!!binary "/w==""#,
         Refused("line 4: !!binary text is not valid UTF-8"),
-        BINARY,
-    ),
-    (
-        r#"scalar/mapping_key/!!binary "/w==""#,
-        Refused("line 5: !!binary text is not valid UTF-8"),
         BINARY,
     ),
     (
@@ -401,33 +141,8 @@ const KNOWN_DIFFERENCES: &[(&str, Difference, &str)] = &[
         BINARY,
     ),
     (
-        r#"scalar/name/!!binary "/w==""#,
-        Refused("line 2: !!binary text is not valid UTF-8"),
-        BINARY,
-    ),
-    (
-        r#"scalar/pg_version/!!binary "/w==""#,
-        Refused("line 4: !!binary text is not valid UTF-8"),
-        BINARY,
-    ),
-    (
-        r#"scalar/predicate_query/!!binary "/w==""#,
-        Refused("line 2: !!binary text is not valid UTF-8"),
-        BINARY,
-    ),
-    (
         r#"scalar/primary/!!binary "/w==""#,
         Refused("line 2: !!binary text is not valid UTF-8"),
-        BINARY,
-    ),
-    (
-        r#"scalar/query/!!binary "/w==""#,
-        Refused("line 2: !!binary text is not valid UTF-8"),
-        BINARY,
-    ),
-    (
-        r#"scalar/query_key/!!binary "/w==""#,
-        Refused("line 1: !!binary text is not valid UTF-8"),
         BINARY,
     ),
     (
@@ -441,33 +156,8 @@ const KNOWN_DIFFERENCES: &[(&str, Difference, &str)] = &[
         BINARY,
     ),
     (
-        r#"scalar/runonserver/!!binary "/w==""#,
-        Refused("line 2: !!binary text is not valid UTF-8"),
-        BINARY,
-    ),
-    (
         r#"scalar/target_databases/!!binary "/w==""#,
         Refused("line 2: !!binary text is not valid UTF-8"),
-        BINARY,
-    ),
-    (
-        r#"scalar/target_databases_element/!!binary "/w==""#,
-        Refused("line 3: !!binary text is not valid UTF-8"),
-        BINARY,
-    ),
-    (
-        r#"scalar/unknown/!!binary "/w==""#,
-        Refused("line 2: !!binary text is not valid UTF-8"),
-        BINARY,
-    ),
-    (
-        r#"scalar/unknown_key/!!binary "/w==""#,
-        Refused("line 3: !!binary text is not valid UTF-8"),
-        BINARY,
-    ),
-    (
-        r#"scalar/usage/!!binary "/w==""#,
-        Refused("line 4: !!binary text is not valid UTF-8"),
         BINARY,
     ),
 ];
@@ -479,30 +169,12 @@ struct Document {
     tree: Option<Vec<String>>,
 }
 
-fn base64(text: &str) -> Vec<u8> {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = Vec::new();
-    let (mut bits, mut count) = (0_u32, 0);
-    for c in text.bytes().filter(|&c| c != b'=') {
-        let value = ALPHABET.iter().position(|&a| a == c).expect("base64");
-        bits = (bits << 6) | u32::try_from(value).unwrap();
-        count += 6;
-        if count >= 8 {
-            count -= 8;
-            out.push(u8::try_from((bits >> count) & 0xff).unwrap());
-        }
-    }
-    out
-}
-
 fn documents() -> Vec<Document> {
-    let rows: serde_json::Value = serde_json::from_str(YAML).unwrap();
-    rows.as_array()
-        .unwrap()
+    yaml_documents()
         .iter()
         .map(|row| Document {
             name: row["name"].as_str().unwrap().to_owned(),
-            input: base64(row["input"].as_str().unwrap()),
+            input: input(row),
             tree: row["tree"]
                 .as_array()
                 .map(|events| events.iter().map(go_line).collect()),
@@ -621,12 +293,21 @@ fn check_targets(name: &str, events: &[Event]) {
 #[test]
 fn tree_matches_go() {
     let documents = documents();
-    assert_eq!(documents.len(), 3774, "fixture size changed");
-    let known: BTreeMap<&str, Difference> = KNOWN_DIFFERENCES
+    assert_eq!(documents.len(), 2947, "fixture size changed");
+    let known: BTreeMap<&str, Difference> = READER_REFUSES
         .iter()
-        .map(|&(name, difference, _)| (name, difference))
+        .map(|&(name, error, _)| (name, Refused(error)))
+        .chain(
+            KNOWN_DIFFERENCES
+                .iter()
+                .map(|&(name, difference, _)| (name, difference)),
+        )
         .collect();
-    assert_eq!(known.len(), KNOWN_DIFFERENCES.len(), "repeated document");
+    assert_eq!(
+        known.len(),
+        READER_REFUSES.len() + KNOWN_DIFFERENCES.len(),
+        "repeated document"
+    );
 
     let (mut go_errors, mut go_empty) = (0, 0);
     let mut report = String::new();
@@ -671,19 +352,9 @@ fn tree_matches_go() {
         }
     }
     assert!(report.is_empty(), "{report}");
-    assert_eq!(go_errors, 324, "documents that Go refuses");
+    assert_eq!(go_errors, 299, "documents that Go refuses");
     assert_eq!(go_empty, 14, "empty documents");
     assert_eq!(differing, 97, "differences");
-}
-
-/// Runs `f` on a thread with a 2 MiB stack.
-fn on_small_stack(f: impl FnOnce() + Send + 'static) {
-    std::thread::Builder::new()
-        .stack_size(2 << 20)
-        .spawn(f)
-        .unwrap()
-        .join()
-        .unwrap();
 }
 
 fn error_text(input: &[u8]) -> String {
@@ -1737,7 +1408,7 @@ fn every_document_parses_or_fails_as_its_events() {
             "edge/merge_self",
         ]
     );
-    assert_eq!((none, some), (13, 3345));
+    assert_eq!((none, some), (13, 2543));
 }
 
 #[test]
@@ -1784,5 +1455,5 @@ fn error_messages_follow_the_style_guide() {
             d.name
         );
     }
-    assert_eq!(errors, 407);
+    assert_eq!(errors, 382);
 }

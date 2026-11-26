@@ -358,18 +358,25 @@ var someScalars = []string{
 	"&x 1", "[]", "[1]", "[~]", "{}", "{a: 1}", "a:b", "é", `"\0"`,
 }
 
-// scalarPlaces are the places a scalar is written in, %s is the scalar.
+// cacheScalars are written in cache_seconds, which pg_argus ignores: an
+// unknown tag is the only outcome of CNPG's uint64 that someScalars and the
+// other places lack.
+var cacheScalars = append(slices.Clone(someScalars), "!!foo x")
+
+// scalarPlaces are the places a scalar is written in, %s is the scalar. A
+// key, a list element and an unknown key decode as the key of a query and
+// the text of a query, which get all scalars.
 var scalarPlaces = []struct {
 	name, format string
 	scalars      []string
 }{
-	{"cache_seconds", "a:\n  cache_seconds: %s\n", scalars},
+	{"cache_seconds", "a:\n  cache_seconds: %s\n", cacheScalars},
 	{"column", "a:\n  metrics:\n  - ? %s\n    : {usage: GAUGE}\n", someScalars},
 	{"column_name", "a:\n  metrics:\n  - c:\n      name: %s\n", someScalars},
 	{"columns", "a:\n  metrics:\n  - c: %s\n", someScalars},
 	{"description", "a:\n  metrics:\n  - c:\n      description: %s\n", someScalars},
 	{"mapping", "a:\n  metrics:\n  - c:\n      metric_mapping: %s\n", someScalars},
-	{"mapping_key", "a:\n  metrics:\n  - c:\n      metric_mapping:\n        ? %s\n        : 1\n", scalars},
+	{"mapping_key", "a:\n  metrics:\n  - c:\n      metric_mapping:\n        ? %s\n        : 1\n", someScalars},
 	{"mapping_value", "a:\n  metrics:\n  - c:\n      metric_mapping:\n        x: %s\n", scalars},
 	{"master", "a:\n  master: %s\n", someScalars},
 	{"metrics", "a:\n  metrics: %s\n", someScalars},
@@ -384,9 +391,9 @@ var scalarPlaces = []struct {
 	{"root", "%s\n", someScalars},
 	{"runonserver", "a:\n  runonserver: %s\n", someScalars},
 	{"target_databases", "a:\n  target_databases: %s\n", someScalars},
-	{"target_databases_element", "a:\n  target_databases:\n  - %s\n", scalars},
+	{"target_databases_element", "a:\n  target_databases:\n  - %s\n", someScalars},
 	{"unknown", "a:\n  unknown: %s\n", someScalars},
-	{"unknown_key", "a:\n  query: q\n  ? %s\n  : 1\n", scalars},
+	{"unknown_key", "a:\n  query: q\n  ? %s\n  : 1\n", someScalars},
 	{"usage", "a:\n  metrics:\n  - c:\n      usage: %s\n", someScalars},
 }
 

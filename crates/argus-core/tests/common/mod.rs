@@ -1,5 +1,5 @@
-//! What the integration tests share: the samples of CNPG's `computeMetrics`
-//! and how to read them.
+//! What the integration tests share: the samples of CNPG's `computeMetrics`,
+//! the YAML documents of Go, and how to read them.
 #![allow(
     dead_code,
     clippy::unwrap_used,
@@ -338,3 +338,339 @@ impl Planned for Snapshot {
         self.apply(&key, &fingerprint, observed_unix_nanos, result)
     }
 }
+
+const YAML: &str = include_str!("../fixtures/yaml.json");
+
+/// The documents of `yaml.json`: Go's tree and CNPG's queries of each.
+pub fn yaml_documents() -> Vec<Json> {
+    match serde_json::from_str(YAML).unwrap() {
+        Json::Array(rows) => rows,
+        other => panic!("not an array: {other}"),
+    }
+}
+
+/// The input of a document of `yaml.json`.
+pub fn input(document: &Json) -> Vec<u8> {
+    base64(document["input"].as_str().unwrap())
+}
+
+/// Runs `f` on a thread with a 2 MiB stack.
+pub fn on_small_stack(f: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(f)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+// Where the design states how the reader differs from Go.
+pub const CONTROL: &str = "section 5: a control character anywhere in the file is refused";
+pub const UTF8: &str = "section 5: invalid UTF-8 anywhere in the file is refused";
+pub const UTF16: &str = "section 5: UTF-16 is refused";
+pub const BINARY: &str = "section 5: !!binary text that is not UTF-8 is refused";
+pub const DEPTH: &str = "section 5: nesting is limited to 255 levels";
+pub const NODES: &str = "section 5: a document may have 100 000 nodes, with those of its aliases";
+pub const VERSION: &str = "section 5: %YAML other than 1.1 before a later document is refused";
+pub const KEY: &str = "section 5: an implicit key of more than 1024 characters is refused";
+pub const BLOCK_SCALAR: &str =
+    "section 5: a block scalar with a blank line and then an indented # line is refused";
+pub const TAB: &str = "section 5: a tab as indentation inside a flow collection is refused";
+pub const SEPARATOR: &str = "appendix D: U+2028 and U+2029 are refused";
+pub const MARK: &str = "appendix D: a byte order mark outside quoted and block text is refused";
+pub const ABSENT: &str = "appendix D: the line number of a left-out node";
+pub const NEXT_DOCUMENT: &str = "appendix D: the start of the document after the first";
+
+/// The documents of `yaml.json` that Go reads and CNPG decodes, and that the
+/// reader refuses: the error, and where the design states it.
+pub const READER_REFUSES: &[(&str, &str, &str)] = &[
+    (
+        "edge/bom_in_plain",
+        "line 1: byte order mark is not at the start of the file",
+        MARK,
+    ),
+    (
+        "edge/bom_inside",
+        "line 2: byte order mark is not at the start of the file",
+        MARK,
+    ),
+    (
+        "edge/control_2028",
+        "line 1: line separator U+2028 is not allowed",
+        SEPARATOR,
+    ),
+    (
+        "edge/control_2028_break",
+        "line 1: line separator U+2028 is not allowed",
+        SEPARATOR,
+    ),
+    (
+        "edge/control_2028_literal",
+        "line 3: line separator U+2028 is not allowed",
+        SEPARATOR,
+    ),
+    (
+        "edge/control_2028_quoted",
+        "line 1: line separator U+2028 is not allowed",
+        SEPARATOR,
+    ),
+    (
+        "edge/control_2029",
+        "line 1: paragraph separator U+2029 is not allowed",
+        SEPARATOR,
+    ),
+    (
+        "edge/control_7f",
+        "line 1: control character U+007F is not allowed",
+        CONTROL,
+    ),
+    (
+        "edge/control_80",
+        "line 1: control character U+0080 is not allowed",
+        CONTROL,
+    ),
+    (
+        "edge/control_85",
+        "line 1: control character U+0085 is not allowed",
+        CONTROL,
+    ),
+    (
+        "edge/control_85_break",
+        "line 1: control character U+0085 is not allowed",
+        CONTROL,
+    ),
+    (
+        "edge/control_85_quoted",
+        "line 1: control character U+0085 is not allowed",
+        CONTROL,
+    ),
+    (
+        "edge/control_9f",
+        "line 1: control character U+009F is not allowed",
+        CONTROL,
+    ),
+    (
+        "edge/deep_block_256",
+        "line 256: collections are nested deeper than 255 levels",
+        DEPTH,
+    ),
+    (
+        "edge/deep_block_300",
+        "line 256: collections are nested deeper than 255 levels",
+        DEPTH,
+    ),
+    (
+        "edge/deep_flow_map_1000",
+        "line 1: collections are nested deeper than 255 levels",
+        DEPTH,
+    ),
+    (
+        "edge/deep_flow_map_256",
+        "line 1: collections are nested deeper than 255 levels",
+        DEPTH,
+    ),
+    (
+        "edge/deep_unknown_1000",
+        "line 1: collections are nested deeper than 255 levels",
+        DEPTH,
+    ),
+    (
+        "edge/deep_unknown_254",
+        "line 1: collections are nested deeper than 255 levels",
+        DEPTH,
+    ),
+    (
+        "edge/key_1025",
+        "line 1: mapping value is not allowed here",
+        KEY,
+    ),
+    (
+        "edge/key_1025_multibyte",
+        "line 1: mapping value is not allowed here",
+        KEY,
+    ),
+    (
+        "edge/key_1200",
+        "line 1: mapping value is not allowed here",
+        KEY,
+    ),
+    (
+        "edge/key_binary_invalid_utf8",
+        "line 1: !!binary text is not valid UTF-8",
+        BINARY,
+    ),
+    ("edge/key_flow_1200", "line 1: expected \",\" or \"}\"", KEY),
+    (
+        "edge/key_nested_1200",
+        "line 4: mapping value is not allowed here",
+        KEY,
+    ),
+    (
+        "edge/key_quoted_1023",
+        "line 1: mapping value is not allowed here",
+        KEY,
+    ),
+    (
+        "edge/key_quoted_1200",
+        "line 1: mapping value is not allowed here",
+        KEY,
+    ),
+    (
+        "edge/key_single_1200",
+        "line 1: mapping value is not allowed here",
+        KEY,
+    ),
+    (
+        "edge/key_spaces_1200",
+        "line 1: mapping value is not allowed here",
+        KEY,
+    ),
+    (
+        "edge/multi_second_control_across_blocks_offset_1024",
+        "line 5: control character U+0001 is not allowed",
+        CONTROL,
+    ),
+    (
+        "edge/multi_second_control_block_100_lines",
+        "line 103: control character U+0001 is not allowed",
+        CONTROL,
+    ),
+    (
+        "edge/multi_second_control_far_document_offset_2048",
+        "line 5: control character U+0001 is not allowed",
+        CONTROL,
+    ),
+    (
+        "edge/multi_second_control_flow_80k",
+        "line 20004: control character U+0001 is not allowed",
+        CONTROL,
+    ),
+    (
+        "edge/multi_second_control_offset_512",
+        "line 4: control character U+0001 is not allowed",
+        CONTROL,
+    ),
+    (
+        "edge/multi_second_control_second_token_long",
+        "line 4: control character U+0001 is not allowed",
+        CONTROL,
+    ),
+    (
+        "edge/multi_second_control_sequence_100_lines",
+        "line 104: control character U+0001 is not allowed",
+        CONTROL,
+    ),
+    (
+        "edge/multi_second_directive_12",
+        "line 3: %YAML directive is not 1.1",
+        VERSION,
+    ),
+    (
+        "edge/multi_second_invalid_utf8_across_blocks_offset_1024",
+        "line 5: invalid UTF-8",
+        UTF8,
+    ),
+    (
+        "edge/multi_second_invalid_utf8_block_100_lines",
+        "line 103: invalid UTF-8",
+        UTF8,
+    ),
+    (
+        "edge/multi_second_invalid_utf8_far_document_offset_2048",
+        "line 5: invalid UTF-8",
+        UTF8,
+    ),
+    (
+        "edge/multi_second_invalid_utf8_flow_8k",
+        "line 2004: invalid UTF-8",
+        UTF8,
+    ),
+    (
+        "edge/multi_second_invalid_utf8_offset_512",
+        "line 4: invalid UTF-8",
+        UTF8,
+    ),
+    (
+        "edge/multi_second_invalid_utf8_sequence_100_lines",
+        "line 104: invalid UTF-8",
+        UTF8,
+    ),
+    (
+        "edge/trailing_after_end_bad",
+        "line 3: bracket does not match the open one",
+        NEXT_DOCUMENT,
+    ),
+    ("edge/utf16_be", "UTF-16 is not supported", UTF16),
+    ("edge/utf16_bom_only", "UTF-16 is not supported", UTF16),
+    ("edge/utf16_le", "UTF-16 is not supported", UTF16),
+    (
+        r#"scalar/column/!!binary "/w==""#,
+        "line 3: !!binary text is not valid UTF-8",
+        BINARY,
+    ),
+    (
+        r#"scalar/column_name/!!binary "/w==""#,
+        "line 4: !!binary text is not valid UTF-8",
+        BINARY,
+    ),
+    (
+        r#"scalar/description/!!binary "/w==""#,
+        "line 4: !!binary text is not valid UTF-8",
+        BINARY,
+    ),
+    (
+        r#"scalar/mapping_key/!!binary "/w==""#,
+        "line 5: !!binary text is not valid UTF-8",
+        BINARY,
+    ),
+    (
+        r#"scalar/name/!!binary "/w==""#,
+        "line 2: !!binary text is not valid UTF-8",
+        BINARY,
+    ),
+    (
+        r#"scalar/pg_version/!!binary "/w==""#,
+        "line 4: !!binary text is not valid UTF-8",
+        BINARY,
+    ),
+    (
+        r#"scalar/predicate_query/!!binary "/w==""#,
+        "line 2: !!binary text is not valid UTF-8",
+        BINARY,
+    ),
+    (
+        r#"scalar/query/!!binary "/w==""#,
+        "line 2: !!binary text is not valid UTF-8",
+        BINARY,
+    ),
+    (
+        r#"scalar/query_key/!!binary "/w==""#,
+        "line 1: !!binary text is not valid UTF-8",
+        BINARY,
+    ),
+    (
+        r#"scalar/runonserver/!!binary "/w==""#,
+        "line 2: !!binary text is not valid UTF-8",
+        BINARY,
+    ),
+    (
+        r#"scalar/target_databases_element/!!binary "/w==""#,
+        "line 3: !!binary text is not valid UTF-8",
+        BINARY,
+    ),
+    (
+        r#"scalar/unknown/!!binary "/w==""#,
+        "line 2: !!binary text is not valid UTF-8",
+        BINARY,
+    ),
+    (
+        r#"scalar/unknown_key/!!binary "/w==""#,
+        "line 3: !!binary text is not valid UTF-8",
+        BINARY,
+    ),
+    (
+        r#"scalar/usage/!!binary "/w==""#,
+        "line 4: !!binary text is not valid UTF-8",
+        BINARY,
+    ),
+];
