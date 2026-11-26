@@ -1695,6 +1695,11 @@ fn a_stop_during_a_lookup_with_a_dead_name_server_leaves_no_getent() {
                 .parse()
                 .unwrap_or_else(|_| panic!("{row:?}"));
             assert!(last < 2_000, "{row:?}");
+            // 13.2: the stop with pg_argus is at most
+            // `shutdown_flush_timeout` plus 1 s longer than without it.
+            let stop: u64 = row["stop_ms"].parse().unwrap_or_else(|_| panic!("{row:?}"));
+            let idle: u64 = row["idle_ms"].parse().unwrap_or_else(|_| panic!("{row:?}"));
+            assert!(stop.saturating_sub(idle) < 2_000, "{row:?}");
         }
     }
 }

@@ -413,7 +413,10 @@ fn a_new_launcher_fails_an_older_taken_request_when_its_exporter_dies() {
         Duration::from_nanos(exited.saturating_sub(emitted)),
         Duration::from_nanos(failed.saturating_sub(exited))
     );
-    assert!(killed <= exited && exited <= failed, "{freed:?}");
+    assert!(
+        killed <= emitted && emitted <= exited && exited <= failed,
+        "{freed:?}"
+    );
     let took = Duration::from_nanos(failed - exited);
     assert!(took < Duration::from_secs(5), "{took:?} {freed:?}");
     assert_eq!(
