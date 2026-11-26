@@ -15,6 +15,9 @@ description = "PostgreSQL metrics and logs export over OTLP"
 crate-type = ["cdylib", "rlib"]
 # A unit-test executable would not link: the symbols of PostgreSQL exist only
 # in a server. Code that needs no PostgreSQL is tested in argus-core.
+# `cargo test` with a name filter still builds that executable unless it names
+# the test targets: `cargo test -p pg_argus --test '*' FILTER` or
+# `--test <suite> FILTER`.
 test = false
 doctest = false
 

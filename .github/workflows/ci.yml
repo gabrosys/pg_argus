@@ -117,6 +117,10 @@ jobs:
         run: |
           tools/test-check-panic.sh
           tools/check-panic.sh
+      - name: No allocation under an LWLock
+        run: |
+          tools/test-check-lock-alloc.sh
+          tools/check-lock-alloc.sh
       - name: Shell scripts
         run: git ls-files -z '*.sh' | xargs -0 --no-run-if-empty shellcheck
       - name: Workflows

@@ -349,9 +349,15 @@ unsafe fn scan(relation: pg_sys::Oid, mut f: impl FnMut(pg_sys::HeapTuple)) {
 /// transaction.
 fn read_catalogs() -> Catalogs {
     let mut databases: u32 = 0;
+    #[cfg(feature = "test-hooks")]
+    let mut first = true;
     // SAFETY: in the round's transaction; the tuple is a pg_database row.
     unsafe {
         scan(pg_sys::DatabaseRelationId, |tuple| {
+            #[cfg(feature = "test-hooks")]
+            if std::mem::take(&mut first) {
+                crate::test_hooks::launcher::in_scan();
+            }
             let form = pg_sys::GETSTRUCT(tuple).cast::<pg_sys::FormData_pg_database>();
             if (*form).datallowconn
                 && !(*form).datistemplate

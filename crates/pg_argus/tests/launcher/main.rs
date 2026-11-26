@@ -664,6 +664,7 @@ fn restart_launcher(server: &Server) -> State {
     })
 }
 
+mod abort;
 mod barrier;
 mod drain;
 mod roles;

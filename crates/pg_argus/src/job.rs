@@ -144,6 +144,8 @@ fn body(job: &JobSpec<'_>, sink: &mut dyn RowSink, in_step_6: &Cell<bool>) -> Ou
         pg_sys::pgstat_report_activity(pg_sys::BackendState::STATE_RUNNING, job.name.as_ptr());
         pg_sys::StartTransactionCommand();
     }
+    #[cfg(feature = "test-hooks")]
+    crate::test_hooks::collector::after_start();
     set_local(c"transaction_read_only", c"on");
     // SAFETY: inside the transaction just started.
     let level = unsafe { pg_sys::NewGUCNestLevel() };
@@ -156,6 +158,13 @@ fn body(job: &JobSpec<'_>, sink: &mut dyn RowSink, in_step_6: &Cell<bool>) -> Ou
         // A timer that the server's setting armed at the start is not moved
         // by a new value, only stopped by 0.
         set_local(c"transaction_timeout", c"0");
+        // A timer of the server's value that fired before that reset left
+        // its flag set, and the reset does not clear it. ProcessInterrupts
+        // would act on it under the new value (postgres.c:3495-3505 on 18,
+        // :3570-3580 on 19), so it is cleared: it belongs to the old value.
+        // SAFETY: a sig_atomic_t of this process; the timer that sets it is
+        // stopped.
+        unsafe { (&raw mut pg_sys::TransactionTimeoutPending).write_volatile(0) };
         set_local(
             c"transaction_timeout",
             &millis(job.query_timeout.saturating_mul(2)),

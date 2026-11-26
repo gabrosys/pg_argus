@@ -41,6 +41,15 @@ pub(crate) struct Control {
     gap_reset: AtomicU64,
     /// Rounds left that fail with an ERROR of their own.
     fail_rounds: AtomicU64,
+    /// The abort of the next failed round sends SIGTERM to the launcher.
+    term_on_abort: AtomicBool,
+    /// Each round waits this long at the first row of pg_database, with
+    /// the scan's snapshot held, checking interrupts.
+    scan_ms: AtomicU64,
+    /// Rounds that waited in the scan.
+    scans_held: AtomicU64,
+    /// Rounds that failed by a conflict with recovery.
+    conflicts: AtomicU64,
     /// A new launcher does not call initialize_acl().
     skip_acl: AtomicBool,
     /// A new launcher keeps the timeouts of the server.
@@ -183,6 +192,7 @@ pub(crate) fn started(epoch: u64) {
     c.pid.store(unsafe { pg_sys::MyProcPid }, SeqCst);
     c.acl_ready.store(false, SeqCst);
     c.acl_calls.store(0, SeqCst);
+    super::abort::register();
     c.starts.fetch_add(1, SeqCst);
     log!("pg_argus test: launcher started with epoch {epoch}");
 }
@@ -230,6 +240,9 @@ pub(crate) fn in_round() {
     c.round_cpu.store(cpu, SeqCst);
     c.round_faults.store(faults, SeqCst);
     c.rounds_started.fetch_add(1, SeqCst);
+    if c.term_on_abort.swap(false, SeqCst) {
+        super::abort::arm();
+    }
     let left = c.fail_rounds.load(SeqCst);
     if left > 0 {
         c.fail_rounds.store(left.saturating_sub(1), SeqCst);
@@ -244,6 +257,34 @@ pub(crate) fn in_round() {
         // index, and the relation caches stay as in production.
         // SAFETY: in the round's transaction, as a cache invalidation is.
         unsafe { pg_sys::CatalogCacheFlushCatalog(pg_sys::AuthIdRelationId) };
+    }
+}
+
+/// Called by a round at the first row of its scan of pg_database: waits
+/// `scan_ms`, with the scan's snapshot and its buffer pin held, and checks
+/// interrupts, so that a recovery conflict can cancel the scan. The round
+/// timeout still bounds the wait.
+pub(crate) fn in_scan() {
+    let c = control();
+    let ms = c.scan_ms.load(SeqCst);
+    if ms == 0 {
+        return;
+    }
+    c.scans_held.fetch_add(1, SeqCst);
+    let start = Mono::now();
+    while Mono::now().saturating_since(start) < Duration::from_millis(ms) {
+        // SAFETY: MyLatch is this process's latch.
+        unsafe {
+            pg_sys::WaitLatch(
+                pg_sys::MyLatch,
+                (pg_sys::WL_LATCH_SET | pg_sys::WL_TIMEOUT | pg_sys::WL_EXIT_ON_PM_DEATH)
+                    .cast_signed(),
+                5,
+                pg_sys::PG_WAIT_EXTENSION,
+            );
+            pg_sys::ResetLatch(pg_sys::MyLatch);
+        }
+        pgrx::check_for_interrupts();
     }
 }
 
@@ -274,6 +315,9 @@ pub(crate) fn round_ended(launcher: &Launcher, result: &Result<Catalogs, Failure
         }
         Err(failure) => {
             c.last_code.store(failure.code as u64, SeqCst);
+            if failure.message.contains("conflict with recovery") {
+                c.conflicts.fetch_add(1, SeqCst);
+            }
             if failure.is_timeout() {
                 c.rounds_timed_out.fetch_add(1, SeqCst);
             }
@@ -411,6 +455,8 @@ fn pg_argus_test_launcher_set(name: &str, value: i64) -> bool {
         "tick_ms" => c.tick_ms.store(value, SeqCst),
         "cold" => c.cold.store(value != 0, SeqCst),
         "fail_rounds" => c.fail_rounds.store(value, SeqCst),
+        "term_on_abort" => c.term_on_abort.store(value != 0, SeqCst),
+        "scan_ms" => c.scan_ms.store(value, SeqCst),
         "skip_acl" => c.skip_acl.store(value != 0, SeqCst),
         "keep_timeouts" => c.keep_timeouts.store(value != 0, SeqCst),
         "inner_ms" => c.inner_ms.store(value, SeqCst),
@@ -428,7 +474,7 @@ fn pg_argus_test_launcher_set(name: &str, value: i64) -> bool {
 }
 
 /// The values of the state.
-fn values() -> [(&'static str, u64); 44] {
+fn values() -> [(&'static str, u64); 46] {
     let (block_pid, block_epoch) = shmem::with_block(|block| (block.launcher_pid(), block.epoch()));
     let c = control();
     [
@@ -467,6 +513,8 @@ fn values() -> [(&'static str, u64); 44] {
         ("max_log_us", c.max_log_us.load(SeqCst)),
         ("max_gap_less_log_us", c.max_gap_less_log_us.load(SeqCst)),
         ("fail_rounds_left", c.fail_rounds.load(SeqCst)),
+        ("scans_held", c.scans_held.load(SeqCst)),
+        ("conflicts", c.conflicts.load(SeqCst)),
         ("log_since_wake", c.log_since_wake.load(SeqCst)),
         ("inner_active", c.inner_active.load(SeqCst).into()),
         ("inner_end", c.inner_end.load(SeqCst)),

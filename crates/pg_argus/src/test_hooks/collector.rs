@@ -13,7 +13,9 @@
 //! predicate (empty for none), query. Flags, separated by commas: `keep=N`
 //! rows written in the line (3), `spin=US` of busy work per row without an
 //! interrupt check, `cap=N` rows, `mark` a line at the first row, `fail6` an
-//! ERROR before the commit of the job.
+//! ERROR before the commit of the job, `term_abort` a SIGTERM to the collector
+//! inside the abort of the job's transaction, `slow_start` 5 ms of busy work
+//! between the start of the job's transaction and step 2.
 
 use std::ffi::{CStr, CString, c_long, c_void};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -79,6 +81,22 @@ static REQUEST: PgLwLock<Request> = unsafe { PgLwLock::new(c"pg_argus_test_colle
 
 /// The job of the current job's commit to fail.
 static FAIL_AT_COMMIT: AtomicBool = AtomicBool::new(false);
+
+/// The current job's transaction waits after its start, before step 2.
+static SLOW_START: AtomicBool = AtomicBool::new(false);
+
+/// Called by the job runner right after the start of a job's transaction:
+/// for a job with `slow_start`, 5 ms of busy work without an interrupt
+/// check, so that a server's `transaction_timeout` of 1 ms fires before the
+/// job resets it.
+pub(crate) fn after_start() {
+    if SLOW_START.swap(false, Relaxed) {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(5) {
+            std::hint::spin_loop();
+        }
+    }
+}
 
 /// Requests the shared memory. Called from `_PG_init`.
 pub(crate) fn register() {
@@ -336,6 +354,10 @@ impl TestSink {
     fn new(run: u32, job: &TestJob) -> TestSink {
         let number = |flag: &str| job.flag(flag).and_then(|value| value.parse::<u64>().ok());
         FAIL_AT_COMMIT.store(job.flag("fail6").is_some(), Relaxed);
+        SLOW_START.store(job.flag("slow_start").is_some(), Relaxed);
+        if job.flag("term_abort").is_some() {
+            super::abort::arm();
+        }
         TestSink {
             run,
             name: job.name.to_string_lossy().into_owned(),
@@ -497,6 +519,7 @@ pub extern "C-unwind" fn pg_argus_test_collector_main(_arg: pg_sys::Datum) {
     // SAFETY: a guarded function of the right signature, registered once
     // per process.
     unsafe { pg_sys::RegisterXactCallback(Some(fail_at_commit), std::ptr::null_mut()) };
+    super::abort::register();
     collector::run_jobs(
         jobs.iter().map(|job| (job.spec(), TestSink::new(run, job))),
         |_, sink, outcome| report(sink, outcome),

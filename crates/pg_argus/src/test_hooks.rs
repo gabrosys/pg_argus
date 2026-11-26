@@ -4,6 +4,7 @@
     reason = "exported worker functions and GUC hooks of the tests"
 )]
 
+pub(crate) mod abort;
 pub(crate) mod exporter;
 pub(crate) mod handoff;
 pub(crate) mod launcher;
@@ -18,7 +19,7 @@ use pgrx::bgworkers::{BackgroundWorkerBuilder, BgWorkerStartTime};
 use pgrx::guc::{GucContext, GucFlags, GucRegistry, GucSetting};
 use pgrx::prelude::*;
 
-mod collector;
+pub(crate) mod collector;
 
 /// PID of the process whose allocations all fail, 0 for none.
 static FAILING_PID: AtomicI32 = AtomicI32::new(0);
