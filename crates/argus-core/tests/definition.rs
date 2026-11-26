@@ -1112,7 +1112,10 @@ fn every_input_is_read_or_refused() {
     // Cut anywhere, a document is an error or a file.
     let mut read = 0;
     for d in documents() {
-        if d.input.len() > 300 || !d.name.starts_with("edge/") {
+        let cut = ["edge/", "scalar/", "suite/"]
+            .iter()
+            .any(|p| d.name.starts_with(p));
+        if d.input.len() > 300 || !cut {
             continue;
         }
         for end in 0..d.input.len() {
