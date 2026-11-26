@@ -20,6 +20,32 @@ fn start_exporter(server: &Server) {
     });
 }
 
+/// SQL that waits for the session `name`, which waits for this one, then
+/// samples its wait event every 5 ms while it runs, and prints the
+/// milliseconds it spent in the wait for a ProcSignal barrier.
+fn barrier_wait(name: &str) -> String {
+    format!(
+        "SET application_name = 'barrier_sampler';
+         DO $do$ DECLARE n int := 0; ms int := 0; w text; BEGIN
+           WHILE NOT EXISTS (SELECT 1 FROM pg_stat_activity WHERE application_name = '{name}') LOOP
+             PERFORM pg_stat_clear_snapshot();
+             PERFORM pg_sleep(0.005);
+             n := n + 1;
+             IF n > 24000 THEN RAISE EXCEPTION 'no session {name} in 120 s'; END IF;
+           END LOOP;
+           LOOP
+             PERFORM pg_stat_clear_snapshot();
+             SELECT wait_event INTO w FROM pg_stat_activity WHERE application_name = '{name}';
+             EXIT WHEN NOT FOUND;
+             IF w = 'ProcSignalBarrier' THEN ms := ms + 5; END IF;
+             PERFORM pg_sleep(0.005);
+           END LOOP;
+           PERFORM set_config('argus_test.barrier_ms', ms::text, false);
+         END $do$;
+         SELECT current_setting('argus_test.barrier_ms');"
+    )
+}
+
 fn still_waiting(pid: i32) -> String {
     format!("still waiting for backend with PID {pid} to accept ProcSignalBarrier")
 }
@@ -53,20 +79,42 @@ fn barrier(case: &Barrier<'_>) {
     sql(primary, case.setup);
     cluster.replayed();
     let start = Instant::now();
-    // A barrier that never completes would end here, as an error.
-    sql(
-        primary,
-        &format!("SET statement_timeout = '120s'; {}", case.command),
-    );
+    // The command's backend is sampled every 5 ms: the time it spends in
+    // the barrier wait is what S4 bounds, not its checkpoints and copies.
+    let barrier_ms = scope(|s| {
+        let sampler = s.spawn(|| sql(primary, &barrier_wait("barrier_cmd")));
+        // A barrier that never completes would end here, as an error.
+        sql(
+            primary,
+            &format!(
+                "SET application_name = 'barrier_cmd'; {}SET statement_timeout = '120s'; {}",
+                until(
+                    "EXISTS (SELECT 1 FROM pg_stat_activity
+                                WHERE application_name = 'barrier_sampler')"
+                ),
+                case.command
+            ),
+        );
+        sampler.join().unwrap().lines().last().unwrap().to_owned()
+    });
     let on_primary = start.elapsed();
     let lsn = sql(primary, "SELECT pg_current_wal_insert_lsn()");
     harness::wait_for("the replay", || try_replayed(standby, &lsn));
     let with_replay = start.elapsed();
+    let checkpoints: Vec<String> = primary
+        .log()
+        .lines()
+        .filter(|line| line.contains("checkpoint complete"))
+        .map(str::to_owned)
+        .collect();
     eprintln!(
-        "{}: {on_primary:?} on the primary, {with_replay:?} with the replay, load {}",
+        "{}: {on_primary:?} on the primary, {barrier_ms} ms of it in the barrier, \
+         {with_replay:?} with the replay, load {}; checkpoints: {checkpoints:#?}",
         case.command,
         load()
     );
+    let barrier_ms: u64 = barrier_ms.parse().unwrap();
+    assert!(barrier_ms < 250, "{barrier_ms} ms in the barrier wait");
     // A command that waits 5 s for one process logs it (procsignal.c): the
     // absence of the line is the check. The time is bounded only against a
     // hang, by the harness's limit: under I/O load SET TABLESPACE took 51 s
