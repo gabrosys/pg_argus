@@ -248,6 +248,11 @@ fn a_recovery_conflict_in_the_scan_fails_one_round() {
 /// wait on the replayed lock on `pg_authid`: no "still waiting" line names
 /// it, the drop is replayed while the lock is still held, and the same
 /// launcher runs on.
+///
+/// A round reads `pg_authid` only on a miss of the catalog cache: the role
+/// is looked up by name, and a role that does not exist is cached as such.
+/// `cold` empties those caches at each round, so every round opens the
+/// table and waits on its lock.
 #[test]
 fn a_barrier_is_absorbed_while_a_round_waits_on_a_lock() {
     let cluster = Cluster::new(true, &[]);
@@ -259,15 +264,17 @@ fn a_barrier_is_absorbed_while_a_round_waits_on_a_lock() {
     // Rounds back to back: the launcher waits on the lock nearly all the
     // time, 100 ms per round.
     set(standby, "round_ms", 1);
+    set(standby, "cold", 1);
     let output = scope(|s| {
         // A login reads pg_authid, so both sessions connect before the lock.
         let observer = s.spawn(|| {
             standby.psql(&format!(
-                "SET application_name = 'observer'; {}{}{}{}",
+                "SET application_name = 'observer'; {}{}{}{}SELECT {};\n",
                 until(&lock_held(PG_AUTHID)),
                 sample(pid, 3),
+                until("NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'victim')"),
                 mark("dropped"),
-                "SELECT NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'victim');\n"
+                lock_held(PG_AUTHID)
             ))
         });
         sleeping(standby, "observer");
@@ -299,7 +306,8 @@ fn a_barrier_is_absorbed_while_a_round_waits_on_a_lock() {
         found["waits"],
         load()
     );
-    // The drop was replayed by the end of the sample, while the lock was held.
+    // The drop was replayed while the lock was still held: the lock is
+    // still there once the drop is seen.
     assert_eq!(
         found["dropped"].first().map(String::as_str),
         Some("t"),
