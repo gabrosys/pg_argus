@@ -1,1 +1,169 @@
-//! Waits on the process latch.
+//! Waits on the process latch (design sections 2 and 9.1).
+//!
+//! [`PgWait`] is argus-core's [`Wait`] on `WaitLatchOrSocket`: a SIGTERM,
+//! whose handler sets `ShutdownRequestPending` and the latch, ends a wait at
+//! once, and the postmaster's death ends the process inside the call
+//! (`WL_EXIT_ON_PM_DEATH`). An ERROR raised by the call is not caught: it
+//! ends the worker with exit code 1.
+#![expect(unsafe_code, reason = "waits on the latch of PostgreSQL")]
+
+use std::ffi::{c_int, c_long};
+use std::io;
+use std::os::fd::{AsRawFd, BorrowedFd};
+use std::thread::{self, ThreadId};
+use std::time::Duration;
+
+use argus_core::clock::Mono;
+use argus_core::http::wait::{Interest, Interrupt, Wait, Woken};
+use pgrx::pg_sys;
+
+/// The longest single wait, in milliseconds: `WaitEventSetWait` asserts
+/// `timeout <= INT_MAX` (latch.c and waiteventset.c, 18 and 19).
+const MAX_MS: u128 = i32::MAX.unsigned_abs() as u128;
+
+/// A [`Wait`] on the latch of this process.
+///
+/// It holds no pointer: `MyLatch` is read at each call. It is `Send` and
+/// `Sync` because argus-core's types ask for it, and a wait on any thread but
+/// the one that made it returns an error without calling PostgreSQL.
+#[derive(Debug)]
+pub(crate) struct PgWait {
+    thread: ThreadId,
+}
+
+impl PgWait {
+    /// A wait for the calling thread.
+    ///
+    /// # Safety
+    ///
+    /// Called by the main function of a background worker, on the thread
+    /// that runs it, so that `MyLatch` is set (`InitProcess` runs before the
+    /// main function) and is this process's own, and after the worker has
+    /// installed a SIGTERM handler that sets `ShutdownRequestPending` and the
+    /// latch.
+    pub(crate) unsafe fn new() -> PgWait {
+        PgWait {
+            thread: thread::current().id(),
+        }
+    }
+}
+
+/// Whether a SIGTERM was received.
+pub(crate) fn shutdown_pending() -> bool {
+    // SAFETY: a sig_atomic_t that the signal handler of this process writes;
+    // a volatile read sees its last store.
+    unsafe { (&raw const pg_sys::ShutdownRequestPending).read_volatile() != 0 }
+}
+
+/// The socket events of `interest`.
+fn socket_events(interest: Interest) -> u32 {
+    match interest {
+        Interest::Read => pg_sys::WL_SOCKET_READABLE,
+        Interest::Write => pg_sys::WL_SOCKET_WRITEABLE,
+        Interest::ReadWrite => pg_sys::WL_SOCKET_READABLE | pg_sys::WL_SOCKET_WRITEABLE,
+        Interest::None => 0,
+    }
+}
+
+/// The error that `epoll_ctl` would raise for `fd`, before PostgreSQL raises
+/// it as an ERROR: a descriptor that is not open (EBADF), and a regular file
+/// or a directory, which epoll refuses (EPERM).
+fn unwaitable(fd: BorrowedFd<'_>) -> Option<io::Error> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: fstat writes the structure when it returns 0 and reads nothing
+    // but the descriptor.
+    if unsafe { libc::fstat(fd.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+        return Some(io::Error::last_os_error());
+    }
+    // SAFETY: fstat returned 0, so it filled the structure.
+    let mode = unsafe { stat.assume_init() }.st_mode & libc::S_IFMT;
+    (mode == libc::S_IFREG || mode == libc::S_IFDIR)
+        .then(|| io::Error::from_raw_os_error(libc::EPERM))
+}
+
+/// Milliseconds for one call: rounded up, so that a wait never ends early or
+/// spins on a rest below 1 ms, and at most `INT_MAX`.
+fn whole_ms(left: Duration) -> c_long {
+    let ms = left.as_nanos().div_ceil(1_000_000).min(MAX_MS);
+    c_long::try_from(ms).unwrap_or(c_long::from(i32::MAX))
+}
+
+impl Wait for PgWait {
+    fn wait(
+        &self,
+        fd: Option<BorrowedFd<'_>>,
+        interest: Interest,
+        timeout: Duration,
+        mode: Interrupt,
+    ) -> io::Result<Woken> {
+        if thread::current().id() != self.thread {
+            return Err(io::Error::other(
+                "a wait on another thread than the one of the process",
+            ));
+        }
+        let events = socket_events(interest);
+        let (socket, events) = match fd {
+            Some(fd) if events != 0 => {
+                if let Some(error) = unwaitable(fd) {
+                    return Err(error);
+                }
+                (fd.as_raw_fd(), events)
+            }
+            _ => (pg_sys::PGINVALID_SOCKET, 0),
+        };
+        let flags =
+            pg_sys::WL_LATCH_SET | pg_sys::WL_TIMEOUT | pg_sys::WL_EXIT_ON_PM_DEATH | events;
+        let flags = c_int::try_from(flags).unwrap_or(c_int::MAX);
+        let deadline = Mono::now().saturating_add(timeout);
+        // `WaitLatchOrSocket` reports one event: a set latch hides a ready
+        // descriptor. After a latch event at or past the deadline one more
+        // call looks at the descriptor, with no time left.
+        let mut looked_again = false;
+        loop {
+            if mode == Interrupt::OnShutdown && shutdown_pending() {
+                return Ok(Woken::Shutdown);
+            }
+            let ms = whole_ms(deadline.saturating_since(Mono::now()));
+            #[cfg(feature = "test-hooks")]
+            crate::test_hooks::exporter::in_wait(socket);
+            // SAFETY: on the thread of the worker (checked above), whose latch
+            // MyLatch is; `ms` is between 0 and INT_MAX; `socket` is open for
+            // the call (a BorrowedFd that `unwaitable` checked), or no socket
+            // event is asked for. An ERROR of the call unwinds through pgrx's
+            // guard and ends the worker.
+            let woken = unsafe {
+                pg_sys::WaitLatchOrSocket(
+                    pg_sys::MyLatch,
+                    flags,
+                    socket,
+                    ms,
+                    pg_sys::PG_WAIT_EXTENSION,
+                )
+            };
+            let woken = u32::try_from(woken).unwrap_or(0);
+            let latch = woken & pg_sys::WL_LATCH_SET != 0;
+            if latch {
+                // SAFETY: MyLatch is this process's own latch.
+                unsafe { pg_sys::ResetLatch(pg_sys::MyLatch) };
+                #[cfg(feature = "test-hooks")]
+                crate::test_hooks::exporter::latch_reset();
+            }
+            if mode == Interrupt::OnShutdown && shutdown_pending() {
+                return Ok(Woken::Shutdown);
+            }
+            if woken & events != 0 {
+                return Ok(Woken::Ready);
+            }
+            if Mono::now() >= deadline {
+                if !latch || looked_again {
+                    return Ok(Woken::TimedOut);
+                }
+                looked_again = true;
+            }
+        }
+    }
+
+    fn shutdown_requested(&self) -> bool {
+        shutdown_pending()
+    }
+}

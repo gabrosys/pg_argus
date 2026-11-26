@@ -79,6 +79,16 @@ pub struct Options {
     /// and it is the only record of the child: a new [`Getent`] with the same
     /// slot takes over a child that an earlier one had to leave.
     pub pid: &'static AtomicI32,
+    /// Runs before each start of a child. An error fails the lookup with its
+    /// text, and no child starts. The exporter sets close-on-exec on every
+    /// descriptor above 2 here (design section 9.1); [`Options::new`] does
+    /// nothing.
+    pub before_spawn: fn() -> Result<(), String>,
+}
+
+/// The [`Options::before_spawn`] of [`Options::new`]: nothing to prepare.
+fn nothing_to_prepare() -> Result<(), String> {
+    Ok(())
 }
 
 impl Options {
@@ -101,6 +111,7 @@ impl Options {
                 .filter(|(k, _)| RESOLVER_VARS.iter().any(|v| k.as_os_str() == OsStr::new(v)))
                 .collect(),
             pid,
+            before_spawn: nothing_to_prepare,
         }
     }
 }
@@ -114,7 +125,7 @@ impl fmt::Debug for Options {
             .field("postmaster_is_init", &self.postmaster_is_init)
             .field("env", &names)
             .field("pid", &self.pid)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -322,6 +333,7 @@ pub struct Getent<W: Wait> {
     /// The whole environment of the child.
     env: Vec<(&'static str, OsString)>,
     slot: &'static AtomicI32,
+    before_spawn: fn() -> Result<(), String>,
     /// Held by the lookup that runs.
     running: Mutex<()>,
     reap: ReapFn,
@@ -341,6 +353,7 @@ impl<W: Wait> Getent<W> {
             postmaster_is_init: options.postmaster_is_init,
             env: child_environment(&options.env),
             slot: options.pid,
+            before_spawn: options.before_spawn,
             running: Mutex::new(()),
             reap,
         }
@@ -376,6 +389,7 @@ impl<W: Wait> Getent<W> {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        (self.before_spawn)().map_err(LookupError::Failed)?;
         let mut core = CoreLimit::lower()
             .map_err(|e| failed(format_args!("could not lower the core limit: {e}")))?;
         let mut child = command
@@ -665,6 +679,7 @@ mod tests {
             postmaster_is_init: false,
             env: Vec::new(),
             pid: slot,
+            before_spawn: nothing_to_prepare,
         }
     }
 

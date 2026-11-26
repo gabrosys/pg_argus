@@ -131,6 +131,7 @@ impl Bench {
             postmaster_is_init: false,
             env: Vec::new(),
             pid: self.slot,
+            before_spawn: Options::new(false, self.slot).before_spawn,
         }
     }
 
@@ -409,6 +410,59 @@ fn zero_limit_starts_nothing() {
     let r = b.run(&format!(": > \"$cd_dir/started\"\n{ONE}"), Duration::ZERO);
     assert_eq!(r, Err(LookupError::Timeout));
     assert!(!b.file("started").exists());
+}
+
+/// How often `counted` ran.
+static PREPARED: AtomicI32 = AtomicI32::new(0);
+
+fn counted() -> Result<(), String> {
+    PREPARED.fetch_add(1, Ordering::SeqCst);
+    Ok(())
+}
+
+fn refused() -> Result<(), String> {
+    Err("the descriptors could not be prepared".to_owned())
+}
+
+#[test]
+fn the_preparation_runs_before_each_start() {
+    let b = bench("prepare");
+    let before = PREPARED.load(Ordering::SeqCst);
+    let options = Options {
+        before_spawn: counted,
+        ..b.options(b.script(&format!(": > \"$cd_dir/started\"\n{ONE}")))
+    };
+    let g = Getent::new(b.wait.clone(), options);
+    b.lookup(&g, LONG).unwrap();
+    b.lookup(&g, LONG).unwrap();
+    assert_eq!(PREPARED.load(Ordering::SeqCst) - before, 2);
+    // A start that is refused earlier does not prepare.
+    assert_eq!(b.lookup(&g, Duration::ZERO), Err(LookupError::Timeout));
+    assert_eq!(PREPARED.load(Ordering::SeqCst) - before, 2);
+}
+
+#[test]
+fn a_failed_preparation_starts_no_process() {
+    let b = bench("refused");
+    let options = Options {
+        before_spawn: refused,
+        ..b.options(b.script(&format!(": > \"$cd_dir/started\"\n{ONE}")))
+    };
+    let g = Getent::new(b.wait.clone(), options);
+    assert_eq!(
+        b.lookup(&g, LONG),
+        Err(LookupError::Failed(
+            "the descriptors could not be prepared".to_owned()
+        ))
+    );
+    assert!(!b.file("started").exists());
+    assert_eq!(b.slot(), 0);
+}
+
+#[test]
+fn options_prepare_nothing_by_default() {
+    let b = bench("default");
+    assert_eq!((Options::new(false, b.slot).before_spawn)(), Ok(()));
 }
 
 #[test]

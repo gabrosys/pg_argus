@@ -1,0 +1,147 @@
+#!/bin/sh
+# Scenarios of the metrics exporter in a container without network, whose
+# only name server is a UDP socket that never answers. Run by tests/exporter.rs.
+# Usage: container.sh STEP BIN DIR
+#   STEP  init | stops | pid1-lookup | orphan; the last two run next to a
+#         postgres that is the container's command, logging to log.server
+#   BIN   directory of the server's programs
+#   DIR   directory of the test: lib/pg_argus.so, the cluster, the logs
+# Prints RESULT lines for the test to check.
+set -eu
+step=${1:?} bin=${2:?} dir=${3:?}
+data=$dir/data
+export RES_OPTIONS="timeout:30 attempts:3"
+
+sink() {
+    /usr/bin/python3 -c '
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("127.0.0.1", 53))
+while True:
+    s.recv(512)
+' &
+    sleep 0.3
+}
+
+psql() {
+    "$bin/psql" -X -At -v ON_ERROR_STOP=1 -h /tmp -U postgres -d postgres -c "$1"
+}
+
+functions() {
+    psql "CREATE FUNCTION start_handoff(text, text, int) RETURNS bool LANGUAGE c STRICT
+              AS 'pg_argus', 'pg_argus_test_start_handoff_worker_wrapper';
+          CREATE FUNCTION request(text, bigint) RETURNS bool LANGUAGE c STRICT
+              AS 'pg_argus', 'pg_argus_test_handoff_request_wrapper';" >/dev/null 2>&1 || true
+    psql "SELECT start_handoff('pg_argus_test_launcher_main', 'pg_argus test launcher', 0)" >/dev/null
+    sleep 0.5
+}
+
+now() { date +%s%N; }
+
+# Waits up to 20 s for a process named getent.
+getent_runs() {
+    i=0
+    while ! pgrep -x getent >/dev/null; do
+        i=$((i + 1))
+        [ "$i" -lt 200 ] || return 1
+        sleep 0.1
+    done
+}
+
+# Milliseconds from the shutdown request to the exit of the exporter, from
+# the times of the log lines (%m); empty when either line is missing.
+exporter_exit_ms() {
+    awk '
+        function ms(t) { split(t, a, ":"); return ((a[1] * 60 + a[2]) * 60 + a[3]) * 1000 }
+        /received (fast|smart) shutdown request/ { start = ms($2) }
+        /"pg_argus metrics exporter" \(PID [0-9]+\) exited with exit code 1/ && start != "" { end = ms($2) }
+        END { if (start != "" && end != "") printf "%d", end - start }
+    ' "$1"
+}
+
+crash_lines() {
+    grep -cE 'terminating any other active server processes|terminated by signal|exited with exit code [^01]|untracked child' "$1" || true
+}
+
+case $step in
+init)
+    "$bin/initdb" -D "$data" -A trust -U postgres --no-sync >/dev/null
+    cat >>"$data/postgresql.conf" <<EOF
+shared_preload_libraries = 'pg_argus'
+dynamic_library_path = '$dir/lib:\$libdir'
+listen_addresses = ''
+unix_socket_directories = '/tmp'
+dynamic_shared_memory_type = posix
+log_min_messages = warning
+log_line_prefix = '%m %b [%p] '
+restart_after_crash = on
+fsync = off
+pg_argus.test_exporter = on
+pg_argus.test_exporter_url = 'http://collector.test:4318/v1/metrics'
+pg_argus.test_exporter_timeout = 60000
+EOF
+    echo "RESULT init ok"
+    ;;
+stops)
+    sink
+    for mode in fast smart immediate; do
+        for run in 1 2 3; do
+            log=$dir/log.$mode.$run
+            # The same stop without a lookup, for the time of the server.
+            "$bin/pg_ctl" -D "$data" -l "$log.idle" -w start >/dev/null
+            sleep 0.5
+            t0=$(now)
+            "$bin/pg_ctl" -D "$data" -m "$mode" -w stop >/dev/null
+            idle=$((($(now) - t0) / 1000000))
+            "$bin/pg_ctl" -D "$data" -l "$log" -w start >/dev/null
+            functions
+            psql "SELECT request('', 0)" >/dev/null
+            if getent_runs; then running=1; else running=0; fi
+            child=$(pgrep -x getent | head -n 1)
+            core=$(awk '/Max core/ { print $5 }' "/proc/$child/limits")
+            t0=$(now)
+            "$bin/pg_ctl" -D "$data" -m "$mode" -w stop >/dev/null
+            t1=$(now)
+            sleep 0.3
+            left=$(pgrep -cx getent || true)
+            exits=$(grep -c 'pg_argus metrics exporter" (PID [0-9]*) exited with exit code 1' "$log" || true)
+            echo "RESULT stop mode=$mode run=$run getent_ran=$running child_core=$core stop_ms=$(((t1 - t0) / 1000000)) idle_ms=$idle exporter_ms=$(exporter_exit_ms "$log") getent_left=$left crash_lines=$(($(crash_lines "$log") + $(crash_lines "$log.idle"))) exits=$exits load=$(cut -d' ' -f1 /proc/loadavg)"
+        done
+    done
+    ;;
+pid1-lookup)
+    # The container's command is postgres itself, so it is PID 1, as in
+    # the official image without an init process.
+    sink
+    log=$dir/log.server
+    functions
+    psql "SELECT request('', 5000)" >/dev/null
+    # The request ends at its deadline, and its failure is logged then.
+    sleep 7
+    echo "RESULT pid1 postmaster=$(head -n 1 "$data/postmaster.pid") getent_runs=$(pgrep -cx getent || true) refused=$(grep -c 'the postmaster is PID 1' "$log" || true) crash_lines=$(crash_lines "$log")"
+    ;;
+orphan)
+    # The container's PID 1 is docker-init and postgres is its direct child:
+    # an orphaned getent goes to docker-init.
+    sink
+    log=$dir/log.server
+    postmaster=$(head -n 1 "$data/postmaster.pid")
+    functions
+    psql "SELECT request('', 0)" >/dev/null
+    getent_runs
+    child=$(pgrep -x getent | head -n 1)
+    exporter=$(awk '/^PPid:/ { print $2 }' "/proc/$child/status")
+    before=$(grep -c 'untracked child' "$log" || true)
+    kill -9 "$exporter"
+    sleep 1
+    adopted=$(awk '/^PPid:/ { print $2 }' "/proc/$child/status")
+    kill -9 "$child"
+    sleep 1.5
+    after=$(grep -c 'untracked child' "$log" || true)
+    echo "RESULT orphan init=$(cat /proc/1/comm) postmaster=$postmaster postmaster_parent=$(awk '/^PPid:/ { print $2 }' "/proc/$postmaster/status") adopted_by=$adopted untracked=$((after - before)) child_left=$(pgrep -cx getent || true)"
+    ;;
+*)
+    echo "unknown step $step" >&2
+    exit 2
+    ;;
+esac

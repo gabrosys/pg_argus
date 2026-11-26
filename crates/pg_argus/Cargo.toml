@@ -29,6 +29,9 @@ test-hooks = []
 [dependencies]
 # The hand-off slot, the monotonic clock and the collector deadlines.
 argus-core = { path = "../argus-core" }
+# close_range, which rustix 1.1.6 does not have, and fcntl on descriptors
+# known by number.
+libc = "=0.2.191"
 pgrx = { version = "=0.20.1", default-features = false, features = ["cshim"] }
 
 [lints]

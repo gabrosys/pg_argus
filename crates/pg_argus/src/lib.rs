@@ -37,7 +37,17 @@ pub extern "C-unwind" fn _PG_init() {
 }
 
 /// Registers the static background workers.
-pub(crate) fn register_workers() {}
+pub(crate) fn register_workers() {
+    // A build with the test hooks registers the exporter only when a test
+    // asks for it.
+    #[cfg(feature = "test-hooks")]
+    let exporter = test_hooks::exporter::register();
+    #[cfg(not(feature = "test-hooks"))]
+    let exporter = true;
+    if exporter {
+        exporter::register();
+    }
+}
 
 /// Whether PostgreSQL is loading `shared_preload_libraries`.
 #[expect(unsafe_code, reason = "reads a variable of PostgreSQL")]

@@ -4,6 +4,7 @@
     reason = "exported worker functions and GUC hooks of the tests"
 )]
 
+pub(crate) mod exporter;
 pub(crate) mod handoff;
 
 use std::alloc::{Layout, alloc, dealloc};

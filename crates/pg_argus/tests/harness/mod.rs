@@ -61,6 +61,10 @@ pub struct Options {
     /// Variables added to the environment of the server, such as
     /// `LD_PRELOAD`.
     pub env: Vec<(String, String)>,
+    /// `logging_collector = on`, writing to `collected/server.log` of the
+    /// server's directory, which `log` reads after the standard error of the
+    /// postmaster, so that the crash checks still see every line.
+    pub collector: bool,
 }
 
 impl Default for Options {
@@ -73,6 +77,7 @@ impl Default for Options {
             fsync: false,
             stop_limit: Duration::from_secs(30),
             env: Vec::new(),
+            collector: false,
         }
     }
 }
@@ -110,6 +115,8 @@ pub struct Server {
     crash_expected: AtomicBool,
     /// `close` or `Drop` ended the server.
     closed: bool,
+    /// The logging collector writes `collected/server.log`.
+    collector: bool,
 }
 
 enum StartError {
@@ -195,6 +202,7 @@ impl Server {
             supervisor,
             crash_expected: AtomicBool::new(false),
             closed: false,
+            collector: opts.collector,
         };
         let mut status = String::new();
         BufReader::new(stdout)
@@ -277,9 +285,17 @@ impl Server {
 
     /// The server log so far.
     pub fn log(&self) -> String {
-        fs::read(self.base.join("log"))
+        let mut log = fs::read(self.base.join("log"))
             .map(|log| text(&log))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if self.collector {
+            log.push_str(
+                &fs::read(self.base.join("collected/server.log"))
+                    .map(|log| text(&log))
+                    .unwrap_or_default(),
+            );
+        }
+        log
     }
 
     /// PID of the child of the postmaster with the process title
@@ -343,7 +359,9 @@ impl Server {
                 }
             }
         }
-        last.values().find_map(|line| hides_crashes(line))
+        last.iter()
+            .filter(|(name, _)| !(self.collector && name.as_str() == "logging_collector"))
+            .find_map(|(_, line)| hides_crashes(line))
     }
 
     /// The test makes a process crash, or the postmaster end, on purpose:
@@ -718,6 +736,14 @@ fsync = {}
             conf,
             "extension_control_path = '{}:$system'",
             share.display()
+        )
+        .expect("write to a string");
+    }
+    if opts.collector {
+        writeln!(
+            conf,
+            "logging_collector = on\nlog_directory = '{}'\nlog_filename = 'server.log'\nlog_rotation_age = 0\nlog_rotation_size = 0",
+            base.join("collected").display()
         )
         .expect("write to a string");
     }
