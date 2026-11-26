@@ -656,9 +656,9 @@ fn rows_are_converted_in_bounded_memory() {
 
 /// Design 3.3: SIGTERM while the row loop runs Rust code that checks
 /// nothing itself ends the collector at the loop's own check. The bound is
-/// on what S3 bounds: from the signal to the row whose callback sees it
+/// on what S3 bounds: from the signal to the interrupt check that sees it
 /// pending, at most one row of 20 ms later, and no row is converted after
-/// that one. The exit itself writes the FATAL line, which a stalled disk
+/// that check. The exit itself writes the FATAL line, which a stalled disk
 /// holds (3.1).
 #[test]
 fn sigterm_in_the_row_loop_ends_the_collector() {
@@ -682,7 +682,8 @@ fn sigterm_in_the_row_loop_ends_the_collector() {
     let context = run.lines.join("\n");
     let times = harness::State::parse(&server.psql("SELECT collector_times()").unwrap());
     let seen = times.n("die_seen_at");
-    assert!(seen != 0, "no row saw the signal: {times:?}\n{context}");
+    assert!(seen != 0, "no check saw the signal: {times:?}\n{context}");
+    assert!(times.n("die_seen_row") >= 1, "{times:?}");
     let took = Duration::from_nanos(seen.saturating_sub(sent));
     assert!(took < Duration::from_millis(500), "{took:?}\n{context}");
     assert_eq!(times.n("rows_after_die"), 0, "{times:?}");

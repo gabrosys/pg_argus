@@ -127,10 +127,11 @@ mod locked {
 struct Times {
     /// The collector's receipt of SIGTERM, from its handler.
     sigterm_at: AtomicU64,
-    /// The first row callback that saw `ProcDiePending`, and its row.
+    /// The first interrupt check of the job runner that saw
+    /// `ProcDiePending`, and the rows converted before it.
     die_seen_at: AtomicU64,
     die_seen_row: AtomicU64,
-    /// Rows converted after that one.
+    /// Rows converted after that check.
     rows_after_die: AtomicU64,
 }
 
@@ -200,9 +201,24 @@ fn wait_of(pid: i32) -> String {
 /// Number of interrupt checks of the job runner.
 static INTERRUPT_CHECKS: AtomicU64 = AtomicU64::new(0);
 
-/// At each interrupt check of the job runner.
+/// Rows the current job's sink has converted.
+static SINK_ROWS: AtomicU64 = AtomicU64::new(0);
+
+/// At each interrupt check of the job runner, before the check itself,
+/// which raises the FATAL of a pending SIGTERM: the first check that sees
+/// it pending is recorded here, since no row callback runs after it.
 pub(crate) fn interrupt_checked() {
     INTERRUPT_CHECKS.fetch_add(1, Relaxed);
+    let times = TIMES.get();
+    if times.die_seen_at.load(Relaxed) != 0 {
+        return;
+    }
+    // SAFETY: a sig_atomic_t of this process that `die` sets; a volatile
+    // read sees its last store.
+    if unsafe { (&raw const pg_sys::ProcDiePending).read_volatile() != 0 } {
+        times.die_seen_row.store(SINK_ROWS.load(Relaxed), Relaxed);
+        times.die_seen_at.store(monotonic_ns(), Relaxed);
+    }
 }
 
 /// The job of the current job's commit to fail.
@@ -533,6 +549,7 @@ impl TestSink {
         FAIL_AT_COMMIT.store(job.flag("fail6").is_some(), Relaxed);
         SLOW_START.store(job.flag("slow_start").is_some(), Relaxed);
         RUN.set(run);
+        SINK_ROWS.store(0, Relaxed);
         SLOW_START_JOB.with_borrow_mut(|name| *name = job.name.to_string_lossy().into_owned());
         if job.flag("term_abort").is_some() {
             super::abort::arm();
@@ -580,16 +597,10 @@ fn memory() -> usize {
 impl RowSink for TestSink {
     fn row(&mut self, values: &[Option<&[u8]>]) -> Flow {
         self.rows = self.rows.saturating_add(1);
+        SINK_ROWS.store(self.rows, Relaxed);
         let times = TIMES.get();
         if times.die_seen_at.load(Relaxed) != 0 {
             times.rows_after_die.fetch_add(1, Relaxed);
-        } else {
-            // SAFETY: a sig_atomic_t of this process that `die` sets.
-            let dying = unsafe { (&raw const pg_sys::ProcDiePending).read_volatile() != 0 };
-            if dying {
-                times.die_seen_row.store(self.rows, Relaxed);
-                times.die_seen_at.store(monotonic_ns(), Relaxed);
-            }
         }
         if self.rows == 1 && self.mark {
             log!(
