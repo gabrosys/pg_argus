@@ -211,15 +211,17 @@ impl Run {
         self.lines.iter().any(|line| line.contains(text))
     }
 
-    /// The outcome line of job `name`, after `job NAME: `.
+    /// The outcome line of job `name`, after `job NAME: `. A job's other
+    /// lines (first row, exit, the transaction timer) have no values.
     fn job(&self, name: &str) -> Outcome {
         let marker = format!("job {name}: ");
         let line = self
             .lines
             .iter()
-            .filter(|line| !line.ends_with(": first row"))
-            .find_map(|line| line.split_once(&marker))
-            .map(|(_, rest)| rest.to_owned())
+            .filter_map(|line| line.split_once(&marker))
+            .map(|(_, rest)| rest)
+            .find(|rest| rest.contains(" values="))
+            .map(str::to_owned)
             .unwrap_or_else(|| panic!("no outcome of job {name}:\n{}", self.lines.join("\n")));
         Outcome::parse(&line)
     }
