@@ -163,6 +163,15 @@ impl Totals {
         self.dropped.saturating_add(self.expired)
     }
 
+    /// The HTTP status of the last failed attempt, when it had one.
+    #[must_use]
+    pub const fn last_status(&self) -> Option<u16> {
+        match self.last_failure {
+            Some(Failure::Status(status)) => Some(status),
+            _ => None,
+        }
+    }
+
     /// The outcome for the slot, for a request of `items` points.
     #[must_use]
     pub fn outcome(&self, items: u64) -> Outcome {

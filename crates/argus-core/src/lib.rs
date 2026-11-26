@@ -22,6 +22,7 @@ pub mod plan;
 pub mod predicate;
 pub mod read;
 pub mod result;
+pub mod selfmetrics;
 pub mod settings;
 pub mod snapshot;
 pub mod value;
