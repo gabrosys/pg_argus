@@ -338,6 +338,16 @@ fn negative_bucket_counts_become_zero() {
 }
 
 #[test]
+fn a_missing_sum_or_count_column_drops_the_histogram() {
+    let c = built("q:\n  query: q\n  metrics:\n  - h: {usage: HISTOGRAM}\n");
+    let row = [text("{1}"), text("{1}"), Value::Float(1.0)];
+    for names in [["h", "h_bucket", "h_count"], ["h", "h_bucket", "h_sum"]] {
+        let got = row_histograms(&c, &names, &row).remove(0).1;
+        assert_eq!(got, Err(SampleError::Conversion), "{names:?}");
+    }
+}
+
+#[test]
 fn a_count_that_falls_is_a_zero_bucket() {
     // Cumulative counts 5 then 1: the second bucket is 0, and the overflow
     // bucket counts from the last cumulative count.

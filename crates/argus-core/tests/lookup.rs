@@ -16,10 +16,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use argus_core::clock::{Mono, TestClock};
+use argus_core::http::client::{Client, ClientOptions, Compression, PostError};
+use argus_core::http::endpoint::{Endpoint, Headers, Signal};
 use argus_core::http::lookup::{
     AddressCache, HostName, Lookup, LookupError, SharedCache, parse_getent,
 };
-use argus_core::http::wait::TestWait;
+use argus_core::http::retry::{Action, classify};
+use argus_core::http::tls::TlsSettings;
+use argus_core::http::wait::{Interrupt, TestWait};
 use ureq::config::Config;
 use ureq::http::Uri;
 use ureq::unversioned::resolver::Resolver;
@@ -433,6 +437,46 @@ fn resolver_maps_errors() {
         }
         assert_eq!(f.cache.last_error(), Some(error), "{host}");
     }
+}
+
+/// 9.1: getent exits with 0 and prints no address. The failure is that of a lookup,
+/// and the send is retried as after a connection error (section 9.3).
+#[test]
+fn a_lookup_without_an_address_fails() {
+    let script = Arc::new(Script::default());
+    let clock = Arc::new(TestClock::new(Mono::from_nanos(1_000_000_000_000)));
+    let wait = Arc::new(TestWait::new().unwrap());
+    let cache = Arc::new(AddressCache::new(
+        script.clone(),
+        clock,
+        wait.clone(),
+        OTLP_TIMEOUT,
+    ));
+    for _ in 0..2 {
+        script.push(parse_getent(b"collector.example\n"));
+    }
+    let uri: Uri = "http://a.example/".parse().unwrap();
+    let got = cache.resolve(&uri, &Config::default(), next(secs(5)));
+    assert!(matches!(got, Err(ureq::Error::HostNotFound)), "{got:?}");
+    let options = ClientOptions {
+        endpoint: Endpoint::full("http://b.example:4318/v1/metrics").unwrap(),
+        signal: Signal::Metrics,
+        compression: Compression::None,
+        tls: TlsSettings::default(),
+        otlp_timeout: OTLP_TIMEOUT,
+        version: "1.0.0",
+    };
+    let client = Client::new(options, wait, cache).unwrap();
+    let posted = client.post(
+        &Headers::default(),
+        &client.prepare(b"x"),
+        secs(5),
+        Interrupt::OnShutdown,
+    );
+    assert!(matches!(posted, Err(PostError::Lookup(_))), "{posted:?}");
+    let class = classify(&posted, Signal::Metrics, 0);
+    assert_eq!(class.action, Action::Retry(None));
+    assert_eq!(script.calls().len(), 2);
 }
 
 #[test]

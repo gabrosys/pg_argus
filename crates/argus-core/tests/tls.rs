@@ -47,8 +47,8 @@ use rcgen::KeyPair;
 use rustls::crypto::cipher::{MessageEncrypter, OutboundChunks, OutboundPlainMessage};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::{
-    ConnectionTrafficSecrets, ContentType, ProtocolVersion, ServerConfig, ServerConnection,
-    StreamOwned, SupportedCipherSuite, SupportedProtocolVersion,
+    ConnectionTrafficSecrets, ContentType, HandshakeKind, ProtocolVersion, ServerConfig,
+    ServerConnection, StreamOwned, SupportedCipherSuite, SupportedProtocolVersion,
 };
 use ureq::config::{Config, ConfigBuilder};
 use ureq::http::Uri;
@@ -827,6 +827,56 @@ fn anything_on_an_idle_connection_ends_it() {
     for tickets in [1, 8, 300] {
         idle_tickets(&format!("late-tickets-{tickets}"), tickets, nothing, false);
     }
+}
+
+/// 9.4: a TLS 1.3 ticket that follows the first answer ends the idle connection
+/// unread, so the next request makes a full handshake.
+#[test]
+fn a_late_ticket_costs_a_new_handshake() {
+    let _l = lock();
+    let dir = scratch("late-ticket-handshake");
+    let ca = root("ca");
+    let srv = leaf(&ca, &["localhost"]);
+    let cfg = late_tickets(&srv, 1);
+    let kinds = Arc::new(Mutex::new(Vec::new()));
+    let (read_tx, read_rx) = mpsc::channel::<()>();
+    let read_rx = Mutex::new(read_rx);
+    let seen = kinds.clone();
+    let (addr, h) = serve_conns(2, move |i, mut stream| {
+        stream.set_nodelay(true).unwrap();
+        let mut s = if i == 0 {
+            let mut conn = answer_early(&cfg, &mut stream);
+            read_rx.lock().unwrap().recv().unwrap();
+            while conn.is_handshaking() {
+                conn.complete_io(&mut stream).unwrap();
+            }
+            // The ticket.
+            while conn.wants_write() {
+                conn.write_tls(&mut stream).unwrap();
+            }
+            seen.lock().unwrap().push(conn.handshake_kind());
+            let mut s = StreamOwned::new(conn, stream);
+            read_request(&mut s).unwrap();
+            s
+        } else {
+            let mut s = handshake(stream, &cfg).unwrap();
+            seen.lock().unwrap().push(s.conn.handshake_kind());
+            read_request(&mut s).unwrap();
+            respond(&mut s, b"new").unwrap();
+            s
+        };
+        until_closed(&mut s);
+    });
+    let config = Config::builder().timeout_global(Some(scaled(Duration::from_secs(10))));
+    let c = client_of(addr, &settings(&ca, &dir), config).unwrap();
+    assert_eq!(c.get("localhost").unwrap(), "first");
+    read_tx.send(()).unwrap();
+    thread::sleep(scaled(Duration::from_millis(50)));
+    assert_eq!(c.get("localhost").unwrap(), "new");
+    drop(c);
+    h.join().unwrap();
+    let kinds = kinds.lock().unwrap();
+    assert_eq!(*kinds, [Some(HandshakeKind::Full); 2]);
 }
 
 /// The records of a server, made here: the one of rustls sends neither a

@@ -10,7 +10,15 @@
     reason = "a test reports a failure by panicking"
 )]
 
+mod common;
+
+use std::sync::Arc;
+
 use argus_core::otlp::split::{Halves, halve_logs, halve_metrics};
+use argus_core::otlp::{Cursor, Encoder, ResourceInput};
+use argus_core::snapshot::{Applied, QueryDef, Snapshot};
+use argus_core::value::Value as Cell;
+use common::{Planned, built, key, run_with};
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::{
@@ -519,6 +527,40 @@ fn halving_to_the_end_gives_every_item_once_in_order() {
         assert_eq!(steps, items.len().saturating_sub(1));
         assert_eq!(out, items);
     }
+}
+
+#[test]
+fn halving_keeps_every_point_of_an_encoded_body() {
+    let c = built(
+        "q:\n  query: q\n  metrics:\n  - l: {usage: LABEL}\n  - c: {usage: COUNTER}\n  - g: {usage: GAUGE}\n",
+    );
+    let d = Arc::new(QueryDef::new(&c));
+    let mut s = Snapshot::new(1_000);
+    for db in ["a", "b", "c"] {
+        let labels: Vec<String> = (0..7).map(|i| format!("{db}{i}")).collect();
+        let rows: Vec<Vec<Cell<'_>>> = (0..7_u32)
+            .zip(&labels)
+            .map(|(i, l)| vec![Cell::Text(l), Cell::Float(f64::from(i)), Cell::Float(-1.5)])
+            .collect();
+        let r = run_with(&c, &["l", "c", "g"], &rows, 1_000, 1_000);
+        let applied = s.hold_and_apply(key("q", db), Arc::clone(&d), 1_000, r);
+        assert_eq!(applied, Applied::Replaced);
+    }
+    let encoder = Encoder {
+        max_points: 1_000,
+        max_bytes: 1 << 20,
+        version: "1.0.0",
+    };
+    let resource = argus_core::otlp::Resource::new(&ResourceInput::default());
+    let body = encoder
+        .next_request(&s, &resource, 5_000, &mut Cursor::start_after(None))
+        .unwrap()
+        .body;
+    let items = Signal::Metrics.items(&body);
+    assert_eq!(items.len(), 42);
+    let (out, steps) = to_the_end(Signal::Metrics, body);
+    assert_eq!(steps, 41);
+    assert_eq!(out, items);
 }
 
 #[test]
