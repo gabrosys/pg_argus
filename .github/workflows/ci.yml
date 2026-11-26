@@ -113,14 +113,6 @@ jobs:
         run: cargo clippy --manifest-path fuzz/Cargo.toml --bins --locked -- -D warnings
       - name: Dependency policy of the fuzz crate
         run: cargo deny --locked --manifest-path fuzz/Cargo.toml check
-      - name: Panic strategy
-        run: |
-          tools/test-check-panic.sh
-          tools/check-panic.sh
-      - name: No allocation under an LWLock
-        run: |
-          tools/test-check-lock-alloc.sh
-          tools/check-lock-alloc.sh
       - name: Shell scripts
         run: git ls-files -z '*.sh' | xargs -0 --no-run-if-empty shellcheck
       - name: Workflows
@@ -508,8 +500,10 @@ jobs:
           build=(-p pg_argus --locked --features "pg$MAJOR,test-hooks")
           profile=()
           [[ $BUILD_PROFILE == release ]] && profile=(--release)
-          # The lints, the documentation and the package do not depend on the
-          # profile: the debug entry checks them.
+          # The lints and the documentation do not depend on the profile: the
+          # debug entry checks them. The lints also refuse a build with
+          # panic = "abort" (S1) and an allocation under the lock (clippy.toml
+          # of the crate).
           if [[ $BUILD_PROFILE == debug ]]; then
             check cargo clippy -p pg_argus --all-targets --locked --features "pg$MAJOR" -- -D warnings
             check cargo clippy "${build[@]}" --all-targets -- -D warnings
@@ -531,6 +525,11 @@ jobs:
             unset PG_ARGUS_IO_URING
             skip=(--skip with_io_uring_the_child_gets_only_its_own_descriptors)
           fi
-          check cargo test "${build[@]}" "${profile[@]}" --no-fail-fast -- --include-ignored "${skip[@]}"
+          # The debug profile runs every test, with the debug assertions; the
+          # release profile the load of the library, its allocator and the
+          # package.
+          tests=()
+          [[ $BUILD_PROFILE == release ]] && tests=(--test load)
+          check cargo test "${build[@]}" "${profile[@]}" "${tests[@]}" --no-fail-fast -- --include-ignored "${skip[@]}"
           check git diff --exit-code -- Cargo.lock
           [[ $failed -eq 0 ]] || { echo "::error::$failed commands failed"; exit 1; }
