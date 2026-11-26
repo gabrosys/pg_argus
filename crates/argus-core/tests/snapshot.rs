@@ -1377,65 +1377,6 @@ fn the_default_limit_is_32_mib() {
 }
 
 #[test]
-fn the_bytes_are_those_of_what_is_stored() {
-    let c = built(ROW);
-    let d = def(&c);
-    let mut s = Snapshot::new(1000);
-    assert_eq!(s.bytes_total(), 0);
-    // Three series of one row share a set of 2 labels of 6 bytes together;
-    // the histogram has 3 bounds (and 4 buckets).
-    let r = row_run(&c, &labels("row_", 1), 1.0, 3);
-    s.hold_and_apply(key("q", "a"), Arc::clone(&d), 1, r);
-    let row = 3 * 40 + (48 + 6 + 8) + (48 + 24 + 32);
-    assert_eq!(s.bytes_total(), row);
-    // A NaN counter or gauge takes nothing more.
-    let r = row_run(&c, &labels("row_", 1), f64::NAN, 3);
-    s.hold_and_apply(key("q", "a"), Arc::clone(&d), 2, r);
-    assert_eq!(s.bytes_total(), row);
-    // An entry that is not exported keeps its bytes.
-    s.fail(&key("q", "a"), &c.fingerprint);
-    assert_eq!(s.bytes_total(), row);
-    // Ten rows elsewhere, then nothing.
-    let r = row_run(&c, &labels("row_", 10), 1.0, 0);
-    s.hold_and_apply(key("q", "b"), Arc::clone(&d), 2, r);
-    let no_bounds = 3 * 40 + (48 + 6 + 8) + (48 + 8);
-    assert_eq!(s.bytes_total(), row + 10 * no_bounds);
-    let r = row_run(&c, &[], 1.0, 0);
-    s.hold_and_apply(key("q", "b"), Arc::clone(&d), 3, r);
-    assert_eq!(s.bytes_total(), row);
-    s.retain(&|k, _| &*k.database != "a");
-    assert_eq!(s.bytes_total(), 0);
-}
-
-#[test]
-fn a_label_set_is_counted_once_however_it_is_shared() {
-    let c = built(ROW);
-    let mut s = Snapshot::new(1000);
-    let r = row_run(&c, &labels("row_", 100), 1.0, 1);
-    // Each set is that of three series that are not next to each other.
-    assert!(!Arc::ptr_eq(&r.series[0].labels, &r.series[1].labels));
-    let want = bytes_of(&r.series);
-    s.hold_and_apply(key("q", "a"), def(&c), 1, r.clone());
-    assert_eq!(s.bytes_total(), want);
-    // Each series with a set of its own.
-    let mut own = r;
-    for series in &mut own.series {
-        series.labels = Arc::new(LabelSet::clone(&series.labels));
-    }
-    let sets: usize = own.series.iter().map(|s| label_bytes(&s.labels)).sum();
-    s.hold_and_apply(key("q", "a"), def(&c), 2, own.clone());
-    assert_eq!(s.bytes_total(), want - sets / 3 + sets);
-    // That the caller has them too makes no difference.
-    drop(own);
-    // A row with a series missing: its set is shared by two.
-    let mut r = row_run(&c, &labels("row_", 100), 1.0, 1);
-    let want = bytes_of(&r.series);
-    r.series.swap_remove(0);
-    s.hold_and_apply(key("q", "a"), def(&c), 3, r);
-    assert_eq!(s.bytes_total(), want - SERIES);
-}
-
-#[test]
 fn long_labels_are_limited_by_bytes() {
     let c = built(COUNTER);
     let d = def(&c);

@@ -112,31 +112,28 @@ fn resolve(
 // ---- HostName ----
 
 #[test]
-fn host_names_accepted() {
-    for s in [
-        "a",
-        "example.com",
-        "a-b.c_d.example.",
-        "1.2.3.4",
-        "x".repeat(253).as_str(),
+fn host_names_are_ascii_labels_of_at_most_253_bytes() {
+    let long = "x".repeat(253);
+    let longer = "x".repeat(254);
+    for (s, ok) in [
+        ("a", true),
+        ("example.com", true),
+        ("a-b.c_d.example.", true),
+        ("1.2.3.4", true),
+        (long.as_str(), true),
+        ("", false),
+        ("-x", false),
+        ("a b", false),
+        ("é", false),
+        ("a/b", false),
+        ("a:b", false),
+        ("a\n", false),
+        (longer.as_str(), false),
     ] {
-        assert_eq!(HostName::parse(s).unwrap().as_str(), s, "{s}");
-    }
-}
-
-#[test]
-fn host_names_rejected() {
-    for s in [
-        "",
-        "-x",
-        "a b",
-        "é",
-        "a/b",
-        "a:b",
-        "a\n",
-        "x".repeat(254).as_str(),
-    ] {
-        assert!(HostName::parse(s).is_err(), "{s:?}");
+        match HostName::parse(s) {
+            Ok(h) => assert!(ok && h.as_str() == s, "{s:?}"),
+            Err(_) => assert!(!ok, "{s:?}"),
+        }
     }
 }
 
@@ -413,42 +410,29 @@ fn shutdown_during_a_lookup_is_not_remembered_as_a_failure() {
 #[test]
 fn resolver_maps_errors() {
     let f = fixture();
-    f.script.push(Err(LookupError::NotFound));
-    assert!(matches!(
-        resolve(&f, "http://a.example/", secs(5)),
-        Err(ureq::Error::HostNotFound)
-    ));
-    f.script.push(Err(LookupError::Failed("x".into())));
-    assert!(matches!(
-        resolve(&f, "http://b.example/", secs(5)),
-        Err(ureq::Error::HostNotFound)
-    ));
-    f.script
-        .push(Err(LookupError::Unavailable("no getent".into())));
-    assert!(matches!(
-        resolve(&f, "http://e.example/", secs(5)),
-        Err(ureq::Error::HostNotFound)
-    ));
-    assert_eq!(
-        f.cache.last_error(),
-        Some(LookupError::Unavailable("no getent".into()))
-    );
-    f.script.push(Err(LookupError::Timeout));
-    assert!(matches!(
-        resolve(&f, "http://c.example/", secs(5)),
-        Err(ureq::Error::Timeout(ureq::Timeout::Resolve))
-    ));
-    f.script.push(Err(LookupError::Shutdown));
-    match resolve(&f, "http://d.example/", secs(5)) {
-        Err(ureq::Error::Other(e)) => {
-            assert_eq!(
-                e.downcast_ref::<LookupError>(),
-                Some(&LookupError::Shutdown)
-            );
+    let unavailable = LookupError::Unavailable("no getent".into());
+    for (host, error) in [
+        ("a", LookupError::NotFound),
+        ("b", LookupError::Failed("x".into())),
+        ("c", unavailable.clone()),
+        ("d", LookupError::Timeout),
+        ("e", LookupError::Shutdown),
+    ] {
+        f.script.push(Err(error.clone()));
+        let got = resolve(&f, &format!("http://{host}.example/"), secs(5));
+        match (&error, got) {
+            (LookupError::Timeout, Err(ureq::Error::Timeout(ureq::Timeout::Resolve))) => {}
+            (LookupError::Shutdown, Err(ureq::Error::Other(e))) => {
+                assert_eq!(e.downcast_ref::<LookupError>(), Some(&error));
+            }
+            (
+                LookupError::NotFound | LookupError::Failed(_) | LookupError::Unavailable(_),
+                Err(ureq::Error::HostNotFound),
+            ) => {}
+            (_, other) => panic!("{error:?}: {other:?}"),
         }
-        other => panic!("{other:?}"),
+        assert_eq!(f.cache.last_error(), Some(error), "{host}");
     }
-    assert_eq!(f.cache.last_error(), Some(LookupError::Shutdown));
 }
 
 #[test]
@@ -475,7 +459,7 @@ fn resolver_uses_port_of_uri_or_scheme() {
 }
 
 #[test]
-fn ip_literals_never_reach_the_lookup() {
+fn ip_literals_and_invalid_names_never_reach_the_lookup() {
     let f = fixture();
     let got = resolve(&f, "http://192.0.2.7:4318/", secs(5)).unwrap();
     assert_eq!(got, vec!["192.0.2.7:4318".parse().unwrap()]);
@@ -483,12 +467,6 @@ fn ip_literals_never_reach_the_lookup() {
     assert_eq!(got, vec!["[2001:db8::1]:4318".parse().unwrap()]);
     let got = resolve(&f, "http://[2001:db8::1]/", secs(5)).unwrap();
     assert_eq!(got[0].port(), 80);
-    assert!(f.script.calls().is_empty());
-}
-
-#[test]
-fn invalid_host_names_do_not_reach_the_lookup() {
-    let f = fixture();
     assert!(resolve(&f, "http://-x.example/", secs(5)).is_err());
     assert!(f.script.calls().is_empty());
 }
