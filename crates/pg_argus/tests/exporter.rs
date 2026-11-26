@@ -888,22 +888,20 @@ fn an_exporter_that_dies_with_a_request_loses_that_request_only() {
     for (kind, index, stage) in cases {
         let exits = bench.exits();
         let before_handoff = bench.handoff();
+        bench.fault(&format!("{stage}:pause"), 0);
+        let before = bench.request(0);
+        bench.wait_state("the exporter pauses", |s| {
+            s.i("paused_at") == index as i64 + 1
+        });
+        assert_eq!(bench.server.segments(), baseline + 1, "{kind} at {stage}");
         if kind == "sigterm" {
-            bench.fault(&format!("{stage}:pause"), 0);
-            let before = bench.request(0);
-            bench.wait_state("the exporter pauses", |s| {
-                s.i("paused_at") == index as i64 + 1
-            });
-            assert_eq!(bench.server.segments(), baseline + 1, "{stage}");
             kill(pid, SIGTERM);
-            let after = bench.outcome(&before);
-            check_death(&before_handoff, &after, kind, stage);
         } else {
             bench.fault(&format!("{stage}:{kind}"), 0);
-            let before = bench.request(0);
-            let after = bench.outcome(&before);
-            check_death(&before_handoff, &after, kind, stage);
+            bench.set("resume", 1);
         }
+        let after = bench.outcome(&before);
+        check_death(&before_handoff, &after, kind, stage);
         wait_until("the exit is logged", || bench.exits() == exits + 1);
         wait_until("the segment is gone", || {
             bench.server.segments() == baseline

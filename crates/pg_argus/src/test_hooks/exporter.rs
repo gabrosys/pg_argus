@@ -365,7 +365,11 @@ pub(crate) fn finished(outcome: Outcome) {
 
 fn raise(stage: Stage, kind: u32) {
     match kind {
-        k if k == Kind::Pause as u32 => pause(stage),
+        k if k == Kind::Pause as u32 => {
+            pause(stage);
+            // A fault set during the pause fires here, at the same stage.
+            at(stage);
+        }
         k if k == Kind::Fatal as u32 => {
             ereport!(
                 FATAL,
