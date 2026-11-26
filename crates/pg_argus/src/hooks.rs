@@ -98,9 +98,7 @@ pub(crate) mod exporter {
     #[inline]
     pub(crate) fn register_gucs() {}
     #[inline]
-    pub(crate) fn settings() -> Option<Settings> {
-        None
-    }
+    pub(crate) fn adjust(_settings: &mut Settings) {}
     #[inline]
     pub(crate) fn close_on_exec() -> Option<Result<Method, String>> {
         None

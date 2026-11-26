@@ -10,8 +10,10 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering::S
 use std::time::Duration;
 
 use argus_core::handoff::Outcome;
-use argus_core::http::client::Compression;
+use argus_core::http::endpoint::Endpoint;
 use argus_core::http::retry::SendOutcome;
+use argus_core::http::tls::TlsSettings;
+use argus_core::settings::{HeaderSource, Source, Target};
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
 use opentelemetry_proto::tonic::metrics::v1::{
     Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, metric, number_data_point,
@@ -163,16 +165,20 @@ fn text(setting: &GucSetting<Option<CString>>) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-pub(crate) fn settings() -> Option<Settings> {
-    Some(Settings {
-        url: text(&URL),
-        getent: text(&GETENT).map(PathBuf::from),
-        otlp_timeout: match u64::try_from(TIMEOUT_MS.get()) {
-            Ok(0) | Err(_) => exporter::OTLP_TIMEOUT,
-            Ok(ms) => Duration::from_millis(ms),
-        },
-        compression: Compression::Gzip,
-    })
+/// The settings of the hooks, when set, replace those of the extension.
+pub(crate) fn adjust(settings: &mut Settings) {
+    if let Some(url) = text(&URL) {
+        settings.target = Endpoint::full(&url).ok().map(|endpoint| Target {
+            endpoint,
+            source: Source::Guc,
+            headers: HeaderSource::None,
+            tls: TlsSettings::default(),
+        });
+    }
+    settings.getent = text(&GETENT).map(PathBuf::from);
+    if let Ok(ms @ 1..) = u64::try_from(TIMEOUT_MS.get()) {
+        settings.otlp_timeout = Duration::from_millis(ms);
+    }
 }
 
 static SIGTERM_AT: AtomicU64 = AtomicU64::new(0);

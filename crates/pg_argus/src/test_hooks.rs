@@ -5,6 +5,7 @@
 )]
 
 pub(crate) mod abort;
+pub(crate) mod export;
 pub(crate) mod exporter;
 pub(crate) mod handoff;
 pub(crate) mod launcher;

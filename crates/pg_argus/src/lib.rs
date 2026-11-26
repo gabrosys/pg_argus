@@ -21,6 +21,9 @@ mod guc;
 mod hooks;
 mod job;
 mod launcher;
+// Declared by the launcher once task T6 has rewritten it.
+#[path = "launcher/export.rs"]
+mod export;
 mod runs;
 mod segment;
 mod shmem;

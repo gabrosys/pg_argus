@@ -79,6 +79,7 @@ static CONTROL: PgAtomic<Control> = unsafe { PgAtomic::new(c"pg_argus test hando
 
 pub(crate) fn init_shmem() {
     pg_shmem_init!(CONTROL);
+    super::export::init_shmem();
 }
 
 fn control() -> &'static Control {
@@ -280,7 +281,7 @@ fn offer(epoch: u64, id: u64) -> Option<(RequestKey, Created, Deadline)> {
     } else {
         key
     };
-    let segment = Created::new(header, b"pg_argus test request")?;
+    let segment = Created::new(header, b"pg_argus test request", 1)?;
     let deadline = match c.deadline_ms.load(SeqCst) {
         0 => Deadline::None,
         ms => Deadline::At(Mono::now().saturating_add(Duration::from_millis(ms))),

@@ -7,7 +7,7 @@
 mod descriptors;
 
 use std::borrow::Cow;
-use std::ffi::c_int;
+use std::ffi::{CStr, c_int};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -18,15 +18,18 @@ use argus_core::clock::{Deadline, SystemClock};
 use argus_core::export::{Condition, Log, Totals};
 use argus_core::handoff::Outcome;
 use argus_core::http::client::{Client, ClientOptions, Compression};
-use argus_core::http::endpoint::{Endpoint, Headers, Signal};
+use argus_core::http::endpoint::{Headers, Signal};
 use argus_core::http::getent::{Getent, Options, kill_and_reap};
 use argus_core::http::lookup::{AddressCache, HostName, Lookup, LookupError};
 use argus_core::http::retry::{Action, Class, Failure, Leftover, Request, Sender, State, Watch};
-use argus_core::http::tls::TlsSettings;
+use argus_core::http::tls::TlsVersion;
 use argus_core::http::wait::{Interrupt, Wait};
+use argus_core::read;
+use argus_core::settings::{self, Export, Gucs, HeaderSource, Target};
 use pgrx::bgworkers::{BackgroundWorkerBuilder, BgWorkerStartTime};
 use pgrx::prelude::*;
 
+use crate::guc;
 use crate::hooks::exporter as hooks;
 use crate::shmem::{self, Attached, Exporter, Taken};
 use crate::signals;
@@ -40,13 +43,6 @@ pub(crate) use descriptors::{close_on_exec_with, close_range};
 pub(crate) static CHILD: AtomicI32 = AtomicI32::new(0);
 
 const EXIT_REAP: Duration = Duration::from_millis(100);
-
-/// `pg_argus.otlp_timeout` by default, until the settings of section 4.6
-/// exist.
-pub(crate) const OTLP_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// `pg_argus.otlp_max_request_bytes` by default, until it exists.
-const MAX_REQUEST_BYTES: usize = 16_000_000;
 
 pub(crate) const NAME: &str = "pg_argus metrics exporter";
 
@@ -85,23 +81,120 @@ unsafe extern "C-unwind" fn kill_child(_code: c_int, _arg: pg_sys::Datum) {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Settings {
-    pub(crate) url: Option<String>,
+    pub(crate) target: Option<Target>,
     pub(crate) getent: Option<PathBuf>,
     pub(crate) otlp_timeout: Duration,
     pub(crate) compression: Compression,
+    pub(crate) max_request_bytes: usize,
 }
 
 impl Settings {
-    /// The settings of section 4.6 are not defined yet, so export is off
-    /// unless a test sets an endpoint.
     fn current() -> Settings {
-        hooks::settings().unwrap_or(Settings {
-            url: None,
+        let export = resolve();
+        for warning in &export.warnings {
+            warning!("pg_argus: {warning}");
+        }
+        let mut settings = Settings {
+            target: export.metrics,
             getent: None,
-            otlp_timeout: OTLP_TIMEOUT,
-            compression: Compression::Gzip,
-        })
+            otlp_timeout: export.otlp_timeout,
+            compression: export.compression,
+            max_request_bytes: export.max_request_bytes,
+        };
+        hooks::adjust(&mut settings);
+        settings
     }
+}
+
+/// Whether a setting has a value other than its default, which an enum
+/// setting cannot tell by its value.
+fn is_set(name: &CStr) -> bool {
+    // SAFETY: on the only thread, outside a hook; with `skip_errors` and no
+    // placeholder, find_option neither raises nor allocates, and returns
+    // NULL or an entry of the GUC table, which lives as long as the process.
+    unsafe {
+        let option = pg_sys::find_option(name.as_ptr(), false, true, pg_sys::ERROR as c_int);
+        !option.is_null() && (*option).source > pg_sys::GucSource::PGC_S_DYNAMIC_DEFAULT
+    }
+}
+
+fn host_name() -> String {
+    let mut buf = [0_u8; 256];
+    // SAFETY: gethostname writes at most `buf.len()` bytes into `buf`.
+    let done = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0;
+    let name = buf.split(|b| *b == 0).next().unwrap_or_default();
+    if done {
+        String::from_utf8_lossy(name).into_owned()
+    } else {
+        String::new()
+    }
+}
+
+/// The settings of sections 4.6 and 9.6, from the settings and the
+/// environment of the server; the launcher and the exporters read them.
+pub(crate) fn resolve() -> Export {
+    let text = |setting| guc::text(setting).to_string_lossy().into_owned();
+    // SAFETY: both are set before any worker starts; `cluster_name` is NULL
+    // or a NUL-terminated string that the GUC machinery owns.
+    let (cluster_name, port) = unsafe {
+        let name = pg_sys::cluster_name;
+        let name = if name.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr(name).to_string_lossy().into_owned()
+        };
+        (name, u16::try_from(pg_sys::PostPortNumber).unwrap_or(0))
+    };
+    let gucs = Gucs {
+        endpoint: text(&guc::OTLP_ENDPOINT),
+        metrics_endpoint: text(&guc::OTLP_METRICS_ENDPOINT),
+        logs_endpoint: text(&guc::OTLP_LOGS_ENDPOINT),
+        headers_file: text(&guc::OTLP_HEADERS_FILE),
+        compression: is_set(c"pg_argus.otlp_compression").then(|| {
+            match guc::OTLP_COMPRESSION.get() {
+                guc::Compression::Gzip => Compression::Gzip,
+                guc::Compression::None => Compression::None,
+            }
+        }),
+        otlp_timeout: guc::millis(&guc::OTLP_TIMEOUT),
+        ca_file: text(&guc::OTLP_CA_FILE),
+        client_cert_file: text(&guc::OTLP_CLIENT_CERT_FILE),
+        client_key_file: text(&guc::OTLP_CLIENT_KEY_FILE),
+        tls_server_name: text(&guc::OTLP_TLS_SERVER_NAME),
+        tls_min_version: match guc::OTLP_TLS_MIN_VERSION.get() {
+            guc::TlsVersion::Tls12 => TlsVersion::Tls12,
+            guc::TlsVersion::Tls13 => TlsVersion::Tls13,
+        },
+        max_points: usize::try_from(guc::count(&guc::OTLP_MAX_POINTS_PER_REQUEST)).unwrap_or(1),
+        max_request_bytes: usize::try_from(guc::count(&guc::OTLP_MAX_REQUEST_BYTES))
+            .unwrap_or(usize::MAX),
+        export_interval: guc::seconds(&guc::EXPORT_INTERVAL),
+        service_name: text(&guc::SERVICE_NAME),
+        resource_attributes: text(&guc::RESOURCE_ATTRIBUTES),
+        cluster_name,
+        host_name: host_name(),
+        port,
+    };
+    settings::resolve(&gucs, &|name| {
+        std::env::var_os(name).and_then(|value| value.into_string().ok())
+    })
+}
+
+/// The headers of one export: the file is read at every export (4.6).
+fn headers(source: &HeaderSource) -> Result<Headers, String> {
+    let list = match source {
+        HeaderSource::None => return Ok(Headers::default()),
+        HeaderSource::Value(list) => Cow::Borrowed(list.as_str()),
+        HeaderSource::File(path) => {
+            let bytes = read::read_file(path)
+                .map_err(|e| format!("could not read the headers file: {e}"))?;
+            Cow::Owned(
+                String::from_utf8(bytes)
+                    .map_err(|_| "the headers file is not valid UTF-8".to_owned())?,
+            )
+        }
+    };
+    Headers::parse(list.trim_end_matches(['\n', '\r'])).map_err(|e| e.to_string())
 }
 
 /// The address cache, with the failure memory by host, is kept across a change
@@ -196,17 +289,16 @@ impl Transport {
         wait: &Arc<dyn Wait>,
         cache: &Arc<AddressCache>,
     ) -> Result<Sender, String> {
-        let url = settings
-            .url
-            .as_deref()
+        let target = settings
+            .target
+            .as_ref()
             .ok_or_else(|| "no endpoint is set".to_owned())?;
-        let endpoint = Endpoint::full(url).map_err(|e| format!("invalid endpoint: {e}"))?;
         let client = Client::new(
             ClientOptions {
-                endpoint,
+                endpoint: target.endpoint.clone(),
                 signal: Signal::Metrics,
                 compression: settings.compression,
-                tls: TlsSettings::default(),
+                tls: target.tls.clone(),
                 otlp_timeout: settings.otlp_timeout,
                 version: env!("CARGO_PKG_VERSION"),
             },
@@ -277,7 +369,7 @@ impl Worker {
         match Attached::new(taken) {
             Ok(segment) => {
                 hooks::at(hooks::Stage::Attach);
-                let outcome = self.send(segment.payload(), taken.deadline);
+                let outcome = self.send(segment.payload(), segment.points(), taken.deadline);
                 self.finish(taken, outcome);
                 segment.detach();
             }
@@ -295,13 +387,32 @@ impl Worker {
         hooks::finished(outcome);
     }
 
-    fn send(&mut self, payload: &[u8], deadline: Deadline) -> Outcome {
+    fn send(&mut self, payload: &[u8], items: u64, deadline: Deadline) -> Outcome {
         hooks::at(hooks::Stage::Send);
         let body = hooks::body(payload);
-        let items = 1;
-        let headers = Headers::default();
         let mut totals = Totals::default();
-        let mut todo: Vec<(Cow<'_, [u8]>, u64)> = vec![(body, items)];
+        // A headers file that cannot be used fails the request unsent.
+        let headers = match self
+            .transport
+            .settings
+            .target
+            .as_ref()
+            .map(|t| headers(&t.headers))
+        {
+            Some(Err(why)) => {
+                write(self.condition.failed("headers", &why));
+                totals.leave(items);
+                None
+            }
+            Some(Ok(headers)) => Some(headers),
+            None => Some(Headers::default()),
+        };
+        let mut todo: Vec<(Cow<'_, [u8]>, u64)> = match headers {
+            Some(_) => vec![(body, items)],
+            None => Vec::new(),
+        };
+        let headers = headers.unwrap_or_default();
+        let max_bytes = self.transport.settings.max_request_bytes;
         loop {
             let Worker {
                 transport,
@@ -330,7 +441,7 @@ impl Worker {
                     &Request {
                         body: &part,
                         items: n,
-                        max_bytes: MAX_REQUEST_BYTES,
+                        max_bytes,
                         signal: Signal::Metrics,
                         deadline,
                         headers: &headers,
@@ -370,15 +481,28 @@ impl Worker {
             todo = next;
             totals.next_round();
         }
-        self.account(&totals);
-        totals.outcome(items)
+        let outcome = totals.outcome(items);
+        self.account(&totals, outcome, items);
+        outcome
     }
 
-    fn account(&mut self, totals: &Totals) {
+    fn account(&mut self, totals: &Totals, outcome: Outcome, items: u64) {
+        let counters = shmem::COUNTERS.get();
         shmem::Counters::add_n(
-            &shmem::COUNTERS.get().undelivered,
+            &counters.undelivered,
             Exporter::Metrics,
             totals.undelivered(),
+        );
+        let exported = match outcome {
+            Outcome::Accepted => items,
+            Outcome::PartiallyAccepted { accepted, .. } => accepted.min(items),
+            Outcome::Rejected | Outcome::Failed => 0,
+        };
+        shmem::Counters::add_n(&counters.exported, Exporter::Metrics, exported);
+        shmem::Counters::add_n(
+            &counters.not_exported,
+            Exporter::Metrics,
+            items.saturating_sub(exported),
         );
         write(self.condition.ended(totals));
     }

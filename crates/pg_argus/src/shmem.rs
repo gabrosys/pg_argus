@@ -114,6 +114,9 @@ pub(crate) struct Counters {
     pub(crate) failed_by_launcher: [AtomicU64; 2],
     pub(crate) failed_by_new_exporter: [AtomicU64; 2],
     pub(crate) undelivered: [AtomicU64; 2],
+    /// `otel.sdk.exporter.*.exported` without and with `error.type`.
+    pub(crate) exported: [AtomicU64; 2],
+    pub(crate) not_exported: [AtomicU64; 2],
 }
 
 impl Counters {
@@ -388,6 +391,8 @@ struct Header {
     epoch: u64,
     id: u64,
     len: u64,
+    /// Data points or log records in the request (B104).
+    points: u64,
 }
 
 const HEADER: usize = size_of::<Header>();
@@ -400,7 +405,7 @@ pub(crate) struct Created {
 }
 
 impl Created {
-    pub(crate) fn new(key: RequestKey, payload: &[u8]) -> Option<Created> {
+    pub(crate) fn new(key: RequestKey, payload: &[u8], points: u64) -> Option<Created> {
         let size = HEADER.checked_add(payload.len())?;
         let len = u64::try_from(payload.len()).ok()?;
         let flags = pg_sys::DSM_CREATE_NULL_IF_MAXSEGMENTS as c_int;
@@ -420,6 +425,7 @@ impl Created {
                 epoch: key.epoch,
                 id: key.id,
                 len,
+                points,
             });
             base.add(HEADER)
                 .copy_from_nonoverlapping(payload.as_ptr(), payload.len());
@@ -448,6 +454,7 @@ pub(crate) enum AttachError {
 pub(crate) struct Attached {
     seg: *mut pg_sys::dsm_segment,
     len: usize,
+    points: u64,
 }
 
 impl Attached {
@@ -470,10 +477,19 @@ impl Attached {
         let fits = len.is_some_and(|len| HEADER.checked_add(len).is_some_and(|end| end <= mapped));
         match len {
             Some(len) if fits && header.epoch == taken.key.epoch && header.id == taken.key.id => {
-                Ok(Attached { seg, len })
+                Ok(Attached {
+                    seg,
+                    len,
+                    points: header.points,
+                })
             }
             _ => {
-                Attached { seg, len: 0 }.detach();
+                Attached {
+                    seg,
+                    len: 0,
+                    points: 0,
+                }
+                .detach();
                 Err(AttachError::Mismatch)
             }
         }
@@ -486,6 +502,10 @@ impl Attached {
             let base = pg_sys::dsm_segment_address(self.seg).cast::<u8>();
             std::slice::from_raw_parts(base.add(HEADER), self.len)
         }
+    }
+
+    pub(crate) fn points(&self) -> u64 {
+        self.points
     }
 
     pub(crate) fn detach(self) {

@@ -478,16 +478,11 @@ pub(crate) fn seconds(setting: &Int) -> Duration {
 }
 
 /// An interval setting in milliseconds.
-#[expect(
-    dead_code,
-    reason = "collectors and exporters read it, from task T6 on"
-)]
 pub(crate) fn millis(setting: &Int) -> Duration {
     Duration::from_millis(u64::try_from(setting.get()).unwrap_or(0))
 }
 
 /// A count or byte setting, at least 1 by its range.
-#[expect(dead_code, reason = "planning reads it, from task T6 on")]
 pub(crate) fn count(setting: &Int) -> u32 {
     u32::try_from(setting.get()).unwrap_or(1)
 }
