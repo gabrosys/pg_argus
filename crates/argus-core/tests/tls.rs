@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 mod common;
 
 use argus_core::http::socket::{
-    InterruptMode, Received, SendSome, Sent, SocketConnector, is_interrupted, is_interrupted_io,
+    InterruptMode, SendSome, Sent, SocketConnector, is_interrupted, is_interrupted_io,
 };
 use argus_core::http::tls::{
     RootErrorKind, TlsConnector, TlsError, TlsSettings, TlsVersion, tls_error,
@@ -1438,24 +1438,24 @@ fn idle_with(versions: &[&'static SupportedProtocolVersion], dir: &str, late: La
 }
 
 #[test]
-fn a_connection_with_late_session_tickets_is_reused() {
+fn a_connection_with_late_session_tickets_is_not_reused() {
     let _l = lock();
     for tickets in [1, 2, 8] {
-        idle_tickets("late-tickets", tickets, nothing, true);
+        idle_tickets("late-tickets", tickets, nothing, false);
     }
 }
 
 #[test]
-fn a_connection_with_a_late_key_update_is_reused() {
+fn a_connection_with_a_late_key_update_is_not_reused() {
     let _l = lock();
-    idle_with(ONLY_13, "late-update", key_update, true);
+    idle_with(ONLY_13, "late-update", key_update, false);
     let three: Late = |s| (0..3).for_each(|_| key_update(s));
-    idle_with(ONLY_13, "late-updates", three, true);
-    idle_tickets("late-ticket-update", 2, key_update, true);
+    idle_with(ONLY_13, "late-updates", three, false);
+    idle_tickets("late-ticket-update", 2, key_update, false);
 }
 
 #[test]
-fn a_connection_with_a_key_update_in_parts_is_reused_once_it_is_whole() {
+fn a_connection_with_a_key_update_in_parts_is_not_reused() {
     let _l = lock();
     idle_with(
         ONLY_13,
@@ -1470,7 +1470,7 @@ fn a_connection_with_a_key_update_in_parts_is_reused_once_it_is_whole() {
                 s.sock.write_all(part).unwrap();
             }
         },
-        true,
+        false,
     );
 }
 
@@ -1758,10 +1758,6 @@ impl<In: SendSome> SendSome for Forgetful<In> {
     }
 
     fn discard_output(&mut self) {}
-
-    fn receive_now(&mut self, max: usize) -> Result<Received, Error> {
-        self.0.receive_now(max)
-    }
 }
 
 /// The TLS layer knows by itself that a request on it was cut short, whatever

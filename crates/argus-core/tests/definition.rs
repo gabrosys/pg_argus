@@ -16,9 +16,7 @@ use std::time::{Duration, Instant};
 
 mod common;
 
-use argus_core::definition::{
-    Column, Query, QueryFile, Usage, Warning, WarningKind, merge, parse_file,
-};
+use argus_core::definition::{Column, Query, QueryFile, Usage, Warning, WarningKind, parse_file};
 use argus_core::yaml::events;
 use common::{
     DEPTH, NODES, READER_REFUSES, group_refusal, input, on_small_stack, reader_group, within,
@@ -1027,25 +1025,6 @@ fn error_messages_follow_the_style_guide() {
             "é".repeat(40)
         )
     );
-}
-
-#[test]
-fn files_are_merged_in_order() {
-    let files = vec![
-        file("a: {name: 1}\nb: {name: 1}\nc: {metrics: [d: ]}"),
-        file("b: {name: 2}\nd: {name: 2}"),
-        file("d: {name: 3}\nb: {}"),
-    ];
-    let merged = merge(files);
-    let names: Vec<_> = merged
-        .queries
-        .iter()
-        .map(|(key, q)| (key.as_str(), &*q.name))
-        .collect();
-    assert_eq!(names, [("a", "1"), ("b", ""), ("c", ""), ("d", "3")]);
-    assert_eq!(merged.overridden, ["b", "d"]);
-    let none = merge(Vec::new());
-    assert!(none.queries.is_empty() && none.overridden.is_empty());
 }
 
 /// What aliases stand for is shared, not copied.

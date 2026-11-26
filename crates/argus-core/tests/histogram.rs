@@ -13,9 +13,7 @@ use std::time::{Duration, Instant};
 
 use argus_core::convert::SampleError;
 use argus_core::convert::array::{ArrayError, parse_array};
-use argus_core::convert::histogram::{
-    HistogramPlan, HistogramValue, MAX_BOUNDS, histogram, row_histograms, row_histograms_why,
-};
+use argus_core::convert::histogram::{HistogramPlan, HistogramValue, MAX_BOUNDS};
 use argus_core::definition::{Compiled, Kind};
 use argus_core::value::Value;
 
@@ -129,6 +127,32 @@ fn arrays_over_the_limit_are_refused() {
 }
 
 // --- histograms ----------------------------------------------------------
+
+/// The histograms of a row, in the order of the plan.
+fn row_histograms(
+    c: &Compiled,
+    names: &[&str],
+    row: &[Value<'_>],
+) -> Vec<(u32, Result<HistogramValue, SampleError>)> {
+    HistogramPlan::new(c, names)
+        .iter()
+        .map(|h| (h.metric(), h.value(row)))
+        .collect()
+}
+
+/// The histogram of the four cells of one histogram column.
+fn histogram(
+    bounds: Value<'_>,
+    counts: Value<'_>,
+    sum: Value<'_>,
+    count: Value<'_>,
+) -> Result<HistogramValue, SampleError> {
+    let c = built("q:\n  query: q\n  metrics:\n  - h: {usage: HISTOGRAM}\n");
+    let names = ["h", "h_bucket", "h_sum", "h_count"];
+    row_histograms(&c, &names, &[bounds, counts, sum, count])
+        .remove(0)
+        .1
+}
 
 fn text(s: &str) -> Value<'_> {
     Value::Text(s)
@@ -571,12 +595,7 @@ fn a_missing_column_drops_the_histogram() {
     let mut n = names.to_vec();
     n[0] = "x";
     assert_eq!(row_of(&c, &n, &all), []);
-    assert!(row_histograms_why(&c, &n, &all).is_empty());
-    for (missing, reason) in [
-        (1, "missing_buckets"),
-        (2, "missing_sum"),
-        (3, "missing_count"),
-    ] {
+    for missing in [1, 2, 3] {
         let mut n = names.to_vec();
         n[missing] = "x";
         assert_eq!(
@@ -585,56 +604,64 @@ fn a_missing_column_drops_the_histogram() {
             "without {}",
             names[missing]
         );
-        assert_eq!(
-            row_histograms_why(&c, &n, &all)[0].1.as_ref().unwrap_err(),
-            &reason
-        );
     }
     // A row shorter than the columns.
     assert_eq!(row_of(&c, &names, &all[..3]), [(0, None)]);
 }
 
 #[test]
-fn the_reason_of_a_drop_is_named() {
+fn a_drop_is_a_conversion_error() {
     let c = built(ONE);
     let names = ["h", "h_bucket", "h_sum", "h_count", "g"];
     let why = |bounds: &str, counts: &str, sum: Value<'_>, count: Value<'_>| {
         let row = [text(bounds), text(counts), sum, count, Value::Int(9)];
-        row_histograms_why(&c, &names, &row).remove(0).1.err()
+        row_histograms(&c, &names, &row).remove(0).1.err()
     };
     let (f, i) = (Value::Float(1.5), Value::Int(7));
     assert_eq!(why("{1,2}", "{1,5}", f, i), None);
     let big = format!("{{{}1}}", "1,".repeat(512));
-    assert_eq!(why(&big, "{1}", f, i), Some("too_many_bounds"));
-    assert_eq!(why("{1,NaN}", "{1,5}", f, i), Some("nan_bound"));
-    assert_eq!(why("{1,NULL}", "{1,5}", f, i), Some("bounds"));
-    assert_eq!(why("{a}", "{1,5}", f, i), Some("bounds"));
-    assert_eq!(why("{{1}}", "{1}", f, i), Some("bounds"));
-    assert_eq!(why("{1}", "{1,x}", f, i), Some("counts"));
-    assert_eq!(why("{1}", "{1}", Value::Text("x"), i), Some("sum"));
-    assert_eq!(why("{1}", "{1}", f, Value::Text("x")), Some("count"));
-    assert_eq!(why("{1}", "{1}", f, Value::Int(-1)), Some("count_range"));
+    assert_eq!(why(&big, "{1}", f, i), Some(SampleError::Conversion));
+    assert_eq!(why("{1,NaN}", "{1,5}", f, i), Some(SampleError::Conversion));
+    assert_eq!(
+        why("{1,NULL}", "{1,5}", f, i),
+        Some(SampleError::Conversion)
+    );
+    assert_eq!(why("{a}", "{1,5}", f, i), Some(SampleError::Conversion));
+    assert_eq!(why("{{1}}", "{1}", f, i), Some(SampleError::Conversion));
+    assert_eq!(why("{1}", "{1,x}", f, i), Some(SampleError::Conversion));
+    assert_eq!(
+        why("{1}", "{1}", Value::Text("x"), i),
+        Some(SampleError::Conversion)
+    );
+    assert_eq!(
+        why("{1}", "{1}", f, Value::Text("x")),
+        Some(SampleError::Conversion)
+    );
+    assert_eq!(
+        why("{1}", "{1}", f, Value::Int(-1)),
+        Some(SampleError::Conversion)
+    );
     assert_eq!(
         why("{1}", "{1}", f, Value::Float(-1.0)),
-        Some("count_range")
+        Some(SampleError::Conversion)
     );
     assert_eq!(
         why("{1}", "{1}", f, Value::Float(f64::NAN)),
-        Some("count_range")
+        Some(SampleError::Conversion)
     );
     assert_eq!(
         why("{1}", "{1}", f, Value::Float(1e20)),
-        Some("count_range")
+        Some(SampleError::Conversion)
     );
     assert_eq!(
         why("{1}", "{1}", f, Value::UnixSeconds(-1)),
-        Some("count_range")
+        Some(SampleError::Conversion)
     );
     let g = i64::MAX.to_string();
     let counts = format!("{{{g},0,{g},0,{g},0}}");
     assert_eq!(
         why("{1,2,3,4,5,6}", &counts, f, Value::Int(0)),
-        Some("bucket_overflow")
+        Some(SampleError::Conversion)
     );
 }
 
@@ -712,11 +739,6 @@ fn checks_like_it_converts(c: &Compiled, names: &[&str], row: &[Value<'_>]) {
         .map(|h| (h.metric(), h.value(row).map(|_| ())))
         .collect();
     assert_eq!(checked, converted, "{row:?}");
-    let by_row: Vec<_> = row_histograms(c, names, row)
-        .into_iter()
-        .map(|(n, r)| (n, r.map(|_| ())))
-        .collect();
-    assert_eq!(converted, by_row, "{row:?}");
 }
 
 #[test]
@@ -759,22 +781,16 @@ fn a_check_says_what_a_conversion_would() {
         Value::Text("x"),
         Value::Float(f64::NAN),
     ];
-    let mut overflows = 0;
     for b in bounds {
         for n in counts {
             for total in totals {
                 for sum in [Value::Float(1.0), Value::Text("x")] {
                     let row = [Value::Text(b), Value::Text(n), sum, total];
                     checks_like_it_converts(&c, &names, &row);
-                    overflows += row_histograms_why(&c, &names, &row)
-                        .iter()
-                        .filter(|(_, r)| matches!(r, Err("bucket_overflow")))
-                        .count();
                 }
             }
         }
     }
-    assert!(overflows > 5, "{overflows}");
     // Parts that the result or the row lacks.
     for n in 0..=4 {
         checks_like_it_converts(&c, &names[..n], &histogram_cells()[..n]);

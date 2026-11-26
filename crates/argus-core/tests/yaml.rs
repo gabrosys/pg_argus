@@ -188,6 +188,8 @@ struct Document {
     input: Vec<u8>,
     /// Go's tree, one line per event; `None` when Go reports an error.
     tree: Option<Vec<String>>,
+    /// The anchor of each event of Go's tree.
+    anchors: Vec<Option<String>>,
 }
 
 fn documents() -> Vec<Document> {
@@ -199,13 +201,20 @@ fn documents() -> Vec<Document> {
             tree: row["tree"]
                 .as_array()
                 .map(|events| events.iter().map(go_line).collect()),
+            anchors: row["tree"].as_array().map_or_else(Vec::new, |events| {
+                events
+                    .iter()
+                    .map(|e| e["anchor"].as_str().map(str::to_owned))
+                    .collect()
+            }),
         })
         .collect()
 }
 
 /// One event of Go's tree. A tag Go resolves from the text is left out: the
 /// reader keeps only the tags of the document. `!` is a tag of the document
-/// that Go does not count as explicit.
+/// that Go does not count as explicit. The reader keeps no anchor: an alias
+/// names the event it stands for, see [`check_targets`].
 fn go_line(event: &serde_json::Value) -> String {
     let text = |key: &str| event[key].as_str();
     let tag =
@@ -214,7 +223,6 @@ fn go_line(event: &serde_json::Value) -> String {
         text("event").unwrap(),
         event["line"].as_u64().unwrap_or(0),
         tag,
-        text("anchor"),
         text("value"),
         event["plain"].as_bool() == Some(true),
     )
@@ -226,38 +234,25 @@ fn our_line(event: &Event) -> String {
             value,
             plain,
             tag,
-            anchor,
             line,
         } => describe(
             "scalar",
             u64::from(*line),
             tag.as_deref(),
-            anchor.as_deref(),
             Some(value),
             *plain,
         ),
-        Event::SeqStart { tag, anchor, line } => describe(
-            "+seq",
-            u64::from(*line),
-            tag.as_deref(),
-            anchor.as_deref(),
-            None,
-            false,
-        ),
-        Event::MapStart { tag, anchor, line } => describe(
-            "+map",
-            u64::from(*line),
-            tag.as_deref(),
-            anchor.as_deref(),
-            None,
-            false,
-        ),
-        Event::SeqEnd => describe("-seq", 0, None, None, None, false),
-        Event::MapEnd => describe("-map", 0, None, None, None, false),
+        Event::SeqStart { tag, line } => {
+            describe("+seq", u64::from(*line), tag.as_deref(), None, false)
+        }
+        Event::MapStart { tag, line } => {
+            describe("+map", u64::from(*line), tag.as_deref(), None, false)
+        }
+        Event::SeqEnd => describe("-seq", 0, None, None, false),
+        Event::MapEnd => describe("-map", 0, None, None, false),
         Event::Alias { alias, .. } => describe(
             "alias",
             u64::from(alias.line),
-            None,
             None,
             Some(&alias.name),
             false,
@@ -265,21 +260,14 @@ fn our_line(event: &Event) -> String {
     }
 }
 
-fn describe(
-    event: &str,
-    line: u64,
-    tag: Option<&str>,
-    anchor: Option<&str>,
-    value: Option<&str>,
-    plain: bool,
-) -> String {
-    format!("{event} line={line} tag={tag:?} anchor={anchor:?} value={value:?} plain={plain}")
+fn describe(event: &str, line: u64, tag: Option<&str>, value: Option<&str>, plain: bool) -> String {
+    format!("{event} line={line} tag={tag:?} value={value:?} plain={plain}")
 }
 
 /// Our events without the lines of the nodes that the document leaves out: a
 /// plain, empty scalar without properties. The same line without them.
 fn without_absent_lines(tree: &[String]) -> Vec<String> {
-    let absent = " tag=None anchor=None value=Some(\"\") plain=true";
+    let absent = " tag=None value=Some(\"\") plain=true";
     tree.iter()
         .map(|line| {
             if line.starts_with("scalar ") && line.ends_with(absent) {
@@ -291,22 +279,16 @@ fn without_absent_lines(tree: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// Checks that each alias names the last anchor before it with its name.
-fn check_targets(name: &str, events: &[Event]) {
-    let mut last: BTreeMap<&str, usize> = BTreeMap::new();
+/// Checks that each alias stands for an earlier node that has its name as
+/// the anchor in Go's tree, the last of that name before it.
+fn check_targets(name: &str, events: &[Event], anchors: &[Option<String>]) {
     for (i, event) in events.iter().enumerate() {
-        match event {
-            Event::Scalar { anchor, .. }
-            | Event::SeqStart { anchor, .. }
-            | Event::MapStart { anchor, .. } => {
-                if let Some(anchor) = anchor {
-                    last.insert(anchor, i);
-                }
-            }
-            Event::Alias { alias, target } => {
-                assert_eq!(last.get(&*alias.name), Some(target), "{name}: {alias:?}");
-            }
-            Event::SeqEnd | Event::MapEnd => {}
+        if let Event::Alias { alias, target } = event {
+            assert!(*target < i, "{name}: {alias:?}");
+            let last = anchors[..i]
+                .iter()
+                .rposition(|a| a.as_deref() == Some(&*alias.name));
+            assert_eq!(last, Some(*target), "{name}: {alias:?}");
         }
     }
 }
@@ -340,8 +322,10 @@ fn tree_matches_go() {
             Some(_) => {}
         }
         let ours = events(&d.input);
-        if let Ok(events) = &ours {
-            check_targets(&d.name, events);
+        if let (Ok(events), Some(_)) = (&ours, &d.tree)
+            && events.len() == d.anchors.len()
+        {
+            check_targets(&d.name, events, &d.anchors);
         }
         let ours = ours.map(|events| events.iter().map(our_line).collect::<Vec<_>>());
         let found = match (&d.tree, &ours) {
