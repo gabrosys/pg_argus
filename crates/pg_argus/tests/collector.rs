@@ -1044,14 +1044,21 @@ fn a_server_transaction_timeout_ends_a_connection_waiting_for_its_database() {
     let release = server.data().parent().unwrap().join("release");
     let run = std::thread::scope(|scope| {
         let holder = scope.spawn(|| {
+            // Bounded, so that a missing FATAL fails the test at its wait
+            // instead of holding the scope forever.
             server.psql(&format!(
                 "BEGIN; ALTER DATABASE hang RENAME TO hang2;
-                 DO $do$ BEGIN
+                 DO $do$ DECLARE stop timestamptz := clock_timestamp() + interval '{} s';
+                 BEGIN
                    WHILE pg_stat_file('{}', true) IS NULL LOOP
+                     IF clock_timestamp() > stop THEN
+                       RAISE EXCEPTION 'the release file was never written';
+                     END IF;
                      PERFORM pg_sleep(0.01);
                    END LOOP;
                  END $do$;
                  ROLLBACK;",
+                2 * harness::LIMIT.as_secs(),
                 release.display()
             ))
         });
