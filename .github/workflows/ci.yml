@@ -361,7 +361,7 @@ jobs:
     env:
       CARGO_PGRX_VERSION: 0.20.1
       MAJOR: ${{ matrix.major }}
-      PROFILE: ${{ matrix.profile }}
+      BUILD_PROFILE: ${{ matrix.profile }}
       ARCH: ${{ matrix.arch }}
       PG18_VERSION: "18.7"
       PG19_VERSION: "19.0"
@@ -501,10 +501,10 @@ jobs:
           export CARGO_TARGET_DIR=$PWD/target/pg$MAJOR
           build=(-p pg_argus --locked --features "pg$MAJOR,test-hooks")
           profile=()
-          [[ $PROFILE == release ]] && profile=(--release)
+          [[ $BUILD_PROFILE == release ]] && profile=(--release)
           # The lints, the documentation and the package do not depend on the
           # profile: the debug entry checks them.
-          if [[ $PROFILE == debug ]]; then
+          if [[ $BUILD_PROFILE == debug ]]; then
             check cargo clippy -p pg_argus --all-targets --locked --features "pg$MAJOR" -- -D warnings
             check cargo clippy "${build[@]}" --all-targets -- -D warnings
             check cargo doc "${build[@]}" --no-deps

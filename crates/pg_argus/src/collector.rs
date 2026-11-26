@@ -125,7 +125,8 @@ fn copy(field: &mut [std::ffi::c_char], text: &CStr) {
     let bytes = text.to_bytes();
     let room = field.len().saturating_sub(1);
     for (slot, byte) in field.iter_mut().zip(bytes.iter().take(room)) {
-        *slot = byte.cast_signed();
+        // c_char is i8 on x86_64 and u8 on aarch64 Linux.
+        *slot = std::ffi::c_char::from_ne_bytes([*byte]);
     }
     if let Some(end) = field.get_mut(bytes.len().min(room)) {
         *end = 0;
