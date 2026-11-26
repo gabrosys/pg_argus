@@ -1,5 +1,4 @@
-//! Tests of labels and scalar values (design sections 6.2, 6.3 and 4.3)
-//! against the samples of CNPG's `computeMetrics`.
+//! Tests of labels and scalar values (design sections 6.2, 6.3 and 4.3).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -9,18 +8,13 @@
     reason = "a test reports a failure by panicking"
 )]
 
-use std::collections::BTreeMap;
-
 use argus_core::convert::{LabelSet, ResultPlan, RowError, SampleError, labels, number};
-use argus_core::definition::{Compiled, Kind, Role};
+use argus_core::definition::{Compiled, Role};
 use argus_core::value::Value;
-use serde_json::Value as Json;
 
 mod common;
 
-use common::{
-    Owned, bits, built, cnpg_labels, compiled, owned, query_runs, samples, server_allows,
-};
+use common::built;
 
 fn column<'a>(c: &'a Compiled, name: &str) -> &'a argus_core::definition::CompiledColumn {
     c.columns.iter().find(|m| &*m.name == name).unwrap()
@@ -322,214 +316,6 @@ fn columns_without_a_number_give_no_sample() {
             Err(SampleError::Conversion)
         );
     }
-}
-
-// --- the samples of CNPG -------------------------------------------------
-
-/// One exported sample: the metric, its instrument, its labels sorted by
-/// name, and the bits of its value.
-type Series = (String, &'static str, Vec<(String, String)>, u64);
-
-fn expected(sample: &Json) -> Vec<Series> {
-    let mut out = Vec::new();
-    for m in sample["metrics"].as_array().unwrap() {
-        let kind = match m["type"].as_str().unwrap() {
-            "counter" => "counter",
-            "gauge" => "gauge",
-            _ => continue,
-        };
-        let l = cnpg_labels(m);
-        out.push((
-            m["name"].as_str().unwrap().to_owned(),
-            kind,
-            l,
-            bits(&m["value"]).to_bits(),
-        ));
-    }
-    out.sort();
-    out
-}
-
-/// What the converters make of the rows: the series of the value columns,
-/// and the reasons why rows and samples were dropped.
-fn replay(c: &Compiled, sample: &Json, drops: &mut Drops) -> Vec<Series> {
-    let names: Vec<&str> = sample["columns"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|n| n.as_str().unwrap())
-        .collect();
-    let plan = ResultPlan::new(c, &names);
-    let mut out = Vec::new();
-    for row in sample["rows"].as_array().unwrap() {
-        let cells: Vec<Owned> = row.as_array().unwrap().iter().map(owned).collect();
-        let values: Vec<Value<'_>> = cells.iter().map(Owned::as_value).collect();
-        // CNPG has no limit; the limit has its own tests.
-        let set = match plan.labels(&values, usize::MAX) {
-            Ok(set) => set,
-            Err(e) => {
-                drops.rows.push(e);
-                continue;
-            }
-        };
-        let mut pairs: Vec<(String, String)> = c
-            .labels
-            .iter()
-            .zip(set.iter())
-            .map(|(n, v)| (n.clone(), v.to_owned()))
-            .collect();
-        assert_eq!(pairs.len(), c.labels.len());
-        pairs.sort();
-        for (i, value) in values.iter().enumerate() {
-            let Some(m) = plan.column(i) else { continue };
-            let Role::Value(n) = m.role else { continue };
-            let def = &c.metrics[n as usize];
-            let kind = match def.kind {
-                Kind::Counter => "counter",
-                Kind::Gauge => "gauge",
-                Kind::Histogram => panic!("a histogram has no value column"),
-            };
-            match number(m, value) {
-                Ok(f) => out.push((def.name.clone(), kind, pairs.clone(), f.to_bits())),
-                Err(e) => drops.samples.push(e),
-            }
-        }
-    }
-    out.sort();
-    out
-}
-
-#[derive(Default)]
-struct Drops {
-    rows: Vec<RowError>,
-    samples: Vec<SampleError>,
-}
-
-/// How a sample may differ from CNPG, and why.
-#[derive(Clone, Copy)]
-enum Why {
-    /// CNPG pairs the label values with the names by position, and the
-    /// result lists the label columns in another order than the mapping, so
-    /// each label gets another column's value. Design 6.3 pairs by name. The
-    /// series match once the values of a series are compared as a set.
-    Swapped,
-    /// The result repeats a label column. CNPG's label count still matches
-    /// by position and it exports the row; design 6.3 drops it (`label`).
-    RepeatedColumn,
-    /// `metrics_mapping` is read here (design 6.2) and not by CNPG.
-    MetricsMappingKey,
-}
-
-const EXCEPTIONS: &[(&str, Why)] = &[
-    ("label/order_differs", Why::Swapped),
-    ("label/order_differs_three", Why::Swapped),
-    ("label/repeated_column", Why::RepeatedColumn),
-    ("usage/mapped_metrics_mapping", Why::MetricsMappingKey),
-];
-
-/// Series with the label values of each compared as a sorted set.
-type Unpaired = (String, &'static str, Vec<String>, Vec<String>, u64);
-
-fn unpaired(series: &[Series]) -> Vec<Unpaired> {
-    let mut out: Vec<_> = series
-        .iter()
-        .map(|(n, k, l, v)| {
-            let names = l.iter().map(|p| p.0.clone()).collect();
-            let mut values: Vec<String> = l.iter().map(|p| p.1.clone()).collect();
-            values.sort();
-            (n.clone(), *k, names, values, *v)
-        })
-        .collect();
-    out.sort();
-    out
-}
-
-/// Whether `got` differs from `want` only as `why` says.
-fn explained(why: Why, got: &[Series], want: &[Series], drops: &Drops) -> bool {
-    match why {
-        Why::Swapped => unpaired(got) == unpaired(want),
-        Why::RepeatedColumn => {
-            let pairs = |a: &str, b: &str| {
-                vec![
-                    ("a".to_owned(), a.to_owned()),
-                    ("b".to_owned(), b.to_owned()),
-                ]
-            };
-            let one = (
-                "cnpg_q_v".to_owned(),
-                "gauge",
-                pairs("x", "y"),
-                1.0_f64.to_bits(),
-            );
-            got.is_empty() && drops.rows == [RowError::Label] && want == [one]
-        }
-        Why::MetricsMappingKey => {
-            let one = (
-                "cnpg_q_m".to_owned(),
-                "gauge",
-                Vec::new(),
-                1.0_f64.to_bits(),
-            );
-            want.is_empty() && got == [one]
-        }
-    }
-}
-
-/// `(compared, skipped, predicate or runonserver did not let the query run,
-/// rows)`.
-/// Skipped: a refused file, an error of the run, a query that is disabled or
-/// has another number of columns than the result.
-const COUNTS: (usize, usize, usize, usize) = (526, 69, 21, 3774);
-
-#[test]
-fn every_scalar_sample_matches_cnpg() {
-    let samples = samples();
-    let (mut compared, mut skipped, mut no_run, mut rows) = (0, 0, 0, 0);
-    let mut problems = Vec::new();
-    let mut seen_exceptions = BTreeMap::new();
-    for sample in samples.as_array().unwrap() {
-        let name = sample["name"].as_str().unwrap();
-        let Some(c) = compiled(sample) else {
-            skipped += 1;
-            continue;
-        };
-        if !server_allows(&c, sample) || !query_runs(&sample["predicate"]) {
-            no_run += 1;
-            continue;
-        }
-        if sample["columns"].as_array().unwrap().len() != c.expected_columns {
-            skipped += 1;
-            continue;
-        }
-        let mut drops = Drops::default();
-        let got = replay(&c, sample, &mut drops);
-        let want = expected(sample);
-        compared += 1;
-        rows += sample["rows"].as_array().unwrap().len();
-        if got == want {
-            continue;
-        }
-        match EXCEPTIONS.iter().find(|(n, _)| *n == name) {
-            Some((n, why)) if explained(*why, &got, &want, &drops) => {
-                seen_exceptions.insert(*n, ());
-            }
-            _ => problems.push(format!("{name}:\n  got  {got:?}\n  want {want:?}")),
-        }
-    }
-    assert!(
-        problems.is_empty(),
-        "{} problems:\n{}",
-        problems.len(),
-        problems.join("\n")
-    );
-    let unseen: Vec<_> = EXCEPTIONS
-        .iter()
-        .filter(|(n, _)| !seen_exceptions.contains_key(n))
-        .map(|(n, _)| *n)
-        .collect();
-    assert!(unseen.is_empty(), "exceptions not needed: {unseen:?}");
-    eprintln!("compared {compared}, skipped {skipped}, not run {no_run}, rows {rows}");
-    assert_eq!((compared, skipped, no_run, rows), COUNTS);
 }
 
 #[test]

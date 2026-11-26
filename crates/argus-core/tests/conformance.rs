@@ -1,7 +1,7 @@
 //! The series of a run against the metrics that CNPG's `computeMetrics` made
 //! of the same query and result (design sections 6.2, 6.3 and 6.9): same
-//! names, instruments, labels and values by bits, histograms as design 6.3
-//! converts them.
+//! names, descriptions, instruments, labels and values by bits, histograms as
+//! design 6.3 converts them.
 //!
 //! Where pg_argus differs on purpose, the sample is listed in [`EXCEPTIONS`]
 //! with the reason and the number of series that differ. A listed difference
@@ -24,8 +24,8 @@ use argus_core::definition::{Compiled, Kind, compile, parse_file};
 use argus_core::result::{Limits, RunBuilder, RunResult, SampleValue};
 use argus_core::value::Value;
 use common::{
-    Owned, Shape, bits, cnpg_labels, count_differs, from_cnpg, options, owned, query_runs, samples,
-    server_allows, shape,
+    Owned, Shape, bits, cnpg_labels, count_differs, from_cnpg, options, owned, query_runs, raw,
+    samples, server_allows, shape,
 };
 use serde_json::Value as Json;
 
@@ -443,6 +443,19 @@ fn every_sample_matches_cnpg() {
             }
             continue;
         };
+        for m in sample["metrics"].as_array().unwrap() {
+            if let Some(help) = m.get("help").filter(|h| !h.is_null()) {
+                let help = String::from_utf8(raw(help)).unwrap();
+                let metric = m["name"].as_str().unwrap();
+                if !c
+                    .metrics
+                    .iter()
+                    .any(|d| d.name == metric && *d.description == *help)
+                {
+                    problems.push(format!("{name}: {metric} has another description"));
+                }
+            }
+        }
         if !server_allows(&c, sample) {
             counts.server_not_run += 1;
             continue;

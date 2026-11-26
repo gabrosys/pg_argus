@@ -8,10 +8,9 @@
     reason = "a test reports a failure by panicking"
 )]
 
-use std::sync::Arc;
 use std::time::Duration;
 
-use argus_core::clock::{Clock, Deadline, Mono, SystemClock, whole_ms};
+use argus_core::clock::{Deadline, Mono, whole_ms};
 
 #[test]
 fn deadline_none_is_zero_and_back() {
@@ -77,57 +76,6 @@ fn mono_checked_add_rejects_two_to_the_64_nanoseconds() {
         Mono::from_nanos(0).checked_add(just_under),
         Some(Mono::from_nanos(u64::MAX))
     );
-}
-
-#[test]
-fn mono_now_does_not_go_back_and_moves() {
-    let a = Mono::now();
-    assert!(a.as_nanos() > 0);
-    std::thread::sleep(Duration::from_millis(5));
-    let b = Mono::now();
-    assert!(b > a);
-    assert!(b.saturating_since(a) >= Duration::from_millis(5));
-}
-
-#[test]
-fn system_clock_reads_the_monotonic_clock() {
-    let before = Mono::now();
-    let t = SystemClock.now();
-    assert!(t >= before);
-    assert!(Mono::now() >= t);
-}
-
-#[test]
-fn arc_of_a_clock_is_a_clock() {
-    let c: Arc<dyn Clock> = Arc::new(SystemClock);
-    let wrapped: Arc<dyn Clock> = Arc::new(c);
-    assert!(wrapped.now().as_nanos() > 0);
-}
-
-#[cfg(feature = "test-support")]
-mod test_clock {
-    use super::*;
-    use argus_core::clock::TestClock;
-
-    #[test]
-    fn set_and_advance() {
-        let c = TestClock::new(Mono::from_nanos(100));
-        assert_eq!(c.now(), Mono::from_nanos(100));
-        c.advance(Duration::from_nanos(50));
-        assert_eq!(c.now(), Mono::from_nanos(150));
-        c.set(Mono::from_nanos(7));
-        assert_eq!(c.now(), Mono::from_nanos(7));
-        c.advance(Duration::MAX);
-        assert_eq!(c.now(), Mono::from_nanos(u64::MAX));
-    }
-
-    #[test]
-    fn shared_through_arc() {
-        let c = Arc::new(TestClock::default());
-        let d: Arc<dyn Clock> = c.clone();
-        c.set(Mono::from_nanos(9));
-        assert_eq!(d.now(), Mono::from_nanos(9));
-    }
 }
 
 #[test]

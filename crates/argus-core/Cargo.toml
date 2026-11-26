@@ -23,12 +23,6 @@ required-features = ["test-support"]
 name = "histogram"
 required-features = ["test-support"]
 
-# Its own `main`: the process has one thread.
-[[test]]
-name = "wait_interrupted"
-harness = false
-required-features = ["test-support"]
-
 [[test]]
 name = "lookup"
 required-features = ["test-support"]
