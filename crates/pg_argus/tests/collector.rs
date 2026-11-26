@@ -96,6 +96,9 @@ struct Request<'a> {
     run_ms: u32,
     /// Time the collector waits, checking interrupts, before it connects.
     hold_ms: u32,
+    /// The session's `transaction_timeout` that the collector sets after its
+    /// connection, 0 for none.
+    txn_timeout_ms: u32,
 }
 
 impl Request<'_> {
@@ -107,6 +110,7 @@ impl Request<'_> {
             connect_ms: 60_000,
             run_ms: 120_000,
             hold_ms: 0,
+            txn_timeout_ms: 0,
         }
     }
 }
@@ -132,13 +136,14 @@ fn script(jobs: &[Job]) -> String {
 /// Starts a run and returns its number.
 fn collect(server: &Server, request: &Request<'_>) -> u32 {
     let run = server.psql(&format!(
-        "SELECT collect('{}', '{}', $jobs${}$jobs$, {}, {}, {})",
+        "SELECT collect('{}', '{}', $jobs${}$jobs$, {}, {}, {}, {})",
         request.db,
         request.role,
         script(&request.jobs),
         request.connect_ms,
         request.run_ms,
-        request.hold_ms
+        request.hold_ms,
+        request.txn_timeout_ms
     ));
     run.unwrap().parse().unwrap()
 }
@@ -177,6 +182,15 @@ fn finished(server: &Server, run: u32) -> Run {
 }
 
 impl Run {
+    /// The PID of the collector, from its first line.
+    fn collector_pid(&self) -> String {
+        self.lines
+            .iter()
+            .find_map(|line| line.split_once("collector pid "))
+            .map(|(_, pid)| pid.trim().to_owned())
+            .expect("the collector's PID")
+    }
+
     fn has(&self, text: &str) -> bool {
         self.lines.iter().any(|line| line.contains(text))
     }
@@ -273,7 +287,7 @@ GRANT USAGE ON SEQUENCE public.s TO argus;
 CREATE FUNCTION public.become() RETURNS text LANGUAGE plpgsql
     AS $$BEGIN SET ROLE other; RETURN current_user; END$$;
 CREATE DATABASE hang;
-CREATE FUNCTION collect(text, text, text, int, int, int) RETURNS int
+CREATE FUNCTION collect(text, text, text, int, int, int, int) RETURNS int
     LANGUAGE c STRICT AS 'pg_argus', 'pg_argus_test_collect_wrapper';
 ";
 
@@ -943,30 +957,100 @@ fn sigterm_during_the_abort_of_a_job_ends_the_collector() {
 
 /// A `transaction_timeout` of 1 ms, the smallest value, in effect when each
 /// job starts: every job still runs, also one whose timer fires between the
-/// start of its transaction and the reset of step 2 (6.8 steps 1 and 2).
-/// The value is the session's, set by the first job's flag after the
-/// connection: the timer is armed at transaction start whatever the source
-/// of the value, and a server value of 1 ms could end the collector by FATAL
-/// inside its own connection, before any job (3.3).
+/// start of its transaction and the reset of step 2 (6.8 steps 1 and 2). The
+/// collector sets it for its session after the connection: the timer is
+/// armed at transaction start whatever the source of the value, and a
+/// server value of 1 ms would end the collector inside its own connection,
+/// which 3.3 allows (the test below).
 #[test]
 fn a_transaction_timeout_of_one_millisecond_ends_no_job() {
     let server = &primary(&options(&[]));
     let jobs = vec![
-        job("plain", "SELECT 1").flags("transaction_timeout=1"),
+        job("plain", "SELECT 1"),
         job("slow_start", "SELECT 2").flags("slow_start"),
         job("sleep", "SELECT pg_sleep(0.1)"),
         job("last", "SELECT 'last'"),
     ];
-    let run = finished(server, collect(server, &Request::jobs(jobs)));
+    let request = Request {
+        txn_timeout_ms: 1,
+        ..Request::jobs(jobs)
+    };
+    let run = finished(server, collect(server, &request));
     let context = run.lines.join("\n");
     for name in ["plain", "slow_start", "sleep", "last"] {
         run.assert_ran(name, "ok");
     }
+    assert!(
+        run.has("job slow_start: the transaction timer fired"),
+        "{context}"
+    );
     assert_eq!(run.exit_code(), 0, "{context}");
+    let pid = run.collector_pid();
     let log = server.log();
     assert!(
-        !log.contains("terminating connection due to transaction timeout"),
+        !log.contains(&format!(
+            "[{pid}] FATAL:  terminating connection due to transaction timeout"
+        )),
         "{log}"
     );
+    server.assert_no_crash_restart();
+}
+
+/// Design 3.3: a server `transaction_timeout` ends a collector whose
+/// connection waits for its database lock, by FATAL with exit code 1. A
+/// standby replays no lock on a database object, so a primary only.
+#[test]
+fn a_server_transaction_timeout_ends_a_connection_waiting_for_its_database() {
+    let server = &primary(&options(&["transaction_timeout = '1s'"]));
+    let release = server.data().parent().unwrap().join("release");
+    let run = std::thread::scope(|scope| {
+        let holder = scope.spawn(|| {
+            server.psql(&format!(
+                "BEGIN; ALTER DATABASE hang RENAME TO hang2;
+                 DO $do$ BEGIN
+                   WHILE pg_stat_file('{}', true) IS NULL LOOP
+                     PERFORM pg_sleep(0.01);
+                   END LOOP;
+                 END $do$;
+                 ROLLBACK;",
+                release.display()
+            ))
+        });
+        wait_until("the database is locked", || {
+            server
+                .psql(
+                    "SELECT count(*) FROM pg_locks l JOIN pg_database d ON l.objid = d.oid
+                      WHERE l.locktype = 'object' AND d.datname = 'hang'
+                        AND l.mode = 'AccessExclusiveLock'",
+                )
+                .as_deref()
+                == Ok("1")
+        });
+        let request = Request {
+            db: "hang",
+            connect_ms: 60_000,
+            ..Request::jobs(vec![job("never", "SELECT 'never'")])
+        };
+        let number = collect(server, &request);
+        let started = format!("{}collector pid ", prefix(number));
+        wait_log(server, &started);
+        let log = server.log();
+        let pid = log
+            .lines()
+            .find_map(|line| line.split_once(&started))
+            .map(|(_, pid)| pid.trim().to_owned())
+            .unwrap();
+        wait_log(
+            server,
+            &format!("[{pid}] FATAL:  terminating connection due to transaction timeout"),
+        );
+        fs::write(&release, "").unwrap();
+        holder.join().unwrap().unwrap();
+        finished(server, number)
+    });
+    let context = run.lines.join("\n");
+    assert!(!run.has("connected"), "{context}");
+    assert!(!run.ran("never"), "{context}");
+    assert_eq!(run.exit_code(), 1, "{context}");
     server.assert_no_crash_restart();
 }

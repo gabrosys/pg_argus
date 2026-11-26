@@ -15,9 +15,8 @@
 //! interrupt check, `cap=N` rows, `mark` a line at the first row, `fail6` an
 //! ERROR before the commit of the job, `term_abort` a SIGTERM to the collector
 //! inside the abort of the job's transaction, `slow_start` 5 ms of busy work
-//! between the start of the job's transaction and step 2,
-//! `transaction_timeout=MS` the session's `transaction_timeout` before the
-//! job.
+//! between the start of the job's transaction and step 2: a wait, without
+//! an interrupt check, until the transaction timer has fired.
 
 use std::ffi::{CStr, CString, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -47,6 +46,8 @@ struct Request {
     connect_ms: u32,
     run_ms: u32,
     hold_ms: u32,
+    /// The session's `transaction_timeout` after the connection, 0 for none.
+    txn_timeout_ms: u32,
     script_len: u32,
     script: [u8; SCRIPT_BYTES],
     /// `Mono` of the connection in nanoseconds, 0 before it.
@@ -63,6 +64,7 @@ impl Request {
         connect_ms: 0,
         run_ms: 0,
         hold_ms: 0,
+        txn_timeout_ms: 0,
         script_len: 0,
         script: [0; SCRIPT_BYTES],
         connected: 0,
@@ -134,16 +136,34 @@ static FAIL_AT_COMMIT: AtomicBool = AtomicBool::new(false);
 static SLOW_START: AtomicBool = AtomicBool::new(false);
 
 /// Called by the job runner right after the start of a job's transaction:
-/// for a job with `slow_start`, 5 ms of busy work without an interrupt
-/// check, so that a server's `transaction_timeout` of 1 ms fires before the
-/// job resets it.
+/// for a job with `slow_start`, a wait without an interrupt check until the
+/// transaction timer has fired, so that it fires before the job resets it,
+/// every time.
 pub(crate) fn after_start() {
-    if SLOW_START.swap(false, Relaxed) {
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_millis(5) {
-            std::hint::spin_loop();
-        }
+    if !SLOW_START.swap(false, Relaxed) {
+        return;
     }
+    let start = Instant::now();
+    // SAFETY: a sig_atomic_t of this process that the timer's handler sets;
+    // a volatile read sees its last store.
+    let fired = || unsafe { (&raw const pg_sys::TransactionTimeoutPending).read_volatile() != 0 };
+    while !fired() {
+        if start.elapsed() > Duration::from_secs(10) {
+            error!("pg_argus test: the transaction timer did not fire");
+        }
+        std::hint::spin_loop();
+    }
+    let name = SLOW_START_JOB.with_borrow(Clone::clone);
+    log!(
+        "pg_argus test: run {} job {name}: the transaction timer fired",
+        RUN.get()
+    );
+}
+
+thread_local! {
+    /// The run and the name of the job of `slow_start`, for its line.
+    static RUN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static SLOW_START_JOB: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
 /// Requests the shared memory. Called from `_PG_init`.
@@ -172,7 +192,7 @@ fn name(field: &[u8; NAME_BYTES]) -> CString {
 
 /// Starts a run: puts the request in shared memory and starts the test
 /// launcher. Returns the number of the run. A test creates it with
-/// `CREATE FUNCTION collect(text, text, text, int, int, int) RETURNS int
+/// `CREATE FUNCTION collect(text, text, text, int, int, int, int) RETURNS int
 /// LANGUAGE c STRICT AS 'pg_argus', 'pg_argus_test_collect_wrapper'`.
 #[pg_extern(sql = false)]
 fn pg_argus_test_collect(
@@ -182,6 +202,7 @@ fn pg_argus_test_collect(
     connect_ms: i32,
     run_ms: i32,
     hold_ms: i32,
+    txn_timeout_ms: i32,
 ) -> i32 {
     let mut request = Request::EMPTY;
     request.database = fixed(database);
@@ -190,6 +211,7 @@ fn pg_argus_test_collect(
     request.connect_ms = millis(connect_ms);
     request.run_ms = millis(run_ms);
     request.hold_ms = millis(hold_ms);
+    request.txn_timeout_ms = millis(txn_timeout_ms);
     let Some(target) = request.script.get_mut(..script.len()) else {
         error!("script longer than {SCRIPT_BYTES} bytes");
     };
@@ -385,11 +407,10 @@ impl TestSink {
         let number = |flag: &str| job.flag(flag).and_then(|value| value.parse::<u64>().ok());
         FAIL_AT_COMMIT.store(job.flag("fail6").is_some(), Relaxed);
         SLOW_START.store(job.flag("slow_start").is_some(), Relaxed);
+        RUN.set(run);
+        SLOW_START_JOB.with_borrow_mut(|name| *name = job.name.to_string_lossy().into_owned());
         if job.flag("term_abort").is_some() {
             super::abort::arm();
-        }
-        if let Some(ms) = job.flag("transaction_timeout") {
-            session_transaction_timeout(ms);
         }
         TestSink {
             run,
@@ -407,15 +428,14 @@ impl TestSink {
     }
 }
 
-/// Sets `transaction_timeout` for the rest of the session, as a value of
-/// the server would be: a value that is not 0 arms the timer at the start of
-/// each later transaction. Set after the connection, which a server value
-/// of 1 ms can end by FATAL (design 3.3) before any job runs.
-fn session_transaction_timeout(ms: &str) {
+/// Sets `transaction_timeout` for the rest of the session. Outside a
+/// transaction the assign hook arms nothing, and every later transaction
+/// start arms the timer of this value, as the server's value would.
+fn session_transaction_timeout(ms: u32) {
     let Ok(value) = CString::new(format!("{ms}ms")) else {
-        error!("invalid transaction_timeout: {ms}");
+        return;
     };
-    // SAFETY: outside a transaction, between two jobs; both strings are
+    // SAFETY: outside a transaction, after the connection; both strings are
     // NUL-terminated. An invalid value raises an ERROR.
     unsafe {
         pg_sys::SetConfigOption(
@@ -547,6 +567,9 @@ pub extern "C-unwind" fn pg_argus_test_collector_main(_arg: pg_sys::Datum) {
         }
     }
     log!("pg_argus test: run {run} connected");
+    if request.txn_timeout_ms > 0 {
+        session_transaction_timeout(request.txn_timeout_ms);
+    }
     if collector::session_is_superuser() {
         log!("pg_argus test: run {run} superuser session role, no job runs");
         return;
