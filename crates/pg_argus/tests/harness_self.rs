@@ -368,6 +368,47 @@ fn a_server_ends_with_the_test_process() {
     }
 }
 
+/// A test that panics after a crash prints what `Drop` found, which then fails nothing.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_panicking_test_prints_the_findings() {
+    if std::env::var(CHILD).is_ok() {
+        let server = Server::start(&Options::default());
+        harness::start_worker(&server, "pg_argus_test_abort_main");
+        harness::wait_log(&server, "terminating any other active server processes");
+        let base = server.data().parent().unwrap().to_owned();
+        println!("\n{STARTED}{}", base.display());
+        panic!("the panic of the child");
+    }
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "a_panicking_test_prints_the_findings",
+            "--nocapture",
+        ])
+        .env(CHILD, "crash")
+        .stdin(Stdio::null())
+        .process_group(0)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let base = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix(STARTED))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| panic!("no server: {stdout}{stderr}"));
+    let _ = fs::remove_dir_all(&base);
+    assert!(stderr.contains("the panic of the child"), "{stderr}");
+    assert!(stderr.contains("a process crashed:\n"), "{stderr}");
+    assert!(stderr.contains("was terminated by signal 6"), "{stderr}");
+    assert!(
+        stderr.contains(&format!("files of the server: {}", base.display())),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn the_server_loads_the_library_of_this_build() {
     let server = Server::start(&Options::default());
