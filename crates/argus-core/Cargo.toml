@@ -27,7 +27,7 @@ name = "lookup"
 required-features = ["test-support"]
 
 [[test]]
-name = "transport"
+name = "getent"
 required-features = ["test-support"]
 
 [[test]]
