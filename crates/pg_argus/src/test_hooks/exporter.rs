@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering::S
 use std::time::Duration;
 
 use argus_core::handoff::Outcome;
+use argus_core::http::client::Compression;
 use argus_core::http::retry::{SendOutcome, State};
 use pgrx::guc::{GucContext, GucFlags, GucRegistry, GucSetting};
 use pgrx::prelude::*;
@@ -34,6 +35,7 @@ static URL: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(Non
 static GETENT: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 static TIMEOUT_MS: GucSetting<i32> = GucSetting::<i32>::new(0);
 static SKIP_CLOEXEC: GucSetting<bool> = GucSetting::<bool>::new(false);
+static COMPRESSION: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 
 /// Where a fault of the exporter fires.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,7 +114,9 @@ pub(crate) struct Control {
     skip: AtomicU32,
     resume: AtomicBool,
     body_bytes: AtomicU64,
-    single_point: AtomicBool,
+    points: AtomicU64,
+    warning_delay_ms: AtomicU64,
+    in_warning: AtomicU32,
     max_bytes: AtomicU64,
     // Written by the exporter.
     paused_at: AtomicU32,
@@ -177,6 +181,14 @@ pub(crate) fn register_gucs() {
         GucContext::Sighup,
         GucFlags::UNIT_MS,
     );
+    GucRegistry::define_string_guc(
+        c"pg_argus.test_exporter_compression",
+        c"Compression of the metrics exporter in the tests: gzip or none.",
+        c"",
+        &COMPRESSION,
+        GucContext::Sighup,
+        GucFlags::empty(),
+    );
     GucRegistry::define_bool_guc(
         c"pg_argus.test_exporter_skip_cloexec",
         c"Control of the tests: the exporter sets no close-on-exec.",
@@ -209,6 +221,11 @@ pub(crate) fn settings() -> Settings {
         otlp_timeout: match u64::try_from(TIMEOUT_MS.get()) {
             Ok(0) | Err(_) => exporter::OTLP_TIMEOUT,
             Ok(ms) => Duration::from_millis(ms),
+        },
+        compression: if text(&COMPRESSION).as_deref() == Some("none") {
+            Compression::None
+        } else {
+            Compression::Gzip
         },
     }
 }
@@ -326,8 +343,9 @@ pub(crate) fn on_wake() {
 /// The body to send: `payload`, or incompressible bytes of the size the
 /// test set, for a send that fills the socket buffers.
 pub(crate) fn body(payload: &[u8]) -> Cow<'_, [u8]> {
-    if control().single_point.load(SeqCst) {
-        return Cow::Owned(single_point());
+    let points = control().points.load(SeqCst);
+    if points > 0 {
+        return Cow::Owned(gauge_request(points));
     }
     let size = control().body_bytes.load(SeqCst);
     if size == 0 {
@@ -352,25 +370,52 @@ pub(crate) fn max_bytes() -> Option<usize> {
         .filter(|bytes| *bytes > 0)
 }
 
-/// A protobuf field of wire type 2 (length-delimited) shorter than 128 bytes.
+/// A protobuf field of wire type 2 (length-delimited).
 fn field(number: u8, value: &[u8]) -> Vec<u8> {
-    let length = u8::try_from(value.len()).unwrap_or(u8::MAX);
-    let mut out = vec![(number << 3) | 2, length];
+    let mut out = vec![(number << 3) | 2];
+    let mut length = value.len();
+    loop {
+        let low = u8::try_from(length & 0x7f).unwrap_or(0);
+        length >>= 7;
+        if length == 0 {
+            out.push(low);
+            break;
+        }
+        out.push(low | 0x80);
+    }
     out.extend_from_slice(value);
     out
 }
 
-/// An `ExportMetricsServiceRequest` with one gauge point, encoded by hand
-/// (opentelemetry-proto 0.33.1 field numbers): request 1 resource_metrics,
-/// 2 scope_metrics, 2 metrics, metric 1 name and 5 gauge, gauge 1
-/// data_points, point 3 time_unix_nano (fixed64) and 6 as_int (sfixed64).
-fn single_point() -> Vec<u8> {
-    let mut point = vec![(3 << 3) | 1];
-    point.extend_from_slice(&1_u64.to_le_bytes());
-    point.push((6 << 3) | 1);
-    point.extend_from_slice(&7_i64.to_le_bytes());
-    let metric = [field(1, b"m"), field(5, &field(1, &point))].concat();
+/// An `ExportMetricsServiceRequest` with one gauge of `points` points,
+/// encoded by hand (opentelemetry-proto 0.33.1 field numbers): request 1
+/// resource_metrics, 2 scope_metrics, 2 metrics, metric 1 name and 5 gauge,
+/// gauge 1 data_points, point 3 time_unix_nano (fixed64) and 6 as_int
+/// (sfixed64).
+fn gauge_request(points: u64) -> Vec<u8> {
+    let mut gauge = Vec::new();
+    for n in 0..points {
+        let mut point = vec![(3 << 3) | 1];
+        point.extend_from_slice(&n.saturating_add(1).to_le_bytes());
+        point.push((6 << 3) | 1);
+        point.extend_from_slice(&n.to_le_bytes());
+        gauge.extend(field(1, &point));
+    }
+    let metric = [field(1, b"m"), field(5, &gauge)].concat();
     field(1, &field(2, &field(2, &metric)))
+}
+
+/// Before the exporter writes a failure warning: holds it for the time a
+/// test set, as a log on a disk that does not answer would. A signal does
+/// not shorten the hold.
+pub(crate) fn before_warning() {
+    let c = control();
+    let ms = c.warning_delay_ms.load(SeqCst);
+    if ms > 0 {
+        c.in_warning.store(1, SeqCst);
+        std::thread::sleep(Duration::from_millis(ms));
+        c.in_warning.store(0, SeqCst);
+    }
 }
 
 /// After each send. It writes no log line: a write to a log on a slow
@@ -506,8 +551,9 @@ fn pg_argus_test_exporter_fault(fault: &str, skip: i32) -> bool {
     true
 }
 
-/// Sets a value of the hooks: `resume` (0 or 1), `body_bytes`, `single_point`
-/// (0 or 1) or `max_bytes` (0 for the exporter's own).
+/// Sets a value of the hooks: `resume` (0 or 1), `body_bytes`, `points` (a
+/// gauge request of that many points, 0 for the launcher's payload),
+/// `max_bytes` (0 for the exporter's own) or `warning_delay_ms`.
 #[pg_extern(sql = false)]
 fn pg_argus_test_exporter_set(name: &str, value: i64) -> bool {
     let c = control();
@@ -516,7 +562,10 @@ fn pg_argus_test_exporter_set(name: &str, value: i64) -> bool {
         "body_bytes" => c
             .body_bytes
             .store(u64::try_from(value).unwrap_or(0), SeqCst),
-        "single_point" => c.single_point.store(value != 0, SeqCst),
+        "points" => c.points.store(u64::try_from(value).unwrap_or(0), SeqCst),
+        "warning_delay_ms" => c
+            .warning_delay_ms
+            .store(u64::try_from(value).unwrap_or(0), SeqCst),
         "max_bytes" => c.max_bytes.store(u64::try_from(value).unwrap_or(0), SeqCst),
         _ => return false,
     }
@@ -528,8 +577,9 @@ fn pg_argus_test_exporter_set(name: &str, value: i64) -> bool {
 #[pg_extern(sql = false)]
 fn pg_argus_test_exporter_state() -> String {
     let c = control();
-    let values: [(&str, i64); 17] = [
+    let values: [(&str, i64); 18] = [
         ("reloads", i(c.reloads.load(SeqCst))),
+        ("in_warning", c.in_warning.load(SeqCst).into()),
         (
             "undelivered",
             i(crate::shmem::Counters::get(

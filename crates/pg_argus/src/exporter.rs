@@ -37,7 +37,7 @@ use argus_core::http::endpoint::{Endpoint, Headers, Signal};
 use argus_core::http::getent::{Getent, Options, kill_and_reap};
 use argus_core::http::lookup::AddressCache;
 use argus_core::http::retry::{
-    Class, Failure, Leftover, Request, SendOutcome, Sender, State, Watch,
+    Action, Class, Failure, Leftover, Request, SendOutcome, Sender, State, Watch,
 };
 use argus_core::http::tls::TlsSettings;
 use argus_core::http::wait::{Interrupt, Wait};
@@ -136,6 +136,8 @@ pub(crate) struct Settings {
     pub(crate) getent: Option<PathBuf>,
     /// The limit of one attempt.
     pub(crate) otlp_timeout: Duration,
+    /// How request bodies are encoded.
+    pub(crate) compression: Compression,
 }
 
 impl Settings {
@@ -152,6 +154,7 @@ impl Settings {
                 url: None,
                 getent: None,
                 otlp_timeout: OTLP_TIMEOUT,
+                compression: Compression::Gzip,
             }
         }
     }
@@ -224,7 +227,7 @@ impl Transport {
             ClientOptions {
                 endpoint,
                 signal: Signal::Metrics,
-                compression: Compression::Gzip,
+                compression: settings.compression,
                 tls: TlsSettings::default(),
                 otlp_timeout: settings.otlp_timeout,
                 version: env!("CARGO_PKG_VERSION"),
@@ -248,20 +251,23 @@ fn describe(failure: &Failure) -> String {
     }
 }
 
-/// The kind of a failure: a new kind is a new condition for the log.
-fn kind(failure: &Failure) -> String {
+/// The condition of design 10.2 that a failure belongs to. Failures of one
+/// condition, such as 502 and 503 in turn, or a refused connection and a
+/// timeout, are logged once, when the condition starts.
+fn kind(failure: &Failure) -> &'static str {
     match failure {
-        Failure::Status(status) => format!("status {status}"),
-        Failure::Error(PostError::Connect(_)) => "connect".to_owned(),
-        Failure::Error(PostError::Timeout(_)) => "timeout".to_owned(),
-        Failure::Error(PostError::Tls(_)) => "tls".to_owned(),
-        Failure::Error(PostError::Lookup(_) | PostError::LookupUnavailable(_)) => {
-            "lookup".to_owned()
-        }
-        Failure::Error(_) => "exchange".to_owned(),
-        Failure::TooLarge => "too large".to_owned(),
-        Failure::Undecodable => "undecodable".to_owned(),
-        _ => "other".to_owned(),
+        // The endpoint cannot be reached or does not take data now: the
+        // statuses that 9.3 retries, and the errors of the connection.
+        Failure::Status(429 | 502 | 503 | 504)
+        | Failure::Error(PostError::Connect(_) | PostError::Timeout(_)) => "unavailable",
+        Failure::Error(PostError::Tls(_)) => "tls",
+        Failure::Error(PostError::Lookup(_) | PostError::LookupUnavailable(_)) => "lookup",
+        Failure::Error(_) => "exchange",
+        // The last row of 9.3, and a point refused alone.
+        Failure::Status(_) => "refused",
+        Failure::TooLarge => "too large",
+        Failure::Undecodable => "undecodable",
+        _ => "other",
     }
 }
 
@@ -277,12 +283,14 @@ impl Condition {
     fn failed(&mut self, kind: &str, why: &str) {
         if self.failing.as_deref() != Some(kind) {
             self.failing = Some(kind.to_owned());
+            #[cfg(feature = "test-hooks")]
+            crate::test_hooks::exporter::before_warning();
             warning!("pg_argus: metric export failed: {why}");
         }
     }
 
     fn failure(&mut self, failure: &Failure) {
-        self.failed(&kind(failure), &describe(failure));
+        self.failed(kind(failure), &describe(failure));
     }
 
     fn recovered(&mut self) {
@@ -301,28 +309,33 @@ fn apply_config_file() {
     crate::test_hooks::exporter::reloaded();
 }
 
-/// What a send looks at between its steps: a reload that changes the
-/// settings ends it (design 9.3), and a failed attempt starts the failure
-/// condition at once (10.2).
+/// What a send looks at between its steps: a pending reload ends it, and
+/// what it left is sent again after the reload (design 9.3), whether or not
+/// a setting changed; a failed attempt starts the failure condition at once
+/// (10.2), unless it leads to a split.
 struct SendWatch<'a> {
-    settings: &'a Settings,
     condition: &'a mut Condition,
-    changed: bool,
+    /// A reload was taken and applied to the configuration.
+    reloaded: bool,
 }
 
 impl Watch for SendWatch<'_> {
     fn cancelled(&mut self) -> bool {
         // The wait of the send has reset the latch of the SIGHUP; its flag
         // stays until it is taken here or in the main loop.
-        if !self.changed && take_reload() {
+        if !self.reloaded && take_reload() {
             apply_config_file();
-            self.changed = Settings::current() != *self.settings;
+            self.reloaded = true;
         }
-        self.changed
+        self.reloaded
     }
 
-    fn attempt_failed(&mut self, _class: Class, failure: &Failure) {
-        self.condition.failure(failure);
+    fn attempt_failed(&mut self, class: Class, failure: &Failure) {
+        // A 400 or 413 that halves the request is no failure of the export;
+        // a point still refused alone is logged when the request ends.
+        if class.action != Action::Split {
+            self.condition.failure(failure);
+        }
     }
 }
 
@@ -333,6 +346,10 @@ struct Totals {
     rejected: u64,
     dropped: u64,
     unsent: u64,
+    /// The part of `unsent` that the deadline left: of the unsent points,
+    /// only these are undelivered in the sense of design 10.1. Those of a
+    /// shutdown are sent again at the next start (9.3).
+    expired: u64,
     /// Every send ended in `Done`: nothing was left for later.
     all_done: bool,
     /// A shutdown ended a send.
@@ -357,6 +374,11 @@ impl Totals {
                 self.all_done = false;
                 self.unsent = self.unsent.saturating_add(sent.unsent);
             }
+            State::Expired => {
+                self.all_done = false;
+                self.unsent = self.unsent.saturating_add(sent.unsent);
+                self.expired = self.expired.saturating_add(sent.unsent);
+            }
             _ => {
                 self.all_done = false;
                 self.unsent = self.unsent.saturating_add(sent.unsent);
@@ -367,8 +389,8 @@ impl Totals {
     /// The outcome for the slot, for a request of `items` points.
     ///
     /// `PartiallyAccepted` carries the points the endpoint rejected; the
-    /// dropped and unsent ones go to the counter of undelivered points, which
-    /// the slot has no field for.
+    /// dropped ones and those unsent at the deadline go to the counter of
+    /// undelivered points, which the slot has no field for.
     fn outcome(&self, items: u64) -> Outcome {
         let delivered =
             self.accepted >= items && self.rejected == 0 && self.dropped == 0 && self.unsent == 0;
@@ -473,13 +495,12 @@ impl Worker {
                 }
             };
             let mut watch = SendWatch {
-                settings: &transport.settings,
                 condition,
-                changed: false,
+                reloaded: false,
             };
             let mut next = Vec::new();
             for (part, n) in todo {
-                if watch.changed || totals.stopped {
+                if watch.reloaded || totals.stopped {
                     next.push((part, n));
                     continue;
                 }
@@ -510,18 +531,22 @@ impl Worker {
                     }
                 }
             }
-            let changed = watch.changed;
-            if totals.stopped {
+            let reloaded = watch.reloaded;
+            // A reload that the watch took is applied also when the send it
+            // came in ended otherwise: the main loop no longer sees it.
+            if reloaded {
+                self.reload();
+            }
+            if totals.stopped || next.is_empty() {
                 break;
             }
-            if !changed || next.is_empty() {
-                // A cancel without a change of settings cannot happen; what
-                // it would leave counts as not sent.
+            if !reloaded {
+                // Only a reload cancels; what a cancel without one would
+                // leave counts as not sent.
                 let left: u64 = next.iter().map(|(_, n)| *n).sum();
                 totals.unsent = totals.unsent.saturating_add(left);
                 break;
             }
-            self.reload();
             todo = next;
             totals.all_done = true;
         }
@@ -529,12 +554,14 @@ impl Worker {
         totals.outcome(items)
     }
 
-    /// Counts what was not delivered and logs the condition.
+    /// Counts what was not delivered, as design 10.1 has it (dropped alone,
+    /// above the limit or with a request, and unsent at the deadline), and
+    /// logs the condition.
     fn account(&mut self, totals: &Totals) {
         shmem::Counters::add_n(
             &shmem::COUNTERS.get().undelivered,
             Exporter::Metrics,
-            totals.dropped.saturating_add(totals.unsent),
+            totals.dropped.saturating_add(totals.expired),
         );
         if totals.stopped {
             return;

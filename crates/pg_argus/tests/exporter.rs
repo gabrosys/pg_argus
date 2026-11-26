@@ -276,6 +276,14 @@ impl Bench {
         self.wait_state("the exporter reloads", |s| s.n("reloads") > reloads);
     }
 
+    /// A reload that changes no setting, and the wait until the exporter
+    /// has read the files again.
+    fn reload_unchanged(&self) {
+        let reloads = self.state().n("reloads");
+        self.server.psql("SELECT pg_reload_conf()").unwrap();
+        self.wait_state("the exporter reloads", |s| s.n("reloads") > reloads);
+    }
+
     fn fault(&self, fault: &str, skip: i32) {
         self.sql_true(&format!("SELECT fault('{fault}', {skip})"));
     }
@@ -379,6 +387,14 @@ enum Mode {
     Hold,
     /// Answers a TLS hello with text that is not TLS.
     Garbage,
+    /// Reads each request, waits this many milliseconds, then answers with
+    /// the status.
+    Delayed(u64, u16),
+    /// Answers the odd requests with the first status, the even ones with
+    /// the second.
+    Alternate(u16, u16),
+    /// Answers 413 to a body above this many bytes, else 200.
+    Limit(usize),
 }
 
 /// An endpoint in this process.
@@ -415,8 +431,9 @@ impl Endpoint {
     }
 }
 
-/// Reads one request: headers, then a body of Content-Length bytes.
-fn read_request(stream: &mut TcpStream) -> bool {
+/// Reads one request: headers, then a body of Content-Length bytes. Gives
+/// the length of the body, none at the end of the connection.
+fn read_request(stream: &mut TcpStream) -> Option<usize> {
     let mut data = Vec::new();
     let mut buf = [0_u8; 65536];
     loop {
@@ -429,14 +446,14 @@ fn read_request(stream: &mut TcpStream) -> bool {
             let mut have = data.len() - end - 4;
             while have < length {
                 match stream.read(&mut buf) {
-                    Ok(0) | Err(_) => return false,
+                    Ok(0) | Err(_) => return None,
                     Ok(n) => have += n,
                 }
             }
-            return true;
+            return Some(length);
         }
         match stream.read(&mut buf) {
-            Ok(0) | Err(_) => return false,
+            Ok(0) | Err(_) => return None,
             Ok(n) => data.extend_from_slice(&buf[..n]),
         }
     }
@@ -449,19 +466,45 @@ fn hold(stream: TcpStream) {
     }
 }
 
+/// Answers each request with the status that `status` gives for its body
+/// length and number, after `delay`.
+fn answer(
+    stream: &mut TcpStream,
+    requests: &AtomicU64,
+    delay: Duration,
+    status: impl Fn(usize, u64) -> u16,
+) {
+    while let Some(length) = read_request(stream) {
+        let number = requests.fetch_add(1, Ordering::SeqCst) + 1;
+        sleep(delay);
+        let code = status(length, number);
+        let reply = format!("HTTP/1.1 {code} X\r\nContent-Length: 0\r\n\r\n");
+        if stream.write_all(reply.as_bytes()).is_err() {
+            return;
+        }
+    }
+}
+
 fn serve(mut stream: TcpStream, mode: Mode, requests: &AtomicU64) {
     match mode {
-        Mode::Answer(status) => {
-            while read_request(&mut stream) {
-                requests.fetch_add(1, Ordering::SeqCst);
-                let answer = format!("HTTP/1.1 {status} X\r\nContent-Length: 0\r\n\r\n");
-                if stream.write_all(answer.as_bytes()).is_err() {
-                    return;
-                }
-            }
+        Mode::Answer(status) => answer(&mut stream, requests, Duration::ZERO, |_, _| status),
+        Mode::Delayed(ms, status) => {
+            answer(&mut stream, requests, Duration::from_millis(ms), |_, _| {
+                status
+            });
+        }
+        Mode::Alternate(odd, even) => {
+            answer(&mut stream, requests, Duration::ZERO, |_, n| {
+                if n % 2 == 1 { odd } else { even }
+            });
+        }
+        Mode::Limit(bytes) => {
+            answer(&mut stream, requests, Duration::ZERO, |length, _| {
+                if length > bytes { 413 } else { 200 }
+            });
         }
         Mode::ReadAndHang => {
-            if read_request(&mut stream) {
+            if read_request(&mut stream).is_some() {
                 requests.fetch_add(1, Ordering::SeqCst);
             }
             hold(stream);
@@ -624,7 +667,7 @@ fn a_refused_request_is_logged_as_a_failure_and_its_end_too() {
 fn a_point_alone_above_the_limit_is_dropped_and_logged() {
     let ok = Endpoint::start(Mode::Answer(200));
     let bench = Bench::start("too-large", &ok.url("127.0.0.1", "http"), &[]);
-    bench.set("single_point", 1);
+    bench.set("points", 1);
     bench.set("max_bytes", 10);
     let before = bench.request(5_000);
     let after = bench.outcome(&before);
@@ -696,6 +739,145 @@ fn an_outage_is_logged_while_the_request_runs() {
     assert_eq!(now.n("last_id"), before.n("last_id") + 1, "{now:?}");
     assert_eq!(now.n("last_outcome"), 0, "the request still runs: {now:?}");
     assert_eq!(bench.server.log().matches(FAILED).count(), 1);
+}
+
+/// A reload taken during the last post of a request is applied when that
+/// post ends the request (design 9.3): the next request goes to the new
+/// endpoint, whatever the answer to the old one was.
+fn reload_during_the_last_post(status: u16) {
+    let old = Endpoint::start(Mode::Delayed(2_000, status));
+    let new = Endpoint::start(Mode::Answer(200));
+    let bench = Bench::start(
+        &format!("last-post-{status}"),
+        &old.url("127.0.0.1", "http"),
+        &[],
+    );
+    let before = bench.request(30_000);
+    wait_until("the old endpoint has the request", || {
+        old.accepted.load(Ordering::SeqCst) > 0
+    });
+    let url = new.url("127.0.0.1", "http");
+    bench.reload(&format!("pg_argus.test_exporter_url = '{url}'"));
+    let after = bench.outcome(&before);
+    let expected = if status == 200 { 1 } else { 3 };
+    assert_eq!(after.n("last_outcome"), expected, "{after:?}");
+    assert_eq!(old.requests.load(Ordering::SeqCst), 1);
+    let before = bench.request(30_000);
+    assert_eq!(bench.outcome(&before).n("last_outcome"), 1);
+    assert_eq!(new.requests.load(Ordering::SeqCst), 1, "the new endpoint");
+    assert_eq!(old.requests.load(Ordering::SeqCst), 1, "not the old one");
+}
+
+#[test]
+fn a_reload_during_a_last_post_that_is_accepted_is_applied() {
+    reload_during_the_last_post(200);
+}
+
+#[test]
+fn a_reload_during_a_last_post_that_is_dropped_is_applied() {
+    reload_during_the_last_post(404);
+}
+
+/// A refusal that leads to a split starts no failure condition (design
+/// 10.2): an endpoint that refuses bodies above 700 bytes gets each request
+/// in halves, and nothing is logged.
+#[test]
+fn a_request_split_on_413_logs_nothing() {
+    let limited = Endpoint::start(Mode::Limit(700));
+    let bench = Bench::start(
+        "split",
+        &limited.url("127.0.0.1", "http"),
+        &["pg_argus.test_exporter_compression = 'none'"],
+    );
+    bench.set("points", 64);
+    for _ in 0..3 {
+        let before = bench.request(10_000);
+        assert_eq!(bench.outcome(&before).n("last_outcome"), 1);
+    }
+    // Each request: the whole one refused, then halves that fit.
+    assert!(limited.requests.load(Ordering::SeqCst) >= 9);
+    let log = bench.server.log();
+    assert!(!log.contains(FAILED), "{log}");
+    assert!(!log.contains(AGAIN), "{log}");
+    assert_eq!(bench.state().n("undelivered"), 0);
+}
+
+/// 502 and 503 in turn are one condition, logged once when it starts and
+/// once when it clears (design 10.2).
+#[test]
+fn alternating_502_and_503_are_one_condition() {
+    let flapping = Endpoint::start(Mode::Alternate(502, 503));
+    let ok = Endpoint::start(Mode::Answer(200));
+    let bench = Bench::start("flapping", &flapping.url("127.0.0.1", "http"), &[]);
+    let before = bench.request(6_000);
+    assert_eq!(bench.outcome(&before).n("last_outcome"), 2);
+    assert!(
+        flapping.requests.load(Ordering::SeqCst) >= 3,
+        "both statuses were answered"
+    );
+    let log = bench.server.log();
+    assert_eq!(log.matches(FAILED).count(), 1, "{log}");
+    bench.reload(&format!(
+        "pg_argus.test_exporter_url = '{}'",
+        ok.url("127.0.0.1", "http")
+    ));
+    let before = bench.request(6_000);
+    assert_eq!(bench.outcome(&before).n("last_outcome"), 1);
+    wait_log(&bench.server, AGAIN);
+    let log = bench.server.log();
+    assert_eq!(log.matches(FAILED).count(), 1, "{log}");
+    assert_eq!(log.matches(AGAIN).count(), 1, "{log}");
+}
+
+/// Design 9.3: a point refused alone is kept while a reload is pending, also
+/// one that changes no setting, and sent again after it.
+#[test]
+fn a_point_refused_alone_is_kept_when_a_reload_is_pending() {
+    let refusing = Endpoint::start(Mode::Delayed(2_000, 413));
+    let bench = Bench::start("kept", &refusing.url("127.0.0.1", "http"), &[]);
+    bench.set("points", 1);
+    let before = bench.request(30_000);
+    wait_until("the endpoint has the request", || {
+        refusing.accepted.load(Ordering::SeqCst) > 0
+    });
+    bench.reload_unchanged();
+    let after = bench.outcome(&before);
+    assert_eq!(after.n("last_outcome"), 3, "{after:?}");
+    assert_eq!(
+        refusing.requests.load(Ordering::SeqCst),
+        2,
+        "sent again after the reload"
+    );
+    assert_eq!(bench.state().n("undelivered"), 1);
+}
+
+/// A SIGTERM while the failure warning is written: the write does not end
+/// on a signal (the hook holds it as a disk that does not answer would). The
+/// time is printed, not bounded: whether S3 bounds it is an open question
+/// of design 3.1.
+#[test]
+fn sigterm_during_a_held_warning_write() {
+    let failing = Endpoint::start(Mode::Answer(503));
+    let bench = Bench::start("held-warning", &failing.url("127.0.0.1", "http"), &[]);
+    let pid = bench.exporter();
+    bench.set("warning_delay_ms", 2_000);
+    let before = bench.request(0);
+    bench.wait_state("the warning is held", |s| s.n("in_warning") == 1);
+    let start = Instant::now();
+    signal(pid, SIGTERM);
+    let took = ended_within(pid, start, Duration::from_secs(30));
+    eprintln!(
+        "SIGTERM during a held warning write of 2 s: exit after {} ms (load {})",
+        took.as_millis(),
+        load()
+    );
+    let after = bench.outcome(&before);
+    assert_eq!(after.n("last_outcome"), 2, "{after:?}");
+    assert!(
+        bench.server.log().contains(FAILED),
+        "the warning was written"
+    );
+    bench.server.assert_no_crash_restart();
 }
 
 // -------------------------------------------------------------- SIGTERM
@@ -772,6 +954,8 @@ fn sigterm_during(phase: &str) {
         let offered = Instant::now();
         wait_until(&format!("the exporter is in {phase}"), in_phase);
         let reached = offered.elapsed();
+        let posts = || endpoint.as_ref().map(|e| e.requests.load(Ordering::SeqCst));
+        let at_phase = posts();
         if phase == "backoff" {
             // The first backoff is 0.5 s to 1 s.
             sleep(Duration::from_millis(100));
@@ -779,6 +963,7 @@ fn sigterm_during(phase: &str) {
             sleep(Duration::from_millis(50));
         }
         let start = Instant::now();
+        let at_signal = posts();
         signal(pid, SIGTERM);
         let took = ended_within(pid, start, Duration::from_millis(500));
         let load = load();
@@ -791,9 +976,17 @@ fn sigterm_during(phase: &str) {
             took < Duration::from_millis(500),
             "{phase}: {took:?}, load {load}"
         );
+        if phase == "backoff" {
+            // No attempt was made between the phase and the signal: it landed
+            // in the backoff.
+            assert_eq!(at_signal, at_phase, "{phase}: a new attempt");
+        }
         wait_until("the exit is logged", || bench.exits() == exits + 1);
         let after = bench.outcome(&before);
         assert_eq!(after.n("last_outcome"), 2, "{phase}: {after:?}");
+        // Points left by a shutdown are sent again at the next start; they
+        // are not undelivered (design 9.3, 10.1).
+        assert_eq!(bench.state().n("undelivered"), 0, "{phase}");
         if phase == "lookup" {
             let child = children(&bench.dir)[run];
             assert!(!alive(child), "the lookup child {child} is left");
