@@ -24,9 +24,10 @@ mod descriptors;
 
 use std::borrow::Cow;
 use std::ffi::c_int;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicI32;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::Relaxed};
 use std::time::Duration;
 
 use argus_core::clock::{Deadline, SystemClock};
@@ -35,7 +36,7 @@ use argus_core::handoff::Outcome;
 use argus_core::http::client::{Client, ClientOptions, Compression};
 use argus_core::http::endpoint::{Endpoint, Headers, Signal};
 use argus_core::http::getent::{Getent, Options, kill_and_reap};
-use argus_core::http::lookup::AddressCache;
+use argus_core::http::lookup::{AddressCache, HostName, Lookup, LookupError};
 use argus_core::http::retry::{Action, Class, Failure, Leftover, Request, Sender, State, Watch};
 use argus_core::http::tls::TlsSettings;
 use argus_core::http::wait::{Interrupt, Wait};
@@ -147,6 +148,42 @@ fn postmaster_is_init() -> bool {
     unsafe { pg_sys::PostmasterPid == 1 }
 }
 
+/// Whether the postmaster is a child subreaper, read once in `_PG_init`,
+/// which the postmaster runs: it adopts orphans as PID 1 does, so no lookup
+/// starts either (design 9.1).
+static POSTMASTER_IS_SUBREAPER: AtomicBool = AtomicBool::new(false);
+
+/// Reads the subreaper flag of the calling process, the postmaster, for
+/// the exporters that it starts later.
+pub(crate) fn read_subreaper_flag() {
+    let mut flag: libc::c_int = 0;
+    // SAFETY: PR_GET_CHILD_SUBREAPER writes an int through the pointer,
+    // which points to `flag`; the other arguments are not read.
+    let read = unsafe {
+        libc::prctl(
+            libc::PR_GET_CHILD_SUBREAPER,
+            &raw mut flag,
+            0_u64,
+            0_u64,
+            0_u64,
+        )
+    };
+    POSTMASTER_IS_SUBREAPER.store(read == 0 && flag != 0, Relaxed);
+}
+
+/// The lookup of a postmaster that is a child subreaper: refused, as the
+/// lookup of a postmaster that is PID 1 is.
+#[derive(Debug)]
+struct Refused;
+
+impl Lookup for Refused {
+    fn lookup(&self, _host: &HostName, _limit: Duration) -> Result<Vec<IpAddr>, LookupError> {
+        Err(LookupError::Unavailable(
+            "the postmaster is a child subreaper".to_owned(),
+        ))
+    }
+}
+
 /// Runs before each start of a lookup child.
 fn before_spawn() -> Result<(), String> {
     hooks::before_spawn();
@@ -175,12 +212,22 @@ impl Transport {
         if let Some(getent) = &settings.getent {
             options.executables = vec![getent.clone()];
         }
-        Arc::new(AddressCache::new(
-            Getent::new(Arc::clone(wait), options),
-            SystemClock,
-            Arc::clone(wait),
-            settings.otlp_timeout,
-        ))
+        let cache = if POSTMASTER_IS_SUBREAPER.load(Relaxed) {
+            AddressCache::new(
+                Refused,
+                SystemClock,
+                Arc::clone(wait),
+                settings.otlp_timeout,
+            )
+        } else {
+            AddressCache::new(
+                Getent::new(Arc::clone(wait), options),
+                SystemClock,
+                Arc::clone(wait),
+                settings.otlp_timeout,
+            )
+        };
+        Arc::new(cache)
     }
 
     /// The sender; `Client::new` sets the attempt limit on the cache.

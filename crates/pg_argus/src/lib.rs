@@ -50,6 +50,7 @@ pub extern "C-unwind" fn _PG_init() {
     }
     guc::register();
     shmem::init();
+    exporter::read_subreaper_flag();
     register_workers();
 }
 

@@ -1685,6 +1685,34 @@ fn a_stop_during_a_lookup_with_a_dead_name_server_leaves_no_getent() {
     }
 }
 
+/// A postmaster that is a child subreaper adopts orphans as PID 1 does, so
+/// no lookup starts (9.1): every request to a host name fails, with the
+/// reason in the log, and no child starts. The preload library makes the
+/// postmaster set the flag before its main, as a wrapper that sets it and
+/// executes postgres does. The other tests are the control: there the
+/// same URL starts a lookup child.
+#[test]
+fn a_postmaster_that_is_a_child_subreaper_starts_no_lookup() {
+    let shim = harness::preload("subreaper");
+    let dir = directory("subreaper");
+    let opts = Options {
+        conf: exporter_conf(&dir, "http://collector.test:4318/v1/metrics"),
+        env: vec![("LD_PRELOAD".to_owned(), shim.display().to_string())],
+        ..Options::default()
+    };
+    let bench = Bench::with(Server::start(&opts), dir);
+    let before = bench.request(5_000);
+    let after = bench.outcome(&before);
+    assert_eq!(after.i("last_outcome"), 2, "{after:?}");
+    wait_log(
+        &bench.server,
+        "host name lookup unavailable: the postmaster is a child subreaper",
+    );
+    assert!(children(&bench.dir).is_empty(), "no child started");
+    assert_eq!(bench.state().i("spawns"), 0);
+    bench.server.assert_no_crash_restart();
+}
+
 /// A postmaster that is PID 1 adopts orphans, so no lookup starts (9.1).
 #[test]
 #[ignore = "needs docker"]
