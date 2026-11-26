@@ -242,7 +242,7 @@ fn compare(d: &Document, ours: &Result<QueryFile, String>) -> String {
 #[test]
 fn definitions_match_go() {
     let documents = documents();
-    assert_eq!(documents.len(), 3867, "fixture size changed");
+    assert_eq!(documents.len(), 3831, "fixture size changed");
     let known = known();
     let (mut accepted, mut refused, mut differing, mut cache_seconds, mut groups) = (0, 0, 0, 0, 0);
     let mut report = String::new();
@@ -290,8 +290,8 @@ fn definitions_match_go() {
         }
     }
     assert!(report.is_empty(), "{report}");
-    assert_eq!(accepted, 1611, "documents that CNPG accepts");
-    assert_eq!(refused, 2256, "documents that CNPG refuses");
+    assert_eq!(accepted, 1584, "documents that CNPG accepts");
+    assert_eq!(refused, 2247, "documents that CNPG refuses");
     assert_eq!(
         differing,
         known.len() + cache_seconds + groups,
@@ -540,8 +540,8 @@ fn a_number_of_more_than_800_digits_is_read_correctly() {
     assert_ne!(value.to_bits(), 0x61b7_a3cd_b9a7_75e7, "Go's value");
 }
 
-/// The text of `edge/text_*` and `edge/usage_*` is compared with Go; these
-/// are the errors of pg_argus.
+/// The text of `edge/text_*`, `scalar/name/*` and `edge/usage_*` is compared
+/// with Go; these are the errors of pg_argus.
 #[test]
 fn text_is_taken_as_written() {
     for (text, message) in [
@@ -1016,7 +1016,7 @@ fn error_messages_follow_the_style_guide() {
             None => assert_eq!(text, "UTF-16 is not supported", "{}", d.name),
         }
     }
-    assert_eq!(seen, 2281);
+    assert_eq!(seen, 2272);
     let long = "é".repeat(100);
     assert_eq!(
         error_text(&format!("a: {{primary: {long}}}")),

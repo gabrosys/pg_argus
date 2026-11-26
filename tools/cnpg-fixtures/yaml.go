@@ -214,7 +214,16 @@ func collectDocuments(cnpg, suite string) ([]document, error) {
 		documents = append(documents, d...)
 	}
 	documents = append(documents, edgeCases()...)
-	return append(documents, scalarCases()...), nil
+	documents = append(documents, scalarCases()...)
+	// A case that repeats another tests nothing more.
+	seen := make(map[string]string, len(documents))
+	for _, d := range documents {
+		if other, ok := seen[string(d.input)]; ok {
+			return nil, fmt.Errorf("%s and %s have the same input", other, d.name)
+		}
+		seen[string(d.input)] = d.name
+	}
+	return documents, nil
 }
 
 func suiteDocuments(suite string) ([]document, error) {
@@ -536,12 +545,10 @@ func laterDocumentCases() map[string]string {
 func edgeCases() []document {
 	cases := map[string]string{
 		// Streams.
-		"empty":                          "",
 		"blank":                          "\n\n",
 		"spaces":                         "   ",
 		"comment_only":                   "# x\n",
 		"only_start":                     "---\n",
-		"only_end":                       "...\n",
 		"start_and_end":                  "---\n...\n",
 		"start_comment":                  "--- # x\n",
 		"start_content":                  "--- {a: {query: q}}\n",
@@ -621,66 +628,65 @@ func edgeCases() []document {
 		"directive_tag_undefined":       "a: {query: !e!str 12}\n",
 		"directive_both":                "%YAML 1.1\n%TAG !e! tag:yaml.org,2002:\n---\na: {query: !e!str 12}\n",
 		// Encodings and characters.
-		"bom":                   "\ufeffa:\n  query: q\n",
-		"bom_only":              "\ufeff",
-		"bom_twice":             "\ufeff\ufeffa: {query: q}\n",
-		"bom_inside":            "a: {query: q}\n\ufeffb: {query: r}\n",
-		"bom_in_text":           "a: {query: \"x\ufeffy\"}\n",
-		"bom_in_plain":          "a: {query: x\ufeffy}\n",
-		"bom_after_document":    "a: {query: q}\n...\n\ufeff---\nb: {query: r}\n",
-		"bom_before_start":      "\ufeff---\na: {query: q}\n",
-		"bom_comment":           "\ufeff# x\na: {query: q}\n",
-		"utf16_le":              "\xff\xfe" + string(utf16Bytes("a:\n  query: é\n", false)),
-		"utf16_be":              "\xfe\xff" + string(utf16Bytes("a:\n  query: é😀\n", true)),
-		"utf16_odd":             "\xff\xfea\x00:",
-		"utf16_surrogate":       "\xff\xfe" + "a\x00:\x00 \x00\x00\xd8x\x00",
-		"utf16_no_bom":          string(utf16Bytes("a: {query: q}\n", false)),
-		"utf16_bom_only":        "\xff\xfe",
-		"utf8_latin1":           "a:\n  query: \xe9\n",
-		"utf8_invalid_quoted":   "a: {query: \"\xff\"}\n",
-		"utf8_truncated":        "a: {query: \"\xe2\x82",
-		"utf8_invalid_comment":  "a: {query: q} # \xff\n",
-		"utf8_overlong":         "a: {query: \"\xc0\x80\"}\n",
-		"utf8_surrogate":        "a: {query: \"\xed\xa0\x80\"}\n",
-		"utf8_too_large":        "a: {query: \"\xf4\x90\x80\x80\"}\n",
-		"utf8_invalid_key":      "\xff: {query: q}\n",
-		"utf8_max":              "a: {query: \"\U0010ffff\"}\n",
-		"utf8_fffe":             "a: {query: \"\ufffe\"}\n",
-		"utf8_ffff":             "a: {query: \"\uffff\"}\n",
-		"utf8_fffd":             "a: {query: \ufffd}\n",
-		"utf8_private":          "a: {query: \ue000}\n",
-		"utf8_emoji":            "a: {query: 😀}\n",
-		"utf8_key":              "é: {query: q}\n日本: {query: r}\n",
-		"control_nul":           "a: {query: x\x00y}\n",
-		"control_nul_end":       "a: {query: q}\n\x00",
-		"control_01":            "a:\n  query: x\x01y\n",
-		"control_07_quoted":     "a: {query: \"x\x07y\"}\n",
-		"control_1b_comment":    "a: {query: q} # \x1b\n",
-		"control_7f":            "a: {query: x\x7fy}\n",
-		"control_80":            "a: {query: x\u0080y}\n",
-		"control_85":            "a: {query: x\u0085y}\n",
-		"control_85_break":      "a:\u0085  query: q\u0085",
-		"control_9f":            "a: {query: x\u009fy}\n",
-		"control_a0":            "a: {query: x\u00a0y}\n",
-		"control_a0_indent":     "a:\n\u00a0\u00a0query: q\n",
-		"control_2028":          "a: {query: x\u2028y}\n",
-		"control_2029":          "a: {query: x\u2029y}\n",
-		"control_2028_break":    "a:\u2028  query: q\n",
-		"control_2028_literal":  "a:\n  query: |\n    x\u2028    y\u2029    z\n",
-		"control_85_quoted":     "a: {query: \"x\u0085y\"}\n",
-		"control_2028_quoted":   "a: {query: \"x\u2028y\"}\n",
-		"control_vt":            "a: {query: x\x0by}\n",
-		"control_ff":            "a: {query: x\x0cy}\n",
-		"escape_nul":            "a:\n  query: \"x\\0y\"\n",
-		"escape_all":            "a:\n  query: \"\\0\\a\\b\\t\\n\\v\\f\\r\\e\\ \\\"\\/\\\\\\N\\_\\L\\P\\x41\\u0041\\U00000041\"\n",
-		"escape_surrogate":      "a:\n  query: \"\\ud800\"\n",
-		"escape_surrogate_pair": "a:\n  query: \"\\ud83d\\ude00\"\n",
-		"escape_too_large":      "a:\n  query: \"\\U00110000\"\n",
-		"escape_short":          "a:\n  query: \"\\x4\"\n",
-		"escape_unknown":        "a:\n  query: \"\\z\"\n",
-		"escape_tab":            "a:\n  query: \"x\\\ty\"\n",
-		"escape_newline":        "a:\n  query: \"x\\\n    y\"\n",
-		"escape_single":         "a:\n  query: 'x\\ny''z'\n",
+		"bom":                  "\ufeffa:\n  query: q\n",
+		"bom_only":             "\ufeff",
+		"bom_twice":            "\ufeff\ufeffa: {query: q}\n",
+		"bom_inside":           "a: {query: q}\n\ufeffb: {query: r}\n",
+		"bom_in_text":          "a: {query: \"x\ufeffy\"}\n",
+		"bom_in_plain":         "a: {query: x\ufeffy}\n",
+		"bom_after_document":   "a: {query: q}\n...\n\ufeff---\nb: {query: r}\n",
+		"bom_before_start":     "\ufeff---\na: {query: q}\n",
+		"bom_comment":          "\ufeff# x\na: {query: q}\n",
+		"utf16_le":             "\xff\xfe" + string(utf16Bytes("a:\n  query: é\n", false)),
+		"utf16_be":             "\xfe\xff" + string(utf16Bytes("a:\n  query: é😀\n", true)),
+		"utf16_odd":            "\xff\xfea\x00:",
+		"utf16_surrogate":      "\xff\xfe" + "a\x00:\x00 \x00\x00\xd8x\x00",
+		"utf16_no_bom":         string(utf16Bytes("a: {query: q}\n", false)),
+		"utf16_bom_only":       "\xff\xfe",
+		"utf8_latin1":          "a:\n  query: \xe9\n",
+		"utf8_invalid_quoted":  "a: {query: \"\xff\"}\n",
+		"utf8_truncated":       "a: {query: \"\xe2\x82",
+		"utf8_invalid_comment": "a: {query: q} # \xff\n",
+		"utf8_overlong":        "a: {query: \"\xc0\x80\"}\n",
+		"utf8_surrogate":       "a: {query: \"\xed\xa0\x80\"}\n",
+		"utf8_too_large":       "a: {query: \"\xf4\x90\x80\x80\"}\n",
+		"utf8_invalid_key":     "\xff: {query: q}\n",
+		"utf8_max":             "a: {query: \"\U0010ffff\"}\n",
+		"utf8_fffe":            "a: {query: \"\ufffe\"}\n",
+		"utf8_ffff":            "a: {query: \"\uffff\"}\n",
+		"utf8_fffd":            "a: {query: \ufffd}\n",
+		"utf8_private":         "a: {query: \ue000}\n",
+		"utf8_emoji":           "a: {query: 😀}\n",
+		"utf8_key":             "é: {query: q}\n日本: {query: r}\n",
+		"control_nul":          "a: {query: x\x00y}\n",
+		"control_nul_end":      "a: {query: q}\n\x00",
+		"control_01":           "a:\n  query: x\x01y\n",
+		"control_07_quoted":    "a: {query: \"x\x07y\"}\n",
+		"control_1b_comment":   "a: {query: q} # \x1b\n",
+		"control_7f":           "a: {query: x\x7fy}\n",
+		"control_80":           "a: {query: x\u0080y}\n",
+		"control_85":           "a: {query: x\u0085y}\n",
+		"control_85_break":     "a:\u0085  query: q\u0085",
+		"control_9f":           "a: {query: x\u009fy}\n",
+		"control_a0":           "a: {query: x\u00a0y}\n",
+		"control_a0_indent":    "a:\n\u00a0\u00a0query: q\n",
+		"control_2028":         "a: {query: x\u2028y}\n",
+		"control_2029":         "a: {query: x\u2029y}\n",
+		"control_2028_break":   "a:\u2028  query: q\n",
+		"control_2028_literal": "a:\n  query: |\n    x\u2028    y\u2029    z\n",
+		"control_85_quoted":    "a: {query: \"x\u0085y\"}\n",
+		"control_2028_quoted":  "a: {query: \"x\u2028y\"}\n",
+		"control_vt":           "a: {query: x\x0by}\n",
+		"control_ff":           "a: {query: x\x0cy}\n",
+		"escape_nul":           "a:\n  query: \"x\\0y\"\n",
+		"escape_all":           "a:\n  query: \"\\0\\a\\b\\t\\n\\v\\f\\r\\e\\ \\\"\\/\\\\\\N\\_\\L\\P\\x41\\u0041\\U00000041\"\n",
+		"escape_surrogate":     "a:\n  query: \"\\ud800\"\n",
+		"escape_too_large":     "a:\n  query: \"\\U00110000\"\n",
+		"escape_short":         "a:\n  query: \"\\x4\"\n",
+		"escape_unknown":       "a:\n  query: \"\\z\"\n",
+		"escape_tab":           "a:\n  query: \"x\\\ty\"\n",
+		"escape_newline":       "a:\n  query: \"x\\\n    y\"\n",
+		"escape_single":        "a:\n  query: 'x\\ny''z'\n",
 		// Line ends.
 		"crlf":         "a:\r\n  query: |\r\n    SELECT 1\r\n",
 		"cr":           "a:\r  query: q\r",
@@ -749,7 +755,6 @@ func edgeCases() []document {
 		"plain_star":                  "a:\n  query: *\n",
 		"plain_star_space":            "a:\n  query: * x\n",
 		"plain_amp":                   "a:\n  query: & x\n",
-		"plain_bang":                  "a:\n  query: ! x\n",
 		"plain_pipe_text":             "a:\n  query: | x\n",
 		"plain_gt_text":               "a:\n  runonserver: >=17\n",
 		"plain_gt_space":              "a:\n  runonserver: > 17\n",
@@ -1001,15 +1006,10 @@ func edgeCases() []document {
 		"deep_alias_chain_300":     aliasLevels(300, 1, "x"),
 		"deep_indent_first":        strings.Repeat(" ", 2000) + "a: {query: q}\n",
 		// Structure.
-		"root_null":                    "~\n",
 		"root_scalar":                  "foo\n",
 		"root_list":                    "- a\n",
-		"root_empty_map":               "{}\n",
-		"root_empty_list":              "[]\n",
 		"root_quoted":                  "\"a\"\n",
 		"root_query_null":              "a:\n",
-		"root_query_scalar":            "a: 1\n",
-		"root_query_list":              "a: [1]\n",
 		"root_mixed":                   "a: {query: q}\nb: 1\nc: {query: r}\n",
 		"flow_unclosed":                "a: {query: q\n",
 		"flow_unclosed_sequence":       "a: [1\n",
@@ -1146,7 +1146,6 @@ func goCases() map[string]string {
 		"a: b\n...\n%TAG ! x\nfoo\n",
 		"a: b\n...\n%TAG ! x\n%FOO\n",
 		"a: b\n%YAML 1.1\n",
-		"%YAML 1.1\n",
 		"# x\n%YAML 1.2\n# %YAML\n---\na: b\n",
 		"a: b\n...\n%FOO\n---\na: b\n",
 	)
@@ -1184,11 +1183,6 @@ func goCases() map[string]string {
 		"a: b\n---\n...\n\"\\ud83d\\ude00\": c\n",
 		"a: b\n...\n---\n\"\\ud83d\\ude00\": c\n",
 		"a: b\n--- [\"\\ud83d\\ude00\": c]\n",
-		"",
-		"\n",
-		"# x\n",
-		"\ufeff",
-		"...\n",
 	)
 	// Encodings, control characters, noncharacters and separators.
 	add("encoding", "%s",
@@ -1432,7 +1426,6 @@ func goCases() map[string]string {
 		"a: \"\\uFEFF\"",
 		"a: b\n---\nc: \"\ufeff\"",
 		"a: b\n---\n- c\n- d\n- \ufeff",
-		"\ufeff",
 		"\ufeff\ufeff",
 		"\ufeff# c\n",
 		"\"\ufeffa\": b",
@@ -1594,34 +1587,20 @@ func goCases() map[string]string {
 	)
 	// Text as written, and the tags it takes.
 	add("text", "a:\n  name: %s\n",
-		"1",
-		"0x1F",
-		"1.50",
-		".inf",
-		"true",
-		"yes",
-		"2001-01-01",
-		"<<",
 		"!!merge x",
 		"!foo x",
 		"! 1",
 		"!!seq x",
-		"\"~\"",
 		"!!str ~",
 		"!!str",
-		"~",
 		"!!null \"\"",
-		"!!binary aGk=",
 		"!!binary \"aG\\nk=\"",
 		"!!binary AA==",
 		"\"a\\0b\"",
 		"!!timestamp 2001-01-01",
 		"!!bool true",
-		"[]",
-		"{}",
 		"!!int x",
 		"!!bool yes",
-		"!!null x",
 		"!!timestamp x",
 		"!!binary aGk",
 	)
@@ -1693,11 +1672,6 @@ func goCases() map[string]string {
 	// Target databases.
 	add("target_databases", "a:\n  target_databases: %s\n",
 		"[1, true, ~, 1.50, \"x\", yes, <<]",
-		"",
-		"~",
-		"[]",
-		"[~]",
-		"<<",
 		"x",
 		"\"*\"",
 		"{x: y}",
@@ -1744,7 +1718,12 @@ func goCases() map[string]string {
 		if strings.IndexByte(",[]{}", c) >= 0 {
 			continue
 		}
-		for i, name := range []string{string(c) + "x", "x" + string(c) + "y", "x:" + string(c) + "y", "x" + string(c)} {
+		names := []string{string(c) + "x", "x" + string(c) + "y", "x:" + string(c) + "y", "x" + string(c)}
+		for i, name := range names {
+			// For x, the last name is the first.
+			if slices.Contains(names[:i], name) {
+				continue
+			}
 			cases[fmt.Sprintf("anchor_graphic_%02x_%d", c, i)] = "- &" + name + " v\n- *" + name + "\n"
 		}
 	}
