@@ -244,6 +244,12 @@ pub(crate) fn launcher_start() -> u64 {
     })
 }
 
+/// Whether the block still names this process as the launcher of `epoch`.
+pub(crate) fn published(epoch: u64) -> bool {
+    let me = Process::me().pid;
+    with_block(|block| block.epoch == epoch && block.launcher.pid == me)
+}
+
 /// A reload of the launcher starts a new configuration generation.
 pub(crate) fn new_generation() -> u64 {
     with_block(|block| {

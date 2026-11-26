@@ -14,7 +14,7 @@ use argus_core::value::Value;
 use pgrx::prelude::*;
 use pgrx::{PGRXSharedMemory, PgAtomic, pg_shmem_init};
 
-use crate::export::ExportState;
+use crate::launcher::export::ExportState;
 use crate::shmem::{self, Counters, Exporter};
 use crate::signals;
 use crate::wait::latch_wait;

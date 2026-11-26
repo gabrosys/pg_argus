@@ -5,6 +5,7 @@
 )]
 
 mod catalog;
+pub(crate) mod export;
 mod fs;
 mod runs;
 
@@ -32,6 +33,7 @@ use pgrx::prelude::*;
 use crate::hooks::launcher as hooks;
 use crate::{guc, shmem, signals};
 pub(crate) use catalog::Catalogs;
+use export::ExportState;
 use runs::{Finished, Runs};
 
 pub(crate) const NAME: &str = "pg_argus launcher";
@@ -319,6 +321,8 @@ pub(crate) struct Launcher {
     snapshot: Snapshot,
     self_def: Arc<QueryDef>,
     runs: Runs,
+    epoch: u64,
+    export: ExportState,
     /// Databases whose collector ended before it connected, with the last
     /// start there: one run per plan interval until one connects (B108).
     denied: BTreeMap<String, Mono>,
@@ -327,7 +331,7 @@ pub(crate) struct Launcher {
 }
 
 impl Launcher {
-    fn new(timer: RoundTimer) -> Launcher {
+    fn new(timer: RoundTimer, epoch: u64) -> Launcher {
         let self_def = Arc::new(QueryDef::self_metrics(
             vec![MetricDef {
                 name: SELF_KEY.to_owned(),
@@ -351,6 +355,8 @@ impl Launcher {
             snapshot: Snapshot::new(usize_of(guc::count(&guc::MAX_SERIES_TOTAL))),
             self_def,
             runs: Runs::default(),
+            epoch,
+            export: ExportState::new(epoch, Mono::now()),
             denied: BTreeMap::new(),
             outcomes: BTreeMap::new(),
         }
@@ -704,6 +710,7 @@ impl Launcher {
                 // transaction, as every backend does after SIGHUP.
                 unsafe { pg_sys::ProcessConfigFile(pg_sys::GucContext::PGC_SIGHUP) };
                 shmem::new_generation();
+                self.export.configure();
                 hooks::reloaded();
                 next_round = Mono::now();
             }
@@ -726,9 +733,16 @@ impl Launcher {
                 }
             }
             self.work();
+            // Only the launcher that the block names offers requests: a test
+            // launcher may have taken its place.
+            let export = if shmem::published(self.epoch) {
+                self.export.wake(&self.snapshot, Mono::now())
+            } else {
+                None
+            };
             hooks::on_wake();
             hooks::observe(self);
-            let wake = self.next_wake(next_round);
+            let wake = self.next_wake(next_round).min(export.unwrap_or(next_round));
             sleep(hooks::tick(wake.saturating_since(Mono::now())));
         }
     }
@@ -760,7 +774,8 @@ pub extern "C-unwind" fn pg_argus_launcher_main(_arg: pg_sys::Datum) {
     connect();
     let timer = RoundTimer::register();
     hooks::hold_start();
-    hooks::started(shmem::launcher_start());
+    let epoch = shmem::launcher_start();
+    hooks::started(epoch);
     runs::register_exit();
-    Launcher::new(timer).run()
+    Launcher::new(timer, epoch).run()
 }
