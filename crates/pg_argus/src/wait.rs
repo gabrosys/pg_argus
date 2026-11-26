@@ -1,10 +1,4 @@
 //! Waits on the process latch (design sections 2 and 9.1).
-//!
-//! [`PgWait`] is argus-core's [`Wait`] on `WaitLatchOrSocket`: a SIGTERM,
-//! whose handler sets `ShutdownRequestPending` and the latch, ends a wait at
-//! once, and the postmaster's death ends the process inside the call
-//! (`WL_EXIT_ON_PM_DEATH`). An ERROR raised by the call is not caught: it
-//! ends the worker with exit code 1.
 #![expect(unsafe_code, reason = "waits on the latch of PostgreSQL")]
 
 use std::ffi::{c_int, c_long};
@@ -16,36 +10,29 @@ use argus_core::clock::Mono;
 use argus_core::http::wait::{Interest, Interrupt, Wait, Woken};
 use pgrx::pg_sys;
 
-/// A [`Wait`] on the latch of this process. It holds no pointer: `MyLatch`
-/// is read at each call. It is `Send` and `Sync` because argus-core's types
-/// ask for it; the process has one thread (S2).
+/// argus-core's [`Wait`] on the latch. It holds no pointer, so it is `Send`
+/// and `Sync`, which argus-core asks for; the process has one thread.
 #[derive(Debug)]
 pub(crate) struct PgWait {
     _private: (),
 }
 
 impl PgWait {
-    /// A wait for this process.
-    ///
     /// # Safety
     ///
-    /// Called by the main function of a background worker, so that `MyLatch`
-    /// is set (`InitProcess` runs before the main function) and is this
-    /// process's own, and after the worker has installed a SIGTERM handler
-    /// that sets `ShutdownRequestPending` and the latch.
+    /// Called by a worker's main function, after it installed a SIGTERM
+    /// handler that sets `ShutdownRequestPending` and the latch.
     pub(crate) unsafe fn new() -> PgWait {
         PgWait { _private: () }
     }
 }
 
-/// Whether a SIGTERM was received.
 pub(crate) fn shutdown_pending() -> bool {
     // SAFETY: a sig_atomic_t that the signal handler of this process writes;
     // a volatile read sees its last store.
     unsafe { (&raw const pg_sys::ShutdownRequestPending).read_volatile() != 0 }
 }
 
-/// The socket events of `interest`.
 fn socket_events(interest: Interest) -> u32 {
     match interest {
         Interest::Read => pg_sys::WL_SOCKET_READABLE,
@@ -55,10 +42,7 @@ fn socket_events(interest: Interest) -> u32 {
     }
 }
 
-/// Waits on the latch for at most `timeout`, forever without one, or until
-/// the postmaster dies, which ends the process (`WL_EXIT_ON_PM_DEATH`); then
-/// resets the latch. True when the latch was set. `event` is the wait event
-/// that `pg_stat_activity` shows. The caller checks for interrupts.
+/// True when the latch was set. The caller checks for interrupts.
 pub(crate) fn latch_wait(timeout: Option<Duration>, event: u32) -> bool {
     let mut events = pg_sys::WL_LATCH_SET | pg_sys::WL_EXIT_ON_PM_DEATH;
     let mut ms: c_long = -1;
@@ -81,14 +65,11 @@ pub(crate) fn latch_wait(timeout: Option<Duration>, event: u32) -> bool {
     u32::try_from(woken).unwrap_or(0) & pg_sys::WL_LATCH_SET != 0
 }
 
-/// Milliseconds for one wait of PostgreSQL: [`argus_core::clock::whole_ms`],
-/// rounded up and at most `INT_MAX`, which `WaitEventSetWait` asserts
-/// (waiteventset.c, 18 and 19).
+/// At most `INT_MAX`, which `WaitEventSetWait` asserts (waiteventset.c).
 pub(crate) fn whole_ms(left: Duration) -> c_long {
     c_long::from(argus_core::clock::whole_ms(left))
 }
 
-/// `left` rounded up to a whole millisecond.
 fn rounded_up(left: Duration) -> Duration {
     let rest = left.subsec_nanos().checked_rem(1_000_000).unwrap_or(0);
     if rest == 0 {
@@ -116,23 +97,19 @@ impl Wait for PgWait {
         let flags =
             pg_sys::WL_LATCH_SET | pg_sys::WL_TIMEOUT | pg_sys::WL_EXIT_ON_PM_DEATH | events;
         let flags = c_int::try_from(flags).unwrap_or(c_int::MAX);
-        // The deadline of the rounded timeout: `WaitLatchOrSocket` can end
-        // before its timeout, by a latch event or early, and the wait goes on
-        // until this deadline, never ending before the whole milliseconds
-        // that `whole_ms` gives.
+        // `WaitLatchOrSocket` can end before its timeout; the wait goes on so
+        // that it never ends before the whole milliseconds of `whole_ms`.
         let deadline = Mono::now().saturating_add(rounded_up(timeout));
-        // `WaitLatchOrSocket` reports one event: a set latch hides a ready
-        // descriptor. After a latch event at or past the deadline one more
-        // call looks at the descriptor, with no time left.
+        // `WaitLatchOrSocket` reports one event, so a set latch hides a ready
+        // descriptor: after a latch event at the deadline, one more call looks.
         let mut looked_again = false;
         let mut first = true;
         loop {
             if mode == Interrupt::OnShutdown && shutdown_pending() {
                 return Ok(Woken::Shutdown);
             }
-            // The first call waits the whole timeout rounded up: the time
-            // between the two clock reads is not taken from it, so a timeout
-            // shorter than that gap still waits 1 ms instead of a poll.
+            // The first call waits the whole timeout, so a timeout shorter
+            // than the gap between the two clock reads still waits 1 ms.
             let left = if std::mem::take(&mut first) {
                 timeout
             } else {

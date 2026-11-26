@@ -1,9 +1,8 @@
 //! pg_argus: exports PostgreSQL metrics and logs over OTLP.
 
 #![deny(clippy::undocumented_unsafe_blocks)]
-// The lints of `clippy.toml`, which forbid what allocates, formats, logs or
-// panics, apply only to the code that runs under an LWLock: `shmem` and the
-// lock of the test collector deny them.
+// The lints of `clippy.toml` are for code that runs under an LWLock: `shmem`
+// and the lock of the test collector deny them.
 #![allow(
     clippy::disallowed_methods,
     clippy::disallowed_macros,
@@ -38,7 +37,7 @@ use pgrx::prelude::*;
 // not preload the library.
 extension_sql!("LOAD 'MODULE_PATHNAME';", name = "load_library");
 
-/// Entry point of the library, called by PostgreSQL when it loads it.
+/// Called by PostgreSQL when it loads the library.
 #[pg_guard]
 pub extern "C-unwind" fn _PG_init() {
     if !preloading() {
@@ -51,11 +50,6 @@ pub extern "C-unwind" fn _PG_init() {
     guc::register();
     shmem::init();
     exporter::read_subreaper_flag();
-    register_workers();
-}
-
-/// Registers the static background workers.
-pub(crate) fn register_workers() {
     launcher::register_launcher();
     // A build with the test hooks registers the exporter only when a test
     // asks for it.
@@ -64,7 +58,6 @@ pub(crate) fn register_workers() {
     }
 }
 
-/// The report of a caught ERROR, of PostgreSQL or of a panic.
 pub(crate) fn caught_report(
     caught: &pg_sys::panic::CaughtError,
 ) -> &pg_sys::panic::ErrorReportWithLevel {
@@ -77,7 +70,6 @@ pub(crate) fn caught_report(
     }
 }
 
-/// Whether PostgreSQL is loading `shared_preload_libraries`.
 #[expect(unsafe_code, reason = "reads a variable of PostgreSQL")]
 fn preloading() -> bool {
     // SAFETY: a plain bool that only the single thread of the process writes.

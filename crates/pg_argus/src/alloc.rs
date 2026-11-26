@@ -1,7 +1,5 @@
-//! Global allocator that ends the process with FATAL when an allocation fails.
-//!
-//! Rust's default is to abort, which the postmaster treats as a crash of the
-//! whole server.
+//! A failed allocation ends the process with FATAL: Rust's default, abort, is
+//! a crash for the postmaster.
 #![expect(
     unsafe_code,
     reason = "implements GlobalAlloc and reports to PostgreSQL"
@@ -13,8 +11,7 @@ use std::ffi::{c_char, c_int};
 use pgrx::pg_sys;
 
 // pgrx binds neither errstart nor errfinish, and its error reports unwind,
-// which an allocator must not do. Signatures: utils/elog.h and storage/ipc.h,
-// the same on 18 and 19.
+// which an allocator must not do.
 unsafe extern "C-unwind" {
     fn errstart(elevel: c_int, domain: *const c_char) -> bool;
     fn errcode(sqlerrcode: c_int) -> c_int;
@@ -24,7 +21,6 @@ unsafe extern "C-unwind" {
     fn proc_exit(code: c_int) -> !;
 }
 
-/// The system allocator, with FATAL instead of a null pointer.
 pub(crate) struct PgFatalAlloc;
 
 #[global_allocator]
@@ -56,7 +52,6 @@ fn fatal(size: usize) -> ! {
     }
 }
 
-/// Passes `block` through, and ends the process when it is null.
 #[inline]
 fn checked(block: *mut u8, size: usize) -> *mut u8 {
     if block.is_null() {
@@ -65,17 +60,11 @@ fn checked(block: *mut u8, size: usize) -> *mut u8 {
     block
 }
 
-/// Fault injection of the server tests.
-#[inline]
-fn injected_failure() -> bool {
-    crate::hooks::allocation_fails()
-}
-
 // SAFETY: every method calls the one of System with the arguments it got, and
 // returns its result, or ends the process. None unwinds: see `fatal`.
 unsafe impl GlobalAlloc for PgFatalAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if injected_failure() {
+        if crate::hooks::allocation_fails() {
             return checked(std::ptr::null_mut(), layout.size());
         }
         // SAFETY: the caller keeps the contract of `alloc`.
@@ -83,7 +72,7 @@ unsafe impl GlobalAlloc for PgFatalAlloc {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        if injected_failure() {
+        if crate::hooks::allocation_fails() {
             return checked(std::ptr::null_mut(), layout.size());
         }
         // SAFETY: the caller keeps the contract of `alloc_zeroed`.
@@ -91,7 +80,7 @@ unsafe impl GlobalAlloc for PgFatalAlloc {
     }
 
     unsafe fn realloc(&self, block: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if injected_failure() {
+        if crate::hooks::allocation_fails() {
             return checked(std::ptr::null_mut(), new_size);
         }
         // SAFETY: the caller keeps the contract of `realloc`.

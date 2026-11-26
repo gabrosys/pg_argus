@@ -1,20 +1,4 @@
 //! The metrics exporter (design sections 3.1, 3.4 and 9).
-//!
-//! A static background worker without a database connection. It takes the
-//! requests that the launcher puts into its hand-off slot, sends them with
-//! argus-core's [`Sender`] and writes the outcome back. Every wait goes
-//! through [`PgWait`]; a name lookup runs `getent` in a child process, whose
-//! PID [`CHILD`] holds for the exit callback.
-//!
-//! - SIGTERM runs PostgreSQL's `SignalHandlerForShutdownRequest`, which sets
-//!   a flag and the latch, never `die`: a handler that raised FATAL between
-//!   the start of a child and the store of its PID would leave the child.
-//!   SIGHUP runs `SignalHandlerForConfigReload`. Both are installed before
-//!   the signals are unblocked; SIGCHLD keeps its default action, so the
-//!   exporter reaps its child itself.
-//! - An ERROR is not caught anywhere, a wait included: it ends the worker
-//!   with exit code 1, and the postmaster restarts it after 10 s.
-//! - The exporter never waits for another worker.
 #![expect(
     unsafe_code,
     reason = "signal handlers, exit callbacks and the main function of a worker"
@@ -52,24 +36,20 @@ pub(crate) use descriptors::{Method, close_on_exec};
 #[cfg(feature = "test-hooks")]
 pub(crate) use descriptors::{close_on_exec_with, close_range};
 
-/// The PID of the lookup child that is not reaped yet, else 0.
+/// The lookup child not reaped yet, else 0, for the exit callback.
 pub(crate) static CHILD: AtomicI32 = AtomicI32::new(0);
 
-/// How long the exit callback waits for a killed child (design 9.1).
 const EXIT_REAP: Duration = Duration::from_millis(100);
 
-/// `pg_argus.otlp_timeout` until the settings of section 4.6 exist: the
-/// lower of 10 s and half the export interval, whose default is 30 s.
+/// `pg_argus.otlp_timeout` by default, until the settings of section 4.6
+/// exist.
 pub(crate) const OTLP_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// `pg_argus.otlp_max_request_bytes` by default (section 4.6).
+/// `pg_argus.otlp_max_request_bytes` by default, until it exists.
 const MAX_REQUEST_BYTES: usize = 16_000_000;
 
-/// The name of the worker, which is its process title.
 pub(crate) const NAME: &str = "pg_argus metrics exporter";
 
-/// Registers the metrics exporter: a static worker without a database,
-/// restarted 10 s after it exits with code 1.
 pub(crate) fn register() {
     BackgroundWorkerBuilder::new(NAME)
         .set_type(NAME)
@@ -81,15 +61,13 @@ pub(crate) fn register() {
         .load();
 }
 
-/// Installs the handlers of SIGTERM and SIGHUP, then unblocks the signals.
-/// Called first by the main function of the exporter and of its test
-/// workers.
+/// SIGTERM never runs `die`: a FATAL between the start of a lookup child and
+/// the store of its PID would leave the child.
 ///
 /// # Safety
 ///
-/// Called once, at the start of a background worker's main function, on
-/// its only thread, while the signals are still blocked as the postmaster
-/// leaves them, and before anything relies on another SIGTERM handler.
+/// Called once, first in a background worker's main function, while the
+/// signals are still blocked as the postmaster leaves them.
 pub(crate) unsafe fn install_handlers() {
     // SAFETY: the caller's guarantee. Both handlers have the signature of
     // pqsigfunc on this major and only set a flag and the latch.
@@ -100,29 +78,22 @@ pub(crate) unsafe fn install_handlers() {
     }
 }
 
-/// Kills and reaps a lookup child that is left when the process ends, by
-/// FATAL or after the postmaster's death. It allocates nothing.
 #[pg_guard]
 unsafe extern "C-unwind" fn kill_child(_code: c_int, _arg: pg_sys::Datum) {
     kill_and_reap(&CHILD, EXIT_REAP);
 }
 
-/// What the exporter sends to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Settings {
-    /// The full metrics URL; none while export is off.
     pub(crate) url: Option<String>,
-    /// The program that looks names up, when not `getent`.
     pub(crate) getent: Option<PathBuf>,
-    /// The limit of one attempt.
     pub(crate) otlp_timeout: Duration,
-    /// How request bodies are encoded.
     pub(crate) compression: Compression,
 }
 
 impl Settings {
-    /// The settings of this server. The settings of section 4.6 are not
-    /// defined yet, so export is off unless a test sets an endpoint.
+    /// The settings of section 4.6 are not defined yet, so export is off
+    /// unless a test sets an endpoint.
     fn current() -> Settings {
         hooks::settings().unwrap_or(Settings {
             url: None,
@@ -133,28 +104,22 @@ impl Settings {
     }
 }
 
-/// The client of one set of settings. The cache of addresses is kept across
-/// a change of the settings that keeps the lookup program: it holds the
-/// addresses and the failure memory by host (design 9.1).
+/// The address cache, with the failure memory by host, is kept across a change
+/// of the settings that keeps the lookup program.
 struct Transport {
     settings: Settings,
     cache: Arc<AddressCache>,
     sender: Result<Sender, String>,
 }
 
-/// Whether the postmaster is PID 1: no lookup starts then (design 9.1).
 fn postmaster_is_init() -> bool {
     // SAFETY: set before any child process starts and never changed.
     unsafe { pg_sys::PostmasterPid == 1 }
 }
 
-/// Whether the postmaster is a child subreaper, read once in `_PG_init`,
-/// which the postmaster runs: it adopts orphans as PID 1 does, so no lookup
-/// starts either (design 9.1).
+/// Read in `_PG_init`, which the postmaster runs.
 static POSTMASTER_IS_SUBREAPER: AtomicBool = AtomicBool::new(false);
 
-/// Reads the subreaper flag of the calling process, the postmaster, for
-/// the exporters that it starts later.
 pub(crate) fn read_subreaper_flag() {
     let mut flag: libc::c_int = 0;
     // SAFETY: PR_GET_CHILD_SUBREAPER writes an int through the pointer,
@@ -171,8 +136,6 @@ pub(crate) fn read_subreaper_flag() {
     POSTMASTER_IS_SUBREAPER.store(read == 0 && flag != 0, Relaxed);
 }
 
-/// The lookup of a postmaster that is a child subreaper: refused, as the
-/// lookup of a postmaster that is PID 1 is.
 #[derive(Debug)]
 struct Refused;
 
@@ -184,15 +147,12 @@ impl Lookup for Refused {
     }
 }
 
-/// Runs before each start of a lookup child.
 fn before_spawn() -> Result<(), String> {
     hooks::before_spawn();
     close_on_exec().map(|_| ())
 }
 
 impl Transport {
-    /// The transport of `settings`, with the cache of `old` when the lookup
-    /// program is the same.
     fn new(settings: Settings, wait: &Arc<dyn Wait>, old: Option<&Transport>) -> Transport {
         let cache = match old {
             Some(old) if old.settings.getent == settings.getent => Arc::clone(&old.cache),
@@ -230,7 +190,7 @@ impl Transport {
         Arc::new(cache)
     }
 
-    /// The sender; `Client::new` sets the attempt limit on the cache.
+    /// `Client::new` sets the attempt limit on the cache.
     fn sender(
         settings: &Settings,
         wait: &Arc<dyn Wait>,
@@ -258,7 +218,6 @@ impl Transport {
     }
 }
 
-/// Writes what the failure condition logs (design 10.2).
 fn write(log: Option<Log>) {
     match log {
         Some(Log::Failed(why)) => warning!("pg_argus: metric export failed: {why}"),
@@ -267,7 +226,6 @@ fn write(log: Option<Log>) {
     }
 }
 
-/// Reads the configuration files again, after a SIGHUP.
 fn apply_config_file() {
     // SAFETY: on the only thread, outside a transaction and a critical
     // section; an ERROR ends the worker.
@@ -275,13 +233,8 @@ fn apply_config_file() {
     hooks::reloaded();
 }
 
-/// What a send looks at between its steps: a pending reload ends it, and
-/// what it left is sent again after the reload (design 9.3), whether or not
-/// a setting changed; a failed attempt starts the failure condition at once
-/// (10.2), unless it leads to a split.
 struct SendWatch<'a> {
     condition: &'a mut Condition,
-    /// A reload was taken and applied to the configuration.
     reloaded: bool,
 }
 
@@ -305,7 +258,6 @@ impl Watch for SendWatch<'_> {
     }
 }
 
-/// The state of the exporter between requests.
 struct Worker {
     wait: Arc<dyn Wait>,
     transport: Transport,
@@ -313,7 +265,6 @@ struct Worker {
 }
 
 impl Worker {
-    /// Applies a reload: the client is made again when the settings changed.
     fn reload(&mut self) {
         let settings = Settings::current();
         if settings != self.transport.settings {
@@ -321,8 +272,6 @@ impl Worker {
         }
     }
 
-    /// Sends a request that the exporter took and records its outcome. As
-    /// design 3.4 has it: the outcome, the detach, then the launcher's latch.
     fn handle(&mut self, taken: &Taken) {
         hooks::at(hooks::Stage::Take);
         match Attached::new(taken) {
@@ -334,9 +283,8 @@ impl Worker {
             }
             Err(_) => self.finish(taken, Outcome::Failed),
         }
-        // `exporter_finish` set the latch already; this wake follows the
-        // detach. The launcher destroys a segment only when no process maps
-        // it, so the earlier wake does no harm.
+        // The wake of `exporter_finish` came before the detach; it does no
+        // harm, as the launcher destroys only a segment that nobody maps.
         shmem::wake_launcher();
     }
 
@@ -347,9 +295,6 @@ impl Worker {
         hooks::finished(outcome);
     }
 
-    /// Sends `payload` until its deadline. A pending reload ends a send; what
-    /// it left is sent again after the reload, within the same deadline
-    /// (design 9.3).
     fn send(&mut self, payload: &[u8], deadline: Deadline) -> Outcome {
         hooks::at(hooks::Stage::Send);
         let body = hooks::body(payload);
@@ -429,7 +374,6 @@ impl Worker {
         totals.outcome(items)
     }
 
-    /// Counts what was not delivered (design 10.1) and logs the condition.
     fn account(&mut self, totals: &Totals) {
         shmem::Counters::add_n(
             &shmem::COUNTERS.get().undelivered,
@@ -440,19 +384,6 @@ impl Worker {
     }
 }
 
-/// Ends the process with exit code 1, which the postmaster restarts. It does
-/// not return.
-///
-/// # Safety
-///
-/// Called on the process's only thread, outside a critical section, with no
-/// LWLock held and no Rust state that an exit callback reads half written.
-unsafe fn exit() {
-    // SAFETY: the caller's guarantee.
-    unsafe { pg_sys::proc_exit(1) }
-}
-
-/// The main function of the metrics exporter.
 #[unsafe(no_mangle)]
 #[pg_guard]
 pub extern "C-unwind" fn pg_argus_metrics_exporter_main(_arg: pg_sys::Datum) {
@@ -474,7 +405,7 @@ pub extern "C-unwind" fn pg_argus_metrics_exporter_main(_arg: pg_sys::Datum) {
         if shutdown_pending() {
             hooks::stopping();
             // SAFETY: the main loop holds no lock and is between requests.
-            unsafe { exit() };
+            unsafe { pg_sys::proc_exit(1) };
         }
         if signals::take_reload() {
             apply_config_file();

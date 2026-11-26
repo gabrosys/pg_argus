@@ -1,20 +1,5 @@
-//! The value of a predicate query, read as CNPG reads it (design 6.1).
-//!
-//! CNPG scans the first column of the first row into Go's `sql.NullBool`
-//! (`isCollectable`, `pkg/management/postgres/metrics/parser.go`). pgx v5.13.0
-//! `stdlib` hands the value to `driver.Bool` as Go `bool` for boolean, as an
-//! integer for int2, int4, int8, oid, xid and cid, as `float64` or
-//! `time.Time` for float4, float8, date and the timestamps, as bytes for
-//! bytea, and as the text of the value for every other type, json, jsonb and
-//! xml included (`initValueFuncs` in `stdlib/sql.go`). `driver.Bool` then
-//! takes a bool, an integer 1 or 0, and text or bytes through
-//! `strconv.ParseBool`: `1 t T TRUE true True` and `0 f F FALSE false
-//! False`. A float, a date or a timestamp fails the query, and so does any
-//! other value that no rule reads. No row and NULL are false; the caller
-//! reads them.
-//!
-//! The caller passes the value as the output of the type's output function,
-//! which for boolean is `t` or `f`, and for bytea the bytes themselves.
+//! The value of a predicate query, read as CNPG reads it (design 6.1): pgx
+//! v5.13.0 `stdlib` into `sql.NullBool`, so `driver.Bool` decides.
 
 /// Type OIDs of the catalog, fixed in `pg_type.dat` on every major.
 pub mod oid {
@@ -58,11 +43,6 @@ pub enum Refusal {
 
 /// Whether a value that is not NULL, of the column type `type_oid`, makes
 /// the predicate hold.
-///
-/// # Errors
-///
-/// [`Refusal::Type`] for a float, a date, a timestamp or `InvalidOid`, and
-/// [`Refusal::Value`] for a value that is not a boolean.
 pub fn holds(type_oid: u32, value: &[u8]) -> Result<bool, Refusal> {
     use oid::{CID, DATE, FLOAT4, FLOAT8, INT2, INT4, INT8, OID, TIMESTAMP, TIMESTAMPTZ, XID};
     match type_oid {

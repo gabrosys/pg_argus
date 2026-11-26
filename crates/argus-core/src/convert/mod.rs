@@ -110,7 +110,6 @@ impl LabelSet {
         self.text.get(start..end)
     }
 
-    /// The bytes that the set allocates.
     pub(crate) fn heap_bytes(&self) -> usize {
         self.text
             .len()
@@ -135,20 +134,16 @@ impl PartialOrd for LabelSet {
     }
 }
 
-/// What a result column holds for a label name.
 enum Found {
     /// No column has the name, or the query defines the name as something
     /// other than a label.
     Missing,
-    /// One column.
     One(usize),
-    /// The result repeats the column.
     Repeated,
 }
 
-/// What is fixed for every row of a result: which column holds each label,
-/// and which compiled column each result column is. Built once per result
-/// from the names of its columns.
+/// What is fixed for every row of a result, built once per result from the
+/// names of its columns.
 #[derive(Debug, Clone)]
 pub struct ResultPlan<'c> {
     /// The compiled column of each result column, by name.
@@ -161,12 +156,8 @@ pub struct ResultPlan<'c> {
 }
 
 impl<'c> ResultPlan<'c> {
-    /// Plans a result with the column names `columns` of the query `c`.
-    ///
-    /// Each label takes the value of the column with its name, whatever its
-    /// position; CNPG pairs them by position (design section 6.3). A label
-    /// name whose column the query redefined with another usage counts as
-    /// missing. A repeated label column is reported before a missing one.
+    /// Plans a result with the column names `columns` of the query `c`. Labels
+    /// go by name, where CNPG pairs them by position (design section 6.3).
     #[must_use]
     pub fn new(c: &'c Compiled, columns: &[&str]) -> Self {
         let resolved = columns.iter().map(|name| c.column(name)).collect();
@@ -202,29 +193,14 @@ impl<'c> ResultPlan<'c> {
         }
     }
 
-    /// The compiled column that result column `index` is, or `None` when the
-    /// query does not define its name or `index` is out of range. Use it to
-    /// pick [`number`] or the histogram for a value.
+    /// The compiled column that result column `index` is, or `None`.
     #[must_use]
     pub fn column(&self, index: usize) -> Option<&'c CompiledColumn> {
         self.resolved.get(index).copied().flatten()
     }
 
-    /// The values of the label columns of a row, in the order of
-    /// [`Compiled::labels`]. `row` has one value per column of the result.
-    /// `max_len` is `pg_argus.max_label_value_length`, in bytes (section
-    /// 4.3).
-    ///
-    /// Values convert as CNPG's `DBToString`: integers and Unix seconds in
-    /// decimal, floats in Go's `%v` form, booleans as `true` or `false`,
-    /// NULL as the empty string, text and bytes as they are.
-    ///
-    /// # Errors
-    ///
-    /// Returns why the row is dropped. The result decides first, as the plan
-    /// found it: a repeated label column, then a missing one (also a row
-    /// shorter than the result). Then the values in label order: one that
-    /// cannot be converted, or that is too long.
+    /// The values of the label columns of a row, converted as CNPG's
+    /// `DBToString`.
     pub fn labels(&self, row: &[Value<'_>], max_len: usize) -> Result<LabelSet, RowError> {
         let columns = self.label_columns.as_ref().map_err(|e| *e)?;
         if row.len() < self.min_row_len {
@@ -244,7 +220,6 @@ impl<'c> ResultPlan<'c> {
     }
 }
 
-/// Where the column `name` is in the result.
 fn find(columns: &[&str], name: &str) -> Found {
     let mut found = Found::Missing;
     for (i, column) in columns.iter().enumerate() {
@@ -258,9 +233,7 @@ fn find(columns: &[&str], name: &str) -> Found {
     found
 }
 
-/// Bytes to reserve for the labels of a row: the text of each value, but no
-/// more than `max_len`, since a longer one is refused. A number takes less
-/// than its upper bound here, so a row of numbers shrinks once at the end.
+/// No more than `max_len` per value, since a longer one is refused.
 fn capacity_hint(columns: &[usize], row: &[Value<'_>], max_len: usize) -> usize {
     columns
         .iter()
@@ -279,7 +252,6 @@ fn capacity_hint(columns: &[usize], row: &[Value<'_>], max_len: usize) -> usize 
         .fold(0, usize::saturating_add)
 }
 
-/// Appends the label text of `v` to `out`.
 fn push_label(out: &mut String, v: &Value<'_>, max_len: usize) -> Result<(), RowError> {
     let start = out.len();
     match v {
@@ -302,7 +274,6 @@ fn push_label(out: &mut String, v: &Value<'_>, max_len: usize) -> Result<(), Row
     Ok(())
 }
 
-/// Appends `t` unless it is longer than `max_len`.
 fn push_limited(out: &mut String, t: &str, max_len: usize) -> Result<(), RowError> {
     if t.len() > max_len {
         return Err(RowError::LabelTooLong);
@@ -312,20 +283,6 @@ fn push_limited(out: &mut String, t: &str, max_len: usize) -> Result<(), RowErro
 }
 
 /// The number of a value column, as CNPG converts it.
-///
-/// - `COUNTER` and `GAUGE`: `DBToFloat64`. Numbers and Unix seconds as they
-///   are, booleans 1 or 0, NULL NaN, text and bytes parsed as a Go float.
-/// - `MAPPEDMETRIC`: text found in the mapping. CNPG asserts a Go `string`,
-///   so bytes do not map.
-/// - `DURATION`: text or bytes in Go duration syntax, in whole milliseconds.
-///   `-1` is refused.
-///
-/// A column that has no number (`LABEL`, `DISCARD`, a histogram part) gives
-/// [`SampleError::Conversion`]. Bytes that are not UTF-8 never parse.
-///
-/// # Errors
-///
-/// Returns [`SampleError::Conversion`] when the sample is dropped.
 pub fn number(m: &CompiledColumn, v: &Value<'_>) -> Result<f64, SampleError> {
     match m.usage {
         Usage::Counter | Usage::Gauge => to_float(v),
@@ -373,7 +330,6 @@ fn parse_text(t: &str) -> Option<f64> {
     gotext::parse_float(t).map(go_nan)
 }
 
-/// `f`, with the payload of `math.NaN()` when it is a NaN.
 fn go_nan(f: f64) -> f64 {
     if f.is_nan() {
         f64::from_bits(GO_NAN)

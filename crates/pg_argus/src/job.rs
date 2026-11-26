@@ -1,13 +1,5 @@
-//! Execution of one job in a collector (design section 6.8).
-//!
-//! Each job runs in a read-only transaction of its own. An ERROR in it is
-//! caught, the transaction is aborted, and the collector goes on with the
-//! next job; an ERROR in step 6 ends the collector, because what the abort
-//! then does depends on where step 6 failed.
-//!
-//! Rows reach the [`RowSink`] as text: each column goes through the output
-//! function of its type, as `SPI_getvalue` does, and a NULL is `None`. The
-//! bytes are those of the output function, in the database encoding.
+//! Execution of one job in a collector (design section 6.8). An ERROR in step
+//! 6 ends the collector: what the abort then does depends on where it failed.
 #![cfg_attr(
     not(feature = "test-hooks"),
     expect(
@@ -28,67 +20,46 @@ use std::time::Duration;
 use argus_core::predicate::{Refusal, oid};
 use pgrx::{PgTryBuilder, check_for_interrupts, pg_sys};
 
-/// Rows fetched from the cursor at a time.
 const BATCH: std::ffi::c_long = 1_000;
 
-/// Bytes of converted text between two interrupt checks inside a row.
 const CHECK_BYTES: usize = 64 * 1024;
 
-/// What a job runs.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct JobSpec<'a> {
-    /// Reported in `pg_stat_activity` while the job runs.
     pub(crate) name: &'a CStr,
-    /// A query whose first column of its first row decides whether the job
-    /// runs its query: true runs it, false and NULL do not.
     pub(crate) predicate: Option<&'a CStr>,
     pub(crate) query: &'a CStr,
-    /// The statement timer of the predicate and the query together; zero
-    /// arms none.
     pub(crate) query_timeout: Duration,
     pub(crate) lock_timeout: Duration,
-    /// The query reads `pg_settings` or `pg_show_all_settings`: step 2 is
-    /// skipped, so that it reports the server's values.
+    /// Skips step 2, so that a query of `pg_settings` reports the server's
+    /// values.
     pub(crate) reads_settings: bool,
 }
 
-/// How a job ended, before the outcome is reported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Outcome {
-    /// Committed; `rows` went to the sink. Also a false predicate, with 0.
     Ok { rows: u64 },
-    /// An ERROR, with its SQLSTATE in PostgreSQL's packed form.
     Error { sqlstate: i32 },
-    /// SQLSTATE 57014 (the statement timer) or 55P03 (`lock_timeout`).
     Timeout { sqlstate: i32 },
-    /// SQLSTATE 42501.
     Denied,
-    /// The sink asked to stop.
     Capped,
 }
 
-/// What the collector does after a job.
 #[must_use]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum JobResult {
-    /// Report the outcome and run the next job.
     Continue(Outcome),
-    /// Step 6 failed: run nothing more and exit with code 1.
     Exit,
 }
 
-/// What the sink wants after a row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Flow {
     Continue,
-    /// Stop the query: the job ends as [`Outcome::Capped`].
     Cap,
 }
 
-/// Receives the rows of a job.
 pub(crate) trait RowSink {
-    /// One row, a value per column, `None` for NULL. The slices live until
-    /// the call returns.
+    /// The slices live until the call returns.
     fn row(&mut self, values: &[Option<&[u8]>]) -> Flow;
 }
 
@@ -97,17 +68,12 @@ fn interrupt_check() {
     check_for_interrupts();
 }
 
-/// Runs one job, outside any transaction, and leaves the process outside
-/// one, in the memory context it was called in.
 pub(crate) fn run_job(job: &JobSpec<'_>, sink: &mut dyn RowSink) -> JobResult {
     let in_step_6 = Cell::new(false);
     // SAFETY: a plain read of a pointer that only this thread writes.
     let context = unsafe { pg_sys::CurrentMemoryContext };
-    // pgrx copies the caught ERROR into Rust strings inside `execute`,
-    // before `abort` runs (`ErrorDataCopy::new`, pgrx-pg-sys 0.20.1
-    // `panic.rs`): a failed allocation there is a FATAL with an LWLock of the
-    // ERROR still held, which ShutdownPostgres then releases. Only a catch
-    // without pgrx (sigsetjmp of its own) would avoid it.
+    // pgrx copies the ERROR into Rust strings before `abort`: a failed
+    // allocation there is a FATAL with its LWLock held, which ShutdownPostgres frees.
     let result = PgTryBuilder::new(AssertUnwindSafe(|| Ok(body(job, sink, &in_step_6))))
         .catch_others(|error| {
             abort();
@@ -128,7 +94,6 @@ pub(crate) fn run_job(job: &JobSpec<'_>, sink: &mut dyn RowSink) -> JobResult {
     }
 }
 
-/// Steps 1 to 6.
 fn body(job: &JobSpec<'_>, sink: &mut dyn RowSink, in_step_6: &Cell<bool>) -> Outcome {
     // Step 1.
     // SAFETY: outside a transaction, which StartTransactionCommand needs;
@@ -148,13 +113,10 @@ fn body(job: &JobSpec<'_>, sink: &mut dyn RowSink, in_step_6: &Cell<bool>) -> Ou
         set_local(c"lock_timeout", &millis(job.lock_timeout));
         set_local(c"jit", c"off");
         set_local(c"max_parallel_workers_per_gather", c"0");
-        // A timer that the server's setting armed at the start is not moved
-        // by a new value, only stopped by 0.
+        // A new value does not move a timer armed at the start; 0 stops it.
         set_local(c"transaction_timeout", c"0");
-        // A timer of the server's value that fired before that reset left
-        // its flag set, and the reset does not clear it. ProcessInterrupts
-        // would act on it under the new value (postgres.c:3495-3505 on 18,
-        // :3570-3580 on 19), so it is cleared: it belongs to the old value.
+        // The reset leaves the flag of a timer that fired, which would act
+        // under the new value (postgres.c:3495-3505 on 18, :3570-3580 on 19).
         // SAFETY: a sig_atomic_t of this process; the timer that sets it is
         // stopped.
         unsafe { (&raw mut pg_sys::TransactionTimeoutPending).write_volatile(0) };
@@ -200,13 +162,9 @@ fn body(job: &JobSpec<'_>, sink: &mut dyn RowSink, in_step_6: &Cell<bool>) -> Ou
         pg_sys::SetUserIdAndSecContext(user, security);
         pg_sys::CommitTransactionCommand();
     }
-    in_step_6.set(false);
     outcome
 }
 
-/// Whether the predicate holds: the first column of its first row, read as
-/// CNPG reads it ([`argus_core::predicate`], design 6.1). No row and NULL
-/// are false; a value that CNPG would fail on is an ERROR.
 fn predicate_holds(predicate: &CStr) -> bool {
     let mut holds = false;
     with_cursor(predicate, |tuples, tupdesc, _count| {
@@ -233,11 +191,9 @@ fn predicate_holds(predicate: &CStr) -> bool {
             // output of the type's output function in the current context,
             // and a value that is not NULL gives a string.
             unsafe {
-                let value = pg_sys::SPI_getvalue(*tuples, tupdesc, 1);
-                if value.is_null() {
-                    predicate_value_error();
-                }
-                CStr::from_ptr(value).to_bytes().to_vec()
+                CStr::from_ptr(pg_sys::SPI_getvalue(*tuples, tupdesc, 1))
+                    .to_bytes()
+                    .to_vec()
             }
         };
         holds = match argus_core::predicate::holds(column_type.to_u32(), &value) {
@@ -250,7 +206,6 @@ fn predicate_holds(predicate: &CStr) -> bool {
     holds
 }
 
-// The OIDs of argus-core are those of the catalog.
 const _: () = assert!(
     pg_sys::BYTEAOID.to_u32() == oid::BYTEA
         && pg_sys::BOOLOID.to_u32() == oid::BOOL
@@ -267,8 +222,6 @@ const _: () = assert!(
         && pg_sys::TIMESTAMPTZOID.to_u32() == oid::TIMESTAMPTZ
 );
 
-/// The ERROR of a predicate whose column has a type that CNPG cannot read
-/// as a boolean.
 fn predicate_type_error() -> ! {
     pgrx::ereport!(
         ERROR,
@@ -277,7 +230,6 @@ fn predicate_type_error() -> ! {
     );
 }
 
-/// The ERROR of a predicate whose value is not one of the forms of a boolean.
 fn predicate_value_error() -> ! {
     pgrx::ereport!(
         ERROR,
@@ -286,7 +238,6 @@ fn predicate_value_error() -> ! {
     );
 }
 
-/// Runs `query` and passes its rows to the sink.
 fn query(query: &CStr, sink: &mut dyn RowSink) -> Outcome {
     let mut rows: u64 = 0;
     let mut capped = false;
@@ -312,9 +263,6 @@ fn query(query: &CStr, sink: &mut dyn RowSink) -> Outcome {
     }
 }
 
-/// Opens an SPI cursor on `sql` with `read_only` false, and calls `batch`
-/// with the rows of each fetch, which it frees afterwards. Stops at the end
-/// of the rows, or when `batch` returns [`Flow::Cap`].
 fn with_cursor(
     sql: &CStr,
     mut batch: impl FnMut(*mut pg_sys::HeapTuple, pg_sys::TupleDesc, usize) -> Flow,
@@ -325,14 +273,11 @@ fn with_cursor(
     // transaction is read-only either way. The snapshot is popped before
     // SPI_finish.
     unsafe {
-        if pg_sys::SPI_connect() != pg_sys::SPI_OK_CONNECT.cast_signed() {
-            spi_error("SPI_connect failed");
-        }
+        // On 18 and 19 SPI_connect only returns SPI_OK_CONNECT, SPI_prepare
+        // returns NULL only unconnected, and SPI_cursor_open never: they raise.
+        pg_sys::SPI_connect();
         pg_sys::PushActiveSnapshot(pg_sys::GetTransactionSnapshot());
         let plan = pg_sys::SPI_prepare(sql.as_ptr(), 0, std::ptr::null_mut());
-        if plan.is_null() {
-            spi_error("SPI_prepare failed");
-        }
         let portal = pg_sys::SPI_cursor_open(
             std::ptr::null(),
             plan,
@@ -340,9 +285,6 @@ fn with_cursor(
             std::ptr::null(),
             false,
         );
-        if portal.is_null() {
-            spi_error("SPI_cursor_open failed");
-        }
         loop {
             interrupt_check();
             pg_sys::SPI_cursor_fetch(portal, true, BATCH);
@@ -367,13 +309,6 @@ fn with_cursor(
     }
 }
 
-/// Raises an internal ERROR; SPI reports a failure that is not one this way.
-fn spi_error(message: &'static str) -> ! {
-    pgrx::ereport!(ERROR, pgrx::PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, message);
-}
-
-/// The output functions of a query's columns, and a memory context reset
-/// after each row.
 struct Converter {
     functions: Vec<Option<pg_sys::FmgrInfo>>,
     row_context: pg_sys::MemoryContext,
@@ -417,7 +352,6 @@ impl Converter {
         }
     }
 
-    /// Converts one row and passes it to the sink.
     fn row(
         &mut self,
         tuple: pg_sys::HeapTuple,
@@ -459,13 +393,10 @@ impl Converter {
     }
 }
 
-/// The 1-based number of column `index` of a descriptor, whose count is a
-/// `c_int`.
 fn column_number(index: usize) -> c_int {
     c_int::try_from(index).map_or(c_int::MAX, |index| index.saturating_add(1))
 }
 
-/// Sets `name` for the transaction. An invalid value raises an ERROR.
 fn set_local(name: &CStr, value: &CStr) {
     // SAFETY: inside a transaction; both strings are NUL-terminated. elevel
     // 0 with PGC_S_SESSION means ERROR on a failure.
@@ -483,21 +414,18 @@ fn set_local(name: &CStr, value: &CStr) {
     }
 }
 
-/// A duration in whole milliseconds, at most `i32::MAX`, the limit of a
-/// PostgreSQL timer.
+/// At most `i32::MAX`, the limit of a PostgreSQL timer.
 fn timer_millis(duration: Duration) -> c_int {
     c_int::try_from(duration.as_millis()).unwrap_or(c_int::MAX)
 }
 
-/// A duration as a setting value in milliseconds.
 fn millis(duration: Duration) -> CString {
     let text = format!("{}ms", timer_millis(duration));
     // A number and two letters have no NUL.
     CString::new(text).unwrap_or_default()
 }
 
-/// Step 6 of a failed job: the transaction is aborted. The statement timer
-/// goes first, so that it cannot fire during the abort.
+/// The statement timer goes first, so that it cannot fire during the abort.
 fn abort() {
     // SAFETY: called on the backend thread in the catch handler, with the
     // ERROR still on PostgreSQL's error stack, as PostgresMain does. The
@@ -512,8 +440,7 @@ fn abort() {
     }
 }
 
-/// Releases the session-level advisory locks a query took, as `DISCARD ALL`
-/// does. Outside a transaction, after a commit or an abort.
+/// A query's session-level advisory locks would outlive its job.
 fn release_advisory_locks() {
     // SAFETY: the process has a PGPROC; USER_LOCKMETHOD is a valid method.
     unsafe { pg_sys::LockReleaseAll(pg_sys::USER_LOCKMETHOD as pg_sys::LOCKMETHODID, true) };

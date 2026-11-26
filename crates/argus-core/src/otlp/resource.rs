@@ -56,13 +56,8 @@ pub struct ResourceInput {
     pub extra_env: Vec<(String, String)>,
 }
 
-/// The resource of an export: string attributes in a fixed order.
-///
-/// The order is that of the table of section 9.6, which leaves out what is
-/// not set, then the extra attributes: first those of the GUC, then those of
-/// the environment, each in the order it was given. Of a key that is given
-/// twice, the first one stays, so the GUC wins over the environment. The
-/// order never changes between calls with the same input.
+/// The resource of an export: string attributes in a fixed order (design
+/// section 9.6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resource {
     /// The `Resource` message.
@@ -71,10 +66,6 @@ pub struct Resource {
 
 impl Resource {
     /// The resource for `input`.
-    ///
-    /// Where the table has `<NAMESPACE>.<POD_NAME>.postgres` and `NAMESPACE`
-    /// is not set, the instance id is `<POD_NAME>.postgres`. Without a pod
-    /// and without a host name there is no instance id.
     #[must_use]
     pub fn new(input: &ResourceInput) -> Self {
         let mut attributes: Vec<(String, String)> = Vec::new();
@@ -133,13 +124,11 @@ impl Resource {
         Self { encoded }
     }
 
-    /// The `Resource` message, encoded.
     pub(crate) fn encoded(&self) -> &[u8] {
         &self.encoded
     }
 }
 
-/// A `KeyValue` with a string value.
 pub(super) fn string_attribute(key: &str, value: &str) -> KeyValue {
     KeyValue {
         key: key.to_owned(),
@@ -190,15 +179,6 @@ impl Error for ResourceAttributeError {}
 
 /// Reads `key=value` pairs separated by commas, as
 /// `OTEL_RESOURCE_ATTRIBUTES` and `pg_argus.resource_attributes` give them.
-///
-/// Blanks around a key and around a value are trimmed, and a value is
-/// percent-decoded. A key is taken as it is. A value may hold `=`. A list
-/// that is empty or only blanks gives no attribute. An element that is
-/// empty, has no `=` or no key, or has a bad escape, refuses the whole list.
-///
-/// # Errors
-///
-/// [`ResourceAttributeError`], with the number of the element.
 pub fn parse_resource_attributes(
     list: &str,
 ) -> Result<Vec<(String, String)>, ResourceAttributeError> {

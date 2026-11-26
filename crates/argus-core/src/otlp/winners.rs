@@ -9,12 +9,8 @@ use std::sync::Arc;
 use crate::definition::Kind;
 use crate::snapshot::{Exported, Snapshot, View};
 
-/// The winners of the snapshot as an export found it, kept until its end.
-///
-/// It holds hashes and no series, so nothing that leaves the snapshot stays
-/// in memory. A series takes 16 bytes, and so does a metric name. Two
-/// different series with the same 64-bit hash would count as the same: the
-/// later one would wait for the next export. The keys of the hash are random.
+/// The winners of the snapshot as an export found it. Hashes, not series,
+/// so nothing that leaves the snapshot stays in memory.
 #[derive(Debug, Clone)]
 pub(super) struct Winners {
     hasher: RandomState,
@@ -31,7 +27,6 @@ pub(super) struct Winners {
     room: usize,
 }
 
-/// A hash, and what belongs to it.
 type Record = (u64, u32);
 
 fn find(records: &[Record], id: u64) -> Option<u32> {
@@ -40,7 +35,6 @@ fn find(records: &[Record], id: u64) -> Option<u32> {
 }
 
 impl Winners {
-    /// The winners of `snapshot` now.
     pub(super) fn new(snapshot: &Snapshot) -> Self {
         let hasher = RandomState::new();
         let mut names: Vec<Record> = Vec::new();
@@ -111,7 +105,6 @@ impl Winners {
 const NAME: u8 = 0;
 const SERIES: u8 = 1;
 
-/// The metric name, and its kind.
 fn of_name(hasher: &RandomState, item: &Exported<'_>) -> (u64, u32) {
     let kind = match item.metric.kind {
         Kind::Counter => 0,

@@ -1,8 +1,4 @@
-//! PostgreSQL-independent core of pg_argus.
-//!
-//! This crate holds the code that needs no running PostgreSQL, so that
-//! `cargo test` covers it. It has no `unsafe` code and links neither pgrx
-//! nor an async runtime (design sections 1.3 and S1).
+//! PostgreSQL-independent core of pg_argus, so that `cargo test` covers it.
 
 #![forbid(unsafe_code)]
 

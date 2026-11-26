@@ -1,12 +1,10 @@
 //! Lists of `key=value` pairs with percent-encoded values (design section
 //! 4.6), shared by the resource attributes and the headers.
 
-/// Why a value does not decode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PercentError {
     /// A `%` is not followed by two hexadecimal digits.
     BadEscape,
-    /// The decoded bytes are not UTF-8.
     NotUtf8,
 }
 
@@ -39,25 +37,16 @@ const fn hex(b: u8) -> Option<u8> {
     }
 }
 
-/// Why an element of a list of pairs is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PairError {
-    /// The element is empty.
     Empty,
-    /// It has no `=`.
     NoSeparator,
-    /// It has no key.
     EmptyKey,
-    /// Its value does not decode.
     Value(PercentError),
 }
 
-/// Reads `key=value` pairs separated by commas. Blanks around a key and a
-/// value are trimmed and a value is percent-decoded; a value may hold `=`. A
-/// list that is empty or only blanks gives no pair. `key` checks each trimmed
-/// key before its value is decoded, and `value` each decoded value. The
-/// first element that is refused refuses the list; `error` makes the error of
-/// its number, counted from 1.
+/// Reads `key=value` pairs separated by commas, as the headers and the
+/// resource attributes share them; `error` gets the number of the element.
 pub(crate) fn parse_pairs<E>(
     list: &str,
     error: impl Fn(usize, PairError) -> E,

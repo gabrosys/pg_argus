@@ -1,60 +1,4 @@
 //! Retries, backoff and splitting of one OTLP request (design section 9.3).
-//!
-//! [`classify`] maps what [`Client::post`] returned to an [`Action`], by the
-//! table of section 9.3. [`Sender::send`] holds one request, as an exporter
-//! does (one in flight, section 9.1): it encodes the body once, posts it,
-//! waits and posts again on a retry, and halves the body on a 400 or 413.
-//! Everything that waits does so through [`Wait`], so a shutdown (S3) ends a
-//! backoff at once, and nothing here starts a thread (S2).
-//!
-//! # The table
-//!
-//! | Response | Metrics | Logs |
-//! |---|---|---|
-//! | 2xx | [`Action::Accepted`] | same |
-//! | 429, 502, 503, 504 | [`Action::Retry`] with the `Retry-After` | same |
-//! | connection error, timeout | [`Action::Retry`] | same |
-//! | 400, 413 | [`Action::Split`] | same |
-//! | any other status | [`Action::Drop`] | [`Action::Block`] |
-//! | TLS failure | [`Action::Retry`] | [`Action::Block`] |
-//! | shutdown | [`Action::Stop`] | same |
-//!
-//! The failures of [`PostError`] without a row of their own: `Lookup` and
-//! `LookupUnavailable` are connection errors (section 9.1: with no previous
-//! address "the attempt fails as a connection error"); the exporter logs the
-//! second with its own [`Reason`], and a reload ends the send through
-//! [`Watch`]. `Tls` is a configuration error: logs block, as section 13.5
-//! has them resume within `pg_argus.otlp_blocked_retry`, and metrics retry it
-//! until the deadline. `Protocol` is retried as a connection error.
-//!
-//! # Retry-After and the backoff
-//!
-//! `Retry-After` is read in seconds or as an HTTP date in any of the three
-//! formats of RFC 9110, is cut to one hour, and is zero for a date in the
-//! past. Text that is neither is ignored. The wait is the larger of it and the
-//! backoff, which advances either way, so a `Retry-After` of zero never
-//! causes a retry without a wait. The backoff starts at 1 s, doubles up to
-//! 60 s and is multiplied by a factor from 0.5 (included) to 1 (excluded),
-//! from [`Jitter`].
-//!
-//! # Splitting
-//!
-//! A refused body is halved with [`halve_metrics`] or [`halve_logs`] and
-//! each half is sent, the first one first, all inside the one deadline. The
-//! halves that wait are on a stack, not in a recursion, so it holds at most
-//! `1 + log2(n)` bodies for `n` items. A body above [`Request::max_bytes`] is
-//! halved in the same way before it is posted (section 9.2). Before each
-//! halving the deadline, a shutdown and [`Watch::cancelled`] are looked at.
-//!
-//! [`SendOutcome`] counts what was accepted, rejected, dropped and not sent;
-//! [`Leftover`] holds the parts that were not delivered, so the caller never
-//! sends a record twice. A send of logs has no deadline: its [`Watch`] is
-//! told of each failed attempt (section 10.2) and asked at least once a
-//! second whether to end, so that a reload applies.
-//!
-//! [`Client::post`]: super::client::Client::post
-//! [`halve_metrics`]: crate::otlp::split::halve_metrics
-//! [`halve_logs`]: crate::otlp::split::halve_logs
 
 use std::borrow::Cow;
 use std::fmt;
@@ -71,7 +15,6 @@ use crate::otlp::split::{Halves, halve_logs, halve_metrics};
 
 /// The longest wait that a `Retry-After` can ask for.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(3600);
-/// The first wait of the backoff.
 const BACKOFF_START: Duration = Duration::from_secs(1);
 /// The longest wait of the backoff, before the factor.
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
@@ -136,9 +79,8 @@ pub struct Class {
     pub reason: Reason,
 }
 
-/// Decides what to do about the result of one post, by the table of section
-/// 9.3. `now_unix` is the system clock in seconds, which a `Retry-After`
-/// date is measured against.
+/// Decides what to do about the result of one post. `now_unix` is the
+/// system clock in seconds, for a `Retry-After` date.
 #[must_use]
 pub fn classify(result: &Result<Response, PostError>, signal: Signal, now_unix: u64) -> Class {
     let retry = |reason| Class {
@@ -191,10 +133,8 @@ pub fn classify(result: &Result<Response, PostError>, signal: Signal, now_unix: 
 
 // ---- Retry-After ----
 
-/// The wait that a `Retry-After` value asks for: whole seconds, or an HTTP
-/// date (IMF-fixdate, RFC 850 or asctime) measured against `now_unix`. The
-/// wait is cut to one hour, and is zero for a date that has passed. `None`
-/// for anything else, which the caller ignores.
+/// The wait that a `Retry-After` value asks for; `None` for text that is
+/// neither seconds nor an HTTP date.
 #[must_use]
 pub fn parse_retry_after(text: &str, now_unix: u64) -> Option<Duration> {
     let text = text.trim();
@@ -214,11 +154,8 @@ pub fn parse_retry_after(text: &str, now_unix: u64) -> Option<Duration> {
 
 // ---- backoff ----
 
-/// The waits between attempts: 1 s, doubled each time, at most 60 s, each
-/// multiplied by a factor from 0.5 (included) to 1 (excluded).
-///
-/// `rand` gives a number in `[0, 1)`; any other value, NaN included, is
-/// brought into that range.
+/// The waits between attempts. `rand` gives a number in `[0, 1)`; any other
+/// value, NaN included, is brought into that range.
 #[derive(Debug, Clone)]
 pub struct Backoff<R> {
     rand: R,
@@ -258,9 +195,8 @@ pub trait Random: fmt::Debug + Send + Sync {
     fn unit(&self) -> f64;
 }
 
-/// The production [`Random`]: a counter hashed with the keys of a
-/// [`RandomState`], which the standard library draws from the system. It is
-/// not secure, and needs not be: it only spreads retries in time.
+/// The production [`Random`]. Not secure, and needs not be: it only spreads
+/// retries in time.
 #[derive(Debug, Default)]
 pub struct Jitter {
     keys: RandomState,
@@ -287,11 +223,7 @@ pub trait Poster {
     /// often it is posted.
     fn prepare<'a>(&self, body: &'a [u8]) -> Prepared<'a>;
 
-    /// Sends `body`, as [`Client::post`] does.
-    ///
-    /// # Errors
-    ///
-    /// [`PostError`], when no response came back.
+    /// Sends `body`, as [`Client::post`](super::client::Client::post) does.
     fn post(
         &self,
         headers: &Headers,
@@ -355,9 +287,8 @@ pub enum Failure {
 pub enum State {
     /// Every item was accepted, rejected or dropped.
     Done,
-    /// The deadline came first. Items that were not sent are in
-    /// [`SendOutcome::unsent`]. Metrics only, but the last send of the logs
-    /// exporter has a deadline too, and nothing is dropped then either.
+    /// The deadline came first: items not sent are in
+    /// [`SendOutcome::unsent`].
     Expired,
     /// Logs only: a status of the last row of the table, or a TLS failure,
     /// which the operator has to fix. Nothing was dropped.
@@ -368,8 +299,7 @@ pub enum State {
     },
     /// A shutdown ended it.
     Stopped,
-    /// The caller ended it ([`Watch::cancelled`]), for example to apply a
-    /// reload. Nothing was dropped for it, and what was not delivered is in
+    /// The caller ended it ([`Watch::cancelled`]); what was not delivered is in
     /// [`SendOutcome::leftover`].
     Cancelled,
 }
@@ -383,18 +313,13 @@ pub enum Leftover {
     /// All of the body the caller passed, which was never split. The caller
     /// still holds it.
     Whole,
-    /// Bodies of the parts that were not delivered, in the order to send
-    /// them. Parts that were delivered, rejected or dropped are not among
-    /// them. The caller sends each as a request of its own. A part that was
-    /// not reached can be above [`Request::max_bytes`]: its send halves it.
+    /// Parts not delivered, in the order to send them; the caller sends each as
+    /// a request of its own.
     Parts(Vec<LeftPart>),
 }
 
-/// A part of a request that was split and not delivered: an encoded request
-/// of its own.
-///
-/// `Debug` prints the length of the body, which can hold query results and
-/// server log text.
+/// A part of a split request that was not delivered. `Debug` prints only
+/// the length of the body, which can hold query results and log text.
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LeftPart {
@@ -413,22 +338,15 @@ impl fmt::Debug for LeftPart {
     }
 }
 
-/// One request for [`Sender::send`].
-///
-/// `Debug` prints the length of the body.
+/// One request for [`Sender::send`]. `Debug` prints only the length of the
+/// body.
 #[derive(Clone, Copy)]
 pub struct Request<'a> {
     /// The encoded OTLP request.
     pub body: &'a [u8],
     /// The data points (metrics) or log records (logs) in `body`.
-    ///
-    /// The split of a count that is wrong is wrong in the same way; the
-    /// halving itself works on the bodies.
     pub items: u64,
-    /// `pg_argus.otlp_max_request_bytes`: no body above it is posted (section
-    /// 9.2). A `body` that is larger is halved first, as one that the server
-    /// refused, and a single point or record above it is counted as one that
-    /// was refused. 0 counts as 1.
+    /// `pg_argus.otlp_max_request_bytes`. 0 counts as 1.
     pub max_bytes: usize,
     /// What `body` holds, which decides the column of the table.
     pub signal: Signal,
@@ -436,7 +354,6 @@ pub struct Request<'a> {
     pub deadline: Deadline,
     /// The configured headers.
     pub headers: &'a Headers,
-    /// How every post and wait treats a pending shutdown.
     /// [`Interrupt::Ignore`] is for the last send of the logs exporter after
     /// SIGTERM, which a deadline bounds.
     pub mode: Interrupt,
@@ -456,30 +373,17 @@ impl fmt::Debug for Request<'_> {
     }
 }
 
-/// The caller's side of a [`Sender::send`], which can take hours: without a
-/// deadline, logs are retried for as long as the endpoint is down.
-///
-/// Both methods run on the calling thread between the steps of the send, so
-/// they must not block. `()` never cancels and keeps nothing.
+/// The caller's side of a [`Sender::send`]. Both methods run between the
+/// steps of the send, so they must not block.
 pub trait Watch {
-    /// Whether the send has to end, for example because a reload changed the
-    /// endpoint or turned the export off.
-    ///
-    /// It is asked after each post, before a body above
-    /// [`Request::max_bytes`] is halved, and at least once a second in a
-    /// wait. The
-    /// [`Wait`] has consumed the wake of a reload by then, so the answer comes
-    /// from the caller's own state. On `true` no further post is made and the
-    /// send ends in [`State::Cancelled`], unless it has ended otherwise.
+    /// Whether the send has to end. The [`Wait`] has consumed the wake of a
+    /// reload by then, so the answer comes from the caller's own state.
     fn cancelled(&mut self) -> bool {
         false
     }
 
-    /// An attempt failed: the server did not accept the data. Called for
-    /// each one, so that an outage can be logged when it starts (section
-    /// 10.2), and before [`cancelled`](Self::cancelled) is asked. An attempt
-    /// that a shutdown ended is none, and neither is what was not posted
-    /// ([`Failure::TooLarge`], [`Failure::Undecodable`]).
+    /// An attempt failed; called for each one, so that an outage can be logged
+    /// when it starts (section 10.2).
     fn attempt_failed(&mut self, class: Class, failure: &Failure) {
         let _ = (class, failure);
     }
@@ -494,21 +398,16 @@ impl Watch for () {}
 pub struct SendOutcome {
     /// Items the server took.
     pub accepted: u64,
-    /// Items the server listed in `partial_success`, and logs records that it
-    /// still refused alone, that are alone above [`Request::max_bytes`], or
-    /// that were in a body that cannot be decoded.
+    /// Items the server listed in `partial_success`, and logs records refused
+    /// alone.
     pub rejected: u64,
     /// Items not sent: the deadline, a block, a shutdown or a cancel came
     /// first.
     pub unsent: u64,
-    /// Metrics only: points given up. A single point that was refused or is
-    /// alone above [`Request::max_bytes`], a body that cannot be decoded, and
-    /// a request that got a status of the last row of the table (with the
-    /// parts of the request that had not been sent yet).
+    /// Metrics only: points given up.
     pub dropped: u64,
     /// How many of `rejected` and `dropped` are alone above
-    /// [`Request::max_bytes`] and were not posted, whatever came after them:
-    /// [`last_failure`](Self::last_failure) can be a later one.
+    /// [`Request::max_bytes`] and were not posted.
     pub too_large: u64,
     /// Attempts that repeated an earlier one. The first post of a half is
     /// none.
@@ -527,10 +426,9 @@ pub struct SendOutcome {
     pub state: State,
 }
 
-/// The seconds of the system clock.
 type UnixClock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
-/// Sends one request with retries (see the module documentation).
+/// Sends one request with retries.
 pub struct Sender<P = Client> {
     poster: P,
     wait: Arc<dyn Wait>,
@@ -548,7 +446,6 @@ impl<P> fmt::Debug for Sender<P> {
     }
 }
 
-/// A part of the request that is waiting to be sent.
 struct Part<'a> {
     body: Cow<'a, [u8]>,
     items: u64,
@@ -556,8 +453,6 @@ struct Part<'a> {
 
 impl Sender<Client> {
     /// A sender on the real clocks, with [`Jitter`] for the factor.
-    /// `wait` is the one the client was made with, and `otlp_timeout` is
-    /// `pg_argus.otlp_timeout`.
     #[must_use]
     pub fn new(client: Client, wait: Arc<dyn Wait>, otlp_timeout: Duration) -> Self {
         Self::with_parts(
@@ -596,15 +491,8 @@ impl<P: Poster> Sender<P> {
         }
     }
 
-    /// Sends `request` until it is dealt with or its deadline, a shutdown, a
-    /// block or `watch` ends it.
-    ///
-    /// Every attempt takes the smaller of `otlp_timeout` and the time left
-    /// to the deadline, and none starts when no time is left. A wait that
-    /// would reach the deadline is not made: no attempt could follow it, so
-    /// the request ends then, with its items counted as unsent. Should a
-    /// wait fail (it cannot, with no descriptor), the request stops as on a
-    /// shutdown instead of spinning.
+    /// Sends `request`. A wait that would reach the deadline is not made: no
+    /// attempt could follow it.
     #[must_use]
     pub fn send(&self, request: &Request<'_>, watch: &mut dyn Watch) -> SendOutcome {
         let Request {
@@ -802,9 +690,8 @@ impl<P: Poster> Sender<P> {
         }
     }
 
-    /// Waits `delay` through [`Wait`], asking `watch` at least every
-    /// [`CANCEL_CHECK`]; a wake that is no shutdown goes on with what is left.
-    /// Gives how the request ends, when it has to.
+    /// Waits `delay`, asking `watch` at least every [`CANCEL_CHECK`]. Gives how
+    /// the request ends, when it has to.
     fn pause(&self, delay: Duration, mode: Interrupt, watch: &mut dyn Watch) -> Option<State> {
         let end = self.clock.now().saturating_add(delay);
         loop {
@@ -828,7 +715,6 @@ impl<P: Poster> Sender<P> {
     }
 }
 
-/// A part that cannot be halved.
 struct Unsplit {
     items: u64,
     /// Whether it does not decode. Else it has no more than one item.
@@ -868,9 +754,7 @@ fn halve(stack: &mut Vec<Part<'_>>, part: Part<'_>, signal: Signal) -> Result<()
     }
 }
 
-/// Counts `items` that the server refused, or that are above the byte limit,
-/// and that no split can narrow: logs records as rejected, metrics points as
-/// dropped.
+/// Logs records count as rejected, metrics points as dropped.
 fn refuse(out: &mut SendOutcome, signal: Signal, items: u64) {
     match signal {
         Signal::Logs => out.rejected = out.rejected.saturating_add(items),

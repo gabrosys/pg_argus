@@ -1,8 +1,6 @@
-//! The hook points of the server tests in a build without them: each does
-//! nothing, or gives what the code does without a test. A build with the
-//! `test-hooks` feature uses `test_hooks` under this name instead.
+//! The hook points of the server tests, as no-ops; the `test-hooks` feature
+//! uses `test_hooks` under this name instead.
 
-/// Allocations of this process fail.
 #[inline]
 pub(crate) fn allocation_fails() -> bool {
     false
@@ -18,7 +16,6 @@ pub(crate) mod launcher {
 
     #[inline]
     pub(crate) fn init() {}
-    /// The SIGTERM handler of the launcher.
     #[inline]
     pub(crate) fn sigterm_handler() -> pgrx::pg_sys::pqsigfunc {
         Some(crate::signals::die)
@@ -80,7 +77,6 @@ pub(crate) mod exporter {
 
     use crate::exporter::{Method, Settings};
 
-    /// Where a fault of the exporter fires.
     #[derive(Debug, Clone, Copy)]
     pub(crate) enum Stage {
         Take,
@@ -88,7 +84,6 @@ pub(crate) mod exporter {
         Send,
     }
 
-    /// The SIGTERM handler of the exporter.
     #[inline]
     pub(crate) fn sigterm_handler() -> pgrx::pg_sys::pqsigfunc {
         Some(crate::signals::on_shutdown_request)
@@ -96,7 +91,6 @@ pub(crate) mod exporter {
     #[inline]
     pub(crate) fn stopping() {}
 
-    /// Whether the exporter is registered.
     #[inline]
     pub(crate) fn register() -> bool {
         true

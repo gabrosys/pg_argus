@@ -1,9 +1,5 @@
-//! Histograms (design section 6.3).
-//!
-//! CNPG reads the bounds with lib/pq's `Float64Array` and the counts with
-//! `Int64Array`, and exports Prometheus buckets: one cumulative count per
-//! upper bound. OTLP wants one count per bucket and an overflow bucket, so
-//! the counts are converted here.
+//! Histograms (design section 6.3): CNPG exports cumulative Prometheus
+//! buckets, and OTLP wants one count per bucket and an overflow bucket.
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -33,13 +29,11 @@ pub struct HistogramValue {
 }
 
 impl HistogramValue {
-    /// The bytes that the bounds and buckets allocate.
     pub(crate) fn heap_bytes(&self) -> usize {
         size_of_val::<[f64]>(&self.bounds).saturating_add(size_of_val::<[u64]>(&self.buckets))
     }
 }
 
-/// The four columns, read but not put together.
 struct Parts {
     bounds: Vec<f64>,
     /// Cumulative, at most one for each bound.
@@ -72,9 +66,8 @@ fn read(
 }
 
 impl Parts {
-    /// Whether the buckets cannot add up to more than 2^64 - 1. Each one is
-    /// at most its cumulative count, and the overflow bucket is at most the
-    /// count. `false` says nothing.
+    /// Whether the buckets cannot add up to more than 2^64 - 1; `false` says
+    /// nothing.
     fn surely_fits(&self) -> bool {
         self.counts
             .iter()
@@ -124,15 +117,8 @@ fn assemble(parts: Parts) -> Result<HistogramValue, SampleError> {
     })
 }
 
-/// The histograms of a result and the columns that each is made of. Built
-/// once per result from the names of its columns.
-///
-/// A histogram `h` takes the columns named `h`, `h_bucket`, `h_sum` and
-/// `h_count`, found by name, whatever their definition and position; of a
-/// name that the result repeats, the first column counts. A histogram whose
-/// column is missing is dropped like one that cannot be converted, except
-/// that a result with no bounds column gives no entry: CNPG makes a histogram
-/// from that column.
+/// The histograms of a result and their columns, built once per result from
+/// the names of its columns.
 #[derive(Debug, Clone)]
 pub struct HistogramPlan {
     histograms: Box<[HistogramColumns]>,
@@ -193,39 +179,12 @@ impl HistogramColumns {
         self.metric
     }
 
-    /// The histogram of a row: of the bounds (`float8[]`), the cumulative
-    /// counts (`int8[]`), the sum and the count.
-    ///
-    /// - A bound without a count is ignored, and so is a count without a
-    ///   bound. A repeated bound keeps its last count. A negative count
-    ///   becomes 0. Bounds are sorted, and an explicit `+Inf` is removed.
-    /// - Each bucket is the difference between consecutive cumulative counts,
-    ///   or 0 when that is negative. The overflow bucket is the count minus
-    ///   the last cumulative count, or 0.
-    /// - The sum is a gauge value (NULL is NaN). The count is NULL as 0, text
-    ///   through `ParseUint`, a float cut off toward zero, a boolean as 1 or
-    ///   0. When it is lower than the sum of the buckets, the sum of the
-    ///   buckets is the count.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SampleError::Conversion`] when the histogram is dropped: an
-    /// array that is NULL, malformed, of several dimensions or has a NULL
-    /// element, a bound that is NaN, more than [`MAX_BOUNDS`] elements in the
-    /// bounds array, an element that is not a number, a sum or count that
-    /// cannot be converted, a count that is NaN, infinite, negative or above
-    /// 2^64 - 1, buckets that add up to more than 2^64 - 1, or a column of it
-    /// that the result or the row lacks.
+    /// The histogram of a row.
     pub fn value(&self, row: &[Value<'_>]) -> Result<HistogramValue, SampleError> {
         assemble(self.parts(row)?)
     }
 
-    /// Whether the row has a histogram, for a caller that needs no value. The
-    /// arrays are read, but as a rule nothing is sorted, merged or kept.
-    ///
-    /// # Errors
-    ///
-    /// As [`value`](Self::value).
+    /// Whether the row has a histogram, for a caller that needs no value.
     pub fn check(&self, row: &[Value<'_>]) -> Result<(), SampleError> {
         let parts = self.parts(row)?;
         if parts.surely_fits() {
@@ -275,10 +234,8 @@ fn read_bounds(text: &str) -> Result<Vec<f64>, SampleError> {
     Ok(out)
 }
 
-/// `Int64Array.Scan` (`ParseInt` in base 10), keeping the first `keep`
-/// elements, with a negative one as 0. Every element is read, so that one that
-/// is no number drops the histogram as in CNPG, but the memory held is that
-/// of the bounds.
+/// Every element is read, so that one that is no number drops the histogram
+/// as in CNPG, but only the first `keep` are held.
 fn read_counts(text: &str, keep: usize) -> Result<Vec<u64>, SampleError> {
     let mut out = Vec::with_capacity(keep);
     scan(text, usize::MAX, |e| {
@@ -314,7 +271,6 @@ fn to_count(v: &Value<'_>) -> Result<u64, SampleError> {
     }
 }
 
-/// A float cut off toward zero, when that is a `u64`.
 fn float_count(f: f64) -> Result<u64, SampleError> {
     /// 2^64, the first float that is no `u64`.
     const LIMIT: f64 = 18_446_744_073_709_551_616.0;

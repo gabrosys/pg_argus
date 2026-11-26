@@ -1,28 +1,5 @@
-//! Host name lookups in a child process (design section 9.1).
-//!
-//! [`Getent`] runs `getent ahosts <host>` and reads its answer. Every wait
-//! for the child goes through [`Wait`] and has an end, so a child that hangs
-//! cannot hold up a shutdown (S3): the child is killed with SIGKILL, and one
-//! that cannot be reaped within 100 ms is left for a later lookup.
-//!
-//! The child must not outlive its parent by accident. A postmaster that is
-//! PID 1 adopts an orphan and treats an end with anything but 0 or 1 as a
-//! crash (S1), which is why [`Options::postmaster_is_init`] refuses every
-//! lookup, and why the PID of the child is kept where the exit callback finds
-//! it ([`kill_and_reap`]).
-//!
-//! `std::process::Command` starts the child with `posix_spawn`, which shares
-//! no page of the parent's memory with the running program. It forks instead
-//! when a user, a group, groups, a root directory or a `pre_exec` hook is
-//! set; when `PATH` is set while the program's name has no `/`; when a
-//! working directory is set and the C library has no
-//! `posix_spawn_file_actions_addchdir_np`; when `setsid` is set outside glibc
-//! (glibc has `POSIX_SPAWN_SETSID`); when `create_pidfd` is set and the
-//! kernel or library cannot return a pidfd from `posix_spawn`; and on glibc
-//! older than 2.24 or of unknown version. A process group never forks. It
-//! also forks where `posix_spawn` is not supported (Rust 1.99.1,
-//! `library/std/src/sys/process/unix/unix.rs`, `Command::posix_spawn`). None
-//! of these is set here, and the program is an absolute path.
+//! Host name lookups in a child process (design section 9.1). `Command` uses
+//! `posix_spawn` unless a setting this module never uses makes it fork.
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -47,17 +24,11 @@ use super::lookup::{HostName, Lookup, LookupError, parse_getent};
 use super::wait::{Interest, Interrupt, Wait, Woken};
 use crate::clock::Mono;
 
-/// Where `getent` is looked for.
 const EXECUTABLES: [&str; 2] = ["/usr/bin/getent", "/bin/getent"];
-/// The variables of the environment that the child gets.
 const RESOLVER_VARS: [&str; 2] = ["RES_OPTIONS", "LOCALDOMAIN"];
-/// The most bytes of output that are read.
 const MAX_OUTPUT: usize = 64 * 1024;
-/// How long one wait for the child's end is.
 const REAP_STEP: Duration = Duration::from_millis(10);
-/// How long a killed child is waited for.
 const REAP_LIMIT: Duration = Duration::from_millis(100);
-/// How long the exit callback sleeps between two looks at the child.
 const EXIT_STEP: Duration = Duration::from_millis(1);
 
 /// What a [`Getent`] needs from its caller.
@@ -68,25 +39,17 @@ pub struct Options {
     pub executables: Vec<PathBuf>,
     /// Whether the postmaster is PID 1. No lookup starts then.
     pub postmaster_is_init: bool,
-    /// The server's environment, of which only `LOCALDOMAIN` and
-    /// `RES_OPTIONS` matter: the child gets these and nothing else; without
-    /// `RES_OPTIONS` it gets `timeout:1 attempts:2`. [`Options::new`] keeps
-    /// only these two, and `Debug` shows names only, since an environment
+    /// The server's environment. `Debug` shows names only, since an environment
     /// holds secrets (`PGPASSWORD`, the headers of the exporter).
     pub env: Vec<(OsString, OsString)>,
-    /// The PID of the child that is not reaped yet, else 0. It belongs to
-    /// this process (not to shared memory) and to one [`Getent`] at a time,
-    /// and it is the only record of the child: a new [`Getent`] with the same
-    /// slot takes over a child that an earlier one had to leave.
+    /// The PID of the child not reaped yet, else 0: the only record of the child,
+    /// so a new [`Getent`] with the same slot takes over a child left before.
     pub pid: &'static AtomicI32,
-    /// Runs before each start of a child. An error fails the lookup with its
-    /// text, and no child starts. The exporter sets close-on-exec on every
-    /// descriptor above 2 here (design section 9.1); [`Options::new`] does
-    /// nothing.
+    /// Runs before each start of a child; an error fails the lookup with its
+    /// text, and no child starts.
     pub before_spawn: fn() -> Result<(), String>,
 }
 
-/// The [`Options::before_spawn`] of [`Options::new`]: nothing to prepare.
 fn nothing_to_prepare() -> Result<(), String> {
     Ok(())
 }
@@ -117,7 +80,6 @@ impl Options {
 }
 
 impl fmt::Debug for Options {
-    /// Names the variables of the environment and not their values.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let names: Vec<&OsStr> = self.env.iter().map(|(k, _)| k.as_os_str()).collect();
         f.debug_struct("Options")
@@ -129,12 +91,9 @@ impl fmt::Debug for Options {
     }
 }
 
-/// What a look at a child found.
 #[derive(Debug, Clone, Copy)]
 enum Reap {
-    /// It has not ended.
     Running,
-    /// It ended, and this look reaped it.
     Ended(WaitStatus),
     /// There is no such child (`ECHILD`): something else reaped it.
     Gone,
@@ -154,16 +113,14 @@ fn reap(pid: Pid) -> Reap {
     }
 }
 
-/// The PID of a slot's value when it can be a child of this process. 0 is an
-/// empty slot, `kill` takes it and negative values for process groups, and 1
-/// is init.
+/// 0 is an empty slot, `kill` takes negative values for process groups, and
+/// 1 is init.
 fn child_pid(raw: i32) -> Option<Pid> {
     if raw > 1 { Pid::from_raw(raw) } else { None }
 }
 
-/// Looks at the child and clears its PID from the slot once it is reaped. No
-/// callback can run between the two: nothing in between allocates, waits or
-/// raises an error.
+/// No callback can run between the look and the clear: nothing in between
+/// allocates, waits or raises an error.
 fn poll(slot: &AtomicI32, pid: Pid, reap: ReapFn) -> Reap {
     let found = reap(pid);
     if !matches!(found, Reap::Running) {
@@ -186,19 +143,8 @@ fn kill(slot: &AtomicI32, pid: Pid, reap: ReapFn) -> Reap {
     found
 }
 
-/// Kills the child in `pid`, if there is one, and reaps it, taking at most
-/// `limit` (100 ms in the exit callback of design section 9.1).
-///
-/// It is made for `on_proc_exit`: it does not wait on the latch, because the
-/// process is already exiting, and sleeps between `WNOHANG` looks at the
-/// child with [`std::thread::sleep`]. This is the only place where that is
-/// allowed. It allocates nothing and takes no lock, so it also works after a
-/// failed allocation and while a lookup is in progress.
-///
-/// The slot is emptied before the signal, so that a second call cannot signal
-/// a PID that is reaped already. It holds the PID again at the end when the
-/// child could not be reaped. Values that cannot be a child (0, 1 and
-/// negative ones) are never signalled.
+/// Kills and reaps the child in `pid`, taking at most `limit`. Made for
+/// `on_proc_exit`: it sleeps instead of waiting on the latch, and allocates nothing.
 pub fn kill_and_reap(pid: &AtomicI32, limit: Duration) {
     kill_and_reap_by(pid, limit, reap);
 }
@@ -270,9 +216,8 @@ impl Drop for Running<'_> {
     }
 }
 
-/// The soft core limit of this process, lowered to 0 and restored when this
-/// is dropped. The child inherits it, so that a SIGQUIT to the process group
-/// leaves no core file of `getent`.
+/// The soft core limit, lowered to 0 until dropped: the child inherits it, so
+/// a SIGQUIT to the process group leaves no core file of `getent`.
 struct CoreLimit(Option<Rlimit>);
 
 impl CoreLimit {
@@ -303,28 +248,8 @@ impl Drop for CoreLimit {
     }
 }
 
-/// Looks host names up with `getent ahosts` in a child process.
-///
-/// A lookup takes its limit, plus at most 100 ms to reap a child that it
-/// killed, and a shutdown ends it within those 100 ms. One exception is the
-/// start of the child: `posix_spawn` suspends the caller until the program
-/// runs, which storage that does not answer can delay (design S3).
-///
-/// - Exit status 0 with at least one address succeeds. Status 2 is
-///   [`LookupError::NotFound`]; glibc's `getent` exits with it also when the
-///   name server does not answer before its own limit. Any other end, output above 64 KiB and output
-///   without an address are [`LookupError::Failed`].
-/// - At the limit the child is killed and the result is
-///   [`LookupError::Timeout`], whatever it wrote before.
-/// - A child that cannot be reaped keeps its PID in [`Options::pid`]. Each
-///   later lookup tries to reap it and fails while that does not succeed.
-/// - Without a `getent`, and when the postmaster is PID 1, the result is
-///   [`LookupError::Unavailable`].
-///
-/// SIGCHLD must have its default action, as in a background worker: with
-/// SIGCHLD ignored the kernel reaps the child and its status is lost.
-///
-/// Dropping it kills a child that is left and does not wait for it.
+/// Looks host names up with `getent ahosts` in a child process. SIGCHLD must
+/// have its default action: ignored, the kernel reaps the child and its status is lost.
 #[derive(Debug)]
 pub struct Getent<W: Wait> {
     wait: W,
@@ -372,7 +297,6 @@ impl<W: Wait> Getent<W> {
         !matches!(kill(self.slot, pid, self.reap), Reap::Running)
     }
 
-    /// Starts `getent` and records its PID.
     fn spawn(
         &self,
         executable: &Path,
@@ -395,14 +319,8 @@ impl<W: Wait> Getent<W> {
         let mut child = command
             .spawn()
             .map_err(|e| failed(format_args!("could not start the process: {e}")))?;
-        // Between the clone in `spawn` and this store the exit callback does
-        // not know the child. That is acceptable: the callback runs in this
-        // thread, from an ERROR or FATAL, a failed allocation or a wait, and
-        // between the two there is none of these. std only frees memory and
-        // closes descriptors there, and PostgreSQL's handler of SIGTERM sets
-        // a flag and the latch. A SIGKILL or SIGQUIT, which end the process
-        // at once, run no callback at any time, so the child can outlive the
-        // exporter then.
+        // Until this store the exit callback does not know the child; nothing in
+        // between raises, allocates or waits, so no callback runs there.
         let pid = Pid::from_child(&child);
         self.slot
             .store(pid.as_raw_nonzero().get(), Ordering::SeqCst);
@@ -433,7 +351,6 @@ impl<W: Wait> Getent<W> {
         }
     }
 
-    /// Reads the output to its end.
     fn read(&self, stdout: &mut ChildStdout, deadline: Mono) -> Result<Vec<u8>, LookupError> {
         let mut out = Vec::new();
         let mut buffer = [0_u8; 8192];
@@ -507,7 +424,6 @@ impl<W: Wait> Getent<W> {
         }
     }
 
-    /// The lookup between the start and the end of its child.
     fn run(
         &self,
         executable: &Path,
@@ -587,9 +503,8 @@ impl<W: Wait> Drop for Getent<W> {
     }
 }
 
-/// `LOCALDOMAIN` and `RES_OPTIONS` of `env`. glibc waits 5 s for each name
-/// server; without `RES_OPTIONS` the child waits for 1 s, so that a dead first
-/// server leaves time for the next.
+/// glibc waits 5 s for each name server; without `RES_OPTIONS` the child
+/// waits 1 s, so that a dead first server leaves time for the next.
 fn child_environment(env: &[(OsString, OsString)]) -> Vec<(&'static str, OsString)> {
     // The first value counts, as in getenv.
     let get = |name: &str| {
@@ -646,7 +561,6 @@ mod tests {
     thread_local! {
         /// Whether children look as if they did not end.
         static STUCK: Cell<bool> = const { Cell::new(false) };
-        /// How many looks there were.
         static LOOKS: Cell<u32> = const { Cell::new(0) };
         /// The look that requests a shutdown, and of which wait.
         static SHUTDOWN_AT: RefCell<Option<(u32, Arc<TestWait>)>> = const { RefCell::new(None) };
@@ -705,7 +619,6 @@ mod tests {
     }
 
     impl Asked {
-        /// The sum since the last call.
         fn take(&self) -> Duration {
             std::mem::take(&mut *self.sum.lock().unwrap())
         }
@@ -868,9 +781,8 @@ mod tests {
             assert!(took >= REAP_LIMIT, "{took:?}");
             assert!(took < within(Duration::from_secs(1)), "{took:?}");
             best = best.min(took);
-            // Each sleep takes at least what it is asked to: one look for each
-            // step of the limit, the first, the one after what was left of it
-            // and the one at its end, on a machine of any speed.
+            // Each sleep takes at least what it is asked to, so this bound holds on a
+            // machine of any speed.
             let most = REAP_LIMIT.as_millis() / EXIT_STEP.as_millis() + 3;
             let looks = LOOKS.get() - looks;
             assert!(u128::from(looks) <= most, "{looks}");
