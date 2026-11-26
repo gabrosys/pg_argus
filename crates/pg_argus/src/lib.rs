@@ -38,6 +38,7 @@ pub extern "C-unwind" fn _PG_init() {
 
 /// Registers the static background workers.
 pub(crate) fn register_workers() {
+    launcher::register_launcher();
     // A build with the test hooks registers the exporter only when a test
     // asks for it.
     #[cfg(feature = "test-hooks")]

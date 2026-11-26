@@ -68,6 +68,13 @@ impl std::fmt::Debug for State {
 fn server() -> Server {
     let server = Server::start(&Options::default());
     server.psql(FUNCTIONS).expect("create the functions");
+    // The launcher of the extension publishes itself first, so that the test
+    // launcher's publication is the last one.
+    wait_until("the launcher of the extension runs", || {
+        server
+            .worker_pid("pg_argus launcher")
+            .is_some_and(|pid| state(&server).pid("launcher_pid") == pid)
+    });
     server
 }
 
@@ -107,8 +114,11 @@ fn start(server: &Server, function: &str, name: &str, restart: i32) {
 }
 
 fn start_launcher(server: &Server, restart: i32) {
+    let before = state(server).n("launcher_starts");
     start(server, "pg_argus_test_launcher_main", LAUNCHER, restart);
-    wait_state(server, "the launcher runs", |s| s.n("launcher_pid") != 0);
+    wait_state(server, "the launcher runs", |s| {
+        s.n("launcher_starts") == before + 1 && s.n("launcher_pid") != 0
+    });
 }
 
 fn start_exporter(server: &Server) -> State {

@@ -6,6 +6,7 @@
 
 pub(crate) mod exporter;
 pub(crate) mod handoff;
+pub(crate) mod launcher;
 
 use std::alloc::{Layout, alloc, dealloc};
 use std::ffi::c_void;
