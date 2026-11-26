@@ -316,6 +316,9 @@ impl Server {
         if !found.is_empty() {
             return Some(format!("a process crashed:\n{}", found.join("\n")));
         }
+        if let Some(why) = hidden_change(&log) {
+            return Some(format!("a setting hid the log for a while: {why}"));
+        }
         if self.state == State::Running && !self.postmaster_alive() {
             return Some(format!("the postmaster ended by itself\n{log}"));
         }
@@ -369,22 +372,21 @@ impl Server {
             let found = crash_lines(&log);
             (!found.is_empty()).then(|| format!("a process crashed:\n{}", found.join("\n")))
         };
-        let left = format!("a process of {} is left\n{report}", self.data().display());
+        let failed = format!("the end of {} failed\n{report}", self.data().display());
+        let kept = format!("files of the server: {}", self.base.display());
         if std::thread::panicking() {
             if !ended {
-                eprintln!("{left}");
+                eprintln!("{failed}");
             }
-            eprintln!("log of the server: {}", self.base.join("log").display());
+            eprintln!("{kept}");
             return report;
         }
         if let Some(found) = before.or(after) {
-            panic!(
-                "{found}\nlog of the server: {}",
-                self.base.join("log").display()
-            );
+            panic!("{found}\n{kept}");
         }
+        // The files of the end stay for a failure: stop, single, log.
+        assert!(ended, "{failed}{kept}");
         let _ = fs::remove_dir_all(&self.base);
-        assert!(ended, "{left}");
         report
     }
 
@@ -468,6 +470,14 @@ fn setting(line: &str) -> Option<(String, String)> {
 /// Why a configuration line hides crash lines from the log file that
 /// `assert_no_crash_restart` reads, None if it does not.
 ///
+/// A test of the server logs of section 11.1 (`logging_collector`, `jsonlog`)
+/// is refused here: it needs a reader of `data/log` that keeps the crash
+/// check, which does not exist yet.
+///
+/// `include`, `include_if_exists` and `include_dir` are refused, because the
+/// check does not follow them. `lc_messages` other than C translates the
+/// lines where the server has NLS (the PGDG builds of the arm64 job).
+///
 /// The check reads the standard error of the postmaster, in `log`. A
 /// collector or another destination sends the lines elsewhere. The crash lines
 /// are at level LOG, which `fatal` and `panic` hide, and `log` hides ERROR
@@ -484,9 +494,42 @@ pub fn hides_crashes(line: &str) -> Option<String> {
         "log_destination" => value != "stderr",
         "log_min_messages" => !LEVELS.contains(&value.as_str()),
         "log_line_prefix" => value != "%b [%p]",
+        "include" | "include_if_exists" | "include_dir" => true,
+        "lc_messages" => !matches!(value.as_str(), "c" | "posix"),
         _ => false,
     };
     hides.then(|| format!("{name} = '{value}'"))
+}
+
+/// A setting that hid the log and was set back: on a reload the postmaster
+/// logs `parameter "N" changed to "V"` at LOG after it applied V (guc.c,
+/// `ProcessConfigFileInternal`, 18 and 19), so the change to a value that
+/// hides is not in the log, and the change back is. A change back to the value
+/// that the log already shows means a change in between that it does not show.
+/// A hidden change followed by a visible change to another value is not
+/// found; the configuration files still are, by `assert_no_crash_restart`.
+pub fn hidden_change(log: &str) -> Option<String> {
+    let mut shown = [
+        ("log_min_messages", String::from("warning")),
+        ("log_destination", String::from("stderr")),
+        ("lc_messages", String::from("c")),
+    ];
+    for line in log.lines() {
+        let Some((_, change)) = line.split_once("parameter \"") else {
+            continue;
+        };
+        let Some((name, value)) = change.split_once("\" changed to \"") else {
+            continue;
+        };
+        let value = value.trim_end().trim_end_matches('"').to_lowercase();
+        if let Some((_, last)) = shown.iter_mut().find(|(known, _)| *known == name) {
+            if *last == value {
+                return Some(line.to_owned());
+            }
+            *last = value;
+        }
+    }
+    None
 }
 
 /// The lines of a server log that show a crash, or an exit code that the
@@ -674,8 +717,14 @@ fsync = {}
     append(&base.join("data/postgresql.conf"), &conf);
 }
 
-/// Appends to a file.
+/// Appends to a file. A line that hides crashes is refused, as in
+/// `Options::conf`.
 pub fn append(path: &Path, text: &str) {
+    for line in text.lines() {
+        if let Some(why) = hides_crashes(line) {
+            panic!("the line \"{line}\" hides crashes from the log: {why}");
+        }
+    }
     fs::OpenOptions::new()
         .append(true)
         .open(path)

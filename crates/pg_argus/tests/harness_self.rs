@@ -285,6 +285,15 @@ fn a_process_is_found_by_its_title() {
 }
 
 #[test]
+fn append_refuses_a_line_that_hides_crashes() {
+    let server = Server::start(&Options::default());
+    let conf = server.data().join("postgresql.conf");
+    let found = panic_of(|| harness::append(&conf, "work_mem = 5MB\nlogging_collector = on\n"));
+    assert!(found.expect("a refusal").contains("hides crashes"));
+    assert!(!fs::read_to_string(conf).unwrap().contains("work_mem = 5MB"));
+}
+
+#[test]
 fn a_signal_reaches_the_postmaster() {
     let mut server = Server::start(&Options::default());
     harness::append(&server.data().join("postgresql.conf"), "work_mem = 5MB\n");
@@ -376,6 +385,15 @@ fn a_killed_postmaster_leaves_nothing() {
     assert!(!any_runs_in(&data));
 }
 
+/// The seconds of the failed fast stop in a report of the supervisor, and the
+/// report after them.
+fn fast_stop<'a>(report: &'a str, data: &Path) -> (u64, &'a str) {
+    let head = format!("the fast stop of {} failed after ", data.display());
+    let rest = report.strip_prefix(&head).expect(report);
+    let (seconds, rest) = rest.split_once(" s, ").expect(report);
+    (seconds.parse().expect(report), rest)
+}
+
 #[test]
 fn drop_stops_a_server_that_refuses_the_fast_stop() {
     let server = Server::start(&Options {
@@ -390,12 +408,11 @@ fn drop_stops_a_server_that_refuses_the_fast_stop() {
     let report = server.close();
     let elapsed = start.elapsed();
     assert!(elapsed >= Duration::from_secs(2), "{elapsed:?}");
-    // The immediate stop ended it, not the SIGKILL that follows.
-    let path = format!(
-        "the fast stop of {} failed, immediate stop\n",
-        data.display()
-    );
-    assert_eq!(report, path);
+    // The immediate stop ended it, nothing after it did, and the fast stop
+    // kept its limit of 2 s: with the default of 30 s it would take 30 s.
+    let (fast, rest) = fast_stop(&report, &data);
+    assert!(fast < 30, "{report}");
+    assert_eq!(rest, "immediate stop\n");
     assert!(!any_runs_in(&data));
     assert!(!data.exists());
 }
@@ -409,11 +426,13 @@ fn drop_ends_a_server_that_refuses_every_stop() {
     let data = server.data();
     kill(server.postmaster(), SIGSTOP);
     let report = server.close();
+    let (fast, rest) = fast_stop(&report, &data);
+    assert!(fast < 30, "{report}");
     let path = format!(
-        "the fast stop of {0} failed, immediate stop\nthe immediate stop of {0} failed, SIGKILL\nthe postmaster of {0} left its shared memory, single-user clean-up\n",
+        "immediate stop\nthe immediate stop of {0} failed, SIGKILL\nthe postmaster of {0} left its shared memory, single-user clean-up\n",
         data.display()
     );
-    assert_eq!(report, path);
+    assert_eq!(rest, path);
     assert!(!any_runs_in(&data));
     assert!(!data.exists());
 }
@@ -519,13 +538,19 @@ fn a_wrong_library_is_refused() {
 }
 
 /// Each setting that would take the crash lines out of the log file.
-const QUIET: [&str; 6] = [
+const QUIET: [&str; 12] = [
     "logging_collector = on",
     "log_destination = jsonlog",
     "log_min_messages = fatal",
     "log_line_prefix = ''",
     "log_min_messages = log",
     "log_min_messages = 'warning, postmaster:fatal'",
+    "include 'quiet.conf'",
+    "include_if_exists = 'quiet.conf'",
+    "include_dir 'conf.d'",
+    "lc_messages = 'de_DE.UTF-8'",
+    "LC_MESSAGES = de_DE",
+    "log_destination = 'stderr,syslog'",
 ];
 
 #[test]
@@ -540,6 +565,8 @@ fn hides_crashes_reads_the_line() {
         "logging_collector = off",
         "#logging_collector = on",
         "log_line_prefix = '%b [%p] '",
+        "lc_messages = 'C'",
+        "lc_messages = posix",
         "work_mem = 5MB",
         "",
     ] {
@@ -558,12 +585,10 @@ fn a_setting_that_hides_crashes_is_refused() {
 #[cfg(feature = "test-hooks")]
 #[test]
 fn a_crash_after_a_reload_to_a_quiet_log_is_found() {
-    let mut server = Server::start(&Options::default());
-    harness::append(
-        &server.data().join("postgresql.conf"),
-        "log_min_messages = fatal\n",
-    );
-    server.kill_postmaster(SIGHUP);
+    let server = Server::start(&Options::default());
+    // Past `append`, which refuses the line.
+    let auto = "ALTER SYSTEM SET log_min_messages = fatal; SELECT pg_reload_conf()";
+    server.psql(auto).unwrap();
     wait_until("the reload", || {
         server.psql("SHOW log_min_messages").as_deref() == Ok("fatal")
     });
@@ -583,8 +608,10 @@ fn a_crash_after_a_reload_to_a_quiet_log_is_found() {
 #[cfg(feature = "test-hooks")]
 #[test]
 fn a_crash_fails_the_drop() {
+    let mut base = PathBuf::new();
     let found = panic_of(|| {
         let server = Server::start(&Options::default());
+        base = server.data().parent().unwrap().to_owned();
         harness::start_worker(&server, "pg_argus_test_abort_main");
         wait_log(&server, "terminating any other active server processes");
         drop(server);
@@ -592,12 +619,119 @@ fn a_crash_fails_the_drop() {
     .expect("a failure of the drop");
     assert!(found.starts_with("a process crashed"), "{found}");
     assert!(found.contains("was terminated by signal 6"), "{found}");
+    // Kept for a failing test, which this one is not.
+    fs::remove_dir_all(base).unwrap();
+}
+
+/// The crash happens during the fast stop of the drop, after every check
+/// that runs before it.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_crash_during_the_stop_fails_the_drop() {
+    let name = "pg_argus_test_abort_at_exit_main";
+    let mut base = PathBuf::new();
+    let found = panic_of(|| {
+        let server = Server::start(&Options::default());
+        base = server.data().parent().unwrap().to_owned();
+        harness::start_worker(&server, name);
+        wait_until("the worker runs", || server.worker_pid(name).is_some());
+        server.assert_no_crash_restart();
+        drop(server);
+    })
+    .expect("a failure of the drop");
+    assert!(found.starts_with("a process crashed"), "{found}");
+    let worker = format!(r#"background worker "{name}" (PID "#);
+    assert!(found.contains(&worker), "{found}");
+    assert!(found.contains("was terminated by signal 6"), "{found}");
+    fs::remove_dir_all(base).unwrap();
+}
+
+/// A setting that hid the crash, set back before the end, still shows: the
+/// postmaster logs the change back.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_crash_hidden_by_a_setting_that_was_reset_fails_the_drop() {
+    let mut base = PathBuf::new();
+    let found = panic_of(|| {
+        let mut server = Server::start(&Options::default());
+        base = server.data().parent().unwrap().to_owned();
+        let auto = "ALTER SYSTEM SET log_min_messages = fatal; SELECT pg_reload_conf()";
+        server.psql(auto).unwrap();
+        wait_until("the reload", || {
+            server.psql("SHOW log_min_messages").as_deref() == Ok("fatal")
+        });
+        let checkpointer = server.worker_pid("checkpointer");
+        harness::start_worker(&server, "pg_argus_test_abort_main");
+        wait_until("a crash restart", || {
+            let now = server.worker_pid("checkpointer");
+            now.is_some() && now != checkpointer
+        });
+        // The new checkpointer comes before the end of crash recovery.
+        wait_until("the server is back", || server.psql("SELECT 1").is_ok());
+        server.psql("ALTER SYSTEM RESET log_min_messages").unwrap();
+        server.kill_postmaster(SIGHUP);
+        wait_until("the reload back", || {
+            server.psql("SHOW log_min_messages").as_deref() == Ok("warning")
+        });
+        assert!(crash_lines(&server.log()).is_empty(), "the log has no line");
+        drop(server);
+    })
+    .expect("a failure of the drop");
+    assert!(found.contains("log_min_messages"), "{found}");
+    fs::remove_dir_all(base).unwrap();
+}
+
+/// The clean-up of a killed postmaster fails when the single-user start does,
+/// also when it removes its PID file on the way out.
+#[test]
+fn a_failed_clean_up_fails_the_drop() {
+    let mut server = Server::start(&Options::default());
+    let data = server.data();
+    let base = data.parent().unwrap().to_owned();
+    let pid_file = fs::read_to_string(data.join("postmaster.pid")).unwrap();
+    let shmid = pid_file
+        .lines()
+        .nth(6)
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .to_owned();
+    server.kill_postmaster(SIGKILL);
+    let segments = server.known_segments();
+    // Single-user mode takes the lock file, and then fails with FATAL before
+    // it removes the segments: "too many server processes configured"
+    // (InitializeMaxBackends). FATAL removes the lock file on the way out.
+    harness::append(&data.join("postgresql.conf"), "max_connections = 262143\n");
+    let found = panic_of(|| drop(server)).expect("a failure of the drop");
+    let failed = format!("the end of {} failed", data.display());
+    assert!(found.starts_with(&failed), "{found}");
+    assert!(found.contains("the single-user clean-up of "), "{found}");
+    assert!(
+        found.contains("too many server processes configured"),
+        "{found}"
+    );
+    assert!(
+        base.join("single").exists(),
+        "the files of the end are kept"
+    );
+    // What the clean-up did not remove.
+    for segment in segments.iter().filter(|segment| segment.exists()) {
+        fs::remove_file(segment).unwrap();
+    }
+    if sysv_segment_exists(&shmid) {
+        let removed = Command::new("ipcrm").args(["-m", &shmid]).status().unwrap();
+        assert!(removed.success());
+    }
+    fs::remove_dir_all(base).unwrap();
 }
 
 #[test]
 fn a_postmaster_that_ends_by_itself_fails_the_drop() {
+    let mut base = PathBuf::new();
     let found = panic_of(|| {
         let server = Server::start(&Options::default());
+        base = server.data().parent().unwrap().to_owned();
         kill(server.postmaster(), SIGTERM);
         wait_until("the postmaster ends", || !server.postmaster_alive());
         drop(server);
@@ -607,4 +741,5 @@ fn a_postmaster_that_ends_by_itself_fails_the_drop() {
         found.starts_with("the postmaster ended by itself"),
         "{found}"
     );
+    fs::remove_dir_all(base).unwrap();
 }

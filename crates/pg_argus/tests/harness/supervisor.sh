@@ -38,8 +38,9 @@ stop() { # MODE SECONDS
 echo "$?"
 while read -r _; do :; done
 
+start=$(date +%s)
 if running && ! stop fast "$limit"; then
-    say "the fast stop of $data failed, immediate stop"
+    say "the fast stop of $data failed after $(($(date +%s) - start)) s, immediate stop"
     if running && ! stop immediate 15; then
         say "the immediate stop of $data failed, SIGKILL"
     fi
@@ -58,15 +59,18 @@ while [ -n "$(pids)" ] && [ "$tries" -lt 100 ]; do
 done
 # A postmaster that was killed left its shared memory. The next start of the
 # cluster removes it, and single-user mode is a start without a port.
-# It refuses when the PID of the file belongs to another process now, and then
-# the segments stay: a failure.
+# It fails when the PID of the file belongs to another process now, and with
+# FATAL between its lock file and the removal of the segments, which removes
+# the lock file on the way out: the status tells both. A backend that ignores
+# SIGTERM gets SIGKILL 10 s later.
 failed=0
 if [ -e "$data/postmaster.pid" ]; then
     say "the postmaster of $data left its shared memory, single-user clean-up"
-    timeout 60 "$bin/postgres" --single -D "$data" -c shared_preload_libraries= postgres \
-        </dev/null >>"$base/single" 2>&1
-    if [ -e "$data/postmaster.pid" ]; then
-        say "the clean-up of $data failed: $(tail -n 3 "$base/single")"
+    timeout -k 10 60 "$bin/postgres" --single -D "$data" -c shared_preload_libraries= \
+        postgres </dev/null >>"$base/single" 2>&1
+    status=$?
+    if [ "$status" -ne 0 ] || [ -e "$data/postmaster.pid" ]; then
+        say "the single-user clean-up of $data failed (status $status): $(tail -n 3 "$base/single")"
         failed=1
     fi
 fi

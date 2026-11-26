@@ -462,24 +462,28 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$PGRX_HOME"
+          # Every command runs, also after a failure of another, as
+          # --no-fail-fast does within one test run; the step fails at the end.
           failed=0
+          check() {
+            "$@" || { failed=$((failed + 1)); echo "::error::failed: $*"; }
+          }
           for major in 18 19; do
             config=PG${major}_CONFIG
             export PGRX_PG_CONFIG_PATH=${!config}
             # Separate, so that the bindings of one major are never reused.
             export CARGO_TARGET_DIR=$PWD/target/pg$major
             build=(-p pg_argus --locked --features "pg$major,test-hooks")
-            cargo clippy -p pg_argus --all-targets --locked --features "pg$major" -- -D warnings
-            cargo clippy "${build[@]}" --all-targets -- -D warnings
-            cargo doc "${build[@]}" --no-deps
-            cargo pgrx package -p pg_argus --pg-config "$PGRX_PG_CONFIG_PATH" --no-default-features \
+            check cargo clippy -p pg_argus --all-targets --locked --features "pg$major" -- -D warnings
+            check cargo clippy "${build[@]}" --all-targets -- -D warnings
+            check cargo doc "${build[@]}" --no-deps
+            check cargo pgrx package -p pg_argus --pg-config "$PGRX_PG_CONFIG_PATH" --no-default-features \
               --features "pg$major" --out-dir "$CARGO_TARGET_DIR/package" --cargo=--locked
             # The tests start servers with the library of their own profile,
             # and with the package for those that are ignored without it.
             export PG_ARGUS_PG_CONFIG=$PGRX_PG_CONFIG_PATH PG_ARGUS_PACKAGE=$CARGO_TARGET_DIR/package
-            # Every run, also after a failure, as --no-fail-fast within one.
-            cargo test "${build[@]}" --no-fail-fast -- --include-ignored || failed=$((failed + 1))
-            cargo test "${build[@]}" --no-fail-fast --release -- --include-ignored || failed=$((failed + 1))
+            check cargo test "${build[@]}" --no-fail-fast -- --include-ignored
+            check cargo test "${build[@]}" --no-fail-fast --release -- --include-ignored
           done
-          git diff --exit-code -- Cargo.lock
-          [[ $failed -eq 0 ]] || { echo "::error::$failed test runs failed"; exit 1; }
+          check git diff --exit-code -- Cargo.lock
+          [[ $failed -eq 0 ]] || { echo "::error::$failed commands failed"; exit 1; }

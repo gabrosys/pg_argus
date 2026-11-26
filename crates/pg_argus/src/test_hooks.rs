@@ -115,6 +115,43 @@ pub extern "C-unwind" fn pg_argus_test_exit_main(_arg: pg_sys::Datum) {
     unsafe { pg_sys::proc_exit(3) };
 }
 
+/// Control of the crash check of a stop: worker that waits until it is told
+/// to end, and then ends by SIGABRT, from an exit callback.
+#[unsafe(no_mangle)]
+#[pg_guard]
+pub extern "C-unwind" fn pg_argus_test_abort_at_exit_main(_arg: pg_sys::Datum) {
+    // SAFETY: on the single thread of the worker, before it unblocks signals.
+    // The callback has the type of pg_on_exit_callback.
+    unsafe {
+        pg_sys::before_shmem_exit(Some(abort_at_exit), pg_sys::Datum::from(0));
+        pg_sys::BackgroundWorkerUnblockSignals();
+    }
+    loop {
+        // SAFETY: MyLatch is the latch of this process, set before any code
+        // of this library runs. The wait ends on the latch, on a timeout or
+        // with the postmaster; SIGTERM sets the latch.
+        unsafe {
+            pg_sys::WaitLatch(
+                pg_sys::MyLatch,
+                (pg_sys::WL_LATCH_SET | pg_sys::WL_TIMEOUT | pg_sys::WL_EXIT_ON_PM_DEATH)
+                    .cast_signed(),
+                1000,
+                0,
+            );
+            pg_sys::ResetLatch(pg_sys::MyLatch);
+        }
+        // SIGTERM ends the worker with FATAL here on 19, in the handler on 18.
+        check_for_interrupts();
+    }
+}
+
+/// Breaks the rule for exit callbacks on purpose: the crash it makes during
+/// a stop is what the test looks for.
+#[pg_guard]
+unsafe extern "C-unwind" fn abort_at_exit(_code: std::ffi::c_int, _arg: pg_sys::Datum) {
+    std::process::abort();
+}
+
 /// Control of the crash checks: worker that ends by SIGABRT.
 #[unsafe(no_mangle)]
 #[pg_guard]
