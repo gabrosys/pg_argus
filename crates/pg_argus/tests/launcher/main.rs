@@ -1,0 +1,705 @@
+//! The launcher process (design sections 3.1 and 3.2): signals, restart,
+//! shutdown, ProcSignal barriers, the timeout of a planning round, role
+//! membership and the timeouts of the server. Most cases run on a primary
+//! and on a standby, whose launcher is the one under test.
+#![cfg(feature = "test-hooks")]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    missing_docs,
+    reason = "a test reports a failure by panicking"
+)]
+
+#[path = "../harness/mod.rs"]
+mod harness;
+
+use std::collections::HashMap;
+use std::fs;
+use std::thread::{scope, sleep};
+use std::time::{Duration, Instant, SystemTime};
+
+use harness::{Options, Server, State, kill, runs_in, wait_log, wait_until};
+
+const NAME: &str = harness::LAUNCHER;
+const SIGHUP: i32 = 1;
+const SIGINT: i32 = 2;
+
+const FUNCTIONS: &str = "
+CREATE FUNCTION launcher_set(text, bigint) RETURNS bool LANGUAGE c STRICT
+    AS 'pg_argus', 'pg_argus_test_launcher_set_wrapper';
+CREATE FUNCTION launcher_state() RETURNS text LANGUAGE c STRICT
+    AS 'pg_argus', 'pg_argus_test_launcher_state_wrapper';
+CREATE FUNCTION launcher_value(text) RETURNS bigint LANGUAGE c STRICT
+    AS 'pg_argus', 'pg_argus_test_launcher_value_wrapper';
+CREATE FUNCTION start_handoff(text, text, int) RETURNS bool LANGUAGE c STRICT
+    AS 'pg_argus', 'pg_argus_test_start_handoff_worker_wrapper';
+";
+
+// ------------------------------------------------------------------ helpers
+
+fn state(server: &Server) -> State {
+    State::parse(
+        &server
+            .psql("SELECT launcher_state()")
+            .expect("read the state"),
+    )
+}
+
+fn wait_state(server: &Server, what: &str, condition: impl Fn(&State) -> bool) -> State {
+    harness::wait_state(what, || state(server), condition)
+}
+
+fn set(server: &Server, name: &str, value: i64) {
+    assert_eq!(
+        server
+            .psql(&format!("SELECT launcher_set('{name}', {value})"))
+            .as_deref(),
+        Ok("t"),
+        "{name}"
+    );
+}
+
+fn sql(server: &Server, text: &str) -> String {
+    server
+        .psql(text)
+        .unwrap_or_else(|error| panic!("{text}: {error}"))
+}
+
+/// Waits until the launcher runs and has published itself; returns the
+/// state then.
+fn running(server: &Server) -> State {
+    let state = wait_state(server, "the launcher runs", |s| {
+        s.n("starts") >= 1 && s.n("pid") != 0 && s.n("pid") == s.n("block_pid")
+    });
+    wait_until("the launcher has its title", || {
+        server.worker_pid(NAME) == Some(state.pid("pid"))
+    });
+    state
+}
+
+/// A primary, and a standby of it when `standby`. The launcher under test is
+/// the standby's when there is one.
+struct Cluster {
+    primary: Server,
+    standby: Option<Server>,
+}
+
+impl Cluster {
+    fn new(standby: bool, conf: &[&str]) -> Cluster {
+        let opts = Options::conf(conf);
+        let primary = Server::start(&opts);
+        sql(&primary, FUNCTIONS);
+        running(&primary);
+        let standby = standby.then(|| {
+            let standby = primary.standby(&opts);
+            running(&standby);
+            standby
+        });
+        Cluster { primary, standby }
+    }
+
+    /// The server whose launcher is tested.
+    fn target(&self) -> &Server {
+        self.standby.as_ref().unwrap_or(&self.primary)
+    }
+
+    /// Waits until the standby, if any, has replayed what the primary wrote.
+    fn replayed(&self) {
+        if let Some(standby) = &self.standby {
+            let lsn = sql(&self.primary, "SELECT pg_current_wal_insert_lsn()");
+            wait_until("the standby replays", || replayed(standby, &lsn));
+        }
+    }
+}
+
+fn replayed(standby: &Server, lsn: &str) -> bool {
+    sql(
+        standby,
+        &format!("SELECT pg_last_wal_replay_lsn() >= '{lsn}'::pg_lsn"),
+    ) == "t"
+}
+
+/// Two tests of `body`: on a primary and on a standby.
+macro_rules! both {
+    ($name:ident, $body:ident) => {
+        mod $name {
+            #[test]
+            fn primary() {
+                super::$body(false);
+            }
+            #[test]
+            fn standby() {
+                super::$body(true);
+            }
+        }
+    };
+}
+
+// A lock on pg_database, or on an index of pg_authid, makes every new
+// connection wait: each test observes from a session that was open before
+// the lock, in SQL.
+
+/// SQL that waits, at most 120 s, until `condition` is true.
+fn until(condition: &str) -> String {
+    format!(
+        "DO $do$ DECLARE n int := 0; BEGIN
+           WHILE NOT ({condition}) LOOP
+             PERFORM pg_stat_clear_snapshot();
+             PERFORM pg_sleep(0.01);
+             n := n + 1;
+             IF n > 12000 THEN RAISE EXCEPTION 'not in 120 s: %', $c${condition}$c$; END IF;
+           END LOOP;
+         END $do$;\n"
+    )
+}
+
+fn lock_held(oid: u32) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM pg_locks WHERE relation = {oid}
+                 AND mode = 'AccessExclusiveLock' AND granted)"
+    )
+}
+
+fn lock_queued(oid: u32) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM pg_locks WHERE relation = {oid}
+                 AND mode = 'AccessExclusiveLock' AND NOT granted)"
+    )
+}
+
+/// The launcher waits for a heavyweight lock on a relation.
+fn waits_on_lock(pid: i32) -> String {
+    format!("(SELECT wait_event FROM pg_stat_get_activity({pid})) IS NOT DISTINCT FROM 'relation'")
+}
+
+/// SQL that prints `mark:NAME`, so that `marks` finds what follows.
+fn mark(name: &str) -> String {
+    format!("SELECT 'mark:{name}';\n")
+}
+
+/// The output of a script, by mark: the lines after each `mark:` line.
+fn marks(output: &str) -> HashMap<String, Vec<String>> {
+    let mut found: HashMap<String, Vec<String>> = HashMap::new();
+    let mut current = None;
+    for line in output.lines() {
+        if let Some(name) = line.strip_prefix("mark:") {
+            current = Some(name.to_owned());
+            found.entry(name.to_owned()).or_default();
+        } else if let Some(name) = &current {
+            found.get_mut(name).unwrap().push(line.to_owned());
+        }
+    }
+    found
+}
+
+fn parse_state(lines: &[String]) -> State {
+    State::parse(&lines.join("\n"))
+}
+
+/// Runs `observe` on the target while the primary holds the lock that
+/// `lock` takes on the relation `oid`. On a primary one session does both
+/// and the lock goes at its end. On a standby the observer starts first and
+/// waits for the replayed lock, which goes after `seconds` on the primary.
+/// Returns the observer's output.
+fn under_lock(cluster: &Cluster, lock: &str, oid: u32, seconds: u32, observe: &str) -> String {
+    let Some(standby) = &cluster.standby else {
+        return sql(
+            &cluster.primary,
+            &format!("BEGIN; {lock}; {observe} COMMIT;"),
+        );
+    };
+    scope(|s| {
+        let observer = s.spawn(|| {
+            standby.psql(&format!(
+                "SET application_name = 'observer'; {}{observe}",
+                until(&lock_held(oid))
+            ))
+        });
+        wait_until("the observer waits", || {
+            sql(
+                standby,
+                "SELECT count(*) > 0 FROM pg_stat_activity
+                 WHERE application_name = 'observer' AND wait_event = 'PgSleep'",
+            ) == "t"
+        });
+        let holder = s.spawn(|| {
+            cluster
+                .primary
+                // The lock's record sits in a page that nothing else fills
+                // and is sent once flushed: a switch of the segment flushes
+                // it (a flushed logical message does not on 19).
+                .psql(&format!(
+                    "BEGIN; {lock};
+                     SELECT 1 FROM pg_switch_wal();
+                     SELECT pg_sleep({seconds}); COMMIT;"
+                ))
+        });
+        // A holder that failed leaves the observer waiting for a lock that
+        // never comes, until its own limit; both results are reported.
+        let observed = observer.join().unwrap();
+        let held = holder.join().unwrap();
+        let (Ok(output), Ok(_)) = (&observed, &held) else {
+            panic!("observer: {observed:?}; holder: {held:?}");
+        };
+        output.clone()
+    })
+}
+
+/// SQL that follows the wait event of the launcher for `seconds`, and
+/// prints its changes, with their time in ms, after `mark:waits`; then,
+/// after `mark:released`, the time on the launcher's clock, the largest gap
+/// between two wakes so far and the time since the last wake, in us.
+fn sample(pid: i32, seconds: u32) -> String {
+    format!(
+        "DO $do$ DECLARE w text; prev text := ''; acc text := '';
+                         t0 timestamptz := clock_timestamp();
+         BEGIN
+           WHILE clock_timestamp() < t0 + interval '{seconds} s' LOOP
+             PERFORM pg_stat_clear_snapshot();
+             SELECT coalesce(wait_event_type, 'cpu') || '/' || coalesce(wait_event, '')
+               INTO w FROM pg_stat_get_activity({pid});
+             w := coalesce(w, 'gone');
+             IF w <> prev THEN
+               acc := acc || ' ' || round(extract(epoch FROM clock_timestamp() - t0) * 1000)
+                      || ':' || w;
+               prev := w;
+             END IF;
+             PERFORM pg_sleep(0.005);
+           END LOOP;
+           PERFORM set_config('argus_test.waits', acc, false);
+         END $do$;
+         {}SELECT current_setting('argus_test.waits');
+         {}SELECT launcher_value('now');
+         SELECT launcher_value('max_gap_us');
+         SELECT (launcher_value('now') - launcher_value('last_wake')) / 1000;\n",
+        mark("waits"),
+        mark("released"),
+    )
+}
+
+const LOCK_PG_DATABASE: &str = "LOCK TABLE pg_database IN ACCESS EXCLUSIVE MODE";
+const PG_DATABASE: u32 = 1262;
+/// `pg_authid_rolname_index`.
+const ROLNAME_INDEX: u32 = 2676;
+
+/// The first state in which the block no longer has the launcher of
+/// `before`: its exit callback cleared the PID, before the restart 10 s later
+/// publishes another.
+fn cleared(server: &Server, before: &State) -> State {
+    let cleared = wait_state(server, "the PID changes", |s| {
+        s.n("block_pid") != before.n("pid")
+    });
+    assert_eq!(
+        cleared.n("starts"),
+        before.n("starts"),
+        "before the restart: {cleared:?}"
+    );
+    cleared
+}
+
+fn load() -> String {
+    fs::read_to_string("/proc/loadavg").unwrap_or_default()
+}
+
+fn exit_lines(log: &str, pid: i32) -> usize {
+    log.lines()
+        .filter(|line| line.contains(&format!("\"{NAME}\" (PID {pid}) exited with exit code 1")))
+        .count()
+}
+
+/// User and system CPU time of `pid`, in clock ticks (proc(5)).
+fn cpu_ticks(pid: i32) -> u64 {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let fields: Vec<&str> = stat
+        .rsplit_once(')')
+        .unwrap()
+        .1
+        .split_whitespace()
+        .collect();
+    // utime and stime are fields 14 and 15; the state, field 3, is first.
+    fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()
+}
+
+/// SIGINT is in the set of ignored signals of `pid`.
+fn ignores_sigint(pid: i32) -> bool {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let mask = status
+        .lines()
+        .find_map(|line| line.strip_prefix("SigIgn:"))
+        .unwrap()
+        .trim();
+    u64::from_str_radix(mask, 16).unwrap() & (1 << (SIGINT - 1)) != 0
+}
+
+// ------------------------------------------------------------ step 1
+
+both!(a_cancel_leaves_the_launcher, cancel);
+
+fn cancel(standby: bool) {
+    let cluster = Cluster::new(standby, &[]);
+    let server = cluster.target();
+    let before = running(server);
+    let pid = before.pid("pid");
+    assert!(ignores_sigint(pid), "SIGINT is ignored");
+    for _ in 0..2 {
+        assert_eq!(
+            sql(server, &format!("SELECT pg_cancel_backend({pid})")),
+            "t"
+        );
+    }
+    kill(pid, SIGINT);
+    sleep(Duration::from_secs(1));
+    let after = state(server);
+    assert_eq!(after.pid("pid"), pid, "{after:?}");
+    assert_eq!(after.n("starts"), before.n("starts"), "{after:?}");
+    assert_eq!(server.worker_pid(NAME), Some(pid));
+    // It still takes interrupts: a memory-context dump is answered.
+    assert_eq!(
+        sql(
+            server,
+            &format!("SELECT pg_log_backend_memory_contexts({pid})")
+        ),
+        "t"
+    );
+    wait_log(
+        server,
+        &format!("[{pid}] LOG:  logging memory contexts of PID {pid}"),
+    );
+    assert_eq!(exit_lines(&server.log(), pid), 0);
+}
+
+both!(a_terminated_launcher_restarts_after_10_s, terminate);
+
+fn terminate(standby: bool) {
+    let cluster = Cluster::new(standby, &[]);
+    let server = cluster.target();
+    let before = running(server);
+    let pid = before.pid("pid");
+    let data = server.data();
+    let (signalled, gone_at, cleared) = scope(|s| {
+        let watch = s.spawn(|| {
+            let start = Instant::now();
+            while runs_in(pid, &data) && start.elapsed() < Duration::from_secs(150) {
+                sleep(Duration::from_millis(1));
+            }
+            (SystemTime::now(), Instant::now())
+        });
+        let signalled = sql(
+            server,
+            &format!(
+                "SELECT extract(epoch FROM clock_timestamp()) || ' ' || pg_terminate_backend({pid})"
+            ),
+        );
+        let cleared = cleared(server, &before);
+        (signalled, watch.join().unwrap(), cleared)
+    });
+    let (signalled, terminated) = signalled.split_once(' ').unwrap();
+    assert_eq!(terminated, "true");
+    let gone = gone_at
+        .0
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64()
+        - signalled.parse::<f64>().unwrap();
+    let gone = Duration::from_secs_f64(gone.max(0.0));
+    assert_eq!(cleared.n("block_pid"), 0, "{cleared:?}");
+    wait_until("a new launcher", || {
+        server.worker_pid(NAME).is_some_and(|new| new != pid)
+    });
+    // From the end of the old one.
+    let restart = gone_at.1.elapsed();
+    let after = running(server);
+    eprintln!(
+        "terminate: gone after {gone:?}, restarted after {restart:?}, load {}",
+        load()
+    );
+    assert!(gone < Duration::from_secs(1), "{gone:?}");
+    assert!(
+        restart >= Duration::from_secs(9) && restart <= Duration::from_secs(13),
+        "{restart:?}"
+    );
+    assert_eq!(after.n("epoch"), before.n("epoch") + 1, "{after:?}");
+    assert_eq!(after.n("block_epoch"), after.n("epoch"), "{after:?}");
+    assert_ne!(after.pid("pid"), pid);
+    let log = server.log();
+    assert_eq!(exit_lines(&log, pid), 1, "{log}");
+    assert!(
+        log.contains(&format!(
+            "[{pid}] FATAL:  terminating background worker \"{NAME}\" due to administrator command"
+        )),
+        "{log}"
+    );
+}
+
+/// No launcher starts while the server stops (3.1). For smart and fast the
+/// launcher must also exit with code 1. An immediate stop ends every child
+/// with SIGQUIT and hides exit codes, so there only the absence of a second
+/// start is checked: that is the postmaster's rule, which the brief asks to
+/// show for all three modes, not code of the launcher.
+fn shutdown(standby: bool, mode: &str) {
+    let mut cluster = Cluster::new(standby, &[]);
+    let pid = running(cluster.target()).pid("pid");
+    let server = cluster.standby.as_mut().unwrap_or(&mut cluster.primary);
+    let elapsed = server.stop(mode);
+    let log = server.log();
+    eprintln!("{mode} stop in {elapsed:?}, load {}", load());
+    assert_eq!(
+        log.matches("pg_argus test: launcher started").count(),
+        1,
+        "no restart: {log}"
+    );
+    assert!(!runs_in(pid, &server.data()));
+    if mode != "immediate" {
+        assert_eq!(exit_lines(&log, pid), 1, "{log}");
+    }
+}
+
+mod a_shutdown_restarts_nothing {
+    #[test]
+    fn smart_primary() {
+        super::shutdown(false, "smart");
+    }
+    #[test]
+    fn fast_primary() {
+        super::shutdown(false, "fast");
+    }
+    #[test]
+    fn immediate_primary() {
+        super::shutdown(false, "immediate");
+    }
+    #[test]
+    fn smart_standby() {
+        super::shutdown(true, "smart");
+    }
+    #[test]
+    fn fast_standby() {
+        super::shutdown(true, "fast");
+    }
+    #[test]
+    fn immediate_standby() {
+        super::shutdown(true, "immediate");
+    }
+}
+
+both!(sigterm_ends_a_lock_wait, sigterm_in_lock_wait);
+
+fn sigterm_in_lock_wait(standby: bool) {
+    let cluster = Cluster::new(standby, &[]);
+    let server = cluster.target();
+    let pid = running(server).pid("pid");
+    let data = server.data();
+    let (output, gone) = scope(|s| {
+        let watch = s.spawn(|| {
+            let start = Instant::now();
+            while runs_in(pid, &data) && start.elapsed() < Duration::from_secs(150) {
+                sleep(Duration::from_millis(1));
+            }
+            SystemTime::now()
+        });
+        let output = under_lock(
+            &cluster,
+            LOCK_PG_DATABASE,
+            PG_DATABASE,
+            15,
+            &format!(
+                "SELECT launcher_set('probe', 1);
+                 {}{}SELECT extract(epoch FROM clock_timestamp());
+                 SELECT pg_terminate_backend({pid});
+                 {}",
+                until(&waits_on_lock(pid)),
+                mark("signalled"),
+                until(&format!(
+                    "NOT EXISTS (SELECT 1 FROM pg_stat_get_activity({pid}) WHERE pid IS NOT NULL)"
+                )),
+            ),
+        );
+        (output, watch.join().unwrap())
+    });
+    let signalled: f64 = marks(&output)["signalled"][0].parse().unwrap();
+    let gone = gone
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64()
+        - signalled;
+    eprintln!(
+        "SIGTERM in a lock wait: gone after {gone:.4} s, load {}",
+        load()
+    );
+    assert!((0.0..0.5).contains(&gone), "{gone}");
+    // The postmaster logs the exit when it has reaped the process.
+    wait_until("the exit line", || exit_lines(&server.log(), pid) >= 1);
+    let log = server.log();
+    assert_eq!(exit_lines(&log, pid), 1, "{log}");
+    assert!(
+        log.contains(&format!(
+            "[{pid}] FATAL:  terminating background worker \"{NAME}\" due to administrator command"
+        )),
+        "{log}"
+    );
+}
+
+both!(a_wake_consumed_by_an_inner_wait_is_not_lost, inner_wake);
+
+/// A wake that a wait inside the process consumes is not lost. The wait is
+/// one of the test hooks that resets the latch at each wake, as a lock wait
+/// does (proc.c), and ends at its own timeout only, so no later wake can
+/// rescue the consumed one: with rounds every 60 s, the reload is late by up
+/// to 60 s unless the loop reads the state before it waits. A version with a
+/// real lock wait was dropped: the release of the lock can set the latch
+/// again, so it passed without the check on a primary.
+fn inner_wake(standby: bool) {
+    let cluster = Cluster::new(standby, &[]);
+    let server = cluster.target();
+    let pid = running(server).pid("pid");
+    set(server, "round_ms", 60_000);
+    let before = state(server);
+    kill(pid, SIGHUP);
+    wait_state(server, "the reload", |s| {
+        s.n("reloads") == before.n("reloads") + 1 && s.n("rounds_ok") > before.n("rounds_ok")
+    });
+    let before = state(server);
+    set(server, "inner_ms", 3000);
+    wait_state(server, "the inner wait", |s| s.n("inner_active") == 1);
+    kill(pid, SIGHUP);
+    let after = wait_state(server, "the reload after the inner wait", |s| {
+        s.n("reloads") == before.n("reloads") + 1
+    });
+    let late = Duration::from_nanos(after.n("reload_at").saturating_sub(after.n("inner_end")));
+    eprintln!("inner wait: reload {late:?} after its end, load {}", load());
+    assert!(after.n("inner_end") > before.n("inner_end"), "{after:?}");
+    assert!(
+        after.n("reload_at") >= after.n("inner_end"),
+        "consumed: {after:?}"
+    );
+    assert!(late < Duration::from_secs(1), "{late:?}");
+    assert_eq!(after.pid("pid"), pid);
+}
+
+/// The launcher uses the indexes of the shared catalogs only when it loaded
+/// `global/pg_internal.init`, which a session writes after the start: a new
+/// launcher is started after one.
+fn restart_launcher(server: &Server) -> State {
+    let before = running(server);
+    sql(server, "SELECT 1");
+    assert_eq!(
+        sql(
+            server,
+            &format!("SELECT pg_terminate_backend({})", before.pid("pid"))
+        ),
+        "t"
+    );
+    wait_state(server, "a new launcher", |s| {
+        s.n("starts") == before.n("starts") + 1 && s.n("pid") == s.n("block_pid")
+    })
+}
+
+mod barrier;
+mod drain;
+mod roles;
+
+// ------------------------------------------------------------ deaths
+
+/// The launcher ends by FATAL, a C ERROR, an ERROR raised in Rust and a
+/// panic: each time exit code 1, the exit callback clears the PID, and the
+/// new launcher has the next epoch.
+#[test]
+fn a_launcher_that_dies_is_restarted_with_a_new_epoch() {
+    let cluster = Cluster::new(false, &[]);
+    let server = cluster.target();
+    let cases = [
+        (1, "FATAL:  pg_argus test launcher: FATAL as asked"),
+        (2, "ERROR:  requested tranche is not registered"),
+        (3, "ERROR:  pg_argus test launcher: ERROR as asked"),
+        (4, "ERROR:  pg_argus test launcher: panic as asked"),
+    ];
+    // Wall-clock times, to match a stall with samples taken outside.
+    let now = || {
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64()
+    };
+    for (kind, text) in cases {
+        let before = running(server);
+        let pid = before.pid("pid");
+        eprintln!(
+            "deaths: case {kind}, launcher {pid}, postmaster {}, at {:.3}",
+            server.postmaster(),
+            now()
+        );
+        set(server, "die", kind);
+        let cleared = cleared(server, &before);
+        eprintln!("deaths: case {kind} cleared at {:.3}", now());
+        wait_until("the launcher ends", || !runs_in(pid, &server.data()));
+        assert_eq!(cleared.n("block_pid"), 0, "{text}: {cleared:?}");
+        let after = wait_state(server, "a new launcher", |s| {
+            s.n("starts") == before.n("starts") + 1 && s.n("pid") == s.n("block_pid")
+        });
+        assert_eq!(after.n("epoch"), before.n("epoch") + 1, "{text}: {after:?}");
+        let log = server.log();
+        assert!(log.contains(&format!("[{pid}] {text}")), "{text}\n{log}");
+        assert_eq!(exit_lines(&log, pid), 1, "{text}\n{log}");
+    }
+}
+
+/// A round that fails with an ERROR of its own logs the condition once,
+/// with its message, and the first round that succeeds logs its end, in the
+/// singular for one failed round (10.2).
+#[test]
+fn a_failed_round_is_logged_when_it_starts_and_ends() {
+    let cluster = Cluster::new(false, &[]);
+    let server = cluster.target();
+    let pid = running(server).pid("pid");
+    set(server, "round_ms", 100);
+    for (rounds, end) in [(1, "after 1 failed round"), (3, "after 3 failed rounds")] {
+        let before = state(server);
+        set(server, "fail_rounds", rounds);
+        wait_state(server, "the failed rounds and one more", |s| {
+            s.n("rounds_failed") == before.n("rounds_failed") + rounds as u64
+                && s.n("rounds_ok") > before.n("rounds_ok")
+        });
+        // The whole line: "after 1 failed round" is also the start of the
+        // plural.
+        let line = format!("[{pid}] LOG:  pg_argus: planning round succeeded {end}");
+        wait_until(&line, || server.log().lines().any(|l| l.ends_with(&line)));
+    }
+    let log = server.log();
+    assert_eq!(
+        log.matches(
+            "pg_argus: planning round failed: pg_argus test launcher: round fails as asked"
+        )
+        .count(),
+        2,
+        "once per condition: {log}"
+    );
+    assert_eq!(
+        log.matches("planning round succeeded after").count(),
+        2,
+        "{log}"
+    );
+    assert_eq!(state(server).pid("pid"), pid);
+}
+
+/// No round runs while `pg_argus.enabled` is off.
+#[test]
+fn no_round_while_disabled() {
+    let cluster = Cluster::new(false, &["pg_argus.enabled = off"]);
+    let server = cluster.target();
+    let pid = running(server).pid("pid");
+    set(server, "round_ms", 100);
+    // It waits: no busy loop while no round is due.
+    let cpu = cpu_ticks(pid);
+    sleep(Duration::from_secs(2));
+    let used = cpu_ticks(pid) - cpu;
+    eprintln!("disabled: {used} CPU ticks in 2 s, load {}", load());
+    assert!(used < 50, "{used} ticks of 10 ms");
+    assert_eq!(state(server).n("rounds_started"), 0);
+    sql(
+        server,
+        "ALTER SYSTEM SET pg_argus.enabled = on; SELECT pg_reload_conf()",
+    );
+    wait_state(server, "rounds", |s| s.n("rounds_ok") >= 2);
+}

@@ -22,7 +22,7 @@
     reason = "each test binary uses some of these helpers, and a test reports a failure by panicking"
 )]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write as _};
@@ -93,7 +93,7 @@ impl Options {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum State {
+enum Phase {
     Running,
     Stopped,
     Killed,
@@ -107,7 +107,7 @@ pub struct Server {
     base: PathBuf,
     port: u16,
     postmaster: i32,
-    state: State,
+    state: Phase,
     /// Segments that the cluster was seen to have, its control segment too.
     known: Mutex<BTreeSet<u32>>,
     supervisor: Child,
@@ -197,7 +197,7 @@ impl Server {
             base,
             port,
             postmaster: 0,
-            state: State::Stopped,
+            state: Phase::Stopped,
             known: Mutex::default(),
             supervisor,
             crash_expected: AtomicBool::new(false),
@@ -221,7 +221,7 @@ impl Server {
         }
         let pid = fs::read_to_string(server.data().join("postmaster.pid")).expect("a PID file");
         server.postmaster = pid.lines().next().expect("a line").parse().expect("a PID");
-        server.state = State::Running;
+        server.state = Phase::Running;
         server.segments();
         Ok(server)
     }
@@ -265,7 +265,7 @@ impl Server {
             .args(["-m", mode, "-t", "120", "-w", "stop", "-D"])
             .arg(self.data()));
         let elapsed = start.elapsed();
-        self.state = State::Stopped;
+        self.state = Phase::Stopped;
         // It removes its PID file shortly before it ends.
         wait_until("the postmaster ends", || !self.postmaster_alive());
         elapsed
@@ -278,7 +278,7 @@ impl Server {
         self.segments();
         kill(self.postmaster, signal);
         if signal == SIGKILL {
-            self.state = State::Killed;
+            self.state = Phase::Killed;
             wait_until("the postmaster ends", || !self.postmaster_alive());
         }
     }
@@ -314,6 +314,20 @@ impl Server {
         })
     }
 
+    /// PID of a process of this cluster, found by its working directory,
+    /// with the process title `postgres: NAME`. Unlike `worker_pid` it does
+    /// not need the postmaster that `start` started: a test may run the
+    /// server under another program.
+    pub fn titled_pid(&self, name: &str) -> Option<i32> {
+        let title = format!("postgres: {name}");
+        let data = self.data();
+        processes().find(|pid| {
+            runs_in(*pid, &data)
+                && fs::read(format!("/proc/{pid}/cmdline"))
+                    .is_ok_and(|line| text(&line).trim_end_matches(['\0', ' ']) == title)
+        })
+    }
+
     /// Fails when the server had a crash restart, or any process of it
     /// crashed, since its start (design 13.2, S1). The server may have been
     /// stopped. An immediate stop hides the exit codes of the processes that
@@ -340,7 +354,7 @@ impl Server {
         if let Some(why) = hidden_change(&log) {
             return Some(format!("a setting hid the log for a while: {why}"));
         }
-        if self.state == State::Running && !self.postmaster_alive() {
+        if self.state == Phase::Running && !self.postmaster_alive() {
             return Some(format!("the postmaster ended by itself\n{log}"));
         }
         None
@@ -589,6 +603,95 @@ pub fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
         assert!(start.elapsed() < LIMIT, "not in {LIMIT:?}: {what}");
         sleep(Duration::from_millis(20));
     }
+}
+
+/// The state that a SQL function of the test hooks prints, as `name=value`
+/// lines.
+pub struct State(pub HashMap<String, String>);
+
+impl State {
+    /// The pairs of `text`; other lines, such as command tags, are skipped.
+    pub fn parse(text: &str) -> State {
+        State(
+            text.lines()
+                .filter_map(|line| line.split_once('='))
+                .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                .collect(),
+        )
+    }
+
+    /// The value `name` as a number.
+    pub fn n(&self, name: &str) -> u64 {
+        self.text(name)
+            .parse()
+            .unwrap_or_else(|error| panic!("{name}: {error} in {self:?}"))
+    }
+
+    /// The value `name` as a PID.
+    pub fn pid(&self, name: &str) -> i32 {
+        i32::try_from(self.n(name)).unwrap()
+    }
+
+    /// The value `name` as text.
+    pub fn text(&self, name: &str) -> &str {
+        self.0
+            .get(name)
+            .unwrap_or_else(|| panic!("no {name} in {self:?}"))
+    }
+}
+
+impl std::fmt::Debug for State {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut pairs: Vec<_> = self.0.iter().collect();
+        pairs.sort();
+        write!(f, "{pairs:?}")
+    }
+}
+
+/// Waits until `condition` holds for the state that `read` returns, and
+/// returns that state.
+pub fn wait_state(
+    what: &str,
+    mut read: impl FnMut() -> State,
+    condition: impl Fn(&State) -> bool,
+) -> State {
+    let mut last = None;
+    wait_until(what, || {
+        let now = read();
+        let done = condition(&now);
+        last = Some(now);
+        done
+    });
+    last.unwrap()
+}
+
+/// `bgw_name` of the extension's launcher, which every build registers.
+pub const LAUNCHER: &str = "pg_argus launcher";
+
+/// Starts a test launcher named `name` with `start`, and returns once the
+/// shared block names it; `block_pid` reads the block's launcher PID.
+///
+/// The extension's launcher publishes its PID, latch and epoch once, when it
+/// starts. A test launcher that published before it would lose its place,
+/// and every wake would go to the other process. So this waits first for
+/// the extension's launcher to be in the block, then for the test launcher.
+pub fn start_test_launcher(
+    server: &Server,
+    name: &str,
+    block_pid: impl Fn() -> i32,
+    start: impl FnOnce(),
+) {
+    wait_until("the extension's launcher has published itself", || {
+        server
+            .titled_pid(LAUNCHER)
+            .is_some_and(|pid| block_pid() == pid)
+    });
+    start();
+    wait_until("the test launcher has published itself", || {
+        server
+            .titled_pid(name)
+            .is_some_and(|pid| block_pid() == pid)
+    });
 }
 
 /// Waits for `text` in the log.

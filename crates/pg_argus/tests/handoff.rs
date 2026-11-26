@@ -13,12 +13,11 @@
 
 mod harness;
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::thread::sleep;
 use std::time::Duration;
 
-use harness::{Options, Server, kill, start_worker, wait_until};
+use harness::{Options, Server, State, kill, start_worker, wait_until};
 
 const LAUNCHER: &str = "pg_argus test launcher";
 const EXPORTER: &str = "pg_argus test exporter";
@@ -39,67 +38,27 @@ CREATE FUNCTION offer_twice() RETURNS bool LANGUAGE c STRICT
     AS 'pg_argus', 'pg_argus_test_offer_twice_wrapper';
 CREATE FUNCTION publish_twice() RETURNS bool LANGUAGE c STRICT
     AS 'pg_argus', 'pg_argus_test_publish_twice_wrapper';
+CREATE FUNCTION handoff_missing() RETURNS text LANGUAGE c STRICT
+    AS 'pg_argus', 'pg_argus_test_handoff_missing_wrapper';
 ";
-
-struct State(HashMap<String, String>);
-
-impl State {
-    fn n(&self, name: &str) -> u64 {
-        self.0[name].parse().unwrap()
-    }
-
-    fn pid(&self, name: &str) -> i32 {
-        i32::try_from(self.n(name)).unwrap()
-    }
-
-    fn slot(&self) -> &str {
-        &self.0["state"]
-    }
-}
-
-impl std::fmt::Debug for State {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut pairs: Vec<_> = self.0.iter().collect();
-        pairs.sort();
-        write!(f, "{pairs:?}")
-    }
-}
 
 fn server() -> Server {
     let server = Server::start(&Options::default());
     server.psql(FUNCTIONS).expect("create the functions");
-    // The launcher of the extension publishes itself first, so that the test
-    // launcher's publication is the last one.
-    wait_until("the launcher of the extension runs", || {
-        server
-            .worker_pid("pg_argus launcher")
-            .is_some_and(|pid| state(&server).pid("launcher_pid") == pid)
-    });
     server
 }
 
 fn state(server: &Server) -> State {
-    let text = server
-        .psql("SELECT handoff_state()")
-        .expect("read the state");
-    State(
-        text.lines()
-            .filter_map(|line| line.split_once('='))
-            .map(|(name, value)| (name.to_owned(), value.to_owned()))
-            .collect(),
+    State::parse(
+        &server
+            .psql("SELECT handoff_state()")
+            .expect("read the state"),
     )
 }
 
 /// Waits until `condition` holds for the state, and returns that state.
 fn wait_state(server: &Server, what: &str, condition: impl Fn(&State) -> bool) -> State {
-    let mut last = None;
-    wait_until(what, || {
-        let now = state(server);
-        let done = condition(&now);
-        last = Some(now);
-        done
-    });
-    last.unwrap()
+    harness::wait_state(what, || state(server), condition)
 }
 
 fn sql_true(server: &Server, sql: &str) {
@@ -115,9 +74,14 @@ fn start(server: &Server, function: &str, name: &str, restart: i32) {
 
 fn start_launcher(server: &Server, restart: i32) {
     let before = state(server).n("launcher_starts");
-    start(server, "pg_argus_test_launcher_main", LAUNCHER, restart);
+    harness::start_test_launcher(
+        server,
+        LAUNCHER,
+        || state(server).pid("launcher_pid"),
+        || start(server, "pg_argus_test_launcher_main", LAUNCHER, restart),
+    );
     wait_state(server, "the launcher runs", |s| {
-        s.n("launcher_starts") == before + 1 && s.n("launcher_pid") != 0
+        s.n("launcher_starts") == before + 1
     });
 }
 
@@ -220,7 +184,7 @@ fn exporter_dies(kind: &str) {
             before.n("failed_by_new_exporter"),
             "{case}"
         );
-        assert_eq!(after.slot(), "free", "{case}");
+        assert_eq!(after.text("state"), "free", "{case}");
         assert_eq!(server.worker_pid(EXPORTER), None, "{case}");
         wait_gone(after.n("last_handle"));
         assert_eq!(server.segments(), baseline, "{case}");
@@ -296,7 +260,7 @@ fn a_new_exporter_fails_the_request_its_predecessor_took() {
         s.n("exporter_starts") == before.n("exporter_starts") + 1 && s.n("exporter_pid") != 0
     });
     assert_eq!(reaped.n("last_reaped"), 1, "{reaped:?}");
-    assert_eq!(reaped.slot(), "failed", "{reaped:?}");
+    assert_eq!(reaped.text("state"), "failed", "{reaped:?}");
     assert_eq!(
         reaped.n("failed_by_new_exporter"),
         before.n("failed_by_new_exporter") + 1,
@@ -315,7 +279,7 @@ fn a_new_exporter_fails_the_request_its_predecessor_took() {
         after.n("failed_by_launcher"),
         before.n("failed_by_launcher")
     );
-    assert_eq!(after.slot(), "free");
+    assert_eq!(after.text("state"), "free");
     wait_gone(after.n("last_handle"));
     deliver(&server);
     server.assert_no_crash_restart();
@@ -331,7 +295,9 @@ fn a_new_launcher_discards_the_requests_of_the_old_one() {
     // A ready request: freed by the new launcher at its first wake.
     set(&server, "exporter_hold", true);
     request(&server, "", 0);
-    let ready = wait_state(&server, "the request is ready", |s| s.slot() == "ready");
+    let ready = wait_state(&server, "the request is ready", |s| {
+        s.text("state") == "ready"
+    });
     let old = ready.n("epoch");
     assert_eq!(ready.n("slot_epoch"), old);
     assert!(Path::new(&segment_file(ready.n("last_handle"))).exists());
@@ -340,7 +306,7 @@ fn a_new_launcher_discards_the_requests_of_the_old_one() {
         s.n("launcher_starts") == ready.n("launcher_starts") + 1 && s.n("launcher_pid") != 0
     });
     assert_eq!(new.n("epoch"), old + 1, "{new:?}");
-    assert_eq!(new.slot(), "free", "{new:?}");
+    assert_eq!(new.text("state"), "free", "{new:?}");
     wait_gone(ready.n("last_handle"));
     set(&server, "exporter_hold", false);
     deliver(&server);
@@ -362,12 +328,12 @@ fn a_new_launcher_discards_the_requests_of_the_old_one() {
     // Several wakes of the new launcher pass.
     sleep(Duration::from_millis(500));
     let kept = state(&server);
-    assert_eq!(kept.slot(), "taken", "{kept:?}");
+    assert_eq!(kept.text("state"), "taken", "{kept:?}");
     assert_eq!(kept.n("slot_epoch"), old + 1, "{kept:?}");
     wait_gone(taken.n("last_handle"));
     set(&server, "resume", true);
     let discarded = wait_state(&server, "the outcome is discarded", |s| {
-        s.slot() == "free" && s.n("stale_discards") == before.n("stale_discards") + 1
+        s.text("state") == "free" && s.n("stale_discards") == before.n("stale_discards") + 1
     });
     assert_eq!(
         discarded.n("attach_errors"),
@@ -387,10 +353,16 @@ fn a_ready_request_fails_at_its_deadline_without_an_exporter() {
     start_launcher(&server, 0);
     let before = state(&server);
     request(&server, "", 1500);
-    let ready = wait_state(&server, "the request is ready", |s| s.slot() == "ready");
+    let ready = wait_state(&server, "the request is ready", |s| {
+        s.text("state") == "ready"
+    });
     sleep(Duration::from_millis(300));
     let early = state(&server);
-    assert_eq!(early.slot(), "ready", "not before the deadline: {early:?}");
+    assert_eq!(
+        early.text("state"),
+        "ready",
+        "not before the deadline: {early:?}"
+    );
     let after = outcome(&server, &before);
     assert_eq!(after.n("last_outcome"), 2, "{after:?}");
     assert_eq!(after.n("last_failed_by_launcher"), 1, "ready: {after:?}");
@@ -406,11 +378,11 @@ fn a_ready_request_fails_at_its_deadline_without_an_exporter() {
     let before = state(&server);
     request(&server, "", 0);
     wait_state(&server, "the request is ready", |s| {
-        s.slot() == "ready" && s.n("last_id") == before.n("last_id") + 1
+        s.text("state") == "ready" && s.n("last_id") == before.n("last_id") + 1
     });
     sleep(Duration::from_secs(2));
     let waiting = state(&server);
-    assert_eq!(waiting.slot(), "ready", "{waiting:?}");
+    assert_eq!(waiting.text("state"), "ready", "{waiting:?}");
     assert_eq!(waiting.n("last_outcome"), 0, "{waiting:?}");
     start_exporter(&server);
     let after = outcome(&server, &before);
@@ -491,5 +463,17 @@ fn a_key_is_offered_once_and_an_exporter_publishes_once() {
         assert_eq!(offer.as_deref(), Ok("t"));
         assert_eq!(publish.as_deref(), Ok("f"));
     }
+    server.assert_no_crash_restart();
+}
+
+/// A request that a newer launcher discarded is missing for the launcher
+/// that offered it, on the logs exporter's slot.
+#[test]
+fn a_request_discarded_by_a_newer_launcher_is_missing() {
+    let server = server();
+    assert_eq!(
+        server.psql("SELECT handoff_missing()").as_deref(),
+        Ok("offered=true discarded=true own=missing failed=No slot=Free")
+    );
     server.assert_no_crash_restart();
 }

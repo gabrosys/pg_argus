@@ -10,13 +10,12 @@ use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::time::Duration;
 
-use argus_core::clock::{Deadline, Mono};
-use argus_core::handoff::RequestKey;
+use argus_core::clock::Mono;
 use pgrx::prelude::*;
 use pgrx::{PGRXSharedMemory, PgAtomic, pg_shmem_init};
 
 use crate::launcher::{Catalogs, Failure, Launcher};
-use crate::shmem::{self, Exporter, Own};
+use crate::shmem;
 
 /// Shared state of the hooks. Each field is written by one side.
 #[derive(Debug, Default)]
@@ -40,6 +39,8 @@ pub(crate) struct Control {
     die: AtomicU32,
     /// Each change restarts the measure of the largest gap.
     gap_reset: AtomicU64,
+    /// Rounds left that fail with an ERROR of their own.
+    fail_rounds: AtomicU64,
     /// A new launcher does not call initialize_acl().
     skip_acl: AtomicBool,
     /// A new launcher keeps the timeouts of the server.
@@ -222,6 +223,15 @@ pub(crate) fn in_round() {
     c.round_cpu.store(cpu, SeqCst);
     c.round_faults.store(faults, SeqCst);
     c.rounds_started.fetch_add(1, SeqCst);
+    let left = c.fail_rounds.load(SeqCst);
+    if left > 0 {
+        c.fail_rounds.store(left.saturating_sub(1), SeqCst);
+        ereport!(
+            ERROR,
+            PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+            "pg_argus test launcher: round fails as asked"
+        );
+    }
     if c.cold.load(SeqCst) {
         // Only the catalog caches of pg_authid: the role lookup goes to the
         // index, and the relation caches stay as in production.
@@ -389,6 +399,7 @@ fn pg_argus_test_launcher_set(name: &str, value: i64) -> bool {
         "round_ms" => c.round_ms.store(value, SeqCst),
         "tick_ms" => c.tick_ms.store(value, SeqCst),
         "cold" => c.cold.store(value != 0, SeqCst),
+        "fail_rounds" => c.fail_rounds.store(value, SeqCst),
         "skip_acl" => c.skip_acl.store(value != 0, SeqCst),
         "keep_timeouts" => c.keep_timeouts.store(value != 0, SeqCst),
         "inner_ms" => c.inner_ms.store(value, SeqCst),
@@ -477,27 +488,4 @@ fn pg_argus_test_launcher_value(name: &str) -> i64 {
         .into_iter()
         .find(|(known, _)| *known == name)
         .map_or(-1, |(_, value)| i64::try_from(value).unwrap_or(i64::MAX))
-}
-
-/// A launcher's request that a newer launcher discarded is missing from the
-/// logs exporter's slot: this backend offers it with epoch 0, then checks
-/// the slot as a launcher of epoch 1 and as the one of epoch 0. The text has
-/// what each check found.
-#[pg_extern(sql = false)]
-fn pg_argus_test_launcher_missing() -> String {
-    let key = RequestKey { epoch: 0, id: 1 };
-    let offered = shmem::offer(Exporter::Logs, key, 0, Deadline::None);
-    let newer = shmem::launcher_check(Exporter::Logs, 1, None, Mono::now());
-    let older = shmem::launcher_check(Exporter::Logs, 0, Some(key), Mono::now());
-    let state = shmem::with_block(|block| block.slot(Exporter::Logs).state());
-    let own = match older.own {
-        Some(Own::Missing) => "missing",
-        Some(Own::Pending) => "pending",
-        Some(Own::Ended(_)) => "ended",
-        None => "none",
-    };
-    format!(
-        "offered={offered} discarded={} own={own} failed={:?} slot={state:?}",
-        newer.discarded_stale, older.failed
-    )
 }

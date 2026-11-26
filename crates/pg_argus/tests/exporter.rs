@@ -185,12 +185,24 @@ impl Bench {
     fn with(server: Server, dir: PathBuf) -> Bench {
         server.psql(FUNCTIONS).expect("create the functions");
         let bench = Bench { server, dir };
-        bench.sql_true(
-            "SELECT start_handoff('pg_argus_test_launcher_main', 'pg_argus test launcher', 0)",
-        );
-        bench.wait_handoff("the launcher runs", |s| s.n("launcher_pid") != 0);
+        bench.test_launcher();
         bench.exporter();
         bench
+    }
+
+    /// Starts the test launcher and waits until the block names it, not
+    /// the extension's launcher.
+    fn test_launcher(&self) {
+        harness::start_test_launcher(
+            &self.server,
+            "pg_argus test launcher",
+            || i32::try_from(self.handoff().n("launcher_pid")).unwrap(),
+            || {
+                self.sql_true(
+                    "SELECT start_handoff('pg_argus_test_launcher_main', 'pg_argus test launcher', 0)",
+                );
+            },
+        );
     }
 
     fn sql_true(&self, sql: &str) {
@@ -1539,9 +1551,7 @@ fn no_process_of_the_server_starts_a_thread() {
     wait_until("the traced server accepts connections", || {
         bench.server.psql("SELECT 1").is_ok()
     });
-    bench.sql_true(
-        "SELECT start_handoff('pg_argus_test_launcher_main', 'pg_argus test launcher', 0)",
-    );
+    bench.test_launcher();
     bench.wait_handoff("the exporter publishes its PID", |s| {
         s.n("exporter_pid") != 0 && s.n("launcher_pid") != 0
     });

@@ -518,3 +518,28 @@ fn pg_argus_test_offer_twice() -> bool {
 fn pg_argus_test_publish_twice() -> bool {
     shmem::exporter_start(Exporter::Logs) || shmem::exporter_start(Exporter::Logs)
 }
+
+// ---------------------------------------------------------- a missing key
+
+/// A launcher's request that a newer launcher discarded is missing from the
+/// logs exporter's slot: this backend offers it with epoch 0, then checks
+/// the slot as a launcher of epoch 1 and as the one of epoch 0. The text has
+/// what each check found.
+#[pg_extern(sql = false)]
+fn pg_argus_test_handoff_missing() -> String {
+    let key = RequestKey { epoch: 0, id: 1 };
+    let offered = shmem::offer(Exporter::Logs, key, 0, Deadline::None);
+    let newer = shmem::launcher_check(Exporter::Logs, 1, None, Mono::now());
+    let older = shmem::launcher_check(Exporter::Logs, 0, Some(key), Mono::now());
+    let state = shmem::with_block(|block| block.slot(Exporter::Logs).state());
+    let own = match older.own {
+        Some(Own::Missing) => "missing",
+        Some(Own::Pending) => "pending",
+        Some(Own::Ended(_)) => "ended",
+        None => "none",
+    };
+    format!(
+        "offered={offered} discarded={} own={own} failed={:?} slot={state:?}",
+        newer.discarded_stale, older.failed
+    )
+}

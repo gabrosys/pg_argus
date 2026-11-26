@@ -233,6 +233,10 @@ impl RoundTimer {
     /// The order after the body is that of the autovacuum launcher: disable
     /// the timeout, so that it cannot fire again, then clear a cancel that no
     /// interrupt check took, then abort.
+    #[expect(
+        clippy::result_large_err,
+        reason = "the caught error moves out unchanged: boxing it would allocate before the abort releases what the ERROR held"
+    )]
     fn run<T>(&self, body: impl FnOnce() -> T) -> Result<T, Failure> {
         let millis = c_int::try_from(ROUND_TIMEOUT.as_millis()).unwrap_or(c_int::MAX);
         // SAFETY: the timeout was registered by this process.
@@ -250,7 +254,9 @@ impl RoundTimer {
             unsafe { pg_sys::CommitTransactionCommand() };
             Ok(value)
         })
-        .catch_others(|caught| Err(Failure::from_caught(&caught)))
+        // The caught error stays as pgrx made it; this crate's own copy is
+        // made after the abort, which releases what the ERROR left held.
+        .catch_others(Err)
         .execute();
         // SAFETY: the timeout is this process's; the flag is a sig_atomic_t
         // that the handler can no longer set once the timeout is disabled.
@@ -259,13 +265,14 @@ impl RoundTimer {
             (&raw mut pg_sys::QueryCancelPending).write_volatile(0);
             pg_sys::get_timeout_indicator(self.id, true)
         };
-        result.map_err(|mut failure| {
+        result.map_err(|caught| {
             // SAFETY: the ERROR was caught at the top of the round, so no
             // PostgreSQL code is running; the abort works in every
             // transaction state, also none, and releases what the ERROR left:
             // locks, buffers, LWLocks.
             unsafe { pg_sys::AbortCurrentTransaction() };
             shmem::release_after_caught_error();
+            let mut failure = Failure::from_caught(&caught);
             failure.timed_out = fired;
             failure
         })
@@ -491,7 +498,7 @@ pub(crate) struct Launcher {
     /// `initialize_acl()` has succeeded.
     acl_ready: bool,
     /// The last round failed: the condition was logged.
-    failing: Option<Failure>,
+    failing: bool,
     /// Rounds that failed since the condition started.
     failed_rounds: u64,
     /// The last catalogs read.
@@ -503,7 +510,7 @@ impl Launcher {
         Launcher {
             timer,
             acl_ready: false,
-            failing: None,
+            failing: false,
             failed_rounds: 0,
             last: None,
         }
@@ -535,19 +542,23 @@ impl Launcher {
         match &result {
             Ok(catalogs) => {
                 self.last = Some(*catalogs);
-                if self.failing.take().is_some() {
+                if std::mem::take(&mut self.failing) {
                     logged(|| {
-                        log!(
-                            "pg_argus: planning round succeeded after {} failed rounds",
-                            self.failed_rounds
-                        );
+                        if self.failed_rounds == 1 {
+                            log!("pg_argus: planning round succeeded after 1 failed round");
+                        } else {
+                            log!(
+                                "pg_argus: planning round succeeded after {} failed rounds",
+                                self.failed_rounds
+                            );
+                        }
                     });
                 }
                 self.failed_rounds = 0;
             }
             Err(failure) => {
                 self.failed_rounds = self.failed_rounds.saturating_add(1);
-                if self.failing.is_none() {
+                if !self.failing {
                     logged(|| {
                         if failure.is_timeout() {
                             log!("pg_argus: planning round timed out waiting for a catalog lock");
@@ -555,7 +566,7 @@ impl Launcher {
                             log!("pg_argus: planning round failed: {}", failure.message);
                         }
                     });
-                    self.failing = Some(failure.clone());
+                    self.failing = true;
                 }
             }
         }

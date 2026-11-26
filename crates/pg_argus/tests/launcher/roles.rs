@@ -1,0 +1,284 @@
+//! Role membership through initialize_acl(), and the timeouts of the server.
+
+use super::*;
+
+/// In one transaction: a round between the statements would see the role
+/// without its grant, which the control without initialize_acl() keeps.
+const ROLES: &str = "BEGIN; CREATE ROLE argus_monitor; GRANT pg_monitor TO argus_monitor;
+                     CREATE ROLE su SUPERUSER; COMMIT;";
+
+/// Waits for the first round that started after now, and returns its state.
+fn next_round(server: &Server) -> State {
+    let started = state(server).n("rounds_started");
+    wait_state(server, "the next round", |s| s.n("last_ok_round") > started)
+}
+
+fn roles(standby: bool, skip_acl: bool) {
+    let cluster = Cluster::new(standby, &[]);
+    let server = cluster.target();
+    if skip_acl {
+        set(server, "skip_acl", 1);
+        restart_launcher(server);
+    }
+    running(server);
+    set(server, "round_ms", 200);
+    sql(&cluster.primary, ROLES);
+    cluster.replayed();
+    let first = next_round(server);
+    assert_eq!(first.n("role_exists"), 1, "{first:?}");
+    assert_eq!(first.n("role_monitor"), 1, "{first:?}");
+    assert_eq!(first.n("role_super_privileges"), 0, "{first:?}");
+    assert_eq!(first.n("role_super"), 0, "{first:?}");
+    assert_eq!(first.n("acl_calls"), u64::from(!skip_acl), "{first:?}");
+
+    sql(&cluster.primary, "REVOKE pg_monitor FROM argus_monitor");
+    cluster.replayed();
+    assert_eq!(
+        sql(
+            server,
+            "SELECT pg_has_role('argus_monitor', 'pg_monitor', 'USAGE')"
+        ),
+        "f"
+    );
+    let mut revoked = next_round(server);
+    if skip_acl {
+        // Control: the membership cache of the process stays as it was.
+        for _ in 0..4 {
+            revoked = next_round(server);
+        }
+    }
+    assert_eq!(
+        revoked.n("role_monitor"),
+        u64::from(skip_acl),
+        "{revoked:?}"
+    );
+
+    sql(&cluster.primary, "GRANT su TO argus_monitor");
+    cluster.replayed();
+    let mut granted = next_round(server);
+    if skip_acl {
+        for _ in 0..4 {
+            granted = next_round(server);
+        }
+    }
+    assert_eq!(
+        granted.n("role_super_privileges"),
+        u64::from(!skip_acl),
+        "{granted:?}"
+    );
+    assert_eq!(granted.n("role_super"), 0, "{granted:?}");
+}
+
+both!(
+    a_revoke_and_a_superuser_grant_are_seen_in_the_next_round,
+    roles_seen
+);
+
+fn roles_seen(standby: bool) {
+    roles(standby, false);
+}
+
+both!(control_without_initialize_acl_roles_stay_stale, roles_stale);
+
+fn roles_stale(standby: bool) {
+    roles(standby, true);
+}
+
+both!(
+    initialize_acl_waits_under_the_round_timeout,
+    acl_under_timeout
+);
+
+fn acl_under_timeout(standby: bool) {
+    let cluster = Cluster::new(standby, &[]);
+    let server = cluster.target();
+    let before = running(server);
+    set(server, "round_ms", 200);
+    // The lock outlives the restart of the launcher: its first rounds call
+    // initialize_acl(), which waits for pg_database and times out.
+    let output = under_lock(
+        &cluster,
+        LOCK_PG_DATABASE,
+        PG_DATABASE,
+        40,
+        &format!(
+            "{}SELECT launcher_state();
+             SELECT pg_terminate_backend({pid});
+             {}DO $do$ DECLARE base bigint := launcher_value('rounds_timed_out'); n int := 0;
+             BEGIN
+               WHILE launcher_value('rounds_timed_out') < base + 3 LOOP
+                 PERFORM pg_sleep(0.01);
+                 n := n + 1;
+                 IF n > 12000 THEN RAISE EXCEPTION 'no round timed out'; END IF;
+               END LOOP;
+             END $do$;
+             {}SELECT launcher_state();",
+            mark("held"),
+            until(&format!(
+                "launcher_value('starts') = {} AND launcher_value('pid') = launcher_value('block_pid')",
+                before.n("starts") + 1
+            )),
+            mark("failing"),
+            pid = before.pid("pid"),
+        ),
+    );
+    let found = marks(&output);
+    let held = parse_state(&found["held"]);
+    let failing = parse_state(&found["failing"]);
+    assert_eq!(failing.n("starts"), before.n("starts") + 1, "{failing:?}");
+    assert_eq!(failing.n("acl_ready"), 0, "{failing:?}");
+    assert_eq!(
+        failing.n("last_code"),
+        failing.n("query_canceled"),
+        "{failing:?}"
+    );
+    let calls = failing.n("acl_calls");
+    assert!(calls >= 3, "{failing:?}");
+    // Nothing was read after the start: no round succeeded.
+    assert_eq!(failing.n("rounds_ok"), held.n("rounds_ok"), "{failing:?}");
+    let ok = wait_state(server, "rounds after the lock", |s| {
+        s.n("rounds_ok") >= before.n("rounds_ok") + 4
+    });
+    assert_eq!(ok.n("acl_ready"), 1, "{ok:?}");
+    assert_eq!(ok.n("starts"), before.n("starts") + 1, "{ok:?}");
+    // Once it succeeded, it is not called again.
+    let failed_after = ok.n("rounds_failed") - before.n("rounds_failed");
+    assert!(ok.n("acl_calls") <= failed_after + 1, "{ok:?}");
+    let more = wait_state(server, "more rounds", |s| {
+        s.n("rounds_ok") >= ok.n("rounds_ok") + 3
+    });
+    assert_eq!(more.n("acl_calls"), ok.n("acl_calls"), "{more:?}");
+}
+
+/// Every timeout of the server at 100 ms. The test's sessions set them back
+/// to 0 through their role; their connection can still meet
+/// `transaction_timeout` before the role's settings apply, and is retried.
+fn timeouts(standby: bool, keep: bool) {
+    let cluster = Cluster::new(standby, &[]);
+    sql(
+        &cluster.primary,
+        "ALTER ROLE postgres SET statement_timeout = 0;
+         ALTER ROLE postgres SET lock_timeout = 0;
+         ALTER ROLE postgres SET idle_in_transaction_session_timeout = 0;
+         ALTER ROLE postgres SET transaction_timeout = 0;",
+    );
+    cluster.replayed();
+    let server = cluster.target();
+    let conf = server.data().join("postgresql.conf");
+    let original = fs::read_to_string(&conf).unwrap();
+    harness::append(
+        &conf,
+        "statement_timeout = 100ms
+lock_timeout = 100ms
+idle_in_transaction_session_timeout = 100ms
+transaction_timeout = 100ms
+",
+    );
+    if keep {
+        set(server, "keep_timeouts", 1);
+    }
+    retry(|| server.psql("SELECT pg_reload_conf()"));
+    // A launcher that starts with these settings.
+    let before = retry(|| Ok(restart_launcher(server)));
+    assert_eq!(before.n("timeouts_zero"), u64::from(!keep), "{before:?}");
+    assert_eq!(
+        retry(|| server.psql("SHOW transaction_timeout")),
+        "0",
+        "the session's own"
+    );
+    let pid = before.pid("pid");
+    // A reload keeps the override.
+    kill(pid, SIGHUP);
+    let before = retry(|| {
+        Ok(wait_state(server, "the reload", |s| {
+            s.n("reloads") > before.n("reloads")
+        }))
+    });
+    assert_eq!(before.n("timeouts_zero"), u64::from(!keep), "{before:?}");
+    // The probe's transaction lasts 1 s, ten times transaction_timeout.
+    retry(|| {
+        Ok(under_lock(
+            &cluster,
+            LOCK_PG_DATABASE,
+            PG_DATABASE,
+            10,
+            &format!(
+                "SELECT launcher_set('probe', 1); {}SELECT pg_sleep(1);",
+                // In the control a round under the lock can meet
+                // transaction_timeout before the probe does: either ends it.
+                if keep {
+                    String::new()
+                } else {
+                    until(&waits_on_lock(pid))
+                }
+            ),
+        ))
+    });
+    // The timeouts also end connections that are slow to start: the
+    // remaining checks run without them. The launcher keeps its values.
+    fs::write(&conf, &original).unwrap();
+    retry(|| server.psql("SELECT pg_reload_conf()"));
+    if keep {
+        // Control: the launcher's transaction outlives transaction_timeout.
+        wait_log(
+            server,
+            &format!("[{pid}] FATAL:  terminating connection due to transaction timeout"),
+        );
+        wait_until("the exit", || exit_lines(&server.log(), pid) == 1);
+    } else {
+        let after = retry(|| {
+            Ok(wait_state(server, "the probe", |s| {
+                s.n("probes_done") > before.n("probes_done")
+            }))
+        });
+        assert_eq!(after.pid("pid"), pid, "{after:?}");
+        assert_eq!(after.n("starts"), before.n("starts"));
+        set(server, "round_ms", 200);
+        let ok = after.n("rounds_ok");
+        retry(|| Ok(wait_state(server, "rounds", |s| s.n("rounds_ok") >= ok + 3)));
+        let log = server.log();
+        assert_eq!(exit_lines(&log, pid), 0, "{log}");
+        assert!(!log.contains(&format!("[{pid}] FATAL")), "{log}");
+    }
+}
+
+/// Runs `f` again while a connection meets `transaction_timeout` before the
+/// settings of its role apply.
+fn retry<T>(mut f: impl FnMut() -> Result<T, String>) -> T {
+    for _ in 0..60 {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut f)) {
+            Ok(Ok(value)) => return value,
+            Ok(Err(error)) if error.contains("due to transaction timeout") => {}
+            Ok(Err(error)) => panic!("{error}"),
+            Err(panic) => {
+                let text = panic
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned()))
+                    .unwrap_or_default();
+                if !text.contains("due to transaction timeout") {
+                    std::panic::resume_unwind(panic);
+                }
+            }
+        }
+    }
+    panic!("every connection met transaction_timeout");
+}
+
+both!(
+    a_server_transaction_timeout_of_100_ms_leaves_the_launcher,
+    timeouts_zero
+);
+
+fn timeouts_zero(standby: bool) {
+    timeouts(standby, false);
+}
+
+both!(
+    control_with_the_timeouts_of_the_server_the_launcher_ends,
+    timeouts_kept
+);
+
+fn timeouts_kept(standby: bool) {
+    timeouts(standby, true);
+}
