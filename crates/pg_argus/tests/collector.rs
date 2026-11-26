@@ -1,11 +1,5 @@
-//! The jobs of a collector (design section 6.8) and its deadlines (3.3).
-//!
-//! A test worker of the hooks plays the launcher: `collect()` hands it a
-//! database, a role, the jobs and the deadlines. It registers a collector
-//! test worker, which connects, runs the jobs with the job runner of the
-//! library, and writes one line per job to the server log; the launcher ends
-//! it with `TerminateBackgroundWorker` at a deadline. The cases that depend
-//! on recovery run on a primary and on its standby.
+//! The jobs of a collector (design section 6.8) and its deadlines (3.3), run by the
+//! test launcher and collector of the hooks; cases that depend on recovery run on a standby too.
 #![cfg(feature = "test-hooks")]
 #![allow(
     clippy::unwrap_used,
@@ -36,7 +30,7 @@ use harness::{Options, Server, kill, runs_in, wait_log, wait_until};
 
 const SIGTERM: i32 = 15;
 
-/// CLOCK_MONOTONIC in nanoseconds, the clock of the hooks.
+/// CLOCK_MONOTONIC, the clock of the hooks.
 fn monotonic_ns() -> u64 {
     let mut now = libc::timespec {
         tv_sec: 0,
@@ -48,7 +42,6 @@ fn monotonic_ns() -> u64 {
     u64::try_from(now.tv_sec).unwrap() * 1_000_000_000 + u64::try_from(now.tv_nsec).unwrap()
 }
 
-/// One job of a run.
 #[derive(Clone)]
 struct Job {
     name: &'static str,
@@ -88,9 +81,6 @@ impl Job {
         }
     }
 
-    /// Flags of the test sink: `keep=N` rows in the line (3), `spin=US` of
-    /// busy work per row, `cap=N` rows, `mark` a line at the first row,
-    /// `fail6` an error at commit.
     fn flags(self, flags: &'static str) -> Job {
         Job { flags, ..self }
     }
@@ -103,17 +93,13 @@ impl Job {
     }
 }
 
-/// What `collect()` gets.
 struct Request<'a> {
     db: &'a str,
     role: &'a str,
     jobs: Vec<Job>,
     connect_ms: u32,
     run_ms: u32,
-    /// Time the collector waits, checking interrupts, before it connects.
     hold_ms: u32,
-    /// The session's `transaction_timeout` that the collector sets after its
-    /// connection, 0 for none.
     txn_timeout_ms: u32,
 }
 
@@ -149,7 +135,6 @@ fn script(jobs: &[Job]) -> String {
         .collect()
 }
 
-/// Starts a run and returns its number.
 fn collect(server: &Server, request: &Request<'_>) -> u32 {
     let run = server.psql(&format!(
         "SELECT collect('{}', '{}', $jobs${}$jobs$, {}, {}, {}, {})",
@@ -164,10 +149,8 @@ fn collect(server: &Server, request: &Request<'_>) -> u32 {
     run.unwrap().parse().unwrap()
 }
 
-/// The log of a run that has ended.
 struct Run {
     lines: Vec<String>,
-    /// The exit line of its collector.
     exit: Option<String>,
 }
 
@@ -175,7 +158,6 @@ fn prefix(run: u32) -> String {
     format!("pg_argus test: run {run} ")
 }
 
-/// Waits for the end of `run`, as the launcher saw it.
 fn finished(server: &Server, run: u32) -> Run {
     wait_log(server, &format!("{}launcher done", prefix(run)));
     let log = server.log();
@@ -198,7 +180,6 @@ fn finished(server: &Server, run: u32) -> Run {
 }
 
 impl Run {
-    /// The PID of the collector, from its first line.
     fn collector_pid(&self) -> String {
         self.lines
             .iter()
@@ -211,8 +192,6 @@ impl Run {
         self.lines.iter().any(|line| line.contains(text))
     }
 
-    /// The outcome line of job `name`, after `job NAME: `. A job's other
-    /// lines (first row, exit, the transaction timer) have no values.
     fn job(&self, name: &str) -> Outcome {
         let marker = format!("job {name}: ");
         let line = self
@@ -230,8 +209,7 @@ impl Run {
         self.has(&format!("job {name}: "))
     }
 
-    /// Exit code of the collector, from the postmaster's line. Code 0 is
-    /// logged below the level of the test servers, so no line is 0.
+    /// Code 0 is logged below the level of the test servers, so no line is 0.
     fn exit_code(&self) -> u32 {
         self.exit.as_ref().map_or(0, |line| {
             line.rsplit_once("exit code ")
@@ -249,7 +227,6 @@ impl Run {
 
 #[derive(Debug)]
 struct Outcome {
-    /// `ok`, `capped`, `denied`, `error SQLSTATE` or `timeout SQLSTATE`.
     kind: String,
     rows: u64,
     ms: u64,
@@ -259,7 +236,6 @@ struct Outcome {
 }
 
 impl Outcome {
-    /// `KIND rows=N ms=N peak=N checks=N values=TEXT`
     fn parse(line: &str) -> Outcome {
         let (head, values) = line.split_once(" values=").expect("values");
         let mut words = head.split(' ');
@@ -311,20 +287,17 @@ CREATE FUNCTION collector_times() RETURNS text
     LANGUAGE c STRICT AS 'pg_argus', 'pg_argus_test_collector_times_wrapper';
 ";
 
-/// Lines of every test server. No autovacuum, whose transactions would
-/// count in the WAL check.
+/// No autovacuum, whose transactions would count in the WAL check.
 const CONF: [&str; 1] = ["autovacuum = off"];
 
-/// A primary with the objects of the tests. The job runner has no branch on
-/// recovery: the tests of a standby start (S8), of a replayed lock and of the
-/// connect deadline run on a standby too.
+/// The job runner has no branch on recovery: the tests of a standby start (S8), of a
+/// replayed lock and of the connect deadline run on a standby too.
 fn primary(options: &Options) -> Server {
     let primary = Server::start(options);
     primary.psql(SETUP).unwrap();
     primary
 }
 
-/// A primary with the objects of the tests, and its standby.
 fn servers(options: &Options) -> (Server, Server) {
     let primary = primary(options);
     let standby = primary.standby(options);
@@ -350,7 +323,6 @@ fn lsn(server: &Server) -> String {
     server.psql("SELECT pg_current_wal_insert_lsn()").unwrap()
 }
 
-/// The transaction records of the primary's WAL between `from` and `to`.
 fn transaction_records(server: &Server, from: &str, to: &str) -> String {
     let output = Command::new(server.bin().join("pg_waldump"))
         .arg("-p")
@@ -367,7 +339,6 @@ fn transaction_records(server: &Server, from: &str, to: &str) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
-/// The jobs that read, refuse a write, and leave nothing to the next job.
 fn read_only_jobs() -> Vec<Job> {
     let own_advisory_locks =
         "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()";
@@ -429,7 +400,7 @@ fn read_only_jobs() -> Vec<Job> {
     ]
 }
 
-/// Design 6.8: the jobs that run and those that are refused.
+/// Design 6.8.
 #[test]
 fn jobs_read_and_refuse_on_a_primary_and_a_standby() {
     let (primary, standby) = servers(&options(&[]));
@@ -507,8 +478,6 @@ fn jobs_read_and_refuse_on_a_primary_and_a_standby() {
     run.assert_ran("xid", "error 25006");
 }
 
-/// Holds an AccessExclusiveLock on `public.t` on the primary for `seconds`,
-/// in a thread, until the lock is seen on `seen_on`.
 fn hold_table_lock<'s>(
     scope: &'s std::thread::Scope<'s, '_>,
     primary: &'s Server,
@@ -539,8 +508,7 @@ fn hold_table_lock<'s>(
     wait_until("the lock is seen", || held(seen_on));
 }
 
-/// Design 6.8: the statement timer, the lock timeout, the server's
-/// transaction timeout, and the next job after each.
+/// Design 6.8.
 #[test]
 fn timeouts_end_a_job_and_the_next_one_runs() {
     let (primary, standby) = servers(&options(&["transaction_timeout = '1s'"]));
@@ -588,9 +556,7 @@ fn timeouts_end_a_job_and_the_next_one_runs() {
     }
 }
 
-/// Design 6.8 steps 4 and 5 and 6.9: the predicate, conversion to text, the
-/// cap, the memory of a million rows, and the interrupt checks of a large
-/// row.
+/// Design 6.8 steps 4 and 5, and 6.9.
 #[test]
 fn rows_are_converted_in_bounded_memory() {
     let server = &primary(&options(&[]));
@@ -633,7 +599,6 @@ fn rows_are_converted_in_bounded_memory() {
     assert_eq!(million.rows, 1_000_000);
     assert_eq!(million.values, format!("1|{}", "x".repeat(100)));
     assert!(million.peak > 0 && million.peak < 8 << 20, "{context}");
-    // Per row and per batch at least.
     assert!(million.checks >= 1_000_000, "{context}");
     let cap = run.assert_ran("cap", "capped");
     assert_eq!(cap.rows, 1_500);
@@ -656,12 +621,8 @@ fn rows_are_converted_in_bounded_memory() {
     server.assert_no_crash_restart();
 }
 
-/// Design 3.3: SIGTERM while the row loop runs Rust code that checks
-/// nothing itself ends the collector at the loop's own check. The bound is
-/// on what S3 bounds: from the signal to the interrupt check that sees it
-/// pending, at most one row of 20 ms later, and no row is converted after
-/// that check. The exit itself writes the FATAL line, which a stalled disk
-/// holds (3.1).
+/// Design 3.3 and S3: the bound runs from the signal to the interrupt check that sees
+/// it; the exit writes the FATAL line, which a stalled disk holds (3.1).
 #[test]
 fn sigterm_in_the_row_loop_ends_the_collector() {
     let server = &primary(&options(&[]));
@@ -694,7 +655,6 @@ fn sigterm_in_the_row_loop_ends_the_collector() {
     server.assert_no_crash_restart();
 }
 
-/// The deadline and its time from the launcher's line.
 fn deadline(run: &Run) -> (String, u64) {
     let line = run
         .lines
@@ -717,9 +677,8 @@ fn assert_ended_at(run: &Run, phase: &str, limit_ms: u64) {
     );
     assert!(run.has("collector stopped"), "{context}");
     assert_eq!(run.exit_code(), 1, "{context}");
-    // S3: from the collector's receipt of SIGTERM to its exit. The
-    // postmaster's share before the receipt, and what each process waited in
-    // after a slow end, are in the launcher's lines.
+    // S3: from the collector's receipt of SIGTERM to its exit; the postmaster's share
+    // and what each process waited in are in the launcher's lines.
     let exit_ms: i64 = run
         .lines
         .iter()
@@ -733,15 +692,13 @@ fn sleeping_job() -> Vec<Job> {
     vec![job("sleep", "SELECT pg_sleep(60)").timeouts(600_000, 1_000)]
 }
 
-/// Design 3.3: a collector that hangs in its connection or in a job is
-/// ended at the deadline.
+/// Design 3.3.
 #[test]
 fn the_deadlines_end_the_collector() {
     let (primary, standby) = servers(&options(&[]));
 
-    // The database lock that InitPostgres waits for. A standby replays no
-    // lock on a database object (lock.c logs relation locks only), so it
-    // waits before the connection there.
+    // A standby replays no lock on a database object (lock.c logs relation locks only),
+    // so it waits before the connection there.
     let run = std::thread::scope(|scope| {
         scope.spawn(|| {
             primary
@@ -767,10 +724,8 @@ fn the_deadlines_end_the_collector() {
     });
     assert_ended_at(&run, "connect", 1_500);
     assert!(!run.ran("never"));
-    // Control: the same request, with the same 1.5 s connect deadline,
-    // without the lock connects and runs, so the end above came from the
-    // lock. A first connection on a loaded machine can pass 1.5 s by itself:
-    // up to three tries, each printed; one must connect.
+    // Control: without the lock the same request connects, so the end above came from
+    // the lock. A first connection on a loaded machine can pass 1.5 s: up to three tries.
     let request = Request {
         db: "hang",
         connect_ms: 1_500,
@@ -816,7 +771,6 @@ fn the_deadlines_end_the_collector() {
     }
 }
 
-/// Removes its files when dropped, on success and failure alike.
 struct Remove(Vec<PathBuf>);
 
 impl Drop for Remove {
@@ -827,7 +781,6 @@ impl Drop for Remove {
     }
 }
 
-/// A file of 8 bytes, the shift of the wall clock in seconds.
 fn clock_file() -> PathBuf {
     static COUNT: AtomicU32 = AtomicU32::new(0);
     let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
@@ -839,14 +792,13 @@ fn clock_file() -> PathBuf {
     path
 }
 
-/// Sets the shift in place: a truncated file would make the mapping fault.
+/// In place: a truncated file would make the mapping fault.
 fn shift_clock(file: &Path, seconds: i64) {
     let file = fs::OpenOptions::new().write(true).open(file).unwrap();
     file.write_all_at(&seconds.to_ne_bytes(), 0).unwrap();
 }
 
-/// Design 3.4 (CLOCK_MONOTONIC) and 3.3: a wall clock set back an hour
-/// postpones PostgreSQL's statement timer and moves neither deadline.
+/// Design 3.4 (CLOCK_MONOTONIC) and 3.3.
 #[test]
 fn a_wall_clock_set_back_moves_no_deadline() {
     let shim = harness::preload("clockshim");
@@ -890,9 +842,8 @@ fn a_wall_clock_set_back_moves_no_deadline() {
         let sleep_job = run.assert_ran("sleep", "timeout 57014");
         assert!((4_900..7_000).contains(&sleep_job.ms), "{sleep_job:?}");
 
-        // The shift must come before the timer would fire, 5 s after the
-        // start of the job; the test sees the connection late on a loaded
-        // machine, so it shifts at once and checks that it was in time.
+        // The shift must come before the timer would fire, 5 s after the start of the job;
+        // the test sees the connection late on a loaded machine, so it shifts at once.
         let run = collect(server, &timed(8_000));
         let asked = Instant::now();
         wait_log(server, &format!("{}connected", prefix(run)));
@@ -907,8 +858,8 @@ fn a_wall_clock_set_back_moves_no_deadline() {
         assert_ended_at(&run, "run", 8_000);
         shift_clock(clock, 0);
 
-        // The shift comes during the held connection, after the start: a
-        // deadline taken from the wall clock would then be an hour away.
+        // During the held connection: a deadline taken from the wall clock would then be an
+        // hour away.
         let held = Request {
             connect_ms: 3_000,
             hold_ms: 60_000,
@@ -930,7 +881,7 @@ fn a_wall_clock_set_back_moves_no_deadline() {
     }
 }
 
-/// Design S7: a superuser session role runs nothing.
+/// Design S7.
 #[test]
 fn a_superuser_session_role_runs_nothing() {
     let server = &primary(&options(&[]));
@@ -946,7 +897,7 @@ fn a_superuser_session_role_runs_nothing() {
     server.assert_no_crash_restart();
 }
 
-/// Design 6.8: an error in step 6 ends the collector with exit code 1.
+/// Design 6.8.
 #[test]
 fn an_error_at_commit_ends_the_collector() {
     let server = &primary(&options(&[]));
@@ -964,9 +915,7 @@ fn an_error_at_commit_ends_the_collector() {
     server.assert_no_crash_restart();
 }
 
-/// A SIGTERM that arrives while the abort of a failed job runs ends the
-/// collector at its next interrupt check, with exit code 1; the next job
-/// does not run.
+/// Design 3.3: SIGTERM acts at the next interrupt check, also one inside an abort.
 #[test]
 fn sigterm_during_the_abort_of_a_job_ends_the_collector() {
     let server = &primary(&options(&[]));
@@ -994,13 +943,8 @@ fn sigterm_during_the_abort_of_a_job_ends_the_collector() {
     server.assert_no_crash_restart();
 }
 
-/// A `transaction_timeout` of 1 ms, the smallest value, in effect when each
-/// job starts: every job still runs, also one whose timer fires between the
-/// start of its transaction and the reset of step 2 (6.8 steps 1 and 2). The
-/// collector sets it for its session after the connection: the timer is
-/// armed at transaction start whatever the source of the value, and a
-/// server value of 1 ms would end the collector inside its own connection,
-/// which 3.3 allows (the test below).
+/// 6.8 steps 1 and 2. Set for the session after the connection: a server value of
+/// 1 ms would end the collector inside its own connection, which 3.3 allows.
 #[test]
 fn a_transaction_timeout_of_one_millisecond_ends_no_job() {
     let server = &primary(&options(&[]));
@@ -1035,17 +979,14 @@ fn a_transaction_timeout_of_one_millisecond_ends_no_job() {
     server.assert_no_crash_restart();
 }
 
-/// Design 3.3: a server `transaction_timeout` ends a collector whose
-/// connection waits for its database lock, by FATAL with exit code 1. A
-/// standby replays no lock on a database object, so a primary only.
+/// Design 3.3. A standby replays no lock on a database object, so a primary only.
 #[test]
 fn a_server_transaction_timeout_ends_a_connection_waiting_for_its_database() {
     let server = &primary(&options(&["transaction_timeout = '1s'"]));
     let release = server.data().parent().unwrap().join("release");
     let run = std::thread::scope(|scope| {
         let holder = scope.spawn(|| {
-            // Bounded, so that a missing FATAL fails the test at its wait
-            // instead of holding the scope forever.
+            // Bounded, so that a missing FATAL fails the test at its wait.
             server.psql(&format!(
                 "BEGIN; ALTER DATABASE hang RENAME TO hang2;
                  DO $do$ DECLARE stop timestamptz := clock_timestamp() + interval '{} s';

@@ -1,8 +1,5 @@
-//! The launcher process (design sections 3.1 and 3.2): signals, restart,
-//! shutdown, ProcSignal barriers, the timeout of a planning round, role
-//! membership and the timeouts of the server. The cases where recovery
-//! changes what the launcher meets run on a primary and on a standby, whose
-//! launcher is the one under test.
+//! The launcher process (design sections 3.1 and 3.2). Cases where recovery changes
+//! what the launcher meets run on a standby too, whose launcher is the one tested.
 #![cfg(feature = "test-hooks")]
 #![allow(
     clippy::unwrap_used,
@@ -41,8 +38,6 @@ CREATE FUNCTION launcher_value(text) RETURNS bigint LANGUAGE c STRICT
     AS 'pg_argus', 'pg_argus_test_launcher_value_wrapper';
 ";
 
-// ------------------------------------------------------------------ helpers
-
 fn try_state(server: &Server) -> Result<State, String> {
     Ok(State::parse(&server.psql("SELECT launcher_state()")?))
 }
@@ -69,16 +64,13 @@ fn sql(server: &Server, text: &str) -> String {
     try_sql(server, text).unwrap_or_else(|error| panic!("{error}"))
 }
 
-/// `sql` for the conditions of `harness::wait_for`, where a failed read is
-/// tried again and named by the wait.
+/// For `harness::wait_for`, where a failed read is tried again.
 fn try_sql(server: &Server, text: &str) -> Result<String, String> {
     server
         .psql(text)
         .map_err(|error| format!("{text}: {error}"))
 }
 
-/// Waits until the launcher runs and has published itself; returns the
-/// state then.
 fn running(server: &Server) -> State {
     let state = wait_state(server, "the launcher runs", |s| {
         s.n("starts") >= 1 && s.n("pid") != 0 && s.n("pid") == s.n("block_pid")
@@ -89,8 +81,6 @@ fn running(server: &Server) -> State {
     state
 }
 
-/// A primary, and a standby of it when `standby`. The launcher under test is
-/// the standby's when there is one.
 struct Cluster {
     primary: Server,
     standby: Option<Server>,
@@ -110,12 +100,10 @@ impl Cluster {
         Cluster { primary, standby }
     }
 
-    /// The server whose launcher is tested.
     fn target(&self) -> &Server {
         self.standby.as_ref().unwrap_or(&self.primary)
     }
 
-    /// Waits until the standby, if any, has replayed what the primary wrote.
     fn replayed(&self) {
         if let Some(standby) = &self.standby {
             let lsn = sql(&self.primary, "SELECT pg_current_wal_insert_lsn()");
@@ -133,7 +121,6 @@ fn try_replayed(standby: &Server, lsn: &str) -> Result<bool, String> {
     Ok(try_sql(standby, &query)? == "t")
 }
 
-/// The test of `body` on a primary, for a case that no recovery changes.
 macro_rules! primary {
     ($name:ident, $body:ident) => {
         #[test]
@@ -143,7 +130,6 @@ macro_rules! primary {
     };
 }
 
-/// Two tests of `body`: on a primary and on a standby.
 macro_rules! both {
     ($name:ident, $body:ident) => {
         mod $name {
@@ -159,11 +145,9 @@ macro_rules! both {
     };
 }
 
-// A lock on pg_database, or on an index of pg_authid, makes every new
-// connection wait: each test observes from a session that was open before
-// the lock, in SQL.
+// A lock on pg_database, or on an index of pg_authid, makes every new connection
+// wait: each test observes from a session that was open before the lock.
 
-/// SQL that waits, at most 120 s, until `condition` is true.
 fn until(condition: &str) -> String {
     format!(
         "DO $do$ DECLARE n int := 0; BEGIN
@@ -184,9 +168,7 @@ fn lock_held(oid: u32) -> String {
     )
 }
 
-/// True once the file at `path` exists. `pg_stat_file` returns a row, and a
-/// row is `IS NOT NULL` only when every field is: its `creation` is NULL on
-/// Linux.
+/// A row is `IS NOT NULL` only when every field is, and `creation` is NULL on Linux.
 fn file_exists(path: &Path) -> String {
     format!(
         "(pg_stat_file('{}', true)).size IS NOT NULL",
@@ -194,17 +176,14 @@ fn file_exists(path: &Path) -> String {
     )
 }
 
-/// The launcher waits for a heavyweight lock on a relation.
 fn waits_on_lock(pid: i32) -> String {
     format!("(SELECT wait_event FROM pg_stat_get_activity({pid})) IS NOT DISTINCT FROM 'relation'")
 }
 
-/// SQL that prints `mark:NAME`, so that `marks` finds what follows.
 fn mark(name: &str) -> String {
     format!("SELECT 'mark:{name}';\n")
 }
 
-/// The output of a script, by mark: the lines after each `mark:` line.
 fn marks(output: &str) -> HashMap<String, Vec<String>> {
     let mut found: HashMap<String, Vec<String>> = HashMap::new();
     let mut current = None;
@@ -223,11 +202,8 @@ fn parse_state(lines: &[String]) -> State {
     State::parse(&lines.join("\n"))
 }
 
-/// Runs `observe` on the target while the primary holds the lock that
-/// `lock` takes on the relation `oid`. On a primary one session does both
-/// and the lock goes at its end. On a standby the observer starts first and
-/// waits for the replayed lock, which goes after `seconds` on the primary.
-/// Returns the observer's output.
+/// On a primary one session takes the lock and observes; on a standby the observer
+/// starts first and waits for the replayed lock.
 fn under_lock(cluster: &Cluster, lock: &str, oid: u32, seconds: u32, observe: &str) -> String {
     let Some(standby) = &cluster.standby else {
         return sql(
@@ -250,17 +226,16 @@ fn under_lock(cluster: &Cluster, lock: &str, oid: u32, seconds: u32, observe: &s
         let holder = s.spawn(|| {
             cluster
                 .primary
-                // The lock's record sits in a page that nothing else fills
-                // and is sent once flushed: a switch of the segment flushes
-                // it (a flushed logical message does not on 19).
+                // The lock's record is sent once flushed: a switch of the segment flushes it (a
+                // flushed logical message does not on 19).
                 .psql(&format!(
                     "BEGIN; {lock};
                      SELECT 1 FROM pg_switch_wal();
                      SELECT pg_sleep({seconds}); COMMIT;"
                 ))
         });
-        // A holder that failed leaves the observer waiting for a lock that
-        // never comes, until its own limit; both results are reported.
+        // A holder that failed leaves the observer waiting until its own limit; both
+        // results are reported.
         let observed = observer.join().unwrap();
         let held = holder.join().unwrap();
         let (Ok(output), Ok(_)) = (&observed, &held) else {
@@ -270,10 +245,6 @@ fn under_lock(cluster: &Cluster, lock: &str, oid: u32, seconds: u32, observe: &s
     })
 }
 
-/// SQL that follows the wait event of the launcher for `seconds`, and
-/// prints its changes, with their time in ms, after `mark:waits`; then,
-/// after `mark:released`, the time on the launcher's clock, the largest gap
-/// between two wakes so far and the time since the last wake, in us.
 fn sample(pid: i32, seconds: u32) -> String {
     format!(
         "DO $do$ DECLARE w text; prev text := ''; acc text := '';
@@ -307,15 +278,10 @@ fn sample(pid: i32, seconds: u32) -> String {
 
 const LOCK_PG_DATABASE: &str = "LOCK TABLE pg_database IN ACCESS EXCLUSIVE MODE";
 const PG_DATABASE: u32 = 1262;
-/// `pg_authid_rolname_index`.
 const ROLNAME_INDEX: u32 = 2676;
 
-/// The first state in which the block no longer has the launcher of
-/// `before`: its exit callback cleared the PID. The caller set `hold_start`,
-/// so the new launcher, which the postmaster starts 10 s later, publishes
-/// nothing until `cleared` releases it: no load moves the read past it.
-/// The hold is checked: once the new launcher's process runs, the state
-/// still has neither its PID nor its start.
+/// `hold_start` holds the new launcher until this releases it, so no load moves
+/// the read past the state without a launcher.
 fn cleared(server: &Server, before: &State) -> State {
     let cleared = wait_state(server, "the PID changes", |s| {
         s.n("block_pid") != before.n("pid")
@@ -349,7 +315,6 @@ fn exit_lines(log: &str, pid: i32) -> usize {
         .count()
 }
 
-/// User and system CPU time of `pid`, in clock ticks (proc(5)).
 fn cpu_ticks(pid: i32) -> u64 {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
     let fields: Vec<&str> = stat
@@ -362,7 +327,6 @@ fn cpu_ticks(pid: i32) -> u64 {
     fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()
 }
 
-/// SIGINT is in the set of ignored signals of `pid`.
 fn ignores_sigint(pid: i32) -> bool {
     let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
     let mask = status
@@ -372,8 +336,6 @@ fn ignores_sigint(pid: i32) -> bool {
         .trim();
     u64::from_str_radix(mask, 16).unwrap() & (1 << (SIGINT - 1)) != 0
 }
-
-// ------------------------------------------------ signals, restart, wakes (3.1, 3.2)
 
 primary!(a_cancel_leaves_the_launcher, cancel);
 
@@ -449,7 +411,6 @@ fn terminate(standby: bool) {
     wait_until("a new launcher", || {
         server.worker_pid(NAME).is_some_and(|new| new != pid)
     });
-    // From the end of the old one.
     let restart = gone_at.1.elapsed();
     let after = running(server);
     eprintln!(
@@ -474,7 +435,6 @@ fn terminate(standby: bool) {
     );
 }
 
-/// The milliseconds of the time of day `HH:MM:SS.mmm`.
 fn day_ms(time: &str) -> u64 {
     let mut parts = time.split(':');
     let mut next = || parts.next().unwrap_or("0").parse::<f64>().unwrap_or(0.0);
@@ -482,8 +442,8 @@ fn day_ms(time: &str) -> u64 {
     ((h * 60.0 + m) * 60.0 + s).mul_add(1000.0, 0.5) as u64
 }
 
-/// From the launcher's receipt of SIGTERM, which it logs, to its exit, from
-/// the `%m` time of the postmaster's exit line, in ms (S3).
+/// S3: from the launcher's logged receipt of SIGTERM to the `%m` time of the
+/// postmaster's exit line.
 fn receipt_to_exit(log: &str, pid: i32) -> u64 {
     let received = log
         .lines()
@@ -500,10 +460,8 @@ fn receipt_to_exit(log: &str, pid: i32) -> u64 {
     exited.saturating_sub(received)
 }
 
-/// No launcher starts while the server stops (3.1), and the launcher exits
-/// with code 1 within 1 s of its receipt of SIGTERM (S3). An immediate stop
-/// is the postmaster's rule alone, and the launcher has no branch on
-/// recovery: a smart and a fast stop of a primary.
+/// Design 3.1 and S3. An immediate stop is the postmaster's rule alone, and the
+/// launcher has no branch on recovery: a smart and a fast stop of a primary.
 fn shutdown(standby: bool, mode: &str) {
     let mut cluster = Cluster::new(standby, &[]);
     let pid = running(cluster.target()).pid("pid");
@@ -579,7 +537,6 @@ fn sigterm_in_lock_wait(standby: bool) {
         load()
     );
     assert!((0.0..0.5).contains(&gone), "{gone}");
-    // The postmaster logs the exit when it has reaped the process.
     wait_until("the exit line", || exit_lines(&server.log(), pid) >= 1);
     let log = server.log();
     assert_eq!(exit_lines(&log, pid), 1, "{log}");
@@ -593,17 +550,12 @@ fn sigterm_in_lock_wait(standby: bool) {
 
 both!(a_wake_consumed_by_a_lock_wait_is_not_lost, consumed_wake);
 
-/// A reload asked for during a real lock wait, which resets the latch at
-/// each wake (proc.c), is handled within 1 s after the lock goes (3.2): the
-/// SIGHUP lands while the launcher waits for `pg_database`, and the loop
-/// reads the state before it waits again. On a primary this can pass without
-/// that check, because the release of the lock may set the latch once more;
-/// `inner_wake` below is the deterministic version.
+/// Design 3.2: a lock wait resets the latch at each wake (proc.c). On a primary the
+/// release may set the latch once more; `inner_wake` is the deterministic version.
 fn consumed_wake(standby: bool) {
     let cluster = Cluster::new(standby, &[]);
     let server = cluster.target();
     let pid = running(server).pid("pid");
-    // Rounds every 60 s; a reload runs one at once and schedules the next.
     set(server, "round_ms", 60_000);
     let before = state(server);
     kill(pid, SIGHUP);
@@ -611,7 +563,6 @@ fn consumed_wake(standby: bool) {
         s.n("reloads") == before.n("reloads") + 1 && s.n("rounds_ok") > before.n("rounds_ok")
     });
     let before = state(server);
-    // The wait for the lock resets the latch that SIGHUP sets.
     let output = under_lock(
         &cluster,
         LOCK_PG_DATABASE,
@@ -650,12 +601,8 @@ fn consumed_wake(standby: bool) {
 
 primary!(a_wake_consumed_by_an_inner_wait_is_not_lost, inner_wake);
 
-/// A wake that a wait inside the process consumes is not lost. The wait is
-/// one of the test hooks that resets the latch at each wake, as a lock wait
-/// does (proc.c), and ends at its own timeout only, so no later wake can
-/// rescue the consumed one: with rounds every 60 s, the reload is late by up
-/// to 60 s unless the loop reads the state before it waits. A read right
-/// after the signal proves that it came during the inner wait.
+/// Design 3.2: the inner wait ends at its own timeout only, so no later wake rescues
+/// the consumed one. A read right after the signal proves it came during the wait.
 fn inner_wake(standby: bool) {
     let cluster = Cluster::new(standby, &[]);
     let server = cluster.target();
@@ -694,9 +641,8 @@ fn inner_wake(standby: bool) {
     assert_eq!(after.pid("pid"), pid);
 }
 
-/// The launcher uses the indexes of the shared catalogs only when it loaded
-/// `global/pg_internal.init`, which a session writes after the start: a new
-/// launcher is started after one.
+/// The indexes of the shared catalogs are used only once `global/pg_internal.init`
+/// is loaded, which a session writes after the start.
 fn restart_launcher(server: &Server) -> State {
     let before = running(server);
     sql(server, "SELECT 1");
@@ -717,11 +663,7 @@ mod barrier;
 mod drain;
 mod roles;
 
-// ------------------------------------------------------------ deaths
-
-/// The launcher ends by FATAL and by an ERROR (a panic), the two ways a
-/// process ends: each time exit code 1, the exit callback clears the PID,
-/// and the new launcher has the next epoch.
+/// Design 3.1: FATAL and an ERROR (a panic), the two ways a process ends.
 #[test]
 fn a_launcher_that_dies_is_restarted_with_a_new_epoch() {
     let cluster = Cluster::new(false, &[]);
@@ -761,9 +703,7 @@ fn a_launcher_that_dies_is_restarted_with_a_new_epoch() {
     }
 }
 
-/// A round that fails with an ERROR of its own logs the condition once,
-/// with its message, and the first round that succeeds logs its end, in the
-/// singular for one failed round (10.2).
+/// Design 3.2 and 10.2.
 #[test]
 fn a_failed_round_is_logged_when_it_starts_and_ends() {
     let cluster = Cluster::new(false, &[]);
@@ -783,8 +723,7 @@ fn a_failed_round_is_logged_when_it_starts_and_ends() {
                 && s.n("rounds_ok") > before.n("rounds_ok")
                 && s.n("fail_rounds_left") == 0
         });
-        // The whole line: "after 1 failed round" is also the start of the
-        // plural.
+        // The whole line: "after 1 failed round" is also the start of the plural.
         let line = format!("[{pid}] LOG:  pg_argus: planning round succeeded {end}");
         wait_until(&line, || since().lines().any(|l| l.ends_with(&line)));
     }
@@ -816,7 +755,7 @@ fn a_failed_round_is_logged_when_it_starts_and_ends() {
     assert_eq!(after.pid("pid"), pid);
 }
 
-/// No round runs while `pg_argus.enabled` is off.
+/// Design 3.2.
 #[test]
 fn no_round_while_disabled() {
     let cluster = Cluster::new(false, &["pg_argus.enabled = off"]);

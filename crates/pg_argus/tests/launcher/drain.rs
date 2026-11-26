@@ -1,9 +1,8 @@
-//! The round timeout: lock waits of a round end after 100 ms, and the loop
-//! goes on.
+//! The round timeout: lock waits of a round end after 100 ms, and the loop goes on.
 
 use super::*;
 
-/// Rounds every 200 ms, wakes every 20 ms: the wake stands for the drain.
+/// The wake stands for the drain.
 fn drain_ticks(server: &Server) {
     set(server, "round_ms", 200);
     set(server, "tick_ms", 20);
@@ -13,9 +12,6 @@ fn drain_ticks(server: &Server) {
     });
 }
 
-/// SQL of the observer that opens the window of a drain measure, once the
-/// lock is held: the largest gap is measured again from here, and the state
-/// is printed.
 fn window() -> String {
     format!(
         "SELECT launcher_set('gap_reset', 1); {}SELECT launcher_state();\n",
@@ -23,13 +19,8 @@ fn window() -> String {
     )
 }
 
-/// While the lock is held, from the start of the window to the end of the
-/// sample: rounds timed out, the cancel was their ERROR, and the largest gap
-/// between two wakes, an open one included, stayed below 250 ms once the
-/// time of the log writes inside it is taken out. A write to the log can
-/// wait for the storage, which no timeout bounds (section 3.1); the first
-/// round that times out logs the condition (section 10.2). The rounds after
-/// the lock are reported: their time is not a lock wait.
+/// A log write can wait for the storage, which no timeout bounds (3.1): its time is
+/// taken out of the gaps. The rounds after the lock are not lock waits.
 fn check_drain(server: &Server, output: &str) {
     let found = marks(output);
     let before = parse_state(&found["before"]);
@@ -64,8 +55,8 @@ fn check_drain(server: &Server, output: &str) {
         "{gap_less_log} {open_less_log} (with log writes {gap} {open})"
     );
     assert!(gap >= 100_000, "a round waited: {gap}");
-    // The 100 ms timer bounds the whole round (3.2), with the slack of the
-    // drain bound; the log writes in it are the storage's (3.1).
+    // The 100 ms timer bounds the whole round (3.2); the log writes in it are the
+    // storage's (3.1).
     assert!(after.n("max_round_less_log_us") < 250_000, "{after:?}");
     assert_eq!(after.n("starts"), before.n("starts"), "{after:?}");
 }
@@ -81,8 +72,7 @@ fn lock_round(standby: bool) {
     let observe = format!("{}{}", window(), sample(pid, 2));
     let output = under_lock(&cluster, LOCK_PG_DATABASE, PG_DATABASE, 6, &observe);
     check_drain(server, &output);
-    // The condition is logged once when it starts and once when it ends
-    // (3.2, 10.2): one lock, one condition.
+    // Logged once when it starts and once when it ends (3.2, 10.2).
     let log = server.log();
     let started = format!("[{pid}] LOG:  pg_argus: planning round timed out");
     let lines = log.lines().filter(|line| line.ends_with(&started)).count();
@@ -107,7 +97,7 @@ fn reindex_round(standby: bool) {
         ROLNAME_INDEX.to_string()
     );
     restart_launcher(server);
-    // Every round looks the role up in the index, not in the cache.
+    // So that every round looks the role up in the index.
     set(server, "cold", 1);
     drain_ticks(server);
     let pid = running(server).pid("pid");
@@ -122,13 +112,9 @@ fn reindex_round(standby: bool) {
     check_drain(server, &output);
 }
 
-/// `pg_authid`.
 const PG_AUTHID: u32 = 1260;
-/// The toast table of `pg_database`.
 const PG_DATABASE_TOAST: u32 = 4177;
 
-/// Waits until a session of `server` with `application_name` sleeps in
-/// `pg_sleep`, inside `until`.
 fn sleeping(server: &Server, application_name: &str) {
     wait_until(&format!("{application_name} waits"), || {
         sql(
@@ -141,11 +127,8 @@ fn sleeping(server: &Server, application_name: &str) {
     });
 }
 
-/// On a standby, a conflict with recovery cancels a round while it scans
-/// `pg_database`: the replay of a prune of that table conflicts with the
-/// scan's snapshot (`max_standby_streaming_delay = 0` cancels at once). The
-/// round fails with that ERROR, the next one succeeds, and the same launcher
-/// runs on with the plan of its last round.
+/// Design 3.2: the replay of a prune of `pg_database` conflicts with the scan's
+/// snapshot (`max_standby_streaming_delay = 0` cancels at once).
 #[test]
 fn a_recovery_conflict_in_the_scan_fails_one_round() {
     let cluster = Cluster::new(true, &["max_standby_streaming_delay = 0"]);
@@ -155,9 +138,8 @@ fn a_recovery_conflict_in_the_scan_fails_one_round() {
     cluster.replayed();
     let before = running(standby);
     let pid = before.pid("pid");
-    // Rounds back to back, each holding its snapshot of pg_database for
-    // 60 ms, below the round timeout: a snapshot taken before the update of
-    // the row is replayed is still held when its prune is.
+    // Each round holds its snapshot of pg_database for 60 ms: one taken before the
+    // update is replayed is still held when its prune is.
     set(standby, "round_ms", 20);
     set(standby, "scan_ms", 60);
     wait_state(standby, "rounds wait in the scan", |s| {
@@ -207,17 +189,8 @@ fn a_recovery_conflict_in_the_scan_fails_one_round() {
     assert_eq!(exit_lines(&log, pid), 0, "{log}");
 }
 
-/// On a standby, the replay of DROP DATABASE waits until every process has
-/// absorbed a ProcSignal barrier. The launcher absorbs it while its rounds
-/// wait on the replayed lock on `pg_authid`: no "still waiting" line names
-/// it, the drop is replayed while the lock is still held, and the same
-/// launcher runs on.
-///
-/// The role exists, so every round scans `pg_authid` and its `table_open`
-/// waits on the lock. Each step waits on an event: the observer for the
-/// lock and for the launcher's lock wait, the dropper for the holder's sleep
-/// after its WAL switch, so that the lock record comes first, and the holder
-/// for the observer's file, which it writes once it has seen the drop.
+/// Design 3.2: the launcher absorbs the barrier of the replay of DROP DATABASE while
+/// its rounds wait on the replayed lock on `pg_authid`.
 #[test]
 fn a_barrier_is_absorbed_while_a_round_waits_on_a_lock() {
     let cluster = Cluster::new(true, &[]);
@@ -227,8 +200,7 @@ fn a_barrier_is_absorbed_while_a_round_waits_on_a_lock() {
     sql(primary, "CREATE ROLE argus_monitor");
     cluster.replayed();
     let pid = running(standby).pid("pid");
-    // Rounds back to back: the launcher waits on the lock nearly all the
-    // time, 100 ms per round.
+    // The launcher then waits on the lock nearly all the time.
     set(standby, "round_ms", 1);
     wait_state(standby, "the role is read", |s| s.n("role_exists") == 1);
     let release = standby.data().parent().unwrap().join("release");
@@ -306,12 +278,8 @@ fn a_barrier_is_absorbed_while_a_round_waits_on_a_lock() {
 
 both!(a_long_vacuum_full_bounds_the_round, long_vacuum_round);
 
-/// A VACUUM FULL of `pg_database`, the case that section 3.2 names, holds
-/// its AccessExclusiveLock while it waits for one on the table's toast
-/// table, which another session reads (cluster.c, `copy_table_data` on 18,
-/// repack.c on 19). Rounds time out while it runs. The observer waits for
-/// the lock, measures, and then writes the file that ends the reader's
-/// transaction, so the lock lasts until the measure is done.
+/// Section 3.2 names it: VACUUM FULL holds its lock on `pg_database` while it waits
+/// for the toast table (cluster.c on 18, repack.c on 19).
 fn long_vacuum_round(standby: bool) {
     let cluster = Cluster::new(standby, &[]);
     let server = cluster.target();
@@ -330,8 +298,8 @@ fn long_vacuum_round(standby: bool) {
             ))
         });
         sleeping(server, "observer");
-        // The switch sends the lock's record once the VACUUM waits for the
-        // toast table, after it locked pg_database.
+        // The switch sends the lock's record once the VACUUM waits for the toast table,
+        // after it locked pg_database.
         let reader = s.spawn(|| {
             cluster.primary.psql(&format!(
                 "SET application_name = 'toast_reader';

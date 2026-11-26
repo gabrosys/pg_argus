@@ -1,5 +1,5 @@
-//! The hand-off slot in shared memory (design section 3.4), driven by the
-//! test launcher and the test exporter of the test hooks.
+//! The hand-off slot in shared memory (design section 3.4), driven by the test
+//! launcher and the test exporter of the hooks.
 #![cfg(feature = "test-hooks")]
 #![allow(
     clippy::unwrap_used,
@@ -26,14 +26,12 @@ use std::time::Duration;
 
 use harness::{Options, Server, State, kill, start_worker, wait_until};
 
-/// The test launcher; `harness::LAUNCHER` is the extension's.
 const TEST_LAUNCHER: &str = "pg_argus test launcher";
 const EXPORTER: &str = "pg_argus test exporter";
 const SIGTERM: i32 = 15;
-/// Restart time of the test exporter: that of the exporters (design 3.1).
+/// That of the exporters (design 3.1).
 const EXPORTER_RESTART: i32 = 10;
 
-/// Besides `harness::HANDOFF_SQL`.
 const FUNCTIONS: &str = "
 CREATE FUNCTION set_flag(text, bool) RETURNS bool LANGUAGE c STRICT
     AS 'pg_argus', 'pg_argus_test_handoff_set_wrapper';
@@ -43,7 +41,6 @@ fn state(server: &Server) -> State {
     harness::handoff_state(server).unwrap_or_else(|error| panic!("read the state: {error}"))
 }
 
-/// Waits until `condition` holds for the state, and returns that state.
 fn wait_state(server: &Server, what: &str, condition: impl Fn(&State) -> bool) -> State {
     harness::wait_state(what, || harness::handoff_state(server), condition)
 }
@@ -60,7 +57,7 @@ fn server() -> Server {
     server
 }
 
-/// CLOCK_MONOTONIC in nanoseconds, the clock of `Mono` in the hooks.
+/// The clock of `Mono` in the hooks.
 fn monotonic_ns() -> u64 {
     let mut now = libc::timespec {
         tv_sec: 0,
@@ -120,7 +117,6 @@ fn set(server: &Server, flag: &str, on: bool) {
     sql_true(server, &format!("SELECT set_flag('{flag}', {on})"));
 }
 
-/// Waits for the outcome of the request after the one of `before`.
 fn outcome(server: &Server, before: &State) -> State {
     let id = before.n("last_id");
     let epoch = before.n("last_epoch");
@@ -129,7 +125,6 @@ fn outcome(server: &Server, before: &State) -> State {
     })
 }
 
-/// The state and the wait channel of `pid`.
 fn wait_of(pid: i32) -> String {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
     let state = stat
@@ -140,7 +135,6 @@ fn wait_of(pid: i32) -> String {
     format!("{state} {wchan}")
 }
 
-/// One request without a death is delivered and accepted.
 fn deliver(server: &Server) {
     let before = state(server);
     request(server, "", 0);
@@ -230,9 +224,8 @@ fn a_new_launcher_discards_the_requests_of_the_old_one() {
     assert_eq!(delivered.n("last_epoch"), old + 1);
     assert_eq!(delivered.n("last_id"), 1, "IDs start again in a new epoch");
 
-    // A taken request stays until its exporter ends it: here it cannot
-    // attach, since its launcher is gone, and fails it; the new launcher
-    // then discards the outcome.
+    // A taken request stays until its exporter ends it: it cannot attach, since its
+    // launcher is gone, and fails it; the new launcher then discards the outcome.
     let before = state(&server);
     request(&server, "take:pause", 0);
     let taken = wait_state(&server, "the exporter pauses", |s| s.n("paused_at") == 1);
@@ -360,10 +353,8 @@ fn an_error_with_the_lock_held_leaves_it_free() {
     server.assert_no_crash_restart();
 }
 
-/// Design 3.4: the launcher fails a taken request whose exporter PID is
-/// cleared, also one of an older epoch, and then discards it. Here the
-/// launcher restarts while the exporter holds a request, then the exporter
-/// dies: the new launcher frees the slot before any exporter starts again.
+/// Design 3.4: the launcher fails a taken request whose exporter PID is cleared,
+/// also one of an older epoch, before any exporter starts again.
 #[test]
 fn a_new_launcher_fails_an_older_taken_request_when_its_exporter_dies() {
     let server = server();
@@ -378,10 +369,8 @@ fn a_new_launcher_fails_an_older_taken_request_when_its_exporter_dies() {
     });
     assert_eq!(new.text("state"), "taken", "{new:?}");
     assert!(new.n("slot_epoch") < new.n("epoch"), "{new:?}");
-    // The exporter dies; it is restarted only after 10 s, so the counters
-    // below show the launcher failed it, not a new exporter. The times are
-    // the hooks' own (CLOCK_MONOTONIC, as `Mono`): the reads of the test can
-    // stall on a loaded disk, the launcher does not wait for them.
+    // Restarted only after 10 s, so the counters show the launcher failed it. The hooks'
+    // own times: the reads of the test can stall on a loaded disk.
     let exporter = taken.pid("exporter_pid");
     let killed = monotonic_ns();
     kill(exporter, SIGTERM);
@@ -400,9 +389,8 @@ fn a_new_launcher_fails_an_older_taken_request_when_its_exporter_dies() {
                     || s.n("failed_by_new_exporter") > taken.n("failed_by_new_exporter"))
         },
     );
-    // The launcher reacts to the exporter's exit, which follows the kill
-    // after the FATAL is written to the log: a write that a loaded disk can
-    // hold for seconds. The bound is on the launcher, from the exit.
+    // The exit follows the FATAL's write to the log, which a loaded disk can hold for
+    // seconds: the bound is on the launcher, from the exit.
     let exited = freed.n("exporter_exit_at");
     let failed = freed.n("stale_failed_at");
     let emitted = freed.n("fatal_emit_at");
@@ -437,11 +425,8 @@ fn a_new_launcher_fails_an_older_taken_request_when_its_exporter_dies() {
     server.assert_no_crash_restart();
 }
 
-/// The exit of an exporter, and with it the launcher's failure of its
-/// request, waits for the emission of its FATAL: a write that the storage
-/// holds delays both, and the launcher's bound runs from the exit. The test
-/// exporter holds its FATAL until the test clears `hold_fatal`, at the point
-/// just before the write of the line.
+/// Design 3.4: a write that the storage holds delays the exit and the failure; the
+/// launcher's bound runs from the exit.
 #[test]
 fn an_exporter_whose_fatal_write_stalls_is_failed_after_its_exit() {
     let server = server();

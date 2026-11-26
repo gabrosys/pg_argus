@@ -31,7 +31,6 @@ const SIGTERM: i32 = 15;
 const SIGCONT: i32 = 18;
 const SIGSTOP: i32 = 19;
 
-/// What the code panicked with.
 fn panic_of(code: impl FnOnce()) -> Option<String> {
     let payload = catch_unwind(AssertUnwindSafe(code)).err()?;
     let text = payload
@@ -132,7 +131,6 @@ fn a_postmaster_that_ends_by_itself_is_a_failure() {
     );
 }
 
-/// Runs a query that has a segment, and looks at the counts meanwhile.
 fn with_segment(server: &Server, other: &Server) {
     let (before, beside) = (server.segments(), other.segments());
     thread::scope(|scope| {
@@ -158,8 +156,7 @@ fn segments_are_those_of_the_cluster() {
     assert!(other.segments() >= 1);
 }
 
-/// Removes what a test leaves on purpose, also when it fails: files in
-/// /dev/shm and a System V segment.
+/// Also when the test fails: files in /dev/shm and a System V segment.
 #[derive(Default)]
 struct Leftovers {
     files: Vec<PathBuf>,
@@ -167,7 +164,6 @@ struct Leftovers {
 }
 
 impl Leftovers {
-    /// Removes what is there, and says what could not be removed.
     fn remove(&self) -> Result<(), String> {
         let mut failed = Vec::new();
         for file in self.files.iter().filter(|file| file.exists()) {
@@ -190,8 +186,6 @@ impl Leftovers {
 }
 
 impl Drop for Leftovers {
-    /// What could not be removed fails the test, or is reported when the
-    /// test already fails.
     fn drop(&mut self) {
         if let Err(error) = self.remove() {
             if thread::panicking() {
@@ -233,8 +227,6 @@ fn a_segment_that_stays_is_counted() {
     assert_eq!(server.segments(), before);
 }
 
-/// Whether the System V segment that ties a data directory to its server
-/// exists.
 fn sysv_segment_exists(shmid: &str) -> bool {
     fs::read_to_string("/proc/sysvipc/shm")
         .unwrap()
@@ -263,8 +255,7 @@ fn a_killed_postmaster_leaves_nothing() {
     assert!(!any_runs_in(&data));
 }
 
-/// The clean-up of a killed postmaster fails when the single-user start does,
-/// also when it removes its PID file on the way out.
+/// Also when single-user mode removes its PID file on the way out.
 #[test]
 fn a_failed_clean_up_fails_the_drop() {
     let mut server = Server::start(&Options::default());
@@ -281,14 +272,12 @@ fn a_failed_clean_up_fails_the_drop() {
         .to_owned();
     server.kill_postmaster(SIGKILL);
     let segments = server.known_segments();
-    // What the clean-up does not remove, also if an assertion fails.
     let leftovers = Leftovers {
         files: segments,
         shmid: Some(shmid),
     };
-    // Single-user mode takes the lock file, and then fails with FATAL before
-    // it removes the segments: "too many server processes configured"
-    // (InitializeMaxBackends). FATAL removes the lock file on the way out.
+    // Single-user mode takes the lock file, then fails with FATAL before it removes the
+    // segments (InitializeMaxBackends); FATAL removes the lock file.
     harness::append(&data.join("postgresql.conf"), "max_connections = 262143\n");
     let found = panic_of(|| drop(server)).expect("a failure of the drop");
     let failed = format!("the end of {} failed", data.display());
@@ -316,8 +305,6 @@ fn a_failed_clean_up_fails_the_drop() {
     fs::remove_dir_all(base).unwrap();
 }
 
-/// What `Leftovers` cannot remove fails the test at its drop: here a file
-/// in a directory without write permission.
 #[test]
 fn leftovers_that_stay_fail_the_drop() {
     let dir = harness::new_directory();
@@ -344,7 +331,6 @@ fn leftovers_that_stay_fail_the_drop() {
 const CHILD: &str = "PG_ARGUS_TEST_CHILD";
 const STARTED: &str = "the server of the child: ";
 
-/// The test runs itself as a child process, which panics or is killed.
 #[test]
 fn a_server_ends_with_the_test_process() {
     if let Ok(end) = std::env::var(CHILD) {
@@ -425,8 +411,8 @@ fn a_wrong_library_is_refused() {
         major: other,
         ..Options::default()
     };
-    // PG_ARGUS_PG_CONFIG names a server of this major. Without it, the server
-    // of the other major refuses the library.
+    // PG_ARGUS_PG_CONFIG names a server of this major; without it the other major
+    // refuses the library.
     let found = panic_of(|| drop(Server::start(&options))).expect("a refusal");
     let refused = [
         "not the major of the library",
@@ -454,8 +440,7 @@ fn a_crash_fails_the_drop() {
     fs::remove_dir_all(base).unwrap();
 }
 
-/// The crash happens during the fast stop of the drop, after every check
-/// that runs before it.
+/// After every check that runs before the stop.
 #[cfg(feature = "test-hooks")]
 #[test]
 fn a_crash_during_the_stop_fails_the_drop() {
@@ -477,8 +462,7 @@ fn a_crash_during_the_stop_fails_the_drop() {
     fs::remove_dir_all(base).unwrap();
 }
 
-/// A crash restart under a log level, set after the start, that hides its
-/// lines still fails the check: the crash restart made a new checkpointer.
+/// The crash restart made a new checkpointer, whatever the log shows.
 #[cfg(feature = "test-hooks")]
 #[test]
 fn a_crash_restart_under_a_quiet_log_is_found() {
@@ -510,7 +494,6 @@ fn a_crash_restart_under_a_quiet_log_is_found() {
     fs::remove_dir_all(base).unwrap();
 }
 
-/// `expect_crash` covers what comes after it, not a crash before it.
 #[cfg(feature = "test-hooks")]
 #[test]
 fn expect_crash_covers_only_what_follows() {
@@ -534,7 +517,6 @@ fn expect_crash_covers_only_what_follows() {
     drop(server);
 }
 
-/// `titled_pid` finds the process of its own cluster only.
 #[test]
 fn titled_pid_is_per_cluster() {
     let one = Server::start(&Options::default());
@@ -552,8 +534,6 @@ fn titled_pid_is_per_cluster() {
     assert_eq!(one.titled_pid("logical replication"), None);
 }
 
-/// The state parses its pairs; a read or a condition that fails is tried
-/// again until it holds.
 #[test]
 fn the_waits_try_again_and_the_state_parses() {
     let state = State::parse("SET\nstarts=2\nname=a=b\nneg=-3\n\nCOMMIT");
@@ -589,8 +569,6 @@ fn the_waits_try_again_and_the_state_parses() {
     assert_eq!(tries, 3);
 }
 
-/// A wait that times out names itself, its time, and what the processes of
-/// the test wait for.
 #[test]
 fn a_timeout_names_the_wait_and_the_processes() {
     let server = Server::start(&Options::default());
@@ -602,7 +580,6 @@ fn a_timeout_names_the_wait_and_the_processes() {
         found.starts_with("not in 200ms: nothing (after "),
         "{found}"
     );
-    // The postmaster's line: PID, state, wait channel, title.
     let postmaster = format!("  {} ", server.postmaster());
     let rest = found
         .lines()
@@ -630,9 +607,8 @@ fn a_timeout_names_the_wait_and_the_processes() {
     assert_eq!(names, ["file_dirty", "file_writeback"], "{stat}");
 }
 
-/// A connection of `psql` that times out adds the same report to its error:
-/// here the postmaster is stopped, so the kernel accepts the connection and
-/// nothing answers it.
+/// The postmaster is stopped, so the kernel accepts the connection and nothing
+/// answers it.
 #[test]
 fn a_psql_timeout_names_the_processes() {
     let server = Server::start(&Options::default());
@@ -646,7 +622,6 @@ fn a_psql_timeout_names_the_processes() {
     assert!(error.contains("\n  memory.stat: file_dirty "), "{error}");
 }
 
-/// The test launcher is in the block after the extension's launcher.
 #[cfg(feature = "test-hooks")]
 #[test]
 fn start_test_launcher_waits_for_both_launchers() {
@@ -663,9 +638,7 @@ fn start_test_launcher_waits_for_both_launchers() {
     assert_ne!(server.titled_pid(harness::LAUNCHER), Some(test));
 }
 
-/// A test process that ends while its server starts leaves the supervisor
-/// pipes without a reader: the supervisor must still stop the server and
-/// remove it, not die by SIGPIPE on its report. Both ends are dead from the
+/// The supervisor must not die by SIGPIPE on its report. Both ends are dead from the
 /// start, so no timing decides it.
 #[test]
 fn a_test_that_ends_during_the_start_still_stops_its_server() {
@@ -697,9 +670,8 @@ fn a_test_that_ends_during_the_start_still_stops_its_server() {
     fs::remove_dir_all(base).unwrap();
 }
 
-/// Replication timeouts of 1 s, in the server's configuration before the
-/// harness's lines: a test of those lines fails if they are missing or do
-/// not turn the timeouts off.
+/// Before the harness's lines: the test fails if those lines are missing or do not
+/// turn the timeouts off.
 fn short_timeouts() -> Options {
     Options {
         defaults: vec![
@@ -710,16 +682,10 @@ fn short_timeouts() -> Options {
     }
 }
 
-/// How long a test holds a stream: longer than the timeouts of
-/// `short_timeouts`.
 const HOLD: Duration = Duration::from_secs(3);
 
-/// A WAL stream whose client is held, as storage that stalls holds it, is
-/// cut by a walsender with a replication timeout, and is not cut under the
-/// harness's `wal_sender_timeout = 0`, which wins over the 1 s set before
-/// it. The client is pg_receivewal, stopped with SIGSTOP: it streams until
-/// it is told to stop, and replies every second. The cut is an event of the
-/// log; the stream that is not cut goes on after the hold.
+/// As storage that stalls holds a client. pg_receivewal, stopped with SIGSTOP,
+/// streams until told to stop and replies every second.
 #[test]
 fn a_held_wal_stream_is_not_cut() {
     let server = Server::start(&short_timeouts());
@@ -761,8 +727,6 @@ fn a_held_wal_stream_is_not_cut() {
             );
         } else {
             assert_eq!(held, 0, "not cut during the hold");
-            // The same walsender has a reply from after the hold, and the
-            // WAL written after it.
             let lsn = server
                 .psql("SELECT pg_switch_wal(); SELECT pg_current_wal_flush_lsn()")
                 .unwrap();
@@ -791,11 +755,7 @@ fn a_held_wal_stream_is_not_cut() {
     );
 }
 
-/// A standby whose walsender is held, as storage that stalls holds it, is
-/// cut by a walreceiver with a timeout, and is not cut under the harness's
-/// `wal_receiver_timeout = 0`, which wins over the 1 s set before it. The
-/// walsender on the primary is stopped with SIGSTOP; the cut is an event of
-/// the standby's log, and the stream that is not cut goes on after the hold.
+/// As storage that stalls holds the walsender, stopped here with SIGSTOP.
 #[test]
 fn a_held_standby_stream_is_not_cut() {
     let primary = Server::start(&short_timeouts());
@@ -848,8 +808,7 @@ fn a_held_standby_stream_is_not_cut() {
     }
 }
 
-/// The PID of the walsender of a server's one streaming client, once the
-/// walsenders of earlier clients are gone.
+/// Once the walsenders of earlier clients are gone.
 fn streaming_sender(server: &Server) -> i32 {
     let mut sender = String::new();
     wait_until("one client streams", || {
@@ -861,7 +820,6 @@ fn streaming_sender(server: &Server) -> i32 {
     sender.parse().unwrap()
 }
 
-/// The port of a running server, from its configuration.
 fn port_of(server: &Server) -> String {
     server.psql("SHOW port").unwrap()
 }

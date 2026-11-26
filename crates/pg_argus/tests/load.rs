@@ -1,7 +1,5 @@
-//! Loading the library, its settings, and an allocation that fails.
-//!
-//! The tests of the package are ignored by default, because they need the
-//! output of `cargo pgrx package` in `PG_ARGUS_PACKAGE`. CI runs them.
+//! Loading the library, its settings, and an allocation that fails. The package
+//! tests need `cargo pgrx package` output in `PG_ARGUS_PACKAGE`; CI runs them.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -30,8 +28,6 @@ fn wait_setting(server: &Server, name: &str, value: &str) {
     });
 }
 
-/// Without the preload LOAD fails, as often as it is called, and so does
-/// CREATE EXTENSION, if the server has the package.
 fn load_without_preload(package: bool) {
     let server = Server::start(&Options {
         package,
@@ -76,8 +72,6 @@ fn the_package_without_preload_fails() {
     load_without_preload(true);
 }
 
-/// With the preload, LOAD works, CREATE EXTENSION works if the server has the
-/// package, and the setting has its context and its prefix.
 fn load_with_preload(package: bool) {
     let mut server = Server::start(&Options {
         package,
@@ -140,8 +134,8 @@ fn the_package_has_no_test_hooks() {
     assert!(!has_hook_settings(&package));
 }
 
-/// Also the control of the test above: both checks find the hooks of a library
-/// that has them.
+/// Also the control of the test above: both checks find the hooks of a library that
+/// has them.
 #[test]
 fn the_library_has_hooks_with_the_feature_only() {
     let hooks = cfg!(feature = "test-hooks");
@@ -154,7 +148,6 @@ mod hooks {
     use super::*;
     use harness::{start_worker, wait_log};
 
-    /// The worker ends by FATAL, exit code 1, and nothing else ends.
     fn failed_allocation(worker: &str, size: u64) {
         let server = Server::start(&Options::default());
         start_worker(&server, worker);
@@ -171,8 +164,7 @@ mod hooks {
         assert_eq!(server.psql("SELECT 1").as_deref(), Ok("1"));
     }
 
-    /// The system's allocator refuses: no setting of overcommit gives 2^62
-    /// bytes, which is more than the address space.
+    /// No setting of overcommit gives 2^62 bytes, more than the address space.
     #[test]
     fn an_allocation_that_the_system_refuses_is_fatal() {
         failed_allocation("pg_argus_test_huge_alloc_main", 1 << 62);

@@ -2,12 +2,11 @@
 
 use super::*;
 
-/// In one transaction: a round between the statements would see the role
-/// without its grant, which the control without initialize_acl() keeps.
+/// In one transaction: a round between the statements would see the role without its
+/// grant, which the control without initialize_acl() keeps.
 const ROLES: &str = "BEGIN; CREATE ROLE argus_monitor; GRANT pg_monitor TO argus_monitor;
                      CREATE ROLE su SUPERUSER; COMMIT;";
 
-/// Waits for the first round that started after now, and returns its state.
 fn next_round(server: &Server) -> State {
     let started = state(server).n("rounds_started");
     wait_state(server, "the next round", |s| s.n("last_ok_round") > started)
@@ -150,9 +149,8 @@ fn acl_under_timeout(standby: bool) {
     assert_eq!(more.n("acl_calls"), ok.n("acl_calls"), "{more:?}");
 }
 
-/// Every timeout of the server at 100 ms. The test's sessions set them back
-/// to 0 through their role; their connection can still meet
-/// `transaction_timeout` before the role's settings apply, and is retried.
+/// The test's sessions set the timeouts back to 0 through their role; a connection
+/// can still meet `transaction_timeout` first, and is retried.
 fn timeouts(standby: bool, keep: bool) {
     let cluster = Cluster::new(standby, &[]);
     sql(
@@ -242,8 +240,6 @@ transaction_timeout = 100ms
     }
 }
 
-/// Runs `f` again while a connection meets `transaction_timeout` before the
-/// settings of its role apply.
 fn retry<T>(mut f: impl FnMut() -> Result<T, String>) -> T {
     for _ in 0..60 {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut f)) {

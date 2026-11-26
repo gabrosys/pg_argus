@@ -1,7 +1,4 @@
-//! The metrics exporter and its wait (design sections 2, 3.1, 3.4 and 9),
-//! on a server: the exporter is the real one, the launcher the test launcher
-//! of the test hooks, and the endpoints run in this test process.
-//!
+//! The metrics exporter and its wait (design sections 2, 3.1, 3.4 and 9), on a server.
 //! Timings that decide a check run three times and print the load average.
 #![cfg(feature = "test-hooks")]
 #![allow(
@@ -43,7 +40,6 @@ const SIGTERM: i32 = 15;
 const SIGKILL: i32 = 9;
 const EXITED: &str = "background worker \"pg_argus metrics exporter\" (PID";
 
-/// Besides `harness::HANDOFF_SQL`.
 const FUNCTIONS: &str = "
 CREATE FUNCTION fault(text, int) RETURNS bool LANGUAGE c STRICT
     AS 'pg_argus', 'pg_argus_test_exporter_fault_wrapper';
@@ -53,8 +49,6 @@ CREATE FUNCTION exporter_state() RETURNS text LANGUAGE c STRICT
     AS 'pg_argus', 'pg_argus_test_exporter_state_wrapper';
 ";
 
-// ------------------------------------------------------------------ helpers
-
 fn load() -> String {
     fs::read_to_string("/proc/loadavg")
         .unwrap_or_default()
@@ -62,13 +56,10 @@ fn load() -> String {
         .to_owned()
 }
 
-/// A directory of this test for scripts and their output.
 fn directory(_name: &str) -> PathBuf {
     harness::new_directory()
 }
 
-/// A program in place of `getent` that records its PID, writes a line that
-/// is not an answer, and hangs.
 fn hang_script(dir: &Path) -> PathBuf {
     let path = dir.join("getent");
     fs::write(
@@ -91,7 +82,7 @@ fn children(dir: &Path) -> Vec<i32> {
         .collect()
 }
 
-/// Whether `pid` is a process that has not ended; a zombie has ended.
+/// A zombie has ended.
 fn alive(pid: i32) -> bool {
     fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
         let state = stat.rsplit(')').next().unwrap_or("").trim_start();
@@ -99,7 +90,6 @@ fn alive(pid: i32) -> bool {
     })
 }
 
-/// The descriptors of `pid` and what they point to.
 fn descriptors(pid: i32) -> Vec<(i32, String)> {
     let mut out: Vec<(i32, String)> = fs::read_dir(format!("/proc/{pid}/fd"))
         .unwrap()
@@ -116,8 +106,6 @@ fn descriptors(pid: i32) -> Vec<(i32, String)> {
     out
 }
 
-/// The settings of the test exporter: `url`, the hang script of `dir` as
-/// `getent`, attempts of 60 s.
 fn exporter_conf(dir: &Path, url: &str) -> Vec<String> {
     let getent = hang_script(dir);
     vec![
@@ -128,7 +116,6 @@ fn exporter_conf(dir: &Path, url: &str) -> Vec<String> {
     ]
 }
 
-/// A server with the exporter and the test launcher.
 struct Bench {
     server: Server,
     dir: PathBuf,
@@ -156,8 +143,7 @@ impl Bench {
         bench
     }
 
-    /// Starts the test launcher and waits until the block names it, not
-    /// the extension's launcher.
+    /// Waits until the block names it: the extension's launcher publishes first.
     fn test_launcher(&self) {
         harness::start_test_launcher(
             &self.server,
@@ -199,7 +185,6 @@ impl Bench {
         harness::wait_state(what, || self.try_exporter_state(), condition)
     }
 
-    /// The PID of the exporter once it has published itself.
     fn exporter(&self) -> i32 {
         let state = self.wait_handoff("the exporter publishes its PID", |s| {
             s.i("exporter_pid") != 0
@@ -209,8 +194,7 @@ impl Bench {
         i32::try_from(state.i("exporter_pid")).unwrap()
     }
 
-    /// The child of the lookup that runs, once it has executed `sleep`, so
-    /// that its descriptors are final.
+    /// Once it has executed `sleep`, so that its descriptors are final.
     fn lookup_child(&self) -> i32 {
         wait_until("a lookup runs", || !children(&self.dir).is_empty());
         let child = children(&self.dir)[0];
@@ -220,14 +204,12 @@ impl Bench {
         child
     }
 
-    /// Offers a request, without a deadline when `deadline_ms` is 0.
     fn request(&self, deadline_ms: u64) -> State {
         let before = self.handoff();
         self.sql_true(&format!("SELECT request('', {deadline_ms})"));
         before
     }
 
-    /// The outcome of the request after `before`: 1 accepted, 2 failed.
     fn outcome(&self, before: &State) -> State {
         let id = before.i("last_id");
         let epoch = before.i("last_epoch");
@@ -236,8 +218,6 @@ impl Bench {
         })
     }
 
-    /// Appends `line` to the configuration and waits until the exporter has
-    /// reloaded it.
     fn reload(&self, line: &str) {
         let reloads = self.state().i("reloads");
         harness::append(
@@ -248,8 +228,6 @@ impl Bench {
         self.wait_state("the exporter reloads", |s| s.i("reloads") > reloads);
     }
 
-    /// A reload that changes no setting, and the wait until the exporter
-    /// has read the files again.
     fn reload_unchanged(&self) {
         let reloads = self.state().i("reloads");
         self.server.psql("SELECT pg_reload_conf()").unwrap();
@@ -264,7 +242,6 @@ impl Bench {
         self.sql_true(&format!("SELECT exporter_set('{name}', {value})"));
     }
 
-    /// Exits of the exporter with code 1 in the log so far.
     fn exits(&self) -> usize {
         self.server
             .log()
@@ -273,8 +250,6 @@ impl Bench {
             .count()
     }
 
-    /// Waits until the postmaster has started the exporter again after
-    /// `old` ended: 10 s of restart time.
     fn restarted(&self, old: i32) -> i32 {
         let start = Instant::now();
         let state = self.wait_handoff("a new exporter", |s| {
@@ -287,8 +262,6 @@ impl Bench {
         state.pid("exporter_pid")
     }
 
-    /// The processes of the cluster whose parent is not the postmaster: a
-    /// lookup child that was left.
     fn strays(&self) -> Vec<i32> {
         let data = self.server.data();
         let postmaster = self.server.postmaster();
@@ -310,15 +283,13 @@ impl Drop for Bench {
     }
 }
 
-/// Sends `signal` to `pid` without a shell, so that the time of the start
-/// of a shell is not measured.
+/// Without a shell, so that the time of the start of a shell is not measured.
 fn signal(pid: i32, signal: i32) {
     assert!(pid > 1);
     // SAFETY: kill reads no memory; `pid` is a process of the test's server.
     assert_eq!(unsafe { libc::kill(pid, signal) }, 0, "kill {pid}");
 }
 
-/// Waits until `pid` has ended, at most `limit`, and returns the time.
 fn ended_within(pid: i32, start: Instant, limit: Duration) -> Duration {
     while alive(pid) {
         assert!(
@@ -330,24 +301,15 @@ fn ended_within(pid: i32, start: Instant, limit: Duration) -> Duration {
     start.elapsed()
 }
 
-// ---------------------------------------------------------------- endpoints
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
-    /// Reads each request and answers with this status.
     Answer(u16),
-    /// Reads the request and never answers.
     ReadAndHang,
-    /// Accepts and never reads.
     Hold,
-    /// Answers a TLS hello with text that is not TLS.
     Garbage,
-    /// Reads each request, waits this many milliseconds, then answers with
-    /// the status.
     Delayed(u64, u16),
 }
 
-/// An endpoint in this process.
 struct Endpoint {
     port: u16,
     accepted: Arc<AtomicU64>,
@@ -381,8 +343,6 @@ impl Endpoint {
     }
 }
 
-/// Reads one request: headers, then a body of Content-Length bytes. Gives
-/// the length of the body, none at the end of the connection.
 fn read_request(stream: &mut TcpStream) -> Option<usize> {
     let mut data = Vec::new();
     let mut buf = [0_u8; 65536];
@@ -416,8 +376,6 @@ fn hold(stream: TcpStream) {
     }
 }
 
-/// Answers each request with the status that `status` gives for its body
-/// length and number, after `delay`.
 fn answer(
     stream: &mut TcpStream,
     requests: &AtomicU64,
@@ -459,8 +417,7 @@ fn serve(mut stream: TcpStream, mode: Mode, requests: &AtomicU64) {
     }
 }
 
-/// A listener whose accept queue is full, so that a connect stays in
-/// SYN-SENT. The streams keep the queue full.
+/// The accept queue is full, so that a connect stays in SYN-SENT.
 fn full_backlog() -> (TcpListener, Vec<TcpStream>, u16) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -474,8 +431,6 @@ fn full_backlog() -> (TcpListener, Vec<TcpStream>, u16) {
     panic!("the accept queue does not fill");
 }
 
-/// TCP sockets of `pid` whose remote port is `port`: state and send queue,
-/// from `/proc/net/tcp`, matched by inode.
 fn sockets_to(pid: i32, port: u16) -> Vec<(u8, u64)> {
     let inodes: Vec<String> = fs::read_dir(format!("/proc/{pid}/fd"))
         .map(|dir| {
@@ -503,8 +458,6 @@ fn sockets_to(pid: i32, port: u16) -> Vec<(u8, u64)> {
 
 const SYN_SENT: u8 = 2;
 
-// ---------------------------------------------------------------- the wait
-
 #[test]
 fn the_wait_keeps_its_contract() {
     let server = Server::start(&Options::default());
@@ -522,8 +475,6 @@ fn the_wait_keeps_its_contract() {
     assert_eq!(passed, 21, "{lines:#?}");
     assert!(log.contains("done, 21 passed, 0 failed"), "{lines:#?}");
 }
-
-// ---------------------------------------------------------------- requests
 
 #[test]
 fn fifty_requests_go_through_getent_and_the_client() {
@@ -545,7 +496,6 @@ fn fifty_requests_go_through_getent_and_the_client() {
     eprintln!("50 requests in {took:?}, load {}: {state:?}", load());
     assert_eq!(state.i("accepted"), 50, "{state:?}");
     assert_eq!(endpoint.requests.load(Ordering::SeqCst), 50);
-    // One lookup, then the cache; no hang script ran.
     assert_eq!(state.i("spawns"), 1, "{state:?}");
     assert!(children(&bench.dir).is_empty());
     // Design 9.1: before each spawn, and only then.
@@ -555,9 +505,7 @@ fn fifty_requests_go_through_getent_and_the_client() {
 
 const FAILED: &str = "pg_argus: metric export failed: ";
 
-/// A reload is looked at during a send (design 9.3): a request held by an
-/// endpoint that does not answer goes to the new endpoint after the current
-/// attempt, not at its deadline.
+/// A bug fixed in 7529be5: a reload is looked at during a send, not at the deadline.
 #[test]
 fn a_reload_during_a_send_moves_the_request_to_the_new_endpoint() {
     let hold = Endpoint::start(Mode::Hold);
@@ -580,13 +528,11 @@ fn a_reload_during_a_send_moves_the_request_to_the_new_endpoint() {
     let took = start.elapsed();
     assert_eq!(after.i("last_outcome"), 1, "accepted: {after:?}");
     assert_eq!(ok.requests.load(Ordering::SeqCst), 1);
-    // One attempt of 1 s and a backoff of at most 1 s, far from the 60 s
-    // deadline.
+    // One attempt of 1 s and a backoff of at most 1 s, far from the 60 s deadline.
     assert!(took < Duration::from_secs(20), "{took:?}");
 }
 
-/// An outage is logged when it starts (design 10.2), while the request
-/// still runs, not when it ends.
+/// A bug fixed in 7529be5: an outage is logged when it starts (design 10.2).
 #[test]
 fn an_outage_is_logged_while_the_request_runs() {
     let hold = Endpoint::start(Mode::Hold);
@@ -606,9 +552,8 @@ fn an_outage_is_logged_while_the_request_runs() {
     assert_eq!(bench.server.log().matches(FAILED).count(), 1);
 }
 
-/// A reload taken during the last post of a request is applied when that
-/// post ends the request (design 9.3): the next request goes to the new
-/// endpoint, whatever the answer to the old one was.
+/// A bug fixed in 6e40e02: a reload taken during the last post applies when that post
+/// ends the request, whatever the answer.
 fn reload_during_the_last_post(status: u16) {
     let old = Endpoint::start(Mode::Delayed(2_000, status));
     let new = Endpoint::start(Mode::Answer(200));
@@ -643,8 +588,8 @@ fn a_reload_during_a_last_post_that_is_dropped_is_applied() {
     reload_during_the_last_post(404);
 }
 
-/// Design 9.3: a point refused alone is kept while a reload is pending, also
-/// one that changes no setting, and sent again after it.
+/// Design 9.3: a point refused alone is kept while a reload is pending, also one that
+/// changes no setting.
 #[test]
 fn a_point_refused_alone_is_kept_when_a_reload_is_pending() {
     let refusing = Endpoint::start(Mode::Delayed(2_000, 413));
@@ -669,10 +614,6 @@ fn a_point_refused_alone_is_kept_when_a_reload_is_pending() {
     assert_eq!(log.matches(&text).count(), 1, "{log}");
 }
 
-// -------------------------------------------------------------- SIGTERM
-
-/// SIGTERM in each phase of a send: exit code 1 within 500 ms, no child
-/// left. Three runs, each after the restart of the exporter.
 fn sigterm_during(phase: &str) {
     let backlog;
     let (url, endpoint): (String, Option<Endpoint>) = match phase {
@@ -731,9 +672,8 @@ fn sigterm_during(phase: &str) {
                     && (phase == "tls" || sockets_to(pid, port).iter().any(|s| s.1 > 0))
             }
             "receive" => endpoint.as_ref().unwrap().requests.load(Ordering::SeqCst) > run as u64,
-            // The backoff starts after the failed attempt is logged: a log
-            // write can wait for the disk, which no SIGTERM shortens (design
-            // 3.1), and it is not the wait this test measures.
+            // The backoff starts after the failed attempt is logged: a log write can wait for
+            // the disk, which no SIGTERM shortens (3.1), and is not the wait measured here.
             "backoff" => {
                 endpoint.as_ref().unwrap().requests.load(Ordering::SeqCst) > run as u64
                     && bench.server.log().matches(FAILED).count() > run
@@ -773,8 +713,8 @@ fn sigterm_during(phase: &str) {
         wait_until("the exit is logged", || bench.exits() == exits + 1);
         let after = bench.outcome(&before);
         assert_eq!(after.i("last_outcome"), 2, "{phase}: {after:?}");
-        // Points left by a shutdown are sent again at the next start; they
-        // are not undelivered (design 9.3, 10.1).
+        // Points left by a shutdown are sent again at the next start; they are not
+        // undelivered (design 9.3, 10.1).
         assert_eq!(bench.state().i("undelivered"), 0, "{phase}");
         if phase == "lookup" {
             let child = children(&bench.dir)[run];
@@ -818,8 +758,6 @@ fn sigterm_while_waiting_for_the_answer_ends_the_exporter() {
 fn sigterm_during_the_backoff_ends_the_exporter() {
     sigterm_during("backoff");
 }
-
-// ------------------------------------------------------ postmaster death
 
 fn postmaster_killed(lookup: bool) {
     let mut times = Vec::new();
@@ -869,12 +807,8 @@ fn a_killed_postmaster_ends_the_exporter_during_a_request() {
     postmaster_killed(false);
 }
 
-// ------------------------------------------------------ errors and deaths
-
-/// The two ways a process ends, FATAL and an ERROR (a panic), in a wait of a
-/// request, and FATAL in a wait of a lookup, which leaves a child to end:
-/// exit code 1, the request failed by the launcher, the child gone. A failed
-/// allocation ends by FATAL too (`load.rs`).
+/// The two ways a process ends, FATAL and an ERROR (a panic); a failed allocation
+/// ends by FATAL too (`load.rs`).
 #[test]
 fn an_error_in_a_wait_ends_the_exporter() {
     let hold = Endpoint::start(Mode::Hold);
@@ -904,9 +838,8 @@ fn an_error_in_a_wait_ends_the_exporter() {
         let exits = bench.exits();
         let lines = bench.server.log().matches(text).count();
         let children_before = children(&bench.dir).len();
-        // A wait with a descriptor: the first of the request; for a
-        // lookup the second, after the child has recorded its PID and
-        // written its line.
+        // The first wait with a descriptor of a request; of a lookup the second, after the
+        // child has recorded its PID and written its line.
         bench.fault(&format!("wait:{kind}"), i32::from(lookup));
         let before = bench.request(0);
         let after = bench.outcome(&before);
@@ -931,11 +864,8 @@ fn an_error_in_a_wait_ends_the_exporter() {
     bench.server.assert_no_crash_restart();
 }
 
-/// The death cases of the hand-off with the real exporter: SIGTERM after the
-/// take, after the attach and before the send, whose outcome depends on the
-/// stage, and the two ways a process ends, FATAL and an ERROR (a panic),
-/// after the attach. The launcher fails the request, the segment goes, the
-/// restarted exporter leaves the free slot alone and delivers the next one.
+/// Design 3.4 with the real exporter: SIGTERM, FATAL and an ERROR (a panic) at the
+/// stages of a request.
 #[test]
 fn an_exporter_that_dies_with_a_request_loses_that_request_only() {
     let endpoint = Endpoint::start(Mode::Answer(200));
@@ -1010,10 +940,7 @@ fn check_death(before: &State, after: &State, kind: &str, stage: &str) {
     );
 }
 
-// ------------------------------------------------------------ descriptors
-
-/// A descriptor without close-on-exec in this process, at 9 or above, which
-/// a server started now inherits. Closed on drop.
+/// At 9 or above, without close-on-exec, so that a server started now inherits it.
 struct Stray(i32);
 
 impl Stray {
@@ -1038,7 +965,6 @@ impl Drop for Stray {
 /// Serializes the starts that a stray descriptor must reach.
 static STRAY: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// What `stray_bench` found.
 struct StrayRun {
     bench: Bench,
     fd: i32,
@@ -1047,9 +973,6 @@ struct StrayRun {
     child: Vec<(i32, String)>,
 }
 
-/// Starts a bench whose postmaster inherits a stray descriptor, offers a
-/// request whose lookup hangs, and returns the descriptors of the exporter
-/// and of the child.
 fn stray_bench(name: &str, extra: &[&str]) -> StrayRun {
     let dir = directory(name);
     let file = dir.join("stray.txt");
@@ -1225,22 +1148,16 @@ fn the_exporter_keeps_the_default_signal_actions_it_needs() {
     assert_ne!(mask("SigCgt:") & bit(15), 0, "{status}");
     assert_ne!(mask("SigCgt:") & bit(1), 0, "{status}");
     assert_eq!(mask("SigBlk:") & (bit(15) | bit(1)), 0, "{status}");
-    // A SIGHUP reloads and ends nothing.
     let reloads = bench.state().i("reloads");
     kill(pid, 1);
     bench.wait_state("the exporter reloads", |s| s.i("reloads") > reloads);
     assert!(alive(pid));
-    // One thread.
     assert_eq!(
         fs::read_dir(format!("/proc/{pid}/task")).unwrap().count(),
         1
     );
 }
 
-// ------------------------------------------------------------------ S2
-
-/// The clone calls of `strace -f -e trace=clone,clone3` output, by PID: the
-/// flags of each.
 fn clones(text: &str) -> Vec<(i32, String)> {
     text.lines()
         .filter(|line| line.contains("clone(") || line.contains("clone3("))
@@ -1251,7 +1168,6 @@ fn clones(text: &str) -> Vec<(i32, String)> {
         .collect()
 }
 
-/// The PID in the prefix `%b [%p] ` of the first log line with `text`.
 fn logged_pid(log: &str, text: &str) -> Option<i32> {
     let line = log.lines().find(|line| line.contains(text))?;
     let start = line.find('[')? + 1;
@@ -1259,9 +1175,8 @@ fn logged_pid(log: &str, text: &str) -> Option<i32> {
     line[start..end].parse().ok()
 }
 
-/// No process of the server starts a thread while the exporter sends with
-/// a TLS error, times out and looks a name up (design 13.2, S2). The
-/// positive control: the wait worker starts one thread, and it is found.
+/// Design 13.2, S2. The positive control: the wait worker starts one thread, and it
+/// is found.
 #[test]
 fn no_process_of_the_server_starts_a_thread() {
     let garbage = Endpoint::start(Mode::Garbage);
@@ -1299,19 +1214,16 @@ fn no_process_of_the_server_starts_a_thread() {
         s.i("exporter_pid") != 0 && s.i("launcher_pid") != 0
     });
     let exporter = i32::try_from(bench.handoff().i("exporter_pid")).unwrap();
-    // A TLS error.
     let before = bench.request(1_500);
     let after = bench.outcome(&before);
     assert_eq!(after.i("last_outcome"), 2, "{after:?}");
     wait_log(&bench.server, "TLS failure");
-    // A timeout.
     bench.reload(&format!(
         "pg_argus.test_exporter_url = '{}'",
         hold.url("127.0.0.1", "http")
     ));
     let before = bench.request(1_500);
     assert_eq!(bench.outcome(&before).i("last_outcome"), 2);
-    // A lookup with getent, then a request that goes through.
     bench.reload("pg_argus.test_exporter_getent = ''");
     bench.reload(&format!(
         "pg_argus.test_exporter_url = '{}'",
@@ -1319,7 +1231,6 @@ fn no_process_of_the_server_starts_a_thread() {
     ));
     let before = bench.request(30_000);
     assert_eq!(bench.outcome(&before).i("last_outcome"), 1);
-    // The positive control.
     harness::start_worker(&bench.server, "pg_argus_test_wait_main");
     wait_log(&bench.server, "pg_argus test wait: done");
     let waiter = logged_pid(&bench.server.log(), "pg_argus test wait: done").unwrap();
@@ -1352,10 +1263,7 @@ fn no_process_of_the_server_starts_a_thread() {
     bench.server.assert_no_crash_restart();
 }
 
-// ------------------------------------------------------------ io_uring
-
-/// With `io_method = io_uring` every process holds ring descriptors; the
-/// child gets none. Needs a server built with liburing.
+/// Design 9.1: with `io_method = io_uring` every process holds ring descriptors.
 #[test]
 #[ignore = "needs PG_ARGUS_IO_URING=1 and a server built with liburing"]
 fn with_io_uring_the_child_gets_only_its_own_descriptors() {
@@ -1383,8 +1291,6 @@ fn with_io_uring_the_child_gets_only_its_own_descriptors() {
     bench.server.assert_no_crash_restart();
 }
 
-// ------------------------------------------------------------ core files
-
 fn core_files(dir: &Path) -> Vec<String> {
     fs::read_dir(dir)
         .unwrap()
@@ -1393,11 +1299,8 @@ fn core_files(dir: &Path) -> Vec<String> {
         .collect()
 }
 
-/// An immediate stop sends SIGQUIT to the process group of the exporter,
-/// which the lookup child is in. The child's core limit is 0, so no core
-/// file is written. Needs `kernel.core_pattern` to be a file in
-/// `PG_ARGUS_CORE_DIR`, which only root sets (CI does), and an unlimited
-/// core limit for the tests.
+/// Design 9.1: the child's core limit is 0. Needs `kernel.core_pattern` to be a file
+/// in `PG_ARGUS_CORE_DIR`, which only root sets (CI does), and `ulimit -c unlimited`.
 #[test]
 #[ignore = "needs PG_ARGUS_CORE_DIR, written by a plain-file kernel.core_pattern"]
 fn an_immediate_stop_during_a_lookup_writes_no_core_file() {
@@ -1445,10 +1348,6 @@ fn an_immediate_stop_during_a_lookup_writes_no_core_file() {
     assert!(found.is_empty(), "core files of the child: {found:?}");
 }
 
-// ------------------------------------------------------------ containers
-
-/// What the container needs: the server's programs, the library of this
-/// build, a passwd entry and a resolver that names the sink.
 struct Container {
     dir: PathBuf,
     bin: PathBuf,
@@ -1541,7 +1440,6 @@ impl Container {
         text
     }
 
-    /// Runs a step of the script in a new container that ends with it.
     fn step(&self, step: &str) -> String {
         let mut args = self.args(&["--rm", "debian:trixie-slim", "/bin/sh"]);
         args.extend([
@@ -1553,8 +1451,6 @@ impl Container {
         Container::docker(&args)
     }
 
-    /// Runs postgres as the command of a container, with `--init` or
-    /// without, then `step` next to it; stops and removes the container.
     fn beside(&self, init: bool, step: &str) -> String {
         let name = format!(
             "pg-argus-test-{}-{}",
@@ -1621,8 +1517,7 @@ impl Drop for Container {
     }
 }
 
-/// The crash rules of the harness on every server log of the container
-/// (`log.*`), and no "untracked child" line (S1, 13.2).
+/// The crash rules of the harness on every server log of the container (S1, 13.2).
 fn assert_logs_clean(dir: &Path) {
     let mut read = 0;
     for entry in fs::read_dir(dir).unwrap() {
@@ -1640,7 +1535,6 @@ fn assert_logs_clean(dir: &Path) {
     assert_ne!(read, 0, "no log in {}", dir.display());
 }
 
-/// `name=value` fields of the RESULT lines of `step`.
 fn results(text: &str, step: &str) -> Vec<HashMap<String, String>> {
     text.lines()
         .filter_map(|l| l.strip_prefix(&format!("RESULT {step} ")))
@@ -1653,8 +1547,7 @@ fn results(text: &str, step: &str) -> Vec<HashMap<String, String>> {
         .collect()
 }
 
-/// Fast, smart and immediate stops while `getent` waits for a name server
-/// that never answers: no getent is left and nothing crashed (S3, 13.2).
+/// S3 and 13.2.
 #[test]
 #[ignore = "needs docker"]
 fn a_stop_during_a_lookup_with_a_dead_name_server_leaves_no_getent() {
@@ -1673,15 +1566,8 @@ fn a_stop_during_a_lookup_with_a_dead_name_server_leaves_no_getent() {
             // An immediate stop does not log the exit codes.
             assert_eq!(row["exits"], "1", "{row:?}");
         }
-        // S3: after SIGTERM the metrics exporter and the launcher exit
-        // within 1 s, each timed from its own receipt of the signal to its
-        // exit line; the
-        // postmaster's share before the signal is printed. A smart or fast
-        // stop delays the shutdown by at most `shutdown_flush_timeout` (1 s)
-        // plus 1 s: the request to the exit of the last pg_argus process.
-        // The whole stop, and the same stop without pg_argus, are printed:
-        // on a loaded disk the stop of the server itself varies by seconds,
-        // in its checkpoint. An immediate stop logs no exit.
+        // S3: each process is timed from its own receipt of the signal to its exit line. On a
+        // loaded disk the stop of the server itself varies by seconds, in its checkpoint.
         if row["mode"] != "immediate" {
             let ms: u64 = row["exporter_ms"]
                 .parse()
@@ -1695,8 +1581,7 @@ fn a_stop_during_a_lookup_with_a_dead_name_server_leaves_no_getent() {
                 .parse()
                 .unwrap_or_else(|_| panic!("{row:?}"));
             assert!(last < 2_000, "{row:?}");
-            // 13.2: the stop with pg_argus is at most
-            // `shutdown_flush_timeout` plus 1 s longer than without it.
+            // 13.2: the stop with pg_argus is at most `shutdown_flush_timeout` plus 1 s longer.
             let stop: u64 = row["stop_ms"].parse().unwrap_or_else(|_| panic!("{row:?}"));
             let idle: u64 = row["idle_ms"].parse().unwrap_or_else(|_| panic!("{row:?}"));
             assert!(stop.saturating_sub(idle) < 2_000, "{row:?}");
@@ -1704,12 +1589,8 @@ fn a_stop_during_a_lookup_with_a_dead_name_server_leaves_no_getent() {
     }
 }
 
-/// A postmaster that is a child subreaper adopts orphans as PID 1 does, so
-/// no lookup starts (9.1): every request to a host name fails, with the
-/// reason in the log, and no child starts. The preload library makes the
-/// postmaster set the flag before its main, as a wrapper that sets it and
-/// executes postgres does. The other tests are the control: there the
-/// same URL starts a lookup child.
+/// Design 9.1. The preload library sets the flag before the postmaster's main, as a
+/// wrapper that sets it and executes postgres does.
 #[test]
 fn a_postmaster_that_is_a_child_subreaper_starts_no_lookup() {
     let shim = harness::preload("subreaper");
@@ -1732,7 +1613,7 @@ fn a_postmaster_that_is_a_child_subreaper_starts_no_lookup() {
     bench.server.assert_no_crash_restart();
 }
 
-/// A postmaster that is PID 1 adopts orphans, so no lookup starts (9.1).
+/// Design 9.1.
 #[test]
 #[ignore = "needs docker"]
 fn a_postmaster_that_is_pid_1_starts_no_lookup() {
@@ -1747,11 +1628,8 @@ fn a_postmaster_that_is_pid_1_starts_no_lookup() {
     assert_logs_clean(&c.dir);
 }
 
-/// Under docker-init, with postgres as its direct child, the postmaster is
-/// not PID 1, and an orphaned getent goes to docker-init, not to the
-/// postmaster. The exporter is killed with SIGKILL to make the orphan, which
-/// restarts the server; the check is only that no "untracked child" line
-/// follows.
+/// Design 9.1: the exporter is killed with SIGKILL to make the orphan, which restarts
+/// the server; the check is only that no "untracked child" line follows.
 #[test]
 #[ignore = "needs docker"]
 fn under_docker_init_an_orphaned_lookup_goes_to_init() {

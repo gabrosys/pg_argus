@@ -1,12 +1,11 @@
-//! ProcSignal barriers: the commands of S4 and their replay, with a launcher
-//! that checks, one that never checks, and an exporter in a long wait.
+//! ProcSignal barriers: the commands of S4 and their replay, with a launcher that
+//! checks, one that never checks, and an exporter in a long wait.
 
 use super::*;
 
 const EXPORTER: &str = "pg_argus test exporter";
 
-/// Starts an exporter double: a worker without a ProcSignal slot that waits
-/// on its latch and nothing else.
+/// Without a ProcSignal slot: a worker that waits on its latch and nothing else.
 fn start_exporter(server: &Server) {
     assert_eq!(
         sql(
@@ -20,9 +19,6 @@ fn start_exporter(server: &Server) {
     });
 }
 
-/// SQL that waits for the session `name`, which waits for this one, then
-/// samples its wait event every 5 ms while it runs, and prints the
-/// milliseconds it spent in the wait for a ProcSignal barrier.
 fn barrier_wait(name: &str) -> String {
     format!(
         "SET application_name = 'barrier_sampler';
@@ -50,15 +46,11 @@ fn still_waiting(pid: i32) -> String {
     format!("still waiting for backend with PID {pid} to accept ProcSignalBarrier")
 }
 
-/// A command that waits for a ProcSignal barrier, on the primary and in its
-/// replay on a standby.
 struct Barrier<'a> {
     setup: &'a str,
     command: &'a str,
     cleanup: &'a str,
-    /// The controls, launchers that never check: they prove that the check
-    /// sees a barrier that waits, which is one mechanism for every command,
-    /// so one command runs them.
+    /// One mechanism for every command, so one command runs the controls.
     controls: bool,
 }
 
@@ -75,12 +67,11 @@ fn barrier(case: &Barrier<'_>) {
         standby.worker_pid(EXPORTER).unwrap(),
     ];
 
-    // Launchers that check and exporters in a long wait: nothing waits.
     sql(primary, case.setup);
     cluster.replayed();
     let start = Instant::now();
-    // The command's backend is sampled every 5 ms: the time it spends in
-    // the barrier wait is what S4 bounds, not its checkpoints and copies.
+    // Sampled every 5 ms: the time in the barrier wait is what S4 bounds, not its
+    // checkpoints and copies.
     let barrier_ms = scope(|s| {
         let sampler = s.spawn(|| sql(primary, &barrier_wait("barrier_cmd")));
         // A barrier that never completes would end here, as an error.
@@ -115,10 +106,8 @@ fn barrier(case: &Barrier<'_>) {
     );
     let barrier_ms: u64 = barrier_ms.parse().unwrap();
     assert!(barrier_ms < 250, "{barrier_ms} ms in the barrier wait");
-    // A command that waits 5 s for one process logs it (procsignal.c): the
-    // absence of the line is the check. The time is bounded only against a
-    // hang, by the harness's limit: under I/O load SET TABLESPACE took 51 s
-    // with checkpoints and no barrier wait logged.
+    // A command that waits 5 s for one process logs it (procsignal.c): the absence of
+    // the line is the check; under I/O load SET TABLESPACE took 51 s with no wait logged.
     assert!(with_replay < Duration::from_secs(120), "{with_replay:?}");
     assert!(!primary.log().contains(&still_waiting(primary_pid)));
     assert!(!standby.log().contains(&still_waiting(standby_pid)));
@@ -137,8 +126,6 @@ fn barrier(case: &Barrier<'_>) {
     assert_eq!(standby.worker_pid(EXPORTER), Some(exporters[1]));
 }
 
-/// The launcher of the primary, then of the standby, never checks: the
-/// command, or its replay, waits until it does.
 fn controls(cluster: &Cluster, case: &Barrier<'_>, [primary_pid, standby_pid]: [i32; 2]) {
     let primary = &cluster.primary;
     let standby = cluster.standby.as_ref().unwrap();
@@ -230,8 +217,8 @@ mod barriers {
     }
 }
 
-/// Creates a logical slot on a standby: it needs a running-transactions
-/// record from the primary, which the primary writes on request.
+/// It needs a running-transactions record from the primary, which the primary
+/// writes on request.
 #[cfg(feature = "pg19")]
 fn standby_slot(primary: &Server, standby: &Server) {
     scope(|s| {
@@ -269,7 +256,6 @@ fn a_promotion_with_a_logical_slot() {
         standby_slot(&primary, standby);
     }
 
-    // A launcher that checks and an exporter in a long wait.
     let running_pid = running(&main).pid("pid");
     start_exporter(&main);
     let exporter = main.worker_pid(EXPORTER).unwrap();
