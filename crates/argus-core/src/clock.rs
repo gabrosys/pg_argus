@@ -69,6 +69,15 @@ impl Mono {
     }
 }
 
+/// `left` in whole milliseconds for a wait that takes a C `int` timeout:
+/// rounded up, so that the wait never ends before `left` and never spins on
+/// a rest below 1 ms, and at most `i32::MAX`.
+#[must_use]
+pub fn whole_ms(left: Duration) -> i32 {
+    let ms = left.as_nanos().div_ceil(1_000_000);
+    i32::try_from(ms).unwrap_or(i32::MAX)
+}
+
 /// An optional point in time at which work must end.
 ///
 /// Shared memory stores it as a `u64` where 0 means no deadline (design

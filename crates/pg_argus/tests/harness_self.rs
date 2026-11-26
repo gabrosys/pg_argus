@@ -337,14 +337,32 @@ struct Leftovers {
     shmid: Option<String>,
 }
 
-impl Drop for Leftovers {
-    fn drop(&mut self) {
+impl Leftovers {
+    /// Removes what is there, and says what could not be removed.
+    fn remove(&self) -> Result<(), String> {
+        let mut failed = Vec::new();
         for file in self.files.iter().filter(|file| file.exists()) {
-            let _ = fs::remove_file(file);
+            if let Err(error) = fs::remove_file(file) {
+                failed.push(format!("{}: {error}", file.display()));
+            }
         }
         if let Some(shmid) = self.shmid.as_deref().filter(|id| sysv_segment_exists(id)) {
-            let _ = Command::new("ipcrm").args(["-m", shmid]).status();
+            let status = Command::new("ipcrm").args(["-m", shmid]).status();
+            if !status.as_ref().is_ok_and(|status| status.success()) {
+                failed.push(format!("ipcrm -m {shmid}: {status:?}"));
+            }
         }
+        if failed.is_empty() {
+            Ok(())
+        } else {
+            Err(failed.join("; "))
+        }
+    }
+}
+
+impl Drop for Leftovers {
+    fn drop(&mut self) {
+        let _ = self.remove();
     }
 }
 
@@ -609,6 +627,8 @@ fn a_setting_that_hides_crashes_is_refused() {
 #[test]
 fn a_crash_after_a_reload_to_a_quiet_log_is_found() {
     let server = Server::start(&Options::default());
+    // The setting that hides the crash is part of what the test does.
+    server.expect_crash();
     // Past `append`, which refuses the line.
     let auto = "ALTER SYSTEM SET log_min_messages = fatal; SELECT pg_reload_conf()";
     server.psql(auto).unwrap();
@@ -616,7 +636,6 @@ fn a_crash_after_a_reload_to_a_quiet_log_is_found() {
         server.psql("SHOW log_min_messages").as_deref() == Ok("fatal")
     });
     let checkpointer = server.worker_pid("checkpointer");
-    server.expect_crash();
     harness::start_worker(&server, "pg_argus_test_abort_main");
     // The crash restart starts a new checkpointer.
     wait_until("a crash restart", || {
@@ -744,8 +763,16 @@ fn a_failed_clean_up_fails_the_drop() {
         "the files of the end are kept"
     );
     let shmid = leftovers.shmid.clone().unwrap();
-    drop(leftovers);
+    assert_eq!(
+        leftovers.remove(),
+        Ok(()),
+        "what the clean-up left is removed"
+    );
+    for file in &leftovers.files {
+        assert!(!file.exists(), "{}", file.display());
+    }
     assert!(!sysv_segment_exists(&shmid), "the segment is removed");
+    drop(leftovers);
     fs::remove_dir_all(base).unwrap();
 }
 
@@ -918,12 +945,74 @@ fn expect_crash_covers_only_what_follows() {
     .expect("a failure of the drop");
     assert!(found.contains("was terminated by signal 6"), "{found}");
     fs::remove_dir_all(base).unwrap();
+    // A crash before it under a level that hides its lines: the checkpointer
+    // rule runs at the call too.
+    let mut base = PathBuf::new();
+    let found = panic_of(|| {
+        let server = Server::start(&Options::default());
+        base = server.data().parent().unwrap().to_owned();
+        let set = "ALTER SYSTEM SET log_min_messages = fatal; SELECT pg_reload_conf()";
+        server.psql(set).unwrap();
+        wait_until("the reload", || {
+            server.psql("SHOW log_min_messages").as_deref() == Ok("fatal")
+        });
+        let checkpointer = server.worker_pid("checkpointer");
+        harness::start_worker(&server, "pg_argus_test_abort_main");
+        wait_until("a crash restart", || {
+            let now = server.worker_pid("checkpointer");
+            now.is_some() && now != checkpointer
+        });
+        wait_until("the server is back", || server.psql("SELECT 1").is_ok());
+        server
+            .psql("ALTER SYSTEM SET log_min_messages = error")
+            .unwrap();
+        server.psql("SELECT pg_reload_conf()").unwrap();
+        wait_until("the reload to error", || {
+            server.psql("SHOW log_min_messages").as_deref() == Ok("error")
+        });
+        server.expect_crash();
+        drop(server);
+    })
+    .expect("a failure of the drop");
+    assert!(
+        found.contains("a crash restart: the checkpointer"),
+        "{found}"
+    );
+    fs::remove_dir_all(base).unwrap();
     // After it: the drop passes.
     let server = Server::start(&Options::default());
     server.expect_crash();
     harness::start_worker(&server, "pg_argus_test_abort_main");
     wait_log(&server, "terminating any other active server processes");
     drop(server);
+}
+
+/// A reload that logs an invalid value with its HINT between its changes is
+/// one batch, not a hidden reload.
+#[test]
+fn a_reload_with_an_invalid_value_is_one_batch() {
+    let server = Server::start(&Options::default());
+    let conf = server.data().join("postgresql.conf");
+    harness::append(
+        &conf,
+        "work_mem = '8MB'\nlog_error_verbosity = bogus\nmaintenance_work_mem = '80MB'\n",
+    );
+    server.psql("SELECT pg_reload_conf()").unwrap();
+    wait_until("the reload", || {
+        server.psql("SHOW maintenance_work_mem").as_deref() == Ok("80MB")
+    });
+    wait_log(&server, "HINT:  Available values");
+    let log = server.log();
+    assert_eq!(hidden_change(&log), None, "{log}");
+    server.assert_no_crash_restart();
+    // The bad line goes, or the drop's check of the files would still see it.
+    fs::write(
+        &conf,
+        fs::read_to_string(&conf)
+            .unwrap()
+            .replace("log_error_verbosity = bogus\n", ""),
+    )
+    .unwrap();
 }
 
 /// `titled_pid` finds the process of its own cluster only.
@@ -1003,16 +1092,8 @@ fn a_timeout_names_the_wait_and_the_processes() {
 #[test]
 fn start_test_launcher_waits_for_both_launchers() {
     let server = Server::start(&Options::default());
-    let sql = format!(
-        "{}CREATE FUNCTION handoff_state() RETURNS text LANGUAGE c STRICT
-             AS 'pg_argus', 'pg_argus_test_handoff_state_wrapper';",
-        harness::HANDOFF_SQL
-    );
-    server.psql(&sql).unwrap();
-    let block = || {
-        let text = server.psql("SELECT handoff_state()")?;
-        Ok(State::parse(&text).pid("launcher_pid"))
-    };
+    server.psql(harness::HANDOFF_SQL).unwrap();
+    let block = || Ok(harness::handoff_state(&server)?.pid("launcher_pid"));
     let name = "pg_argus test launcher";
     harness::start_test_launcher(&server, name, block, || {
         let start = format!("SELECT start_handoff('pg_argus_test_launcher_main', '{name}', 0)");
@@ -1021,4 +1102,19 @@ fn start_test_launcher_waits_for_both_launchers() {
     let test = server.titled_pid(name).expect("the test launcher");
     assert_eq!(block(), Ok(test));
     assert_ne!(server.titled_pid(harness::LAUNCHER), Some(test));
+}
+
+/// A condition that fails is tried again, and a true one ends the wait.
+#[test]
+fn wait_for_tries_again() {
+    let mut tries = 0;
+    harness::wait_for("the third try", || {
+        tries += 1;
+        match tries {
+            1 => Err(String::from("no connection")),
+            2 => Ok(false),
+            _ => Ok(true),
+        }
+    });
+    assert_eq!(tries, 3);
 }

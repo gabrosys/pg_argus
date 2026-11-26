@@ -17,10 +17,6 @@ use argus_core::clock::Mono;
 use argus_core::http::wait::{Interest, Interrupt, Wait, Woken};
 use pgrx::pg_sys;
 
-/// The longest single wait, in milliseconds: `WaitEventSetWait` asserts
-/// `timeout <= INT_MAX` (latch.c and waiteventset.c, 18 and 19).
-const MAX_MS: u128 = i32::MAX.unsigned_abs() as u128;
-
 /// A [`Wait`] on the latch of this process.
 ///
 /// It holds no pointer: `MyLatch` is read at each call. It is `Send` and
@@ -110,12 +106,11 @@ fn epoll_refuses(fd: RawFd) -> Option<io::Error> {
     error
 }
 
-/// Milliseconds for one wait of PostgreSQL: rounded up, so that a wait never
-/// ends early or spins on a rest below 1 ms, and at most `INT_MAX`, which
-/// `WaitEventSetWait` asserts (waiteventset.c, 18 and 19).
+/// Milliseconds for one wait of PostgreSQL: [`argus_core::clock::whole_ms`],
+/// rounded up and at most `INT_MAX`, which `WaitEventSetWait` asserts
+/// (waiteventset.c, 18 and 19).
 pub(crate) fn whole_ms(left: Duration) -> c_long {
-    let ms = left.as_nanos().div_ceil(1_000_000).min(MAX_MS);
-    c_long::try_from(ms).unwrap_or(c_long::from(i32::MAX))
+    c_long::from(argus_core::clock::whole_ms(left))
 }
 
 impl Wait for PgWait {

@@ -86,6 +86,12 @@ pub(crate) struct Control {
     last_end: AtomicU64,
     exporter_starts_at_end: AtomicU32,
     stale_discards: AtomicU32,
+    /// When this launcher last failed an older epoch's taken request, on the
+    /// monotonic clock.
+    stale_failed_at: AtomicU64,
+    /// When the test exporter last reached its exit callbacks, after the
+    /// FATAL of its end is logged, on the monotonic clock.
+    exporter_exit_at: AtomicU64,
     missing: AtomicU32,
     // Written by the exporter.
     exporter_starts: AtomicU32,
@@ -186,7 +192,7 @@ fn pg_argus_test_handoff_state() -> String {
     };
     let counters = shmem::COUNTERS.get();
     let c = control();
-    let values: [(&str, u64); 28] = [
+    let values: [(&str, u64); 30] = [
         ("epoch", epoch),
         ("launcher_pid", u64::try_from(launcher_pid).unwrap_or(0)),
         ("exporter_pid", u64::try_from(exporter_pid).unwrap_or(0)),
@@ -218,6 +224,8 @@ fn pg_argus_test_handoff_state() -> String {
             c.exporter_starts_at_end.load(SeqCst).into(),
         ),
         ("stale_discards", c.stale_discards.load(SeqCst).into()),
+        ("stale_failed_at", c.stale_failed_at.load(SeqCst)),
+        ("exporter_exit_at", c.exporter_exit_at.load(SeqCst)),
         ("missing", c.missing.load(SeqCst).into()),
         ("exporter_starts", c.exporter_starts.load(SeqCst).into()),
         ("last_reaped", c.last_reaped.load(SeqCst).into()),
@@ -309,6 +317,9 @@ pub extern "C-unwind" fn pg_argus_test_launcher_main(_arg: pg_sys::Datum) {
             if checked.discarded_stale {
                 c.stale_discards.fetch_add(1, SeqCst);
             }
+            if checked.failed_stale {
+                c.stale_failed_at.store(Mono::now().as_nanos(), SeqCst);
+            }
             match checked.own {
                 Some(Own::Ended(outcome)) => {
                     c.exporter_starts_at_end
@@ -395,6 +406,10 @@ pub extern "C-unwind" fn pg_argus_test_exporter_main(_arg: pg_sys::Datum) {
     unblock_signals();
     let c = control();
     let reaped = shmem::exporter_start(Exporter::Metrics);
+    // SAFETY: on the single thread of the worker, outside shmem_exit; the
+    // callback has the type of pg_on_exit_callback. Registered after
+    // `exporter_start`'s, it runs before it (callbacks run in reverse).
+    unsafe { pg_sys::before_shmem_exit(Some(exporter_exiting), pg_sys::Datum::from(0)) };
     c.last_reaped.store(reaped, SeqCst);
     c.exporter_starts.fetch_add(1, SeqCst);
     loop {
@@ -427,6 +442,15 @@ pub extern "C-unwind" fn pg_argus_test_exporter_main(_arg: pg_sys::Datum) {
         }
         wait(None);
     }
+}
+
+/// Records when the test exporter starts its exit, just before its PID is
+/// cleared.
+#[pg_guard]
+unsafe extern "C-unwind" fn exporter_exiting(_code: c_int, _arg: pg_sys::Datum) {
+    control()
+        .exporter_exit_at
+        .store(Mono::now().as_nanos(), SeqCst);
 }
 
 /// Stops or dies at `stage` when `death` says so.

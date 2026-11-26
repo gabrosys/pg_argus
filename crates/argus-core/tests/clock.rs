@@ -11,7 +11,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use argus_core::clock::{Clock, Deadline, Mono, SystemClock};
+use argus_core::clock::{Clock, Deadline, Mono, SystemClock, whole_ms};
 
 #[test]
 fn deadline_none_is_zero_and_back() {
@@ -128,4 +128,18 @@ mod test_clock {
         c.set(Mono::from_nanos(9));
         assert_eq!(d.now(), Mono::from_nanos(9));
     }
+}
+
+#[test]
+fn whole_ms_rounds_up_and_caps_at_int_max() {
+    assert_eq!(whole_ms(Duration::ZERO), 0);
+    assert_eq!(whole_ms(Duration::from_nanos(1)), 1);
+    assert_eq!(whole_ms(Duration::from_micros(999)), 1);
+    assert_eq!(whole_ms(Duration::from_millis(1)), 1);
+    assert_eq!(whole_ms(Duration::from_nanos(1_000_001)), 2);
+    let max = u64::try_from(i32::MAX).unwrap();
+    assert_eq!(whole_ms(Duration::from_millis(max)), i32::MAX);
+    assert_eq!(whole_ms(Duration::from_millis(max + 1)), i32::MAX);
+    assert_eq!(whole_ms(Duration::from_secs(30 * 24 * 3600)), i32::MAX);
+    assert_eq!(whole_ms(Duration::MAX), i32::MAX);
 }

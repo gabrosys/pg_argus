@@ -580,6 +580,16 @@ fn rows_are_converted_in_bounded_memory() {
             job("predicate_text_f", "SELECT 1 / 0").predicate("SELECT 'f'::varchar"),
             job("predicate_text_yes", "SELECT 'not run'").predicate("SELECT 'yes'"),
             job("predicate_type", "SELECT 'not run'").predicate("SELECT 1.0::float8"),
+            // CNPG's driver hands every type it has no own rule for to
+            // driver.Bool as text, oid as an integer, and bytea as bytes.
+            job("predicate_numeric", "SELECT 'ran'").predicate("SELECT 1::numeric"),
+            job("predicate_char", "SELECT 'ran'").predicate("SELECT 't'::\"char\""),
+            job("predicate_oid", "SELECT 1 / 0").predicate("SELECT 0::oid"),
+            job("predicate_bytea", "SELECT 'ran'").predicate("SELECT 'true'::bytea"),
+            job("predicate_jsonb", "SELECT 1 / 0").predicate("SELECT 'false'::jsonb"),
+            job("predicate_uuid", "SELECT 'not run'")
+                .predicate("SELECT '00000000-0000-0000-0000-000000000001'::uuid"),
+            job("predicate_date", "SELECT 'not run'").predicate("SELECT current_date"),
             job("last", "SELECT 'last'"),
         ];
         let run = finished(server, collect(server, &Request::jobs(jobs)));
@@ -616,6 +626,13 @@ fn rows_are_converted_in_bounded_memory() {
         assert_eq!(run.assert_ran("predicate_text_f", "ok").rows, 0);
         run.assert_ran("predicate_text_yes", "error 22P02");
         run.assert_ran("predicate_type", "error 42804");
+        assert_eq!(run.assert_ran("predicate_numeric", "ok").values, "ran");
+        assert_eq!(run.assert_ran("predicate_char", "ok").values, "ran");
+        assert_eq!(run.assert_ran("predicate_oid", "ok").rows, 0);
+        assert_eq!(run.assert_ran("predicate_bytea", "ok").values, "ran");
+        assert_eq!(run.assert_ran("predicate_jsonb", "ok").rows, 0);
+        run.assert_ran("predicate_uuid", "error 22P02");
+        run.assert_ran("predicate_date", "error 42804");
         run.assert_ran("last", "ok");
         assert_eq!(run.exit_code(), 0, "{context}");
         server.assert_no_crash_restart();
@@ -716,15 +733,32 @@ fn the_deadlines_end_the_collector() {
     });
     assert_ended_at(&run, "connect", 1_500);
     assert!(!run.ran("never"));
-    // Control: without the lock the collector connects within a deadline of
-    // 10 s, which a lock held for 6 s would pass and a first connection on a
-    // loaded machine does not.
+    // Control: the same request, with the same 1.5 s connect deadline,
+    // without the lock connects and runs, so the end above came from the
+    // lock. A first connection on a loaded machine can pass 1.5 s by itself:
+    // up to three tries, each printed; one must connect.
     let request = Request {
         db: "hang",
-        connect_ms: 10_000,
+        connect_ms: 1_500,
         ..Request::jobs(vec![job("after", "SELECT current_database()")])
     };
-    let run = finished(&primary, collect(&primary, &request));
+    let mut connected = None;
+    for attempt in 1..=3 {
+        let run = finished(&primary, collect(&primary, &request));
+        let ran = run.ran("after");
+        eprintln!(
+            "connect control, try {attempt}: ran {ran}, load {}",
+            fs::read_to_string("/proc/loadavg")
+                .unwrap_or_default()
+                .trim()
+        );
+        if ran {
+            connected = Some(run);
+            break;
+        }
+        assert_ended_at(&run, "connect", 1_500);
+    }
+    let run = connected.expect("the control connects within 1.5 s in one of three tries");
     assert_eq!(run.assert_ran("after", "ok").values, "hang");
 
     for server in [&primary, &standby] {

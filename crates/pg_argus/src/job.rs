@@ -212,11 +212,18 @@ fn body(job: &JobSpec<'_>, sink: &mut dyn RowSink, in_step_6: &Cell<bool>) -> Ou
 }
 
 /// Whether the predicate holds, read as CNPG reads it (design 6.1): the
-/// first column of the first row through Go's `driver.Bool` rules. No row
-/// and NULL are false; a boolean is itself; an integer is true for 1 and
-/// false for 0; text is one of `1 t T TRUE true True` or `0 f F FALSE false
-/// False`. Any other value or type is an ERROR, as CNPG fails the query
-/// then (`isCollectable` in `pkg/management/postgres/metrics/parser.go`).
+/// first column of the first row scanned into Go's `sql.NullBool`
+/// (`isCollectable`, `pkg/management/postgres/metrics/parser.go`). pgx v5.13.0
+/// `stdlib` hands the value to `driver.Bool` as Go `bool` for boolean, as an
+/// integer for int2, int4, int8, oid, xid and cid, as `float64` or
+/// `time.Time` for float4, float8, date and the timestamps, as bytes for
+/// bytea (and json, jsonb, xml, whose bytes are their text), and as the text
+/// of the value for every other type (`initValueFuncs` in `stdlib/sql.go`).
+/// `driver.Bool` then takes a bool, an integer 1 or 0, and text or bytes
+/// through `strconv.ParseBool`: `1 t T TRUE true True` and `0 f F FALSE false
+/// False`. No row and NULL are false. A float, a date or a timestamp is an
+/// ERROR of the type, as CNPG fails the query then; any other value that no
+/// rule reads is an ERROR of the value.
 fn predicate_holds(predicate: &CStr) -> bool {
     let mut holds = false;
     with_cursor(predicate, |tuples, tupdesc, _count| {
@@ -235,27 +242,41 @@ fn predicate_holds(predicate: &CStr) -> bool {
         } else if column_type == pg_sys::BOOLOID {
             datum.value() != 0
         } else {
-            let integer =
-                [pg_sys::INT2OID, pg_sys::INT4OID, pg_sys::INT8OID].contains(&column_type);
-            let text = [
-                pg_sys::TEXTOID,
-                pg_sys::VARCHAROID,
-                pg_sys::BPCHAROID,
-                pg_sys::NAMEOID,
-            ]
-            .contains(&column_type);
-            if !integer && !text {
+            let refused = [
+                pg_sys::FLOAT4OID,
+                pg_sys::FLOAT8OID,
+                pg_sys::DATEOID,
+                pg_sys::TIMESTAMPOID,
+                pg_sys::TIMESTAMPTZOID,
+            ];
+            if refused.contains(&column_type) {
                 predicate_type_error();
             }
-            // SAFETY: the same row and column; SPI_getvalue returns the
-            // output of the type's output function in the current context,
-            // and a value that is not NULL gives a string.
-            let value = unsafe {
-                let value = pg_sys::SPI_getvalue(*tuples, tupdesc, 1);
-                if value.is_null() {
-                    predicate_value_error();
+            let integer = [
+                pg_sys::INT2OID,
+                pg_sys::INT4OID,
+                pg_sys::INT8OID,
+                pg_sys::OIDOID,
+                pg_sys::XIDOID,
+                pg_sys::CIDOID,
+            ]
+            .contains(&column_type);
+            let value = if column_type == pg_sys::BYTEAOID {
+                // SAFETY: a bytea datum that is not NULL, of the fetched row,
+                // read while the row's memory lives.
+                unsafe { <Vec<u8> as pgrx::FromDatum>::from_datum(datum, false) }
+                    .unwrap_or_else(|| predicate_value_error())
+            } else {
+                // SAFETY: the same row and column; SPI_getvalue returns the
+                // output of the type's output function in the current
+                // context, and a value that is not NULL gives a string.
+                unsafe {
+                    let value = pg_sys::SPI_getvalue(*tuples, tupdesc, 1);
+                    if value.is_null() {
+                        predicate_value_error();
+                    }
+                    CStr::from_ptr(value).to_bytes().to_vec()
                 }
-                CStr::from_ptr(value).to_bytes().to_vec()
             };
             match (integer, value.as_slice()) {
                 (true, b"1") => true,
@@ -270,12 +291,13 @@ fn predicate_holds(predicate: &CStr) -> bool {
     holds
 }
 
-/// The ERROR of a predicate whose column has a type that no rule reads.
+/// The ERROR of a predicate whose column has a type that CNPG cannot read
+/// as a boolean.
 fn predicate_type_error() -> ! {
     pgrx::ereport!(
         ERROR,
         pgrx::PgSqlErrorCode::ERRCODE_DATATYPE_MISMATCH,
-        "predicate query must return a boolean, an integer or text"
+        "predicate query returned a value that cannot be read as a boolean"
     );
 }
 

@@ -61,9 +61,15 @@ fn set(server: &Server, name: &str, value: i64) {
 }
 
 fn sql(server: &Server, text: &str) -> String {
+    try_sql(server, text).unwrap_or_else(|error| panic!("{error}"))
+}
+
+/// `sql` for the conditions of `harness::wait_for`, where a failed read is
+/// tried again and named by the wait.
+fn try_sql(server: &Server, text: &str) -> Result<String, String> {
     server
         .psql(text)
-        .unwrap_or_else(|error| panic!("{text}: {error}"))
+        .map_err(|error| format!("{text}: {error}"))
 }
 
 /// Waits until the launcher runs and has published itself; returns the
@@ -108,16 +114,18 @@ impl Cluster {
     fn replayed(&self) {
         if let Some(standby) = &self.standby {
             let lsn = sql(&self.primary, "SELECT pg_current_wal_insert_lsn()");
-            wait_until("the standby replays", || replayed(standby, &lsn));
+            harness::wait_for("the standby replays", || try_replayed(standby, &lsn));
         }
     }
 }
 
 fn replayed(standby: &Server, lsn: &str) -> bool {
-    sql(
-        standby,
-        &format!("SELECT pg_last_wal_replay_lsn() >= '{lsn}'::pg_lsn"),
-    ) == "t"
+    try_replayed(standby, lsn).unwrap_or_else(|error| panic!("{error}"))
+}
+
+fn try_replayed(standby: &Server, lsn: &str) -> Result<bool, String> {
+    let query = format!("SELECT pg_last_wal_replay_lsn() >= '{lsn}'::pg_lsn");
+    Ok(try_sql(standby, &query)? == "t")
 }
 
 /// Two tests of `body`: on a primary and on a standby.
@@ -216,12 +224,10 @@ fn under_lock(cluster: &Cluster, lock: &str, oid: u32, seconds: u32, observe: &s
                 until(&lock_held(oid))
             ))
         });
-        wait_until("the observer waits", || {
-            sql(
-                standby,
-                "SELECT count(*) > 0 FROM pg_stat_activity
-                 WHERE application_name = 'observer' AND wait_event = 'PgSleep'",
-            ) == "t"
+        harness::wait_for("the observer waits", || {
+            let query = "SELECT count(*) > 0 FROM pg_stat_activity
+                 WHERE application_name = 'observer' AND wait_event = 'PgSleep'";
+            Ok(try_sql(standby, query)? == "t")
         });
         let holder = s.spawn(|| {
             cluster

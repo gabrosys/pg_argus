@@ -56,7 +56,7 @@ fn barrier(case: &Barrier<'_>) {
     );
     let on_primary = start.elapsed();
     let lsn = sql(primary, "SELECT pg_current_wal_insert_lsn()");
-    wait_until("the replay", || replayed(standby, &lsn));
+    harness::wait_for("the replay", || try_replayed(standby, &lsn));
     let with_replay = start.elapsed();
     eprintln!(
         "{}: {on_primary:?} on the primary, {with_replay:?} with the replay, load {}",
@@ -103,7 +103,7 @@ fn barrier(case: &Barrier<'_>) {
     );
     wait_log(standby, &still_waiting(standby_pid));
     set(standby, "nocheck", 0);
-    wait_until("the replay", || replayed(standby, &lsn));
+    harness::wait_for("the replay", || try_replayed(standby, &lsn));
     sql(primary, case.cleanup);
     cluster.replayed();
 
@@ -198,8 +198,8 @@ fn a_promotion_with_a_logical_slot() {
     let control = primary.standby(&opts);
     for standby in [&main, &control] {
         running(standby);
-        wait_until("decoding is on", || {
-            sql(standby, "SHOW effective_wal_level") == "logical"
+        harness::wait_for("decoding is on", || {
+            Ok(try_sql(standby, "SHOW effective_wal_level")? == "logical")
         });
         standby_slot(&primary, standby);
     }
@@ -225,7 +225,7 @@ fn a_promotion_with_a_logical_slot() {
     assert_eq!(sql(&control, "SELECT pg_is_in_recovery()"), "t");
     wait_log(&control, &still_waiting(pid));
     set(&control, "nocheck", 0);
-    wait_until("the promotion", || {
-        sql(&control, "SELECT pg_is_in_recovery()") == "f"
+    harness::wait_for("the promotion", || {
+        Ok(try_sql(&control, "SELECT pg_is_in_recovery()")? == "f")
     });
 }

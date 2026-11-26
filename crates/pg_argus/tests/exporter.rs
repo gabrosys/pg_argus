@@ -42,8 +42,6 @@ const EXITED: &str = "background worker \"pg_argus metrics exporter\" (PID";
 
 /// Besides `harness::HANDOFF_SQL`.
 const FUNCTIONS: &str = "
-CREATE FUNCTION handoff_state() RETURNS text LANGUAGE c STRICT
-    AS 'pg_argus', 'pg_argus_test_handoff_state_wrapper';
 CREATE FUNCTION fault(text, int) RETURNS bool LANGUAGE c STRICT
     AS 'pg_argus', 'pg_argus_test_exporter_fault_wrapper';
 CREATE FUNCTION exporter_set(text, bigint) RETURNS bool LANGUAGE c STRICT
@@ -183,7 +181,7 @@ impl Bench {
             &self.server,
             "pg_argus test launcher",
             || {
-                let state = self.try_read("handoff_state")?;
+                let state = harness::handoff_state(&self.server)?;
                 i32::try_from(state.i("launcher_pid")).map_err(|error| error.to_string())
             },
             || {
@@ -198,29 +196,26 @@ impl Bench {
         assert_eq!(self.server.psql(sql).as_deref(), Ok("t"), "{sql}");
     }
 
-    fn try_read(&self, function: &str) -> Result<harness::State, String> {
-        let text = self.server.psql(&format!("SELECT {function}()"))?;
+    fn try_exporter_state(&self) -> Result<harness::State, String> {
+        let text = self.server.psql("SELECT exporter_state()")?;
         Ok(harness::State::parse(&text))
     }
 
     fn handoff(&self) -> State {
-        State(self.try_read("handoff_state").unwrap())
+        State(harness::handoff_state(&self.server).unwrap())
     }
 
     fn state(&self) -> State {
-        State(self.try_read("exporter_state").unwrap())
-    }
-
-    fn wait_on(&self, function: &str, what: &str, condition: impl Fn(&State) -> bool) -> State {
-        harness::wait_state(what, || self.try_read(function).map(State), condition)
+        State(self.try_exporter_state().unwrap())
     }
 
     fn wait_handoff(&self, what: &str, condition: impl Fn(&State) -> bool) -> State {
-        self.wait_on("handoff_state", what, condition)
+        let read = || harness::handoff_state(&self.server).map(State);
+        harness::wait_state(what, read, condition)
     }
 
     fn wait_state(&self, what: &str, condition: impl Fn(&State) -> bool) -> State {
-        self.wait_on("exporter_state", what, condition)
+        harness::wait_state(what, || self.try_exporter_state().map(State), condition)
     }
 
     /// The PID of the exporter once it has published itself.

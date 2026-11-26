@@ -10,6 +10,10 @@
     missing_docs,
     reason = "a test reports a failure by panicking"
 )]
+#![allow(
+    unsafe_code,
+    reason = "clock_gettime, to compare with the monotonic times of the hooks"
+)]
 
 mod harness;
 
@@ -30,8 +34,6 @@ const EXPORTER_RESTART: i32 = 10;
 const FUNCTIONS: &str = "
 CREATE FUNCTION set_flag(text, bool) RETURNS bool LANGUAGE c STRICT
     AS 'pg_argus', 'pg_argus_test_handoff_set_wrapper';
-CREATE FUNCTION handoff_state() RETURNS text LANGUAGE c STRICT
-    AS 'pg_argus', 'pg_argus_test_handoff_state_wrapper';
 CREATE FUNCTION offer_twice() RETURNS bool LANGUAGE c STRICT
     AS 'pg_argus', 'pg_argus_test_offer_twice_wrapper';
 CREATE FUNCTION publish_twice() RETURNS bool LANGUAGE c STRICT
@@ -48,8 +50,20 @@ fn server() -> Server {
     server
 }
 
+/// CLOCK_MONOTONIC in nanoseconds, the clock of `Mono` in the hooks.
+fn monotonic_ns() -> u64 {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `now` is a valid timespec for the call to write.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut now) };
+    assert_eq!(rc, 0);
+    u64::try_from(now.tv_sec).unwrap() * 1_000_000_000 + u64::try_from(now.tv_nsec).unwrap()
+}
+
 fn try_state(server: &Server) -> Result<State, String> {
-    Ok(State::parse(&server.psql("SELECT handoff_state()")?))
+    harness::handoff_state(server)
 }
 
 fn state(server: &Server) -> State {
@@ -503,14 +517,30 @@ fn a_new_launcher_fails_an_older_taken_request_when_its_exporter_dies() {
     });
     assert_eq!(new.text("state"), "taken", "{new:?}");
     assert!(new.n("slot_epoch") < new.n("epoch"), "{new:?}");
-    // The exporter dies; it is restarted only after 10 s.
+    // The exporter dies; it is restarted only after 10 s, so the counters
+    // below show the launcher failed it, not a new exporter. The times are
+    // the hooks' own (CLOCK_MONOTONIC, as `Mono`): the reads of the test can
+    // stall on a loaded disk, the launcher does not wait for them.
+    let killed = monotonic_ns();
     kill(taken.pid("exporter_pid"), SIGTERM);
-    let start = std::time::Instant::now();
-    let freed = wait_state(&server, "the slot is freed", |s| {
-        s.text("state") == "free" && s.n("exporter_pid") == 0
+    let freed = wait_state(&server, "the request is failed and freed", |s| {
+        s.text("state") == "free"
+            && (s.n("failed_by_launcher") > taken.n("failed_by_launcher")
+                || s.n("failed_by_new_exporter") > taken.n("failed_by_new_exporter"))
     });
-    let took = start.elapsed();
-    assert!(took < Duration::from_secs(5), "{took:?}");
+    // The launcher reacts to the exporter's exit, which follows the kill
+    // after the FATAL is written to the log: a write that a loaded disk can
+    // hold for seconds. The bound is on the launcher, from the exit.
+    let exited = freed.n("exporter_exit_at");
+    let failed = freed.n("stale_failed_at");
+    eprintln!(
+        "the exporter exited {:?} after the kill, the request failed {:?} after the exit",
+        Duration::from_nanos(exited.saturating_sub(killed)),
+        Duration::from_nanos(failed.saturating_sub(exited))
+    );
+    assert!(killed <= exited && exited <= failed, "{freed:?}");
+    let took = Duration::from_nanos(failed - exited);
+    assert!(took < Duration::from_secs(5), "{took:?} {freed:?}");
     assert_eq!(
         freed.n("failed_by_launcher"),
         taken.n("failed_by_launcher") + 1,
@@ -519,11 +549,6 @@ fn a_new_launcher_fails_an_older_taken_request_when_its_exporter_dies() {
     assert_eq!(
         freed.n("failed_by_new_exporter"),
         taken.n("failed_by_new_exporter"),
-        "{freed:?}"
-    );
-    assert_eq!(
-        freed.n("exporter_starts"),
-        taken.n("exporter_starts"),
         "{freed:?}"
     );
     assert_eq!(

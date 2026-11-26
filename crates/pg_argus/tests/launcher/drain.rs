@@ -48,11 +48,13 @@ fn check_drain(server: &Server, output: &str) {
     eprintln!(
         "drain gap {gap} us under the lock, {gap_less_log} us without log writes \
          (open {open}, {open_less_log}), {timed_out} rounds timed out, waits {:?}; \
-         up to the first round after it: gap {} us, longest round {} us, \
-         longest log write {} us, load {}",
+         up to the first round after it: gap {} us, longest round {} us \
+         ({} CPU ticks, {} major faults), longest log write {} us, load {}",
         found["waits"],
         after.n("max_gap_us"),
         after.n("max_round_us"),
+        after.n("max_round_cpu"),
+        after.n("max_round_faults"),
         after.n("max_log_us"),
         load()
     );
@@ -77,6 +79,17 @@ fn lock_round(standby: bool) {
     let observe = format!("{}{}", window(), sample(pid, 2));
     let output = under_lock(&cluster, LOCK_PG_DATABASE, PG_DATABASE, 6, &observe);
     check_drain(server, &output);
+    // The condition is logged once when it starts and once when it ends
+    // (3.2, 10.2): one lock, one condition.
+    let log = server.log();
+    let started = format!("[{pid}] LOG:  pg_argus: planning round timed out");
+    let lines = log.lines().filter(|line| line.ends_with(&started)).count();
+    assert_eq!(lines, 1, "{log}");
+    assert_eq!(
+        log.matches("planning round succeeded after").count(),
+        1,
+        "{log}"
+    );
 }
 
 both!(a_reindex_bounds_the_round, reindex_round);
@@ -127,12 +140,10 @@ fn vacuum_round(standby: bool) {
                 sample(pid, 2)
             ))
         });
-        wait_until("the reader holds the table", || {
-            sql(
-                server,
-                "SELECT count(*) > 0 FROM pg_locks l JOIN pg_stat_activity a USING (pid)
-                 WHERE a.application_name = 'reader' AND l.relation = 1262 AND l.granted",
-            ) == "t"
+        harness::wait_for("the reader holds the table", || {
+            let query = "SELECT count(*) > 0 FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+                 WHERE a.application_name = 'reader' AND l.relation = 1262 AND l.granted";
+            Ok(try_sql(server, query)? == "t")
         });
         let exclusive = if standby {
             "BEGIN; LOCK TABLE pg_database IN ACCESS EXCLUSIVE MODE; COMMIT;"

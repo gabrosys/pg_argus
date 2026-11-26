@@ -31,7 +31,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -110,9 +110,9 @@ pub struct Server {
     /// Segments that the cluster was seen to have, its control segment too.
     known: Mutex<BTreeSet<u32>>,
     supervisor: Child,
-    /// The test makes a crash on purpose: `Drop` checks the log only up to
-    /// this length, the log's when `expect_crash` was called.
-    crash_expected: AtomicUsize,
+    /// The test makes a crash on purpose: what the checks found when
+    /// `expect_crash` was first called, which is all that `Drop` reports.
+    crash_expected: Mutex<Option<Option<String>>>,
     /// The checkpointer at the start: a crash restart makes a new one,
     /// whatever the log shows.
     checkpointer: Option<i32>,
@@ -204,7 +204,7 @@ impl Server {
             state: Phase::Stopped,
             known: Mutex::default(),
             supervisor,
-            crash_expected: AtomicUsize::new(usize::MAX),
+            crash_expected: Mutex::new(None),
             checkpointer: None,
             closed: false,
             collector: opts.collector,
@@ -228,7 +228,14 @@ impl Server {
         server.postmaster = pid.lines().next().expect("a line").parse().expect("a PID");
         server.state = Phase::Running;
         server.segments();
-        let checkpointer = server.worker_pid("checkpointer");
+        // The checkpointer starts before the server is ready (PM_STARTUP),
+        // but its title may come a moment later; without it the crash
+        // restart rule would be off.
+        let mut checkpointer = None;
+        wait_until("the checkpointer at the start", || {
+            checkpointer = server.worker_pid("checkpointer");
+            checkpointer.is_some()
+        });
         server.checkpointer = checkpointer;
         live().insert(server.data());
         Ok(server)
@@ -413,11 +420,18 @@ impl Server {
     }
 
     /// The test makes a process crash, or the postmaster end, on purpose,
-    /// from now on: `Drop` checks the log only up to here.
-    /// `assert_no_crash_restart` still checks all of it.
+    /// from now on. Every check of `assert_no_crash_restart` runs here, on
+    /// what happened before (settings, log, the postmaster, the
+    /// checkpointer), and `Drop` reports what it found; it checks nothing
+    /// after. `assert_no_crash_restart` still checks all of it.
     pub fn expect_crash(&self) {
-        let length = self.log().len();
-        let _ = self.crash_expected.fetch_min(length, Ordering::Relaxed);
+        let mut expected = self
+            .crash_expected
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if expected.is_none() {
+            *expected = Some(self.crash_finding());
+        }
     }
 
     /// Ends the server as `Drop` does, with the same checks, and returns what
@@ -426,19 +440,21 @@ impl Server {
         self.finish()
     }
 
-    /// Ends the server, once, and checks the log; when a crash is expected,
-    /// the log up to `expect_crash`.
+    /// Ends the server, once, and checks it; when a crash is expected, it
+    /// reports what `expect_crash` found.
     fn finish(&mut self) -> String {
         self.closed = true;
-        let offset = self.crash_expected.load(Ordering::Relaxed);
-        let expected = offset != usize::MAX;
+        let snapshot = self
+            .crash_expected
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let expected = snapshot.is_some();
         // Before the end: the end removes the configuration files, and a
         // postmaster that is gone now ended by itself.
-        let before = if expected {
-            let log = self.log();
-            log_finding(log.get(..offset).unwrap_or(&log))
-        } else {
-            self.crash_finding()
+        let before = match snapshot {
+            Some(found) => found,
+            None => self.crash_finding(),
         };
         drop(self.supervisor.stdin.take());
         let ended = self.supervisor.wait().is_ok_and(|status| status.success());
@@ -636,9 +652,15 @@ pub fn hidden_change(log: &str) -> Option<String> {
             .split_once("parameter \"")
             .and_then(|(_, change)| change.split_once("\" changed to \""));
         let Some((name, value)) = change else {
-            // Other lines of the same reload, such as "parameter ... cannot
-            // be changed without restarting the server", stay in the batch.
-            if !line.contains("parameter \"") && !line.contains("configuration file") {
+            // Other lines of the same reload stay in the batch: "parameter
+            // ... cannot be changed without restarting the server", an
+            // invalid value with its DETAIL or HINT, the summary line.
+            const DETAILS: [&str; 4] =
+                ["] DETAIL:  ", "] HINT:  ", "] CONTEXT:  ", "] STATEMENT:  "];
+            let same_reload = line.contains("parameter \"")
+                || line.contains("configuration file")
+                || DETAILS.iter().any(|level| line.contains(level));
+            if !same_reload {
                 in_batch = false;
             }
             continue;
@@ -835,12 +857,15 @@ pub fn wait_state<T: std::fmt::Debug>(
 pub const LAUNCHER: &str = "pg_argus launcher";
 
 /// SQL declarations of the hand-off test functions that several suites use:
-/// a worker of the hand-off hooks, and a request to the test launcher.
+/// a worker of the hand-off hooks, a request to the test launcher, and the
+/// state of the hooks.
 pub const HANDOFF_SQL: &str = "
 CREATE FUNCTION start_handoff(text, text, int) RETURNS bool LANGUAGE c STRICT
     AS 'pg_argus', 'pg_argus_test_start_handoff_worker_wrapper';
 CREATE FUNCTION request(text, bigint) RETURNS bool LANGUAGE c STRICT
     AS 'pg_argus', 'pg_argus_test_handoff_request_wrapper';
+CREATE FUNCTION handoff_state() RETURNS text LANGUAGE c STRICT
+    AS 'pg_argus', 'pg_argus_test_handoff_state_wrapper';
 ";
 
 /// Starts a test launcher named `name` with `start`, and returns once the
@@ -874,13 +899,44 @@ pub fn start_test_launcher(
 pub fn wait_log(server: &Server, text: &str) {
     let start = Instant::now();
     while !server.log().contains(text) {
-        assert!(
-            start.elapsed() < LIMIT,
-            "no \"{text}\" in the log:\n{}",
-            server.log()
-        );
+        if start.elapsed() >= LIMIT {
+            panic!(
+                "not in {LIMIT:?}: \"{text}\" in the log (after {:?})\n{}\nthe log:\n{}",
+                start.elapsed(),
+                diagnosis(),
+                server.log()
+            );
+        }
         sleep(Duration::from_millis(20));
     }
+}
+
+/// Waits until `condition` is true; a condition that fails, a read through
+/// psql for example, is tried again. On a timeout the panic names the wait,
+/// the time, the last error and the diagnosis.
+pub fn wait_for(what: &str, mut condition: impl FnMut() -> Result<bool, String>) {
+    let start = Instant::now();
+    loop {
+        let last = match condition() {
+            Ok(true) => return,
+            Ok(false) => String::from("false"),
+            Err(error) => format!("last error: {error}"),
+        };
+        if start.elapsed() >= LIMIT {
+            panic!(
+                "not in {LIMIT:?}: {what} (after {:?}); {last}\n{}",
+                start.elapsed(),
+                diagnosis()
+            );
+        }
+        sleep(Duration::from_millis(20));
+    }
+}
+
+/// The state of the hand-off hooks, from `handoff_state()` of
+/// `HANDOFF_SQL`.
+pub fn handoff_state(server: &Server) -> Result<State, String> {
+    Ok(State::parse(&server.psql("SELECT handoff_state()")?))
 }
 
 /// Starts the worker function `name` of the test hooks.
