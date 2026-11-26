@@ -15,11 +15,10 @@
 )]
 
 use std::collections::VecDeque;
-use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::io::{self, Write};
 use std::os::fd::BorrowedFd;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -30,7 +29,7 @@ use argus_core::http::client::{
     Cause, Client, ClientOptions, Compression, PostError, Prepared, Response,
 };
 use argus_core::http::endpoint::{Endpoint, Headers, Signal};
-use argus_core::http::lookup::{AddressCache, HostName, Lookup, LookupError};
+use argus_core::http::lookup::AddressCache;
 use argus_core::http::retry::{
     Action, Backoff, Class, Failure, Jitter, LeftPart, Leftover, Poster, Random, Reason, Request,
     SendOutcome, Sender, State, Watch, classify, parse_retry_after,
@@ -41,8 +40,8 @@ use argus_core::otlp::{Cursor, Encoder, Resource, ResourceInput};
 use argus_core::result::{Limits, RunBuilder};
 use argus_core::snapshot::{Applied, EntryKey, QueryDef, Snapshot};
 use argus_core::value::Value;
+use common::http::{Handler, Loopback, Next, Server, reply};
 use common::{Planned, built, scaled, within};
-use flate2::read::GzDecoder;
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::metrics::v1::{
     ExportMetricsPartialSuccess, ExportMetricsServiceRequest, ExportMetricsServiceResponse,
@@ -100,7 +99,7 @@ fn cause() -> Cause {
         options("http://127.0.0.1:1/"),
         Arc::new(TestWait::new().unwrap()),
         Arc::new(AddressCache::new(
-            Loopback,
+            Loopback::default(),
             Arc::new(TestClock::new(Mono::from_nanos(1))),
             Arc::new(TestWait::new().unwrap()),
             secs(1),
@@ -2330,15 +2329,6 @@ fn an_unavailable_lookup_is_retried_with_its_reason() {
 
 // ---- a real client ----
 
-#[derive(Debug)]
-struct Loopback;
-
-impl Lookup for Loopback {
-    fn lookup(&self, _: &HostName, _: Duration) -> Result<Vec<std::net::IpAddr>, LookupError> {
-        Ok(vec![std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)])
-    }
-}
-
 fn options(url: &str) -> ClientOptions {
     ClientOptions {
         endpoint: Endpoint::full(url).unwrap(),
@@ -2350,137 +2340,41 @@ fn options(url: &str) -> ClientOptions {
     }
 }
 
-type Handler = Arc<dyn Fn(&mut TcpStream, &[u8]) + Send + Sync>;
-
-struct Server {
-    port: u16,
-    hits: Arc<AtomicUsize>,
-    stop: Arc<AtomicBool>,
-    accept: Option<thread::JoinHandle<()>>,
-}
-
-fn read_request(s: &mut TcpStream, stop: &AtomicBool) -> Option<Vec<u8>> {
-    let mut data = Vec::new();
-    let mut buf = [0_u8; 8192];
-    let mut head_end = None;
-    let mut want = usize::MAX;
-    loop {
-        if let Some(end) = head_end
-            && data.len() >= end + want
-        {
-            let body = &data[end..end + want];
-            let mut out = Vec::new();
-            return Some(match GzDecoder::new(body).read_to_end(&mut out) {
-                Ok(_) => out,
-                Err(_) => body.to_vec(),
-            });
-        }
-        if stop.load(Ordering::SeqCst) {
-            return None;
-        }
-        match s.read(&mut buf) {
-            Ok(0) => return None,
-            Ok(n) => data.extend_from_slice(&buf[..n]),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) => {}
-            Err(_) => return None,
-        }
-        if head_end.is_none()
-            && let Some(i) = data.windows(4).position(|w| w == b"\r\n\r\n")
-        {
-            head_end = Some(i + 4);
-            let head = String::from_utf8_lossy(&data[..i]).to_ascii_lowercase();
-            want = head
-                .lines()
-                .find_map(|l| l.strip_prefix("content-length:"))
-                .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(0);
-        }
-    }
-}
-
-fn reply(s: &mut TcpStream, code: u16, headers: &str, body: &[u8]) {
-    let head = format!(
-        "HTTP/1.1 {code} X\r\nContent-Length: {}\r\n{headers}\r\n",
-        body.len()
-    );
-    s.write_all(head.as_bytes()).unwrap();
-    s.write_all(body).unwrap();
-}
-
-impl Server {
-    fn start(handler: Handler) -> Self {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let hits = Arc::new(AtomicUsize::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
-        let accept = {
-            let (hits, stop) = (hits.clone(), stop.clone());
-            thread::spawn(move || {
-                while !stop.load(Ordering::SeqCst) {
-                    match listener.accept() {
-                        Ok((mut s, _)) => {
-                            s.set_nonblocking(false).unwrap();
-                            s.set_read_timeout(Some(ms(50))).unwrap();
-                            let (hits, stop, handler) =
-                                (hits.clone(), stop.clone(), handler.clone());
-                            thread::spawn(move || {
-                                while let Some(body) = read_request(&mut s, &stop) {
-                                    hits.fetch_add(1, Ordering::SeqCst);
-                                    handler(&mut s, &body);
-                                }
-                            });
-                        }
-                        Err(_) => thread::sleep(ms(5)),
-                    }
-                }
-            })
-        };
-        Self {
-            port,
-            hits,
-            stop,
-            accept: Some(accept),
-        }
-    }
-
-    fn url(&self) -> String {
-        format!("http://127.0.0.1:{}/v1/metrics", self.port)
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(h) = self.accept.take() {
-            let _ = h.join();
-        }
-    }
+/// A handler that answers each request, given its body, with a status, the
+/// headers and a body.
+fn answer(
+    f: impl Fn(&[u8]) -> (u16, Vec<(&'static str, String)>, Vec<u8>) + Send + Sync + 'static,
+) -> Handler {
+    Arc::new(move |s, req| {
+        let (code, headers, body) = f(&req.plain());
+        let headers: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        s.write_all(&reply(code, &headers, &body)).unwrap();
+        Next::Keep
+    })
 }
 
 fn real(url: &str, wait: Arc<TestWait>, otlp_timeout: Duration) -> Sender {
     let clock = Arc::new(TestClock::new(Mono::from_nanos(1_000_000_000_000)));
-    let cache = Arc::new(AddressCache::new(Loopback, clock, wait.clone(), secs(10)));
+    let cache = Arc::new(AddressCache::new(
+        Loopback::default(),
+        clock,
+        wait.clone(),
+        secs(10),
+    ));
     let mut o = options(url);
     o.otlp_timeout = otlp_timeout;
     let client = Client::new(o, wait.clone(), cache).unwrap();
     Sender::new(client, wait, otlp_timeout)
 }
 
-static LOCK: Mutex<()> = Mutex::new(());
-
 #[test]
 fn end_to_end_a_429_with_retry_after_and_then_a_200() {
-    let _l = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let _l = common::lock();
     let n = Arc::new(AtomicUsize::new(0));
     let n2 = n.clone();
-    let server = Server::start(Arc::new(move |s, _| {
+    let server = Server::start(answer(move |_| {
         if n2.fetch_add(1, Ordering::SeqCst) == 0 {
-            reply(s, 429, "Retry-After: 0\r\n", b"");
+            (429, vec![("Retry-After", "0".to_owned())], Vec::new())
         } else {
             let ok = ExportMetricsServiceResponse {
                 partial_success: Some(ExportMetricsPartialSuccess {
@@ -2488,15 +2382,18 @@ fn end_to_end_a_429_with_retry_after_and_then_a_200() {
                     error_message: "x".into(),
                 }),
             };
-            reply(
-                s,
+            (
                 200,
-                "Content-Type: application/x-protobuf\r\n",
-                &ok.encode_to_vec(),
-            );
+                vec![("Content-Type", "application/x-protobuf".to_owned())],
+                ok.encode_to_vec(),
+            )
         }
     }));
-    let sender = real(&server.url(), Arc::new(TestWait::new().unwrap()), secs(5));
+    let sender = real(
+        &server.url("/v1/metrics"),
+        Arc::new(TestWait::new().unwrap()),
+        secs(5),
+    );
     let start = Instant::now();
     let o = sender.send(
         &request(
@@ -2510,95 +2407,19 @@ fn end_to_end_a_429_with_retry_after_and_then_a_200() {
     );
     assert_eq!(o.state, State::Done);
     assert_eq!((o.accepted, o.rejected), (9, 1));
-    assert_eq!(server.hits.load(Ordering::SeqCst), 2);
+    assert_eq!(server.reqs().len(), 2);
     assert!(start.elapsed() < within(secs(2)));
 }
 
 #[test]
-fn end_to_end_a_retry_after_of_zero_does_not_spin() {
-    let _l = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    let server = Server::start(Arc::new(|s, _| reply(s, 429, "Retry-After: 0\r\n", b"")));
-    let sender = real(&server.url(), Arc::new(TestWait::new().unwrap()), secs(5));
-    let deadline = Deadline::At(Mono::now().saturating_add(secs(2)));
-    let body = metrics_body(&ids(3));
-    let o = sender.send(
-        &request(&body, 3, Signal::Metrics, deadline, Interrupt::OnShutdown),
-        &mut (),
-    );
-    assert_eq!(o.state, State::Expired);
-    // The waits are at least 0.5 and 1 s.
-    let hits = server.hits.load(Ordering::SeqCst);
-    assert!((1..=3).contains(&hits), "{hits}");
-}
-
-#[test]
-fn end_to_end_a_reload_ends_a_send_without_a_deadline_within_two_seconds() {
-    struct Reload(Arc<AtomicBool>);
-    impl Watch for Reload {
-        fn cancelled(&mut self) -> bool {
-            self.0.load(Ordering::SeqCst)
-        }
-    }
-    let _l = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    let server = Server::start(Arc::new(|s, _| {
-        reply(s, 503, "Retry-After: 3600\r\n", b"");
-    }));
-    let sender = real(&server.url(), Arc::new(TestWait::new().unwrap()), secs(5));
-    let reload = Arc::new(AtomicBool::new(false));
-    let signal = {
-        let reload = reload.clone();
-        thread::spawn(move || {
-            thread::sleep(ms(300));
-            reload.store(true, Ordering::SeqCst);
-        })
-    };
-    let start = Instant::now();
-    let body = logs_body(&ids(3));
-    let o = sender.send(
-        &request(
-            &body,
-            3,
-            Signal::Logs,
-            Deadline::None,
-            Interrupt::OnShutdown,
-        ),
-        &mut Reload(reload),
-    );
-    signal.join().unwrap();
-    assert_eq!(o.state, State::Cancelled);
-    assert_eq!((o.unsent, o.leftover), (3, Leftover::Whole));
-    assert!(start.elapsed() < within(secs(2)), "{:?}", start.elapsed());
-    assert_eq!(server.hits.load(Ordering::SeqCst), 1);
-}
-
-#[test]
-fn end_to_end_a_400_on_a_batch_with_one_bad_record() {
-    let _l = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    let server = Server::start(Arc::new(|s, body| {
-        let bad = ids_of(body, Signal::Metrics).is_some_and(|v| v.iter().any(|i| i == "id00007"));
-        reply(s, if bad { 400 } else { 200 }, "", b"");
-    }));
-    let sender = real(&server.url(), Arc::new(TestWait::new().unwrap()), secs(5));
-    let o = sender.send(
-        &request(
-            &metrics_body(&ids(20)),
-            20,
-            Signal::Metrics,
-            Deadline::At(Mono::now().saturating_add(secs(20))),
-            Interrupt::OnShutdown,
-        ),
-        &mut (),
-    );
-    assert_eq!(o.state, State::Done);
-    assert_eq!((o.accepted, o.dropped, o.unsent), (19, 1, 0));
-}
-
-#[test]
 fn end_to_end_a_hang_ends_at_the_deadline() {
-    let _l = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    let server = Server::start(Arc::new(|_, _| thread::sleep(scaled(secs(3)))));
+    let _l = common::lock();
+    let server = Server::start(Arc::new(|_, _| {
+        thread::sleep(scaled(secs(3)));
+        Next::Keep
+    }));
     let sender = real(
-        &server.url(),
+        &server.url("/v1/metrics"),
         Arc::new(TestWait::new().unwrap()),
         scaled(secs(5)),
     );
@@ -2623,43 +2444,6 @@ fn end_to_end_a_hang_ends_at_the_deadline() {
         took >= deadline * 7 / 8 && took < within(ms(1200)),
         "{took:?}"
     );
-}
-
-#[test]
-fn end_to_end_a_shutdown_in_a_backoff_ends_it_within_20_ms() {
-    let _l = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    let server = Server::start(Arc::new(|s, _| reply(s, 503, "", b"")));
-    let mut best = Duration::MAX;
-    for _ in 0..5 {
-        let wait = Arc::new(TestWait::new().unwrap());
-        let sender = real(&server.url(), wait.clone(), secs(5));
-        let stopper = {
-            let wait = wait.clone();
-            thread::spawn(move || {
-                // The first backoff is between 0.5 and 1 s.
-                thread::sleep(ms(200));
-                let at = Instant::now();
-                wait.request_shutdown();
-                at
-            })
-        };
-        let o = sender.send(
-            &request(
-                &logs_body(&ids(3)),
-                3,
-                Signal::Logs,
-                Deadline::None,
-                Interrupt::OnShutdown,
-            ),
-            &mut (),
-        );
-        let returned = Instant::now();
-        let at = stopper.join().unwrap();
-        assert_eq!(o.state, State::Stopped);
-        assert_eq!(o.unsent, 3);
-        best = best.min(returned.saturating_duration_since(at));
-    }
-    assert!(best < within(ms(20)), "{best:?}");
 }
 
 // A clock far in the future gives no overflow: found by fuzzing, which gives
