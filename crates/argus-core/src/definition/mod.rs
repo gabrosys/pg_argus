@@ -84,7 +84,6 @@ pub enum Usage {
 }
 
 impl Usage {
-    /// Each usage with its text in a file.
     const TEXTS: [(Self, &'static str); 7] = [
         (Self::Label, "LABEL"),
         (Self::Counter, "COUNTER"),

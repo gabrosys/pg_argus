@@ -166,7 +166,6 @@ impl Sample {
         }
     }
 
-    /// The last value of a counter that is not NaN.
     fn last(&self) -> Option<f64> {
         match self {
             Self::Counter { last, .. } if !last.is_nan() => Some(*last),
@@ -253,7 +252,6 @@ struct Entry {
 }
 
 impl Entry {
-    /// An entry that has no result yet.
     fn empty(def: Arc<QueryDef>) -> Self {
         Self {
             def,
@@ -276,7 +274,6 @@ impl Entry {
         usize::try_from(self.place.load(Memory::Relaxed)).unwrap_or(usize::MAX)
     }
 
-    /// The metric of a series, and its attributes.
     fn identity<'a>(&'a self, series: &'a Stored) -> Option<(&'a MetricDef, Labels<'a>)> {
         let metric = self.def.metric(series.sample.metric())?;
         let labels = Labels {
@@ -431,7 +428,6 @@ const fn pushes_over(total: usize, held: usize, new: usize, limit: usize) -> boo
     new > held && replace(total, held, new) > limit
 }
 
-/// What the entries of each class hold.
 #[derive(Debug, Clone, Copy, Default)]
 struct Totals {
     queries: Share,
@@ -439,7 +435,6 @@ struct Totals {
 }
 
 impl Totals {
-    /// Counts an entry that had `before` and has `after`.
     const fn change(&mut self, class: EntryClass, before: Share, after: Share) {
         let total = match class {
             EntryClass::Query => &mut self.queries,
@@ -710,7 +705,6 @@ const fn order(series: &Series) -> (u32, &Arc<LabelSet>) {
     (series.metric, &series.labels)
 }
 
-/// The bytes that `series` take once stored in an entry.
 fn stored_bytes(series: &[Series]) -> usize {
     let mut shared = HashSet::new();
     let mut bytes = size_of::<Stored>().saturating_mul(series.len());
@@ -859,7 +853,6 @@ impl View {
         }
     }
 
-    /// Drops the series that have the name and attributes of an earlier one.
     fn drop_repeated(
         &mut self,
         places: &Places<'_>,
@@ -924,7 +917,6 @@ struct Places<'a> {
 }
 
 impl<'a> Places<'a> {
-    /// Sets the place of every exported entry.
     fn new(entries: &'a BTreeMap<EntryKey, Entry>) -> Self {
         let mut len = 0_usize;
         let mut with_series = 0_usize;
@@ -952,7 +944,6 @@ impl<'a> Places<'a> {
         self.entries.iter().map(|entry| (entry.place(), *entry))
     }
 
-    /// The entry of a series, and the index of the series in it.
     fn find(&self, series: usize) -> Option<(&'a Entry, usize)> {
         let after = self.entries.partition_point(|e| e.place() <= series);
         let entry = *self.entries.get(after.checked_sub(1)?)?;

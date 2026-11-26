@@ -110,7 +110,6 @@ impl LabelSet {
         self.text.get(start..end)
     }
 
-    /// The bytes that the set allocates.
     pub(crate) fn heap_bytes(&self) -> usize {
         self.text
             .len()
@@ -135,14 +134,11 @@ impl PartialOrd for LabelSet {
     }
 }
 
-/// What a result column holds for a label name.
 enum Found {
     /// No column has the name, or the query defines the name as something
     /// other than a label.
     Missing,
-    /// One column.
     One(usize),
-    /// The result repeats the column.
     Repeated,
 }
 
@@ -224,7 +220,6 @@ impl<'c> ResultPlan<'c> {
     }
 }
 
-/// Where the column `name` is in the result.
 fn find(columns: &[&str], name: &str) -> Found {
     let mut found = Found::Missing;
     for (i, column) in columns.iter().enumerate() {
@@ -257,7 +252,6 @@ fn capacity_hint(columns: &[usize], row: &[Value<'_>], max_len: usize) -> usize 
         .fold(0, usize::saturating_add)
 }
 
-/// Appends the label text of `v` to `out`.
 fn push_label(out: &mut String, v: &Value<'_>, max_len: usize) -> Result<(), RowError> {
     let start = out.len();
     match v {
@@ -280,7 +274,6 @@ fn push_label(out: &mut String, v: &Value<'_>, max_len: usize) -> Result<(), Row
     Ok(())
 }
 
-/// Appends `t` unless it is longer than `max_len`.
 fn push_limited(out: &mut String, t: &str, max_len: usize) -> Result<(), RowError> {
     if t.len() > max_len {
         return Err(RowError::LabelTooLong);
@@ -337,7 +330,6 @@ fn parse_text(t: &str) -> Option<f64> {
     gotext::parse_float(t).map(go_nan)
 }
 
-/// `f`, with the payload of `math.NaN()` when it is a NaN.
 fn go_nan(f: f64) -> f64 {
     if f.is_nan() {
         f64::from_bits(GO_NAN)

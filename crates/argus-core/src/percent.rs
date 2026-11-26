@@ -1,12 +1,10 @@
 //! Lists of `key=value` pairs with percent-encoded values (design section
 //! 4.6), shared by the resource attributes and the headers.
 
-/// Why a value does not decode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PercentError {
     /// A `%` is not followed by two hexadecimal digits.
     BadEscape,
-    /// The decoded bytes are not UTF-8.
     NotUtf8,
 }
 
@@ -39,16 +37,11 @@ const fn hex(b: u8) -> Option<u8> {
     }
 }
 
-/// Why an element of a list of pairs is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PairError {
-    /// The element is empty.
     Empty,
-    /// It has no `=`.
     NoSeparator,
-    /// It has no key.
     EmptyKey,
-    /// Its value does not decode.
     Value(PercentError),
 }
 

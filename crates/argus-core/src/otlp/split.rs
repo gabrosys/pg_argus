@@ -115,7 +115,6 @@ pub fn halve_logs(body: &[u8]) -> Halves {
     Halves::Two(first, second)
 }
 
-/// `make(items)`, unless there are no items.
 fn keep<T, U>(items: Vec<T>, make: impl FnOnce(Vec<T>) -> U) -> Option<U> {
     (!items.is_empty()).then(|| make(items))
 }

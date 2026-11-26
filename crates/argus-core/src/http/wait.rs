@@ -158,7 +158,6 @@ mod test_wait {
             self.polls.load(Ordering::SeqCst)
         }
 
-        /// Empties the latch and counts it.
         fn reset(&self) {
             let mut buf = [0_u8; 256];
             loop {

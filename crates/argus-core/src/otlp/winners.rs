@@ -27,7 +27,6 @@ pub(super) struct Winners {
     room: usize,
 }
 
-/// A hash, and what belongs to it.
 type Record = (u64, u32);
 
 fn find(records: &[Record], id: u64) -> Option<u32> {
@@ -36,7 +35,6 @@ fn find(records: &[Record], id: u64) -> Option<u32> {
 }
 
 impl Winners {
-    /// The winners of `snapshot` now.
     pub(super) fn new(snapshot: &Snapshot) -> Self {
         let hasher = RandomState::new();
         let mut names: Vec<Record> = Vec::new();
@@ -107,7 +105,6 @@ impl Winners {
 const NAME: u8 = 0;
 const SERIES: u8 = 1;
 
-/// The metric name, and its kind.
 fn of_name(hasher: &RandomState, item: &Exported<'_>) -> (u64, u32) {
     let kind = match item.metric.kind {
         Kind::Counter => 0,

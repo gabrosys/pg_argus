@@ -124,13 +124,11 @@ impl Resource {
         Self { encoded }
     }
 
-    /// The `Resource` message, encoded.
     pub(crate) fn encoded(&self) -> &[u8] {
         &self.encoded
     }
 }
 
-/// A `KeyValue` with a string value.
 pub(super) fn string_attribute(key: &str, value: &str) -> KeyValue {
     KeyValue {
         key: key.to_owned(),

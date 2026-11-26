@@ -9,7 +9,6 @@ use ureq::http::{HeaderName, Uri};
 use super::lookup::{HostError, HostName};
 use crate::percent::{PairError, PercentError, parse_pairs};
 
-/// The path that follows a base URL.
 const METRICS_PATH: &str = "/v1/metrics";
 const LOGS_PATH: &str = "/v1/logs";
 

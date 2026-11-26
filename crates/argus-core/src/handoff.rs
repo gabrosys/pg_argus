@@ -56,7 +56,7 @@ pub enum Failed {
     Taken,
 }
 
-/// The hand-off slot of one exporter. See the [module](self) documentation.
+/// The hand-off slot of one exporter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Slot {
     state: SlotState,

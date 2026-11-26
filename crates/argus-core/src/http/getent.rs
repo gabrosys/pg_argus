@@ -24,17 +24,11 @@ use super::lookup::{HostName, Lookup, LookupError, parse_getent};
 use super::wait::{Interest, Interrupt, Wait, Woken};
 use crate::clock::Mono;
 
-/// Where `getent` is looked for.
 const EXECUTABLES: [&str; 2] = ["/usr/bin/getent", "/bin/getent"];
-/// The variables of the environment that the child gets.
 const RESOLVER_VARS: [&str; 2] = ["RES_OPTIONS", "LOCALDOMAIN"];
-/// The most bytes of output that are read.
 const MAX_OUTPUT: usize = 64 * 1024;
-/// How long one wait for the child's end is.
 const REAP_STEP: Duration = Duration::from_millis(10);
-/// How long a killed child is waited for.
 const REAP_LIMIT: Duration = Duration::from_millis(100);
-/// How long the exit callback sleeps between two looks at the child.
 const EXIT_STEP: Duration = Duration::from_millis(1);
 
 /// What a [`Getent`] needs from its caller.
@@ -56,7 +50,6 @@ pub struct Options {
     pub before_spawn: fn() -> Result<(), String>,
 }
 
-/// The [`Options::before_spawn`] of [`Options::new`]: nothing to prepare.
 fn nothing_to_prepare() -> Result<(), String> {
     Ok(())
 }
@@ -87,7 +80,6 @@ impl Options {
 }
 
 impl fmt::Debug for Options {
-    /// Names the variables of the environment and not their values.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let names: Vec<&OsStr> = self.env.iter().map(|(k, _)| k.as_os_str()).collect();
         f.debug_struct("Options")
@@ -99,12 +91,9 @@ impl fmt::Debug for Options {
     }
 }
 
-/// What a look at a child found.
 #[derive(Debug, Clone, Copy)]
 enum Reap {
-    /// It has not ended.
     Running,
-    /// It ended, and this look reaped it.
     Ended(WaitStatus),
     /// There is no such child (`ECHILD`): something else reaped it.
     Gone,
@@ -308,7 +297,6 @@ impl<W: Wait> Getent<W> {
         !matches!(kill(self.slot, pid, self.reap), Reap::Running)
     }
 
-    /// Starts `getent` and records its PID.
     fn spawn(
         &self,
         executable: &Path,
@@ -363,7 +351,6 @@ impl<W: Wait> Getent<W> {
         }
     }
 
-    /// Reads the output to its end.
     fn read(&self, stdout: &mut ChildStdout, deadline: Mono) -> Result<Vec<u8>, LookupError> {
         let mut out = Vec::new();
         let mut buffer = [0_u8; 8192];
@@ -437,7 +424,6 @@ impl<W: Wait> Getent<W> {
         }
     }
 
-    /// The lookup between the start and the end of its child.
     fn run(
         &self,
         executable: &Path,
@@ -575,7 +561,6 @@ mod tests {
     thread_local! {
         /// Whether children look as if they did not end.
         static STUCK: Cell<bool> = const { Cell::new(false) };
-        /// How many looks there were.
         static LOOKS: Cell<u32> = const { Cell::new(0) };
         /// The look that requests a shutdown, and of which wait.
         static SHUTDOWN_AT: RefCell<Option<(u32, Arc<TestWait>)>> = const { RefCell::new(None) };
@@ -634,7 +619,6 @@ mod tests {
     }
 
     impl Asked {
-        /// The sum since the last call.
         fn take(&self) -> Duration {
             std::mem::take(&mut *self.sum.lock().unwrap())
         }

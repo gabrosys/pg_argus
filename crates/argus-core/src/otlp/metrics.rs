@@ -161,7 +161,6 @@ impl Place {
         })
     }
 
-    /// The series that the export still has to visit.
     fn every<'a>(
         &self,
         snapshot: &'a Snapshot,
@@ -190,7 +189,6 @@ impl Place {
         }
     }
 
-    /// The series up to `start`, from the beginning.
     fn before(snapshot: &Snapshot, start: Position) -> impl Iterator<Item = (Exported<'_>, bool)> {
         snapshot
             .every(None)
@@ -198,7 +196,6 @@ impl Place {
     }
 }
 
-/// How a series is sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Instrument {
     Sum,
@@ -216,7 +213,6 @@ impl Instrument {
         }
     }
 
-    /// The tag of the data field of `Metric`.
     const fn tag(self) -> u8 {
         match self {
             Self::Sum => SUM,
@@ -241,7 +237,6 @@ impl Instrument {
     }
 }
 
-/// A data point of either shape.
 enum Point {
     Number(NumberDataPoint),
     Histogram(HistogramDataPoint),
@@ -271,7 +266,6 @@ fn attributes(labels: Labels<'_>) -> Vec<KeyValue> {
         .collect()
 }
 
-/// A series, ready to be written.
 struct Prepared<'a> {
     instrument: Instrument,
     name: &'a str,
@@ -329,7 +323,6 @@ impl<'a> Prepared<'a> {
     }
 }
 
-/// The metric of a request.
 struct Group<'a> {
     name: &'a str,
     description: &'a str,
@@ -371,7 +364,6 @@ impl Fixed {
         }
     }
 
-    /// The size of a request whose metrics take `metrics` bytes.
     fn total(&self, metrics: usize) -> usize {
         let scope = field_len(self.scope.len()).saturating_add(metrics);
         field_len(self.resource.saturating_add(field_len(scope)))
@@ -397,7 +389,6 @@ impl<'a> Plan<'a> {
         }
     }
 
-    /// The size of the request with one more point of `p`.
     fn total_with(&self, fixed: &Fixed, p: &Prepared<'a>) -> usize {
         let metrics = match self
             .index
@@ -637,7 +628,6 @@ impl<'a> Out<'a> {
         head
     }
 
-    /// A tag and the length of what follows.
     fn tagged(&mut self, tag: u8, len: usize) {
         self.put(&[tag]);
         let mut dst = self.take(prost::length_delimiter_len(len));

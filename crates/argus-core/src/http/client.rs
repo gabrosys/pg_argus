@@ -24,16 +24,13 @@ use super::wait::{Interrupt, Wait};
 
 /// The most bytes of a response body that are read (section 9.1).
 const MAX_BODY: usize = 64 * 1024;
-/// The longest `error_message` that is kept.
 const MAX_MESSAGE: usize = 256;
 /// The longest `Retry-After` text that is kept; a date is 29 bytes.
 const MAX_RETRY_AFTER: usize = 128;
 /// How long an idle connection is kept: ureq's default of 15 s is shorter
 /// than an export interval, so every export would make a new one.
 pub const MAX_IDLE_AGE: Duration = Duration::from_secs(600);
-/// The longest cause of a [`PostError`], in characters.
 const MAX_CAUSE: usize = 200;
-/// The most bytes of response header ureq accepts.
 const MAX_RESPONSE_HEADER: usize = 16 * 1024;
 
 /// How the request body is encoded.
@@ -400,7 +397,6 @@ impl Client {
     }
 }
 
-/// Puts the interrupt mode back to its default when a call ends.
 struct ModeGuard<'a>(&'a InterruptMode);
 
 impl<'a> ModeGuard<'a> {
@@ -434,8 +430,6 @@ fn read_body(body: &mut Body) -> Option<Vec<u8>> {
         .ok()
 }
 
-/// The count and the message of `partial_success`; `None` when the body
-/// does not decode.
 fn decode(signal: Signal, bytes: &[u8]) -> Option<(u64, Option<String>)> {
     let (rejected, message) = match signal {
         Signal::Metrics => {
@@ -454,8 +448,6 @@ fn decode(signal: Signal, bytes: &[u8]) -> Option<(u64, Option<String>)> {
     Some((u64::try_from(rejected).unwrap_or(0), shorten(&message)))
 }
 
-/// Without control characters, at most [`MAX_MESSAGE`] bytes, cut between
-/// characters; `None` when nothing is left.
 fn shorten(message: &str) -> Option<String> {
     let mut out = String::new();
     for c in message.chars().filter(|c| !c.is_control()) {
@@ -468,7 +460,6 @@ fn shorten(message: &str) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
-/// The [`PostError`] of a lookup that failed.
 fn lookup_error(error: &LookupError) -> PostError {
     match error {
         LookupError::Unavailable(why) => PostError::LookupUnavailable(Cause::new(why)),

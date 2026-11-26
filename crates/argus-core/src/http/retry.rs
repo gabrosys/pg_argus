@@ -15,7 +15,6 @@ use crate::otlp::split::{Halves, halve_logs, halve_metrics};
 
 /// The longest wait that a `Retry-After` can ask for.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(3600);
-/// The first wait of the backoff.
 const BACKOFF_START: Duration = Duration::from_secs(1);
 /// The longest wait of the backoff, before the factor.
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
@@ -427,10 +426,9 @@ pub struct SendOutcome {
     pub state: State,
 }
 
-/// The seconds of the system clock.
 type UnixClock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
-/// Sends one request with retries (see the module documentation).
+/// Sends one request with retries.
 pub struct Sender<P = Client> {
     poster: P,
     wait: Arc<dyn Wait>,
@@ -448,7 +446,6 @@ impl<P> fmt::Debug for Sender<P> {
     }
 }
 
-/// A part of the request that is waiting to be sent.
 struct Part<'a> {
     body: Cow<'a, [u8]>,
     items: u64,
@@ -718,7 +715,6 @@ impl<P: Poster> Sender<P> {
     }
 }
 
-/// A part that cannot be halved.
 struct Unsplit {
     items: u64,
     /// Whether it does not decode. Else it has no more than one item.

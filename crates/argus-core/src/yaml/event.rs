@@ -124,18 +124,15 @@ fn offset(marker: &Marker) -> Result<usize, YamlError> {
     marker.byte_offset().ok_or_else(internal)
 }
 
-/// A part of `text` that a position of the parser limits.
 fn part(text: &str, range: Range<usize>) -> Result<&str, YamlError> {
     text.get(range)
         .ok_or(YamlError::new(None, Reason::Internal))
 }
 
-/// What is written at `span`.
 fn written<'t>(text: &'t str, span: &Span) -> Result<&'t str, YamlError> {
     part(text, offset(&span.start)?..offset(&span.end)?)
 }
 
-/// What follows the last line break of `text`.
 fn last_line(text: &str) -> &str {
     text.rsplit(['\n', '\r']).next().unwrap_or_default()
 }
@@ -147,7 +144,6 @@ fn start_marks(text: &str) -> usize {
     marks.map(char::len_utf8).sum()
 }
 
-/// Tells whether `text` starts with the `-` of an entry of a block sequence.
 fn is_block_entry(text: &str) -> bool {
     text.strip_prefix('-')
         .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t', '\n', '\r']))
@@ -178,7 +174,6 @@ struct Reader<'a> {
     /// which are the innermost ones.
     depth: usize,
     flow_depth: usize,
-    /// The text of every empty scalar.
     empty: Arc<str>,
     /// How far the text is searched for tabs in the indentation.
     indented: usize,
@@ -186,7 +181,6 @@ struct Reader<'a> {
     unmarked: usize,
     /// The nodes of the events; each alias is at least one.
     nodes: usize,
-    /// The bytes of the tags.
     tag_bytes: usize,
 }
 
@@ -207,7 +201,6 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Reads the first document, and checks what follows it.
     fn read_document(&mut self) -> Result<(), YamlError> {
         while let Some((event, span)) = self.next()? {
             match event {
@@ -228,7 +221,6 @@ impl<'a> Reader<'a> {
         event.map_err(|e| YamlError::from_scan(&e))
     }
 
-    /// Checks the directives of a document whose prefix is at `range`.
     fn check_prefix(
         &self,
         range: Range<usize>,
@@ -238,7 +230,6 @@ impl<'a> Reader<'a> {
         check_prefix(part(self.text, range)?, line, version)
     }
 
-    /// Checks what follows the first document, whose end is at `end`.
     fn check_rest(&mut self, end: &Span) -> Result<(), YamlError> {
         let prefix = offset(&end.end)?;
         // The end is empty when no `...` stands there.
@@ -366,7 +357,6 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    /// Notes that the next event has the anchor `id`, when there is one.
     fn define(&mut self, id: usize) {
         if id != 0 {
             self.anchors.insert(id, self.events.len());
@@ -435,7 +425,6 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    /// Closes the innermost collection.
     fn close(&mut self) {
         self.depth = self.depth.saturating_sub(1);
         self.flow_depth = self.flow_depth.saturating_sub(1);
@@ -486,7 +475,6 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Checks the tokens that Go scans after the first document.
 fn check_tokens(rest: &str, followed: bool) -> Result<(), YamlError> {
     let tokens = Scanner::with_options(StrInput::new(rest), parser_options(rest));
     // The start of the stream and the marker come first.

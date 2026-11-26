@@ -417,7 +417,6 @@ enum Stop {
     Broken,
 }
 
-/// The length of the header of a TLS record.
 const RECORD_HEADER: u8 = 5;
 
 /// Follows the TLS records in what rustls is given: rustls does not say
@@ -474,7 +473,6 @@ struct Stream<In: SendSome> {
     established: bool,
     /// Why the last write stopped, when it did.
     stop: Option<Stop>,
-    /// The records that were read.
     records: Records,
 }
 
@@ -502,7 +500,6 @@ impl<In: SendSome> Stream<In> {
         self.set_at = (self.now)();
     }
 
-    /// The timeout less the time since it was set.
     fn left(&self) -> NextTimeout {
         let mut t = self.timeout;
         if let UDuration::Exact(after) = t.after {
@@ -679,11 +676,8 @@ fn other(e: rustls::Error) -> Error {
     Error::Other(Box::new(e))
 }
 
-/// What [`look`] found.
 enum Found {
-    /// Nothing that ends a send.
     Nothing,
-    /// An interim answer.
     Interim,
     /// An answer, the end of the peer's side, or a failure such as an alert.
     End(Option<rustls::Error>),

@@ -29,13 +29,11 @@ pub struct HistogramValue {
 }
 
 impl HistogramValue {
-    /// The bytes that the bounds and buckets allocate.
     pub(crate) fn heap_bytes(&self) -> usize {
         size_of_val::<[f64]>(&self.bounds).saturating_add(size_of_val::<[u64]>(&self.buckets))
     }
 }
 
-/// The four columns, read but not put together.
 struct Parts {
     bounds: Vec<f64>,
     /// Cumulative, at most one for each bound.
@@ -273,7 +271,6 @@ fn to_count(v: &Value<'_>) -> Result<u64, SampleError> {
     }
 }
 
-/// A float cut off toward zero, when that is a `u64`.
 fn float_count(f: f64) -> Result<u64, SampleError> {
     /// 2^64, the first float that is no `u64`.
     const LIMIT: f64 = 18_446_744_073_709_551_616.0;

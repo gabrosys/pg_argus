@@ -176,7 +176,6 @@ pub fn parse_getent(out: &[u8]) -> Result<Vec<IpAddr>, LookupError> {
     }
 }
 
-/// What the cache knows about one host.
 #[derive(Debug)]
 struct Entry {
     key: String,
