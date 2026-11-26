@@ -106,6 +106,16 @@ jobs:
           RUSTDOCFLAGS: -D warnings
       - name: Dependency policy
         run: cargo deny --locked check
+      # S1: a build with panic = "abort" stops at the crate's compile_error!.
+      # The flag after -- reaches only the crate that is built.
+      - name: A build with panic = "abort" is refused
+        run: |
+          set -euo pipefail
+          if out=$(cargo rustc -p argus-core --lib --locked --profile check -- -C panic=abort 2>&1); then
+            echo "::error::argus-core built with panic = abort"
+            exit 1
+          fi
+          grep -F 'argus-core must be built with panic = "unwind"' <<<"$out"
       # The fuzz crate is its own workspace, with its own manifest and lock.
       - name: Format of the fuzz crate
         run: cargo fmt --manifest-path fuzz/Cargo.toml --check
@@ -502,11 +512,24 @@ jobs:
           build=(-p pg_argus --locked --features "pg$MAJOR,test-hooks")
           profile=()
           [[ $BUILD_PROFILE == release ]] && profile=(--release)
+          # S1: a build of pg_argus alone with panic = "abort" stops at its
+          # compile_error!; the flag after -- reaches only pg_argus, so the
+          # guard of argus-core does not hide it.
+          abort_refused() {
+            local out
+            if out=$(cargo rustc -p pg_argus --lib --locked --features "pg$MAJOR" --profile check \
+              -- -C panic=abort 2>&1); then
+              echo "pg_argus built with panic = abort"
+              return 1
+            fi
+            grep -F 'pg_argus must be built with panic = "unwind"' <<<"$out"
+          }
           # The lints and the documentation do not depend on the profile: the
-          # debug entry checks them. The lints also refuse a build with
-          # panic = "abort" (S1) and an allocation under the lock (clippy.toml
-          # of the crate).
+          # debug entry checks them, and the refusal of panic = "abort". The
+          # lints also refuse an allocation under the lock (clippy.toml of the
+          # crate).
           if [[ $BUILD_PROFILE == debug ]]; then
+            check abort_refused
             check cargo clippy -p pg_argus --all-targets --locked --features "pg$MAJOR" -- -D warnings
             check cargo clippy "${build[@]}" --all-targets -- -D warnings
             check cargo doc "${build[@]}" --no-deps
