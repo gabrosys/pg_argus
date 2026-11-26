@@ -98,8 +98,51 @@ fn new_slot() -> &'static AtomicI32 {
     Box::leak(Box::new(AtomicI32::new(0)))
 }
 
+/// The signals that the scripts send themselves or that a test sends them.
+const SIGNALS: [(libc::c_int, &str); 3] = [
+    (libc::SIGINT, "SIGINT"),
+    (libc::SIGQUIT, "SIGQUIT"),
+    (libc::SIGTERM, "SIGTERM"),
+];
+
+/// Sets the signals of [`SIGNALS`] to their default action in this process,
+/// once. A background job of a non-interactive shell starts with SIGQUIT (and
+/// SIGINT) ignored; a child inherits that through `exec`, and `sh` keeps a
+/// signal that was ignored on entry, so `kill -QUIT $$` in a script would do
+/// nothing. Then checks that a child ignores none of them.
+fn default_signals() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        for (signal, name) in SIGNALS {
+            #[allow(unsafe_code, reason = "libc::sigaction has no safe wrapper here")]
+            // SAFETY: `action` is zeroed, which is a valid `sigaction` with an
+            // empty mask and no flags, and its handler is `SIG_DFL`; the old
+            // action is not asked for. It runs once, before this process starts
+            // a child.
+            let done = unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = libc::SIG_DFL;
+                libc::sigaction(signal, &raw const action, std::ptr::null_mut())
+            };
+            assert_eq!(done, 0, "sigaction {name}: {}", io::Error::last_os_error());
+        }
+    });
+    let out = Command::new("/bin/sh")
+        .args(["-c", "grep '^SigIgn:' /proc/self/status"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    let mask = u64::from_str_radix(text.trim_start_matches("SigIgn:").trim(), 16)
+        .unwrap_or_else(|e| panic!("{text:?}: {e}"));
+    for (signal, name) in SIGNALS {
+        let bit = 1_u64 << (u32::try_from(signal).unwrap() - 1);
+        assert_eq!(mask & bit, 0, "a child ignores {name}: SigIgn {text:?}");
+    }
+}
+
 fn bench(name: &str) -> Bench {
     let lock = common::lock();
+    default_signals();
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("transport-{}-{name}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();

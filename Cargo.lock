@@ -32,6 +32,7 @@ dependencies = [
  "flate2",
  "granit-parser",
  "httpdate",
+ "libc",
  "opentelemetry-proto",
  "prost",
  "rcgen",
