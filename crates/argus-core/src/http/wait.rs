@@ -85,8 +85,11 @@ pub enum Interrupt {
 /// `backend/storage/ipc/latch.c` and `waiteventset.c`). An implementation
 /// rounds the time left up to whole milliseconds (never down, which would
 /// return early or spin on a sub-millisecond rest), clamps it to `INT_MAX`
-/// and loops until the monotonic deadline has passed. A caller therefore
-/// cannot count on a wait finer than 1 ms.
+/// and loops until the monotonic deadline has passed. The first call waits
+/// the whole requested timeout, rounded up: the time spent before it, between
+/// reading the clock and calling, is not taken off, or a 1 µs wait would
+/// become a 0 ms poll. A caller therefore cannot count on a wait finer than
+/// 1 ms.
 pub trait Wait: std::fmt::Debug + Send + Sync + 'static {
     /// Waits as described in the trait documentation.
     ///
