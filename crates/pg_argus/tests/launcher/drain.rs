@@ -204,48 +204,65 @@ fn a_recovery_conflict_in_the_scan_fails_one_round() {
 /// it, the drop is replayed while the lock is still held, and the same
 /// launcher runs on.
 ///
-/// A round reads `pg_authid` only on a miss of the catalog cache: the role
-/// is looked up by name, and a role that does not exist is cached as such.
-/// `cold` empties those caches at each round, so every round opens the
-/// table and waits on its lock.
+/// The role exists, so every round scans `pg_authid` and its `table_open`
+/// waits on the lock. Each step waits on an event: the observer for the
+/// lock and for the launcher's lock wait, the dropper for the holder's sleep
+/// after its WAL switch, so that the lock record comes first, and the holder
+/// for the observer's file, which it writes once it has seen the drop.
 #[test]
 fn a_barrier_is_absorbed_while_a_round_waits_on_a_lock() {
     let cluster = Cluster::new(true, &[]);
     let primary = &cluster.primary;
     let standby = cluster.target();
     sql(primary, "CREATE DATABASE victim");
+    sql(primary, "CREATE ROLE argus_monitor");
     cluster.replayed();
     let pid = running(standby).pid("pid");
     // Rounds back to back: the launcher waits on the lock nearly all the
     // time, 100 ms per round.
     set(standby, "round_ms", 1);
-    set(standby, "cold", 1);
+    wait_state(standby, "the role is read", |s| s.n("role_exists") == 1);
+    let release = standby.data().parent().unwrap().join("release");
     let output = scope(|s| {
-        // A login reads pg_authid, so both sessions connect before the lock.
+        // A login reads pg_authid, so every session connects before the lock.
         let observer = s.spawn(|| {
             standby.psql(&format!(
-                "SET application_name = 'observer'; {}{}{}{}SELECT {};\n",
+                "SET application_name = 'observer'; {}{}{}{}{}SELECT {};\nCOPY (SELECT 1) TO '{}';",
                 until(&lock_held(PG_AUTHID)),
-                sample(pid, 3),
+                until(&waits_on_lock(pid)),
+                sample(pid, 1),
                 until("NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'victim')"),
                 mark("dropped"),
-                lock_held(PG_AUTHID)
+                lock_held(PG_AUTHID),
+                release.display()
             ))
         });
         sleeping(standby, "observer");
+        // pg_stat_get_activity, not pg_stat_activity: the view joins
+        // pg_authid, whose lock it would wait for.
         let dropper = s.spawn(|| {
             primary.psql(&format!(
                 "SET application_name = 'dropper'; {}DROP DATABASE victim;",
-                until(&lock_held(PG_AUTHID))
+                until(&format!(
+                    "{} AND EXISTS (SELECT 1 FROM pg_stat_get_activity(NULL)
+                                     WHERE application_name = 'holder'
+                                       AND wait_event = 'PgSleep')",
+                    lock_held(PG_AUTHID)
+                ))
             ))
         });
         sleeping(primary, "dropper");
         let holder = s.spawn(|| {
-            primary.psql(
-                "BEGIN; LOCK TABLE pg_authid IN ACCESS EXCLUSIVE MODE;
+            primary.psql(&format!(
+                "SET application_name = 'holder';
+                 BEGIN; LOCK TABLE pg_authid IN ACCESS EXCLUSIVE MODE;
                  SELECT 1 FROM pg_switch_wal();
-                 SELECT pg_sleep(6); COMMIT;",
-            )
+                 {}COMMIT;",
+                until(&format!(
+                    "pg_stat_file('{}', true) IS NOT NULL",
+                    release.display()
+                ))
+            ))
         });
         let observed = observer.join().unwrap();
         let dropped = dropper.join().unwrap();
@@ -268,10 +285,7 @@ fn a_barrier_is_absorbed_while_a_round_waits_on_a_lock() {
         Some("t"),
         "{output}"
     );
-    assert!(
-        found["waits"].iter().any(|w| w.contains("Lock/relation")),
-        "the rounds waited on the lock: {output}"
-    );
+    // The observer's wait for `waits_on_lock` showed the lock wait.
     let after = wait_state(standby, "a round after the lock", |s| s.n("rounds_ok") >= 1);
     assert_eq!(after.pid("pid"), pid, "{after:?}");
     let log = standby.log();
