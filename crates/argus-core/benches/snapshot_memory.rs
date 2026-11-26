@@ -46,7 +46,7 @@ use std::time::{Duration, Instant};
 use argus_core::definition::{CompileOptions, Compiled, compile, parse_file};
 use argus_core::otlp::{Cursor, Encoder, Resource, ResourceInput};
 use argus_core::result::{Limits, RunBuilder, RunResult};
-use argus_core::snapshot::{Applied, EntryKey, QueryDef, RunFailure, Snapshot};
+use argus_core::snapshot::{Applied, EntryKey, QueryDef, Snapshot};
 use argus_core::value::Value;
 use rustix::param::page_size;
 
@@ -758,7 +758,7 @@ fn bytes() {
         check(&snapshot, when);
     }
     let (key, def, c) = &compiled[0];
-    let _ = snapshot.fail(key, &def.fingerprint, RunFailure::Error);
+    let _ = snapshot.fail(key, &def.fingerprint);
     check(&snapshot, "after a failure");
     snapshot.set_max_bytes(1);
     let r = {

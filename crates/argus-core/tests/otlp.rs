@@ -24,7 +24,7 @@ use argus_core::otlp::{
     Cursor, EncodedRequest, Encoder, Resource, ResourceInput, parse_resource_attributes,
 };
 use argus_core::result::{Limits, RunBuilder, RunResult};
-use argus_core::snapshot::{EntryKey, Position, QueryDef, RunFailure, Snapshot};
+use argus_core::snapshot::{EntryKey, Position, QueryDef, Snapshot};
 use argus_core::value::Value;
 use common::{Planned, built};
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
@@ -842,7 +842,7 @@ fn a_series_that_stays_is_sent_exactly_once_whatever_the_others_do() {
                 match rng.below(6) {
                     0 => s.retain(&|k, _| &*k.database != db),
                     1 => {
-                        s.fail(&key("q", db), &d.fingerprint, RunFailure::Error);
+                        s.fail(&key("q", db), &d.fingerprint);
                     }
                     _ => shuffle(&mut s, &c, &d, db, &mut rng),
                 }
@@ -916,7 +916,7 @@ fn the_remaining_points_are_counted_without_encoding() {
     let mut cur = Cursor::start_after(None);
     put(&mut s, &c, &d, "e", &["a", "e"]);
     assert_eq!(cur.remaining_points(&s), 5);
-    s.fail(&key("q", "b"), &d.fingerprint, RunFailure::Error);
+    s.fail(&key("q", "b"), &d.fingerprint);
     assert_eq!(cur.remaining_points(&s), 4);
     // Nothing is left of a finished export, also when series are added.
     all(&encoder(100, 1 << 20), &s, &resource(), &mut cur);
@@ -935,7 +935,7 @@ fn rest(e: &Encoder, s: &Snapshot, cur: &mut Cursor) -> Vec<String> {
 }
 
 fn fail(s: &mut Snapshot, d: &QueryDef, db: &str) {
-    s.fail(&key("q", db), &d.fingerprint, RunFailure::Error);
+    s.fail(&key("q", db), &d.fingerprint);
 }
 
 #[test]

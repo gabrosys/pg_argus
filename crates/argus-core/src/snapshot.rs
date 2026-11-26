@@ -11,44 +11,21 @@
 //!
 //! # Memory
 //!
-//! A series takes 32 bytes, and its labels, which the series of a row share.
-//! On a 64-bit system, with the sizes that are asked of the allocator (glibc
-//! adds 8 bytes to each allocation and rounds up to 16, at least 32):
-//!
-//! - A counter in a row with 2 labels and 20 counters: 32 bytes, and a
-//!   twentieth of the labels (56 bytes and their text): 36 bytes with 16 bytes
-//!   of text.
-//! - A series with 4 labels of 32 bytes of its own: 32 + 64 + 128 = 224 bytes.
-//! - A histogram with 15 bounds: 32 + 48 + 120 + 128 = 328 bytes, and its
-//!   labels.
-//! - A counter whose last value is NaN: 24 bytes more.
-//!
-//! An entry that is not exported keeps all of this. The entry itself takes
-//! 80 bytes in a tree node, and its definition is shared by the databases of a
-//! query.
-//!
+//! A series takes 40 bytes, and its labels, which the series of a row share.
+//! With the sizes asked of the allocator on a 64-bit system, a series with 4
+//! labels of 32 bytes of its own takes 40 + 64 + 128 = 232 bytes, and a
+//! histogram with 15 bounds 40 + 48 + 120 + 128 = 336 bytes and its labels.
 //! [`Snapshot::bytes_total`] is the sum of these sizes over the series of the
-//! queries, exactly as asked of the allocator (`cargo bench` checks that). It
-//! leaves out:
+//! queries (`cargo bench` checks that), without what the allocator adds (at
+//! most 31 bytes for each of at most 6 allocations of a series with glibc),
+//! the entries and their definitions, which the plan bounds, and the
+//! self-metrics. The series of a result that share a label set count it
+//! once; results do not share sets.
 //!
-//! - What the allocator adds: at most 31 bytes for each allocation with
-//!   glibc, so it is bounded by the series. A series has at most 4
-//!   allocations of its own: the text and the ends of its labels, the set of
-//!   them, and the state of a counter; or 6 with a histogram instead of a
-//!   counter.
-//! - The entries and their definitions. The plan decides how many there are,
-//!   and no result of a query adds to them.
-//! - The self-metrics.
-//!
-//! The series of a result that share a label set count it once. Were it
-//! shared by two entries, each would count it: results do not share them.
-//!
-//! Which series are dropped as duplicates is one bit per exported series. It
-//! is computed by the first reader after a change of the exported series, and
-//! kept until the next one: an export of several requests, or a run that
-//! gives the same series with new values, does not compute it again.
-//! Computing it takes 8 bytes per exported series and 8 per exported entry
-//! that has series, so at most 16 per series, freed at once.
+//! Which series are dropped as duplicates is one bit per exported series,
+//! computed by the first reader after a change of the exported series and
+//! kept until the next one. Computing it takes at most 16 bytes per series,
+//! freed at once.
 
 use std::cmp::Ordering;
 use std::collections::hash_map::RandomState;
@@ -167,39 +144,6 @@ pub enum Failed {
     Outdated,
 }
 
-/// Why a run gave no result. Each stops the export of its entry (design
-/// section 6.9).
-///
-/// A run that is skipped because the previous one is still going, or by the
-/// run budget, is no failure: it changes nothing and is not reported to the
-/// snapshot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RunFailure {
-    /// Outcome `error`.
-    Error,
-    /// Outcome `timeout`.
-    Timeout,
-    /// Outcome `denied`.
-    Denied,
-    /// Outcome `capped`, found before there was a result. A result that is
-    /// capped goes to [`Snapshot::apply`].
-    Capped,
-    /// Outcome `skipped`: no worker slot was free in time.
-    SkippedNoSlot,
-    /// Outcome `skipped`: the role is a superuser.
-    SkippedSuperuser,
-}
-
-/// The state of a counter whose last value is NaN.
-#[derive(Debug)]
-struct NanCounter {
-    /// The NaN, bit by bit.
-    value: f64,
-    start: u64,
-    /// The last value that is not NaN, or NaN when there was none.
-    last: f64,
-}
-
 /// The sample of a series and its start time. The metric is in here because
 /// it fits beside the tag.
 #[derive(Debug)]
@@ -208,15 +152,12 @@ enum Sample {
         metric: u32,
         value: f64,
     },
-    /// A counter whose value is not NaN, and so is the last one.
     Counter {
         metric: u32,
         value: f64,
         start: u64,
-    },
-    NanCounter {
-        metric: u32,
-        state: Box<NanCounter>,
+        /// The last value that is not NaN, or NaN when there was none.
+        last: f64,
     },
     Histogram {
         metric: u32,
@@ -229,7 +170,6 @@ impl Sample {
     const fn metric(&self) -> u32 {
         let (Self::Gauge { metric, .. }
         | Self::Counter { metric, .. }
-        | Self::NanCounter { metric, .. }
         | Self::Histogram { metric, .. }) = self;
         *metric
     }
@@ -238,26 +178,21 @@ impl Sample {
         match self {
             Self::Gauge { .. } => None,
             Self::Counter { start, .. } | Self::Histogram { start, .. } => Some(*start),
-            Self::NanCounter { state, .. } => Some(state.start),
         }
     }
 
     fn value(&self) -> SampleRef<'_> {
         match self {
             Self::Gauge { value, .. } | Self::Counter { value, .. } => SampleRef::Number(*value),
-            Self::NanCounter { state, .. } => SampleRef::Number(state.value),
             Self::Histogram { value, .. } => SampleRef::Histogram(value),
         }
     }
 
-    /// The bytes that the sample of a metric of `kind` takes besides
-    /// [`Stored`], as [`new`](Self::new) stores it.
-    fn heap_bytes(kind: Option<Kind>, value: &SampleValue) -> usize {
+    /// The bytes that a sample takes besides [`Stored`], as
+    /// [`new`](Self::new) stores it.
+    fn heap_bytes(value: &SampleValue) -> usize {
         match value {
             SampleValue::Histogram(h) => size_of::<HistogramValue>().saturating_add(h.heap_bytes()),
-            SampleValue::Number(value) if kind == Some(Kind::Counter) && value.is_nan() => {
-                size_of::<NanCounter>()
-            }
             SampleValue::Number(_) => 0,
         }
     }
@@ -265,8 +200,7 @@ impl Sample {
     /// The last value of a counter that is not NaN.
     fn last(&self) -> Option<f64> {
         match self {
-            Self::Counter { value, .. } => Some(*value),
-            Self::NanCounter { state, .. } if !state.last.is_nan() => Some(state.last),
+            Self::Counter { last, .. } if !last.is_nan() => Some(*last),
             _ => None,
         }
     }
@@ -301,21 +235,15 @@ impl Sample {
                 let last = old.and_then(|(sample, _)| sample.last());
                 // Not lower when the value is NaN.
                 let start = start(last.is_some_and(|last| value < last));
-                if value.is_nan() {
-                    Self::NanCounter {
-                        metric,
-                        state: Box::new(NanCounter {
-                            value,
-                            start,
-                            last: last.unwrap_or(f64::NAN),
-                        }),
-                    }
-                } else {
-                    Self::Counter {
-                        metric,
-                        value,
-                        start,
-                    }
+                Self::Counter {
+                    metric,
+                    value,
+                    start,
+                    last: if value.is_nan() {
+                        last.unwrap_or(f64::NAN)
+                    } else {
+                        value
+                    },
                 }
             }
             SampleValue::Number(value) => Self::Gauge { metric, value },
@@ -329,7 +257,7 @@ struct Stored {
     sample: Sample,
 }
 
-const _: () = assert!(size_of::<Stored>() <= 32, "a series takes 32 bytes");
+const _: () = assert!(size_of::<Stored>() <= 40, "a series takes 40 bytes");
 
 impl Stored {
     /// Compares in the order of [`RunResult::series`].
@@ -483,7 +411,7 @@ impl Exported<'_> {
 }
 
 /// The place of a series in the order of the export, for an export that goes
-/// on later ([`Snapshot::iter_after`], design section 9.3).
+/// on later (design section 9.3).
 ///
 /// It is the identity of the series, not an index, and borrows nothing, so
 /// the snapshot may change in between. The export goes on with what comes
@@ -714,7 +642,7 @@ impl Snapshot {
         if entry.def.class == EntryClass::Query && result.capped_series.is_none() {
             over = pushes_over(total.series, held.series, new.series, limit);
             if !over {
-                new.bytes = stored_bytes(&entry.def, &result.series);
+                new.bytes = stored_bytes(&result.series);
                 over = pushes_over(total.bytes, held.bytes, new.bytes, self.max_bytes);
             }
         }
@@ -741,7 +669,7 @@ impl Snapshot {
     /// definition that ran, as for [`apply`](Self::apply). The entry stops
     /// being exported, and keeps its series, start times and share of the
     /// total until its next successful run.
-    pub fn fail(&mut self, key: &EntryKey, fingerprint: &[u8; 32], failure: RunFailure) -> Failed {
+    pub fn fail(&mut self, key: &EntryKey, fingerprint: &[u8; 32]) -> Failed {
         let held = self
             .entries
             .get(key)
@@ -749,14 +677,7 @@ impl Snapshot {
         if !held {
             return Failed::Outdated;
         }
-        match failure {
-            RunFailure::Error
-            | RunFailure::Timeout
-            | RunFailure::Denied
-            | RunFailure::Capped
-            | RunFailure::SkippedNoSlot
-            | RunFailure::SkippedSuperuser => self.stop(key),
-        }
+        self.stop(key);
         Failed::Stopped
     }
 
@@ -835,24 +756,7 @@ impl Snapshot {
     /// are left out. Both hold within an entry too. See
     /// [`dropped_duplicates`](Self::dropped_duplicates).
     pub fn iter(&self) -> impl Iterator<Item = Exported<'_>> {
-        self.export(None)
-    }
-
-    /// The exported series after `position`, to the end of the order. An
-    /// export that began there ends with those of [`iter`](Self::iter) until
-    /// the first that [is after](Exported::is_after) it.
-    pub fn iter_after<'a>(
-        &'a self,
-        position: &Position,
-    ) -> impl Iterator<Item = Exported<'a>> + use<'a> {
-        self.export(Some(position))
-    }
-
-    fn export<'a>(
-        &'a self,
-        after: Option<&Position>,
-    ) -> impl Iterator<Item = Exported<'a>> + use<'a> {
-        self.every(after)
+        self.every(None)
             .filter_map(|(item, dropped)| (!dropped).then_some(item))
     }
 
@@ -925,13 +829,12 @@ const fn order(series: &Series) -> (u32, &Arc<LabelSet>) {
     (series.metric, &series.labels)
 }
 
-/// The bytes that `series` take once stored in an entry that holds `def`.
-fn stored_bytes(def: &QueryDef, series: &[Series]) -> usize {
+/// The bytes that `series` take once stored in an entry.
+fn stored_bytes(series: &[Series]) -> usize {
     let mut shared = HashSet::new();
     let mut bytes = size_of::<Stored>().saturating_mul(series.len());
     for s in series {
-        let kind = def.metric(s.metric).map(|m| m.kind);
-        bytes = bytes.saturating_add(Sample::heap_bytes(kind, &s.value));
+        bytes = bytes.saturating_add(Sample::heap_bytes(&s.value));
         // The series of a row share their set, and are not next to each
         // other. A set that nothing else holds needs no look.
         if Arc::strong_count(&s.labels) == 1 || shared.insert(Arc::as_ptr(&s.labels)) {
