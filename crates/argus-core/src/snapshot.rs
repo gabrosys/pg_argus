@@ -590,6 +590,20 @@ impl Snapshot {
         }
     }
 
+    /// Makes the query entries those of a plan (design section 6.5): an entry
+    /// of the same definition keeps its samples and start times, one of a
+    /// changed definition starts empty, and one not planned is removed, so a
+    /// later result of the older version is [`Applied::Outdated`].
+    pub fn set_plan(&mut self, planned: Vec<(EntryKey, Arc<QueryDef>)>) {
+        let held: BTreeMap<&EntryKey, [u8; 32]> =
+            planned.iter().map(|(k, d)| (k, d.fingerprint)).collect();
+        self.retain(&|key, fingerprint| held.get(key) == Some(fingerprint));
+        drop(held);
+        for (key, def) in planned {
+            self.hold(key, def);
+        }
+    }
+
     /// The series that count against the limit: those of all queries, also of
     /// the entries that are not exported, and also the duplicates.
     #[must_use]

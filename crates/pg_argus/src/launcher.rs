@@ -623,17 +623,19 @@ impl Launcher {
             .iter()
             .map(|j| ((j.query.as_str(), j.database.as_str()), j.version))
             .collect();
-        s.retain(&|key, fingerprint| {
-            planned.get(&(&*key.query, &*key.database)) == Some(fingerprint)
-        });
-        for job in &plan.jobs {
-            if let Some(loaded) = self.table.get(&job.query) {
-                s.hold(
-                    EntryKey::new(job.query.as_str(), job.database.as_str()),
-                    Arc::new(QueryDef::new(&loaded.compiled)),
-                );
-            }
-        }
+        let table = &self.table;
+        s.set_plan(
+            plan.jobs
+                .iter()
+                .filter_map(|job| {
+                    let loaded = table.get(&job.query)?;
+                    Some((
+                        EntryKey::new(job.query.as_str(), job.database.as_str()),
+                        Arc::new(QueryDef::new(&loaded.compiled)),
+                    ))
+                })
+                .collect(),
+        );
         self.outcomes
             .retain(|(q, d), _| planned.contains_key(&(q.as_str(), d.as_str())));
         self.stats

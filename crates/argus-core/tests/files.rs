@@ -12,12 +12,16 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use argus_core::clock::Mono;
 use argus_core::definition::CompileOptions;
 use argus_core::files::{FileSet, Fs, FsError, Merged, QueryTable, Read, Round, Status};
 use argus_core::plan::{Job, Schedule};
+use argus_core::result::{Limits, RunBuilder, RunResult};
+use argus_core::snapshot::{Applied, EntryKey, QueryDef, Snapshot};
+use argus_core::value::Value;
 
 #[derive(Default)]
 struct FakeFs {
@@ -189,7 +193,9 @@ fn options() -> CompileOptions {
 fn merged(queries: &[(&str, &str)]) -> Merged {
     let mut text = String::new();
     for (k, sql) in queries {
-        text.push_str(&query(k, sql));
+        text.push_str(&format!(
+            "{k}:\n  query: \"{sql}\"\n  metrics:\n    - v:\n        usage: COUNTER\n"
+        ));
     }
     Merged {
         queries: argus_core::definition::parse_file(text.as_bytes())
@@ -199,15 +205,69 @@ fn merged(queries: &[(&str, &str)]) -> Merged {
     }
 }
 
+/// The jobs of every query of `table` in `app`, as the launcher plans them.
+fn jobs(table: &QueryTable) -> Vec<Job> {
+    table
+        .iter()
+        .map(|(k, l)| Job {
+            query: k.to_owned(),
+            database: "app".to_owned(),
+            interval: Duration::from_secs(30),
+            version: l.compiled.fingerprint,
+        })
+        .collect()
+}
+
+/// What the entries of `jobs` hold, as the launcher hands it to the snapshot.
+fn held(table: &QueryTable, jobs: &[Job]) -> Vec<(EntryKey, Arc<QueryDef>)> {
+    jobs.iter()
+        .map(|j| {
+            let def = QueryDef::new(&table.get(&j.query).unwrap().compiled);
+            (EntryKey::new(j.query.as_str(), "app"), Arc::new(def))
+        })
+        .collect()
+}
+
+/// A run of `key` in `table` whose counter is `value`, and its version.
+fn run(table: &QueryTable, key: &str, value: f64) -> ([u8; 32], RunResult) {
+    let compiled = &table.get(key).unwrap().compiled;
+    let limits = Limits {
+        max_series: 100,
+        max_label_len: 1024,
+    };
+    let mut b = RunBuilder::new(compiled, limits);
+    b.columns(&["v"]).unwrap();
+    assert!(b.row(&[Value::Float(value)]).is_continue());
+    (compiled.fingerprint, b.finish())
+}
+
+/// The start time of the exported series of each query.
+fn starts(s: &Snapshot) -> Vec<(String, u64)> {
+    s.iter()
+        .map(|e| (e.key.query.to_string(), e.start_unix_nanos.unwrap()))
+        .collect()
+}
+
 #[test]
 fn each_query_row() {
     let mut table = QueryTable::new();
+    let mut snapshot = Snapshot::new(100);
     let first = merged(&[
         ("k", "SELECT 1 AS v"),
         ("c", "SELECT 1 AS v"),
         ("r", "SELECT 1 AS v"),
     ]);
     table.reload(&first, &options());
+    snapshot.set_plan(held(&table, &jobs(&table)));
+    for q in ["k", "c", "r"] {
+        let (version, result) = run(&table, q, 1.0);
+        let applied = snapshot.apply(&EntryKey::new(q, "app"), &version, 10, result);
+        assert_eq!(applied, Applied::Replaced);
+    }
+    // Runs of the first versions of c and r that end after the reload.
+    let late_c = run(&table, "c", 2.0);
+    let late_r = run(&table, "r", 2.0);
+
     let second = merged(&[
         ("k", "SELECT 1 AS v"),
         ("c", "SELECT 2 AS v"),
@@ -218,18 +278,28 @@ fn each_query_row() {
     assert_eq!(diff.new, ["n"]);
     assert_eq!(diff.changed, ["c"]);
     assert_eq!(diff.removed, ["r"]);
-
-    // New and changed run once at once; kept waits for its tick.
     let now = Mono::from_nanos(1_000_000_000);
-    let jobs: Vec<Job> = table
-        .iter()
-        .map(|(k, l)| Job {
-            query: k.to_owned(),
-            database: "app".to_owned(),
-            interval: Duration::from_secs(30),
-            version: l.compiled.fingerprint,
-        })
-        .collect();
+    let jobs = jobs(&table);
+    snapshot.set_plan(held(&table, &jobs));
+
+    // Kept keeps its samples; changed and removed lose theirs.
+    assert_eq!(starts(&snapshot), [("k".to_owned(), 10)]);
+    // Results of the older versions that arrive later are discarded.
+    for (q, (version, result)) in [("c", late_c), ("r", late_r)] {
+        let applied = snapshot.apply(&EntryKey::new(q, "app"), &version, 20, result);
+        assert_eq!(applied, Applied::Outdated, "{q}");
+    }
+    assert_eq!(starts(&snapshot), [("k".to_owned(), 10)]);
+    // Kept keeps its start time; changed starts again.
+    for q in ["k", "c", "n"] {
+        let (version, result) = run(&table, q, 3.0);
+        let applied = snapshot.apply(&EntryKey::new(q, "app"), &version, 20, result);
+        assert_eq!(applied, Applied::Replaced, "{q}");
+    }
+    let expected = [("c", 20), ("k", 10), ("n", 20)].map(|(q, t)| (q.to_owned(), t));
+    assert_eq!(starts(&snapshot), expected);
+
+    // New and changed run once at once; kept keeps its schedule.
     let mut schedule = Schedule::new(4);
     schedule.set_plan(&jobs, now);
     schedule.run_once(diff.run_once(), now);
