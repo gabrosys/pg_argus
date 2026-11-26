@@ -20,6 +20,7 @@ pub mod pattern;
 mod percent;
 pub mod plan;
 pub mod predicate;
+pub mod read;
 pub mod result;
 pub mod snapshot;
 pub mod value;
