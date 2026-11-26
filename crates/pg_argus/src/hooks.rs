@@ -81,6 +81,14 @@ pub(crate) mod exporter {
         Send,
     }
 
+    /// The SIGTERM handler of the exporter.
+    #[inline]
+    pub(crate) fn sigterm_handler() -> pgrx::pg_sys::pqsigfunc {
+        Some(crate::signals::on_shutdown_request)
+    }
+    #[inline]
+    pub(crate) fn stopping() {}
+
     /// Whether the exporter is registered.
     #[inline]
     pub(crate) fn register() -> bool {

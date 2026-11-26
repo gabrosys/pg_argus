@@ -94,7 +94,7 @@ pub(crate) unsafe fn install_handlers() {
     // SAFETY: the caller's guarantee. Both handlers have the signature of
     // pqsigfunc on this major and only set a flag and the latch.
     unsafe {
-        pg_sys::pqsignal_be(signals::SIGTERM, Some(signals::on_shutdown_request));
+        pg_sys::pqsignal_be(signals::SIGTERM, hooks::sigterm_handler());
         pg_sys::pqsignal_be(signals::SIGHUP, Some(signals::on_config_reload));
         pg_sys::BackgroundWorkerUnblockSignals();
     }
@@ -472,6 +472,7 @@ pub extern "C-unwind" fn pg_argus_metrics_exporter_main(_arg: pg_sys::Datum) {
     };
     loop {
         if shutdown_pending() {
+            hooks::stopping();
             // SAFETY: the main loop holds no lock and is between requests.
             unsafe { exit() };
         }

@@ -48,14 +48,24 @@ getent_runs() {
     done
 }
 
-# Milliseconds from the shutdown request to the exit of the exporter, from
-# the times of the log lines (%m); empty when either line is missing.
-exporter_exit_ms() {
+# The times of a stop, in ms, from the times of the log lines (%m) and the
+# exporter's own record of its SIGTERM: "EXPORTER POSTMASTER LAST", the
+# exporter's receipt of SIGTERM to its exit (S3), the postmaster's request
+# to that receipt, and the request to the exit of the last pg_argus process.
+# A field is empty when a line is missing.
+stop_times() {
     awk '
         function ms(t) { split(t, a, ":"); return ((a[1] * 60 + a[2]) * 60 + a[3]) * 1000 }
         /received (fast|smart) shutdown request/ { start = ms($2) }
-        /"pg_argus metrics exporter" \(PID [0-9]+\) exited with exit code 1/ && start != "" { end = ms($2) }
-        END { if (start != "" && end != "") printf "%d", end - start }
+        /pg_argus test: exporter SIGTERM at / { term = ms($NF) }
+        /"pg_argus metrics exporter" \(PID [0-9]+\) exited with exit code 1/ { exit_ = ms($2) }
+        /"pg_argus (metrics exporter|launcher)" \(PID [0-9]+\) exited/ { last = ms($2) }
+        END {
+            e = (term != "" && exit_ != "") ? sprintf("%d", exit_ - term) : ""
+            p = (start != "" && term != "") ? sprintf("%d", term - start) : ""
+            l = (start != "" && last != "") ? sprintf("%d", last - start) : ""
+            printf "%s %s %s", e, p, l
+        }
     ' "$1"
 }
 
@@ -83,8 +93,8 @@ stops)
     for mode in fast smart immediate; do
         for run in 1 2 3; do
             log=$dir/log.$mode.$run
-            # The same stop without a lookup, for the time of the server.
-            "$bin/pg_ctl" -D "$data" -l "$log.idle" -w start >/dev/null
+            # The same stop without pg_argus, for the time of the server.
+            "$bin/pg_ctl" -D "$data" -l "$log.idle" -o "-c shared_preload_libraries=" -w start >/dev/null
             sleep 0.5
             t0=$(now)
             "$bin/pg_ctl" -D "$data" -m "$mode" -w stop >/dev/null
@@ -101,7 +111,9 @@ stops)
             sleep 0.3
             left=$(pgrep -cx getent || true)
             exits=$(grep -c 'pg_argus metrics exporter" (PID [0-9]*) exited with exit code 1' "$log" || true)
-            echo "RESULT stop mode=$mode run=$run getent_ran=$running child_core=$core stop_ms=$(((t1 - t0) / 1000000)) idle_ms=$idle exporter_ms=$(exporter_exit_ms "$log") getent_left=$left exits=$exits load=$(cut -d' ' -f1 /proc/loadavg)"
+            # shellcheck disable=SC2046 # three numbers, split on purpose
+            set -- $(stop_times "$log")
+            echo "RESULT stop mode=$mode run=$run getent_ran=$running child_core=$core stop_ms=$(((t1 - t0) / 1000000)) idle_ms=$idle exporter_ms=${1:-} postmaster_ms=${2:-} last_exit_ms=${3:-} getent_left=$left exits=$exits load=$(cut -d' ' -f1 /proc/loadavg)"
         done
     done
     ;;

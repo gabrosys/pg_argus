@@ -204,6 +204,77 @@ pub(crate) fn settings() -> Option<Settings> {
 
 // ------------------------------------------------------------ hook points
 
+/// When this process got SIGTERM, on the system clock in nanoseconds, 0
+/// before.
+static SIGTERM_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Records the time of the first SIGTERM. Async-signal-safe: one
+/// `clock_gettime` and one atomic store.
+fn record_sigterm() {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes the structure, which lives for the call.
+    if unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &raw mut now) } == 0 {
+        let ns = u64::try_from(now.tv_sec)
+            .unwrap_or(0)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(u64::try_from(now.tv_nsec).unwrap_or(0));
+        let _ = SIGTERM_AT.compare_exchange(0, ns, SeqCst, SeqCst);
+    }
+}
+
+#[cfg(feature = "pg18")]
+unsafe extern "C-unwind" fn timed_shutdown_request(signal: c_int) {
+    record_sigterm();
+    // SAFETY: PostgreSQL's handler, called from this handler with its own
+    // arguments.
+    unsafe { crate::signals::on_shutdown_request(signal) }
+}
+
+#[cfg(feature = "pg19")]
+unsafe extern "C-unwind" fn timed_shutdown_request(
+    signal: c_int,
+    info: *const pg_sys::pg_signal_info,
+) {
+    record_sigterm();
+    // SAFETY: PostgreSQL's handler, called from this handler with its own
+    // arguments.
+    unsafe { crate::signals::on_shutdown_request(signal, info) }
+}
+
+/// The SIGTERM handler of the exporter: PostgreSQL's, after it records the
+/// time, so that a test can tell the time of the postmaster's signal from
+/// the exporter's exit.
+pub(crate) fn sigterm_handler() -> pg_sys::pqsigfunc {
+    Some(timed_shutdown_request)
+}
+
+/// When the main loop ends on SIGTERM: logs the time of the signal, as the
+/// local time of day that `%m` writes, `HH:MM:SS.mmm`.
+pub(crate) fn stopping() {
+    let ns = SIGTERM_AT.load(SeqCst);
+    if ns == 0 {
+        return;
+    }
+    let seconds = libc::time_t::try_from(ns / 1_000_000_000).unwrap_or(0);
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
+    // SAFETY: localtime_r writes the structure when it returns it.
+    if unsafe { libc::localtime_r(&raw const seconds, tm.as_mut_ptr()) }.is_null() {
+        return;
+    }
+    // SAFETY: filled by localtime_r above.
+    let tm = unsafe { tm.assume_init() };
+    log!(
+        "pg_argus test: exporter SIGTERM at {:02}:{:02}:{:02}.{:03}",
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec,
+        (ns % 1_000_000_000) / 1_000_000
+    );
+}
+
 /// Counts a start of a lookup child.
 pub(crate) fn before_spawn() {
     control().spawns.fetch_add(1, SeqCst);
