@@ -21,6 +21,8 @@ mod guc;
 mod hooks;
 mod job;
 mod launcher;
+mod runs;
+mod segment;
 mod shmem;
 mod signals;
 #[cfg(feature = "test-hooks")]

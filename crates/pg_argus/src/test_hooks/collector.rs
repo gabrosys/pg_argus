@@ -13,7 +13,7 @@ use pgrx::prelude::*;
 use pgrx::{PGRXSharedMemory, PgAtomic, pg_shmem_init};
 
 use crate::collector;
-use crate::job::{Flow, JobSpec, Outcome, RowSink};
+use crate::job::{Flow, JobSpec, Outcome, RowLimits, RowSink};
 use crate::wait::latch_wait;
 
 const NAME_BYTES: usize = 64;
@@ -63,6 +63,43 @@ unsafe impl PGRXSharedMemory for Request {}
 // SAFETY: the name is used by no other shared memory of the library.
 static REQUEST: PgLwLock<Request> = unsafe { PgLwLock::new(c"pg_argus_test_collector") };
 
+/// A run of the real collector over its segment, from a query file.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct WireRequest {
+    run: u32,
+    database: [u8; NAME_BYTES],
+    role: [u8; NAME_BYTES],
+    max_rows: u64,
+    max_bytes: u64,
+    max_label: u64,
+    query_ms: u32,
+    exit_before_attach: u32,
+    yaml_len: u32,
+    yaml: [u8; SCRIPT_BYTES],
+}
+
+impl WireRequest {
+    const EMPTY: WireRequest = WireRequest {
+        run: 0,
+        database: [0; NAME_BYTES],
+        role: [0; NAME_BYTES],
+        max_rows: 0,
+        max_bytes: 0,
+        max_label: 0,
+        query_ms: 0,
+        exit_before_attach: 0,
+        yaml_len: 0,
+        yaml: [0; SCRIPT_BYTES],
+    };
+}
+
+// SAFETY: plain integers and byte arrays, no pointer.
+unsafe impl PGRXSharedMemory for WireRequest {}
+
+// SAFETY: the name is used by no other shared memory of the library.
+static WIRE: PgLwLock<WireRequest> = unsafe { PgLwLock::new(c"pg_argus_test_wire") };
+
 /// Every hold of the lock of [`REQUEST`]: none allocates, formats, logs or
 /// panics.
 mod locked {
@@ -72,7 +109,7 @@ mod locked {
         clippy::disallowed_types
     )]
 
-    use super::{REQUEST, Request};
+    use super::{REQUEST, Request, WIRE, WireRequest};
 
     pub(super) fn store(mut request: Request) -> u32 {
         let mut shared = REQUEST.exclusive();
@@ -94,6 +131,17 @@ mod locked {
     pub(super) fn connected(nanos: u64) {
         REQUEST.exclusive().connected = nanos;
     }
+
+    pub(super) fn wire_store(mut request: WireRequest) -> u32 {
+        let mut shared = WIRE.exclusive();
+        request.run = shared.run.wrapping_add(1);
+        *shared = request;
+        request.run
+    }
+
+    pub(super) fn wire_read() -> WireRequest {
+        *WIRE.share()
+    }
 }
 
 /// On CLOCK_MONOTONIC as `Mono`, so that the test can read them without the lock.
@@ -103,6 +151,8 @@ struct Times {
     die_seen_at: AtomicU64,
     die_seen_row: AtomicU64,
     rows_after_die: AtomicU64,
+    /// When the real collector ended itself before attaching its queue.
+    exit_at: AtomicU64,
 }
 
 // SAFETY: atomics only, which work across processes that map the same memory.
@@ -220,6 +270,7 @@ thread_local! {
 
 pub(crate) fn register() {
     pg_shmem_init!(REQUEST = Request::EMPTY);
+    pg_shmem_init!(WIRE = WireRequest::EMPTY);
     pg_shmem_init!(TIMES);
 }
 
@@ -469,6 +520,7 @@ impl TestJob {
             query_timeout: self.query_timeout,
             lock_timeout: self.lock_timeout,
             reads_settings: self.reads_settings,
+            limits: RowLimits::NONE,
         }
     }
 
@@ -545,7 +597,11 @@ fn memory() -> usize {
 }
 
 impl RowSink for TestSink {
-    fn row(&mut self, values: &[Option<&[u8]>]) -> Flow {
+    fn typed(&self) -> bool {
+        false
+    }
+
+    fn row(&mut self, values: &[argus_core::value::Value<'_>]) -> Flow {
         self.rows = self.rows.saturating_add(1);
         SINK_ROWS.store(self.rows, Relaxed);
         let times = TIMES.get();
@@ -565,11 +621,9 @@ impl RowSink for TestSink {
         if self.rows <= self.keep {
             let row: Vec<String> = values
                 .iter()
-                .map(|value| {
-                    value.map_or_else(
-                        || "NULL".to_owned(),
-                        |text| String::from_utf8_lossy(text).into_owned(),
-                    )
+                .map(|value| match value {
+                    argus_core::value::Value::Text(text) => (*text).to_owned(),
+                    _ => "NULL".to_owned(),
                 })
                 .collect();
             self.values.push(row.join("|"));
@@ -697,4 +751,208 @@ pub extern "C-unwind" fn pg_argus_test_collector_main(_arg: pg_sys::Datum) {
         |_, sink, outcome| report(sink, outcome),
     );
     log!("pg_argus test: run {run} done");
+}
+
+/// For T3.3: as a collector that dies before it attaches to its queue.
+pub(crate) fn before_attach() {
+    if locked::wire_read().exit_before_attach != 0 {
+        TIMES.get().exit_at.store(monotonic_ns(), Relaxed);
+        log!("pg_argus test: collector exits before attaching its queue");
+        // SAFETY: outside a transaction, from the worker's main thread.
+        unsafe { pg_sys::proc_exit(1) };
+    }
+}
+
+pub(crate) fn label_rejected_raw() {
+    log!("pg_argus test: label rejected before detoast");
+}
+
+#[pg_extern(sql = false)]
+#[expect(clippy::too_many_arguments, reason = "one SQL function per test run")]
+fn pg_argus_test_wire(
+    database: &str,
+    role: &str,
+    yaml: &str,
+    max_rows: i64,
+    max_bytes: i64,
+    max_label: i64,
+    query_ms: i32,
+    exit_before_attach: bool,
+) -> i32 {
+    let mut request = WireRequest::EMPTY;
+    request.database = fixed(database);
+    request.role = fixed(role);
+    let count = |value: i64| u64::try_from(value).unwrap_or(0);
+    request.max_rows = count(max_rows);
+    request.max_bytes = count(max_bytes);
+    request.max_label = count(max_label);
+    request.query_ms = u32::try_from(query_ms).unwrap_or(0);
+    request.exit_before_attach = u32::from(exit_before_attach);
+    let Some(target) = request.yaml.get_mut(..yaml.len()) else {
+        error!("query file longer than {SCRIPT_BYTES} bytes");
+    };
+    target.copy_from_slice(yaml.as_bytes());
+    request.yaml_len = u32::try_from(yaml.len()).unwrap_or(0);
+    let run = locked::wire_store(request);
+    TIMES.get().exit_at.store(0, Relaxed);
+    let started = BackgroundWorkerBuilder::new("pg_argus test wire launcher")
+        .set_library("pg_argus")
+        .set_function("pg_argus_test_wire_launcher_main")
+        .enable_spi_access()
+        .set_start_time(BgWorkerStartTime::ConsistentState)
+        .set_restart_time(None)
+        .load_dynamic();
+    if started.is_err() {
+        error!("could not start the test wire launcher");
+    }
+    i32::try_from(run).unwrap_or(i32::MAX)
+}
+
+fn wire_def(request: &WireRequest) -> argus_core::wire::RunDef {
+    use argus_core::definition::{CompileOptions, compile, parse_file};
+    let len = usize::try_from(request.yaml_len).unwrap_or(0);
+    let yaml = request.yaml.get(..len).unwrap_or_default();
+    let file = parse_file(yaml).unwrap_or_else(|e| error!("invalid query file: {e}"));
+    let options = CompileOptions {
+        prefix: "t".to_owned(),
+        exclude_metrics: Vec::new(),
+        max_labels: 32,
+    };
+    let jobs = file
+        .queries
+        .iter()
+        .map(|(key, query)| argus_core::wire::JobDef {
+            name: key.clone(),
+            sql: query.sql.to_string(),
+            predicate: query.predicate.to_string(),
+            reads_settings: false,
+            query: compile(key, query, &options).unwrap_or_else(|e| error!("{key}: {e}")),
+        })
+        .collect();
+    argus_core::wire::RunDef {
+        database: name(&request.database).to_string_lossy().into_owned(),
+        role: name(&request.role).to_string_lossy().into_owned(),
+        application_name: "pg_argus".to_owned(),
+        limits: argus_core::wire::RunLimits {
+            query_timeout: duration_ms(request.query_ms),
+            lock_timeout: Duration::from_secs(1),
+            run_budget: Duration::from_secs(60),
+            max_rows: request.max_rows,
+            max_bytes: request.max_bytes,
+            max_series: 10_000,
+            max_label_len: request.max_label,
+        },
+        jobs,
+    }
+}
+
+fn wire_outcome(outcome: argus_core::wire::Outcome) -> String {
+    use argus_core::wire::{Outcome, SkipReason};
+    match outcome {
+        Outcome::Ok => "ok".to_owned(),
+        Outcome::Error { sqlstate: 0 } => "error".to_owned(),
+        Outcome::Error { sqlstate: code } => format!("error {}", sqlstate(code)),
+        Outcome::Timeout { sqlstate: code } => format!("timeout {}", sqlstate(code)),
+        Outcome::Capped => "capped".to_owned(),
+        Outcome::Denied => "denied".to_owned(),
+        Outcome::Skipped(SkipReason::RunBudget) => "skipped run_budget".to_owned(),
+        Outcome::Skipped(SkipReason::Superuser) => "skipped superuser".to_owned(),
+    }
+}
+
+fn hex(text: &str) -> String {
+    text.bytes().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[unsafe(no_mangle)]
+#[pg_guard]
+pub extern "C-unwind" fn pg_argus_test_wire_launcher_main(_arg: pg_sys::Datum) {
+    use crate::runs::{Poll, Run};
+    collector::prepare_signals();
+    // SAFETY: once, in a worker with the database connection flag; no
+    // database, as the launcher.
+    unsafe {
+        pg_sys::BackgroundWorkerInitializeConnection(std::ptr::null(), std::ptr::null(), 0);
+    }
+    let request = locked::wire_read();
+    let run_number = request.run;
+    let def = wire_def(&request);
+    let prefix = format!("pg_argus test: wire {run_number}");
+    let Some(mut run) = Run::create(&def) else {
+        log!("{prefix} no segment");
+        log!("{prefix} launcher done");
+        return;
+    };
+    if !run.start(c"pg_argus_collector_main") {
+        log!("{prefix} no worker slot");
+        run.close();
+        log!("{prefix} launcher done");
+        return;
+    }
+    let started = Instant::now();
+    let mut connected = false;
+    let mut pending: u64 = 0;
+    let mut longest = Duration::ZERO;
+    let results = loop {
+        let before = Instant::now();
+        let poll = run.poll();
+        longest = longest.max(before.elapsed());
+        match poll {
+            Poll::Done(results) => break results,
+            Poll::Pending => pending = pending.saturating_add(1),
+        }
+        if !connected && run.connected().is_some() {
+            connected = true;
+            log!("{prefix} connected");
+        }
+        if started.elapsed() > Duration::from_secs(90) {
+            run.terminate();
+        }
+        if started.elapsed() > Duration::from_secs(100) {
+            log!("{prefix} gave up");
+            break Vec::new();
+        }
+        latch_wait(Some(Duration::from_millis(100)), pg_sys::PG_WAIT_EXTENSION);
+        pgrx::check_for_interrupts();
+    };
+    let done = Mono::now();
+    let exit_at = TIMES.get().exit_at.load(Relaxed);
+    if exit_at != 0 {
+        log!(
+            "{prefix} detached {} ms after the exit",
+            millis(done.saturating_since(Mono::from_nanos(exit_at)))
+        );
+    }
+    let (results_seen, ends_seen) = run.received();
+    log!(
+        "{prefix} received results={results_seen} ends={ends_seen} pending_polls={pending} longest_poll_ms={}",
+        millis(longest)
+    );
+    for result in &results {
+        let name = usize::try_from(result.job)
+            .ok()
+            .and_then(|job| def.jobs.get(job))
+            .map_or("?", |job| job.name.as_str());
+        let labels: Vec<String> = result
+            .result
+            .series
+            .iter()
+            .map(|series| series.labels.iter().map(hex).collect::<Vec<_>>().join(","))
+            .collect();
+        let d = &result.result.dropped;
+        log!(
+            "{prefix} job {name}: {} series={} labels={} dropped={},{},{},{} capped={} replaced={}",
+            wire_outcome(result.outcome),
+            result.result.series.len(),
+            labels.join(";"),
+            d.label,
+            d.label_too_long,
+            d.conversion,
+            d.duplicate,
+            result.result.capped_series.map_or(-1, i128::from),
+            result.text_replaced
+        );
+    }
+    run.close();
+    log!("{prefix} launcher done");
 }

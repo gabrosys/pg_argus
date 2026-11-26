@@ -12,13 +12,15 @@
     reason = "runs the job's transaction, settings and SPI calls through pg_sys"
 )]
 
+use std::borrow::Cow;
 use std::cell::Cell;
-use std::ffi::{CStr, CString, c_int};
+use std::ffi::{CStr, CString, c_int, c_long};
 use std::panic::AssertUnwindSafe;
 use std::time::Duration;
 
 use argus_core::predicate::{Refusal, oid};
-use pgrx::{PgTryBuilder, check_for_interrupts, pg_sys};
+use argus_core::value::Value;
+use pgrx::{FromDatum, PgTryBuilder, check_for_interrupts, pg_sys};
 
 const BATCH: std::ffi::c_long = 1_000;
 
@@ -34,6 +36,23 @@ pub(crate) struct JobSpec<'a> {
     /// Skips step 2, so that a query of `pg_settings` reports the server's
     /// values.
     pub(crate) reads_settings: bool,
+    pub(crate) limits: RowLimits,
+}
+
+/// The limits of step 5 that are checked on the raw values (design 4.3).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RowLimits {
+    pub(crate) max_rows: u64,
+    pub(crate) max_bytes: u64,
+    pub(crate) max_label_len: u64,
+}
+
+impl RowLimits {
+    pub(crate) const NONE: RowLimits = RowLimits {
+        max_rows: u64::MAX,
+        max_bytes: u64::MAX,
+        max_label_len: u64::MAX,
+    };
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,9 +77,25 @@ pub(crate) enum Flow {
     Cap,
 }
 
+pub(crate) struct Column<'a> {
+    pub(crate) name: &'a str,
+}
+
 pub(crate) trait RowSink {
-    /// The slices live until the call returns.
-    fn row(&mut self, values: &[Option<&[u8]>]) -> Flow;
+    /// Whether values come as their types give them (design 6.3), or all as
+    /// the text of their output function.
+    fn typed(&self) -> bool;
+    /// Once, before the first row: marks the label columns, whose raw size
+    /// is checked before they are detoasted.
+    fn columns(&mut self, _columns: &[Column<'_>], _labels: &mut [bool]) -> Flow {
+        Flow::Continue
+    }
+    /// The values live until the call returns.
+    fn row(&mut self, values: &[Value<'_>]) -> Flow;
+    /// A row dropped for a label value above `max_label_len`.
+    fn label_too_long(&mut self) {}
+    /// A text value whose invalid UTF-8 was replaced.
+    fn text_replaced(&mut self) {}
 }
 
 fn interrupt_check() {
@@ -146,7 +181,7 @@ fn body(job: &JobSpec<'_>, sink: &mut dyn RowSink, in_step_6: &Cell<bool>) -> Ou
         unsafe { pg_sys::enable_timeout_after(pg_sys::TimeoutId::STATEMENT_TIMEOUT, timer) };
     }
     let outcome = if job.predicate.is_none_or(predicate_holds) {
-        query(job.query, sink)
+        query(job.query, job.limits, sink)
     } else {
         Outcome::Ok { rows: 0 }
     };
@@ -167,7 +202,9 @@ fn body(job: &JobSpec<'_>, sink: &mut dyn RowSink, in_step_6: &Cell<bool>) -> Ou
 
 fn predicate_holds(predicate: &CStr) -> bool {
     let mut holds = false;
-    with_cursor(predicate, |tuples, tupdesc, _count| {
+    // CNPG reads the predicate's rows to the end, where a later row can
+    // still raise (A239).
+    with_cursor(predicate, true, |tuples, tupdesc, _count| {
         // SAFETY: `tupdesc` is the descriptor of the fetched rows. A query
         // without columns gives InvalidOid, which is refused below.
         let column_type = unsafe { pg_sys::SPI_gettypeid(tupdesc, 1) };
@@ -238,14 +275,22 @@ fn predicate_value_error() -> ! {
     );
 }
 
-fn query(query: &CStr, sink: &mut dyn RowSink) -> Outcome {
+fn query(query: &CStr, limits: RowLimits, sink: &mut dyn RowSink) -> Outcome {
     let mut rows: u64 = 0;
     let mut capped = false;
     let mut converter: Option<Converter> = None;
-    with_cursor(query, |tuples, tupdesc, count| {
-        let converter = converter.get_or_insert_with(|| Converter::new(tupdesc));
+    with_cursor(query, false, |tuples, tupdesc, count| {
+        let converter = converter.get_or_insert_with(|| Converter::new(tupdesc, limits, sink));
+        if converter.flow == Flow::Cap {
+            capped = true;
+            return Flow::Cap;
+        }
         for index in 0..count {
             interrupt_check();
+            if rows >= limits.max_rows {
+                capped = true;
+                return Flow::Cap;
+            }
             // SAFETY: `index` < `count`, the number of rows in `tuples`.
             let tuple = unsafe { *tuples.add(index) };
             if converter.row(tuple, tupdesc, sink) == Flow::Cap {
@@ -265,6 +310,7 @@ fn query(query: &CStr, sink: &mut dyn RowSink) -> Outcome {
 
 fn with_cursor(
     sql: &CStr,
+    drain: bool,
     mut batch: impl FnMut(*mut pg_sys::HeapTuple, pg_sys::TupleDesc, usize) -> Flow,
 ) {
     // SAFETY: inside the job's transaction. SPI_connect gives a procedure
@@ -303,40 +349,117 @@ fn with_cursor(
                 break;
             }
         }
+        if drain {
+            // FETCH_ALL; the executor checks for interrupts as it reads.
+            pg_sys::SPI_cursor_move(portal, true, c_long::MAX);
+        }
         pg_sys::SPI_cursor_close(portal);
         pg_sys::PopActiveSnapshot();
         pg_sys::SPI_finish();
     }
 }
 
+/// Unix seconds of 2000-01-01, PostgreSQL's epoch.
+const PG_EPOCH_UNIX: i64 = 946_684_800;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Int2,
+    Int4,
+    Int8,
+    Float4,
+    Float8,
+    Bool,
+    Timestamp,
+    Date,
+    Bytea,
+    /// The text of the output function.
+    Text,
+}
+
+impl Kind {
+    fn of(type_oid: pg_sys::Oid, typed: bool) -> Kind {
+        if !typed {
+            return Kind::Text;
+        }
+        match type_oid {
+            pg_sys::INT2OID => Kind::Int2,
+            pg_sys::INT4OID => Kind::Int4,
+            pg_sys::INT8OID => Kind::Int8,
+            pg_sys::FLOAT4OID => Kind::Float4,
+            pg_sys::FLOAT8OID => Kind::Float8,
+            pg_sys::BOOLOID => Kind::Bool,
+            pg_sys::TIMESTAMPOID | pg_sys::TIMESTAMPTZOID => Kind::Timestamp,
+            pg_sys::DATEOID => Kind::Date,
+            pg_sys::BYTEAOID => Kind::Bytea,
+            _ => Kind::Text,
+        }
+    }
+}
+
+struct ColumnPlan {
+    kind: Kind,
+    attlen: i16,
+    label: bool,
+    output: pg_sys::FmgrInfo,
+}
+
+/// A converted value, before the row's values borrow it.
+enum Converted<'r> {
+    Null,
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Unix(i64),
+    Text(Cow<'r, str>),
+    Bytes(&'r [u8]),
+}
+
 struct Converter {
-    functions: Vec<Option<pg_sys::FmgrInfo>>,
+    columns: Vec<Option<ColumnPlan>>,
+    limits: RowLimits,
+    bytes: u64,
+    encoding: c_int,
+    /// `Cap` when the sink refused the columns.
+    flow: Flow,
     row_context: pg_sys::MemoryContext,
 }
 
 impl Converter {
-    fn new(tupdesc: pg_sys::TupleDesc) -> Converter {
+    fn new(tupdesc: pg_sys::TupleDesc, limits: RowLimits, sink: &mut dyn RowSink) -> Converter {
+        let typed = sink.typed();
+        // SAFETY: a plain read of the database's encoding, set at connection.
+        let encoding = unsafe { pg_sys::GetDatabaseEncoding() };
+        let mut names: Vec<String> = Vec::new();
         // SAFETY: `tupdesc` is the descriptor of a fetched batch. Every
         // query result's descriptor is the same for all batches. The output
         // functions keep their state in the context current here, SPI's
         // procedure context, which lives until SPI_finish; the row context
         // is its child.
-        unsafe {
-            let columns = usize::try_from((*tupdesc).natts).unwrap_or(0);
-            let mut functions = Vec::with_capacity(columns);
-            for column in 0..columns {
+        let (columns, row_context) = unsafe {
+            let count = usize::try_from((*tupdesc).natts).unwrap_or(0);
+            let mut columns = Vec::with_capacity(count);
+            for column in 0..count {
                 let attribute =
                     pg_sys::TupleDescAttr(tupdesc, c_int::try_from(column).unwrap_or(c_int::MAX));
                 if (*attribute).attisdropped {
-                    functions.push(None);
+                    columns.push(None);
                     continue;
                 }
+                let type_oid = (*attribute).atttypid;
+                let name = CStr::from_ptr((*attribute).attname.data.as_ptr()).to_bytes();
+                names.push(to_utf8(encoding, name, &mut 0).into_owned());
                 let mut output = pg_sys::InvalidOid;
                 let mut varlena = false;
-                pg_sys::getTypeOutputInfo((*attribute).atttypid, &mut output, &mut varlena);
+                pg_sys::getTypeOutputInfo(type_oid, &mut output, &mut varlena);
                 let mut function = pg_sys::FmgrInfo::default();
                 pg_sys::fmgr_info(output, &mut function);
-                functions.push(Some(function));
+                columns.push(Some(ColumnPlan {
+                    kind: Kind::of(type_oid, typed),
+                    attlen: (*attribute).attlen,
+                    label: false,
+                    output: function,
+                }));
             }
             let row_context = pg_sys::AllocSetContextCreateInternal(
                 pg_sys::CurrentMemoryContext,
@@ -345,10 +468,22 @@ impl Converter {
                 pg_sys::ALLOCSET_DEFAULT_INITSIZE as usize,
                 pg_sys::ALLOCSET_DEFAULT_MAXSIZE as usize,
             );
-            Converter {
-                functions,
-                row_context,
-            }
+            (columns, row_context)
+        };
+        let described: Vec<Column<'_>> = names.iter().map(|name| Column { name }).collect();
+        let mut labels = vec![false; described.len()];
+        let flow = sink.columns(&described, &mut labels);
+        let mut columns = columns;
+        for (plan, label) in columns.iter_mut().flatten().zip(labels) {
+            plan.label = label;
+        }
+        Converter {
+            columns,
+            limits,
+            bytes: 0,
+            encoding,
+            flow,
+            row_context,
         }
     }
 
@@ -359,36 +494,174 @@ impl Converter {
         sink: &mut dyn RowSink,
     ) -> Flow {
         let mut since_check: usize = 0;
-        let mut values: Vec<Option<&[u8]>> = Vec::with_capacity(self.functions.len());
-        // SAFETY: `tuple` belongs to the batch of `tupdesc`; each text is
-        // allocated in the row context, which is reset only after the sink
-        // returns, so the slices outlive their use.
-        unsafe {
+        let mut replaced: u64 = 0;
+        let mut cells: Vec<Converted<'_>> = Vec::with_capacity(self.columns.len());
+        // SAFETY: `tuple` belongs to the batch of `tupdesc`; each value is
+        // read or allocated in the row context, which is reset only after
+        // the sink returns, so the slices outlive their use.
+        let flow = unsafe {
             let caller = pg_sys::MemoryContextSwitchTo(self.row_context);
-            for (column, function) in self.functions.iter_mut().enumerate() {
-                let Some(function) = function else {
-                    values.push(None);
+            let mut flow = None;
+            for (column, plan) in self.columns.iter_mut().enumerate() {
+                let Some(plan) = plan else {
                     continue;
                 };
                 let mut null = false;
                 let datum = pg_sys::SPI_getbinval(tuple, tupdesc, column_number(column), &mut null);
                 if null {
-                    values.push(None);
+                    cells.push(Converted::Null);
                     continue;
                 }
-                let text = CStr::from_ptr(pg_sys::OutputFunctionCall(function, datum)).to_bytes();
-                since_check = since_check.saturating_add(text.len());
+                // Design 6.8 step 5: the sizes before any detoast or copy.
+                let raw = raw_size(plan.attlen, datum);
+                self.bytes = self
+                    .bytes
+                    .saturating_add(u64::try_from(raw).unwrap_or(u64::MAX));
+                if self.bytes > self.limits.max_bytes {
+                    flow = Some(Flow::Cap);
+                    break;
+                }
+                if plan.label && u64::try_from(raw).unwrap_or(u64::MAX) > self.limits.max_label_len
+                {
+                    crate::hooks::collector::label_rejected_raw();
+                    sink.label_too_long();
+                    flow = Some(Flow::Continue);
+                    break;
+                }
+                since_check = since_check.saturating_add(raw);
                 while since_check >= CHECK_BYTES {
                     since_check = since_check.saturating_sub(CHECK_BYTES);
                     interrupt_check();
                 }
-                values.push(Some(text));
+                cells.push(cell(plan, datum, self.encoding, &mut replaced));
             }
             pg_sys::MemoryContextSwitchTo(caller);
-            let flow = sink.row(&values);
-            drop(values);
-            pg_sys::MemoryContextReset(self.row_context);
             flow
+        };
+        for _ in 0..replaced {
+            sink.text_replaced();
+        }
+        let flow = flow.unwrap_or_else(|| {
+            let values: Vec<Value<'_>> = cells.iter().map(Converted::value).collect();
+            sink.row(&values)
+        });
+        drop(cells);
+        // SAFETY: nothing borrows the row context any more.
+        unsafe { pg_sys::MemoryContextReset(self.row_context) };
+        flow
+    }
+}
+
+impl Converted<'_> {
+    fn value(&self) -> Value<'_> {
+        match self {
+            Converted::Null => Value::Null,
+            Converted::Int(v) => Value::Int(*v),
+            Converted::Float(v) => Value::Float(*v),
+            Converted::Bool(v) => Value::Bool(*v),
+            Converted::Unix(v) => Value::UnixSeconds(*v),
+            Converted::Text(v) => Value::Text(v),
+            Converted::Bytes(v) => Value::Bytes(v),
+        }
+    }
+}
+
+/// # Safety
+///
+/// `datum` is a value, not NULL, of a column with this `attlen`.
+unsafe fn raw_size(attlen: i16, datum: pg_sys::Datum) -> usize {
+    match attlen {
+        // SAFETY: a varlena, maybe toasted: the size is read from its
+        // header or toast pointer, without fetching it.
+        -1 => unsafe { pg_sys::toast_raw_datum_size(datum) }
+            .saturating_sub(usize::try_from(pg_sys::VARHDRSZ).unwrap_or(0)),
+        // SAFETY: a cstring datum points to a NUL-terminated string.
+        -2 => unsafe { CStr::from_ptr(datum.cast_mut_ptr()) }.count_bytes(),
+        len => usize::try_from(len).unwrap_or(0),
+    }
+}
+
+/// # Safety
+///
+/// `datum` is a value, not NULL, of the column of `plan`, read in the row
+/// context, which outlives the cell.
+unsafe fn cell<'r>(
+    plan: &mut ColumnPlan,
+    datum: pg_sys::Datum,
+    encoding: c_int,
+    replaced: &mut u64,
+) -> Converted<'r> {
+    // SAFETY: as the function requires; each type matches its column's.
+    unsafe {
+        match plan.kind {
+            Kind::Int2 => {
+                return Converted::Int(i16::from_datum(datum, false).map_or(0, i64::from));
+            }
+            Kind::Int4 => {
+                return Converted::Int(i32::from_datum(datum, false).map_or(0, i64::from));
+            }
+            Kind::Int8 => return Converted::Int(i64::from_datum(datum, false).unwrap_or(0)),
+            Kind::Float4 => {
+                return Converted::Float(f32::from_datum(datum, false).map_or(0.0, f64::from));
+            }
+            Kind::Float8 => return Converted::Float(f64::from_datum(datum, false).unwrap_or(0.0)),
+            Kind::Bool => return Converted::Bool(bool::from_datum(datum, false).unwrap_or(false)),
+            Kind::Bytea => {
+                return Converted::Bytes(<&[u8]>::from_datum(datum, false).unwrap_or_default());
+            }
+            // Infinite times have no Unix seconds: their text goes on.
+            Kind::Timestamp => {
+                let micros = i64::from_datum(datum, false).unwrap_or(0);
+                if micros != i64::MAX && micros != i64::MIN {
+                    return Converted::Unix(
+                        micros.div_euclid(1_000_000).saturating_add(PG_EPOCH_UNIX),
+                    );
+                }
+            }
+            Kind::Date => {
+                let days = i32::from_datum(datum, false).unwrap_or(0);
+                if days != i32::MAX && days != i32::MIN {
+                    return Converted::Unix(
+                        i64::from(days)
+                            .saturating_mul(86_400)
+                            .saturating_add(PG_EPOCH_UNIX),
+                    );
+                }
+            }
+            Kind::Text => {}
+        }
+        let text = CStr::from_ptr(pg_sys::OutputFunctionCall(&mut plan.output, datum)).to_bytes();
+        Converted::Text(to_utf8(encoding, text, replaced))
+    }
+}
+
+/// Text in the database encoding as UTF-8 (design 6.3). The conversion
+/// raises 22021 or 22P05 for text it cannot convert; `SQL_ASCII` has none,
+/// so invalid UTF-8 is replaced here and counted.
+fn to_utf8<'r>(encoding: c_int, text: &'r [u8], replaced: &mut u64) -> Cow<'r, str> {
+    let utf8 = c_int::try_from(pg_sys::pg_enc::PG_UTF8).unwrap_or(c_int::MAX);
+    let sql_ascii = c_int::try_from(pg_sys::pg_enc::PG_SQL_ASCII).unwrap_or(c_int::MAX);
+    let bytes: &'r [u8] = if encoding == utf8 || encoding == sql_ascii || text.is_ascii() {
+        text
+    } else {
+        // SAFETY: `text` is a string in the database encoding; the result
+        // is `text` itself or a NUL-terminated copy in the current context,
+        // the row context.
+        unsafe {
+            let len = c_int::try_from(text.len()).unwrap_or(c_int::MAX);
+            let converted = pg_sys::pg_server_to_any(text.as_ptr().cast(), len, utf8);
+            if converted.cast_const().cast::<u8>() == text.as_ptr() {
+                text
+            } else {
+                CStr::from_ptr(converted).to_bytes()
+            }
+        }
+    };
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Cow::Borrowed(text),
+        Err(_) => {
+            *replaced = replaced.saturating_add(1);
+            String::from_utf8_lossy(bytes)
         }
     }
 }

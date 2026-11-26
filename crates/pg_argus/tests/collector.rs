@@ -297,6 +297,8 @@ CREATE FUNCTION public.become() RETURNS text LANGUAGE plpgsql
 CREATE DATABASE hang;
 CREATE FUNCTION collect(text, text, text, int, int, int, int) RETURNS int
     LANGUAGE c STRICT AS 'pg_argus', 'pg_argus_test_collect_wrapper';
+CREATE FUNCTION wire_run(text, text, text, bigint, bigint, bigint, int, bool) RETURNS int
+    LANGUAGE c STRICT AS 'pg_argus', 'pg_argus_test_wire_wrapper';
 CREATE FUNCTION collector_times() RETURNS text
     LANGUAGE c STRICT AS 'pg_argus', 'pg_argus_test_collector_times_wrapper';
 ";
@@ -1053,5 +1055,359 @@ fn a_server_transaction_timeout_ends_a_connection_waiting_for_its_database() {
     assert!(!run.has("connected"), "{context}");
     assert!(!run.ran("never"), "{context}");
     assert_eq!(run.exit_code(), 1, "{context}");
+    server.assert_no_crash_restart();
+}
+
+/// A run of the real collector over its segment and queue (design 3.3).
+struct Wire<'a> {
+    db: &'a str,
+    yaml: String,
+    max_rows: i64,
+    max_bytes: i64,
+    max_label: i64,
+    query_ms: i32,
+    exit_before_attach: bool,
+}
+
+fn wire<'a>(db: &'a str, yaml: &str) -> Wire<'a> {
+    Wire {
+        db,
+        yaml: yaml.to_owned(),
+        max_rows: 10_000,
+        max_bytes: 16 << 20,
+        max_label: 1024,
+        query_ms: 10_000,
+        exit_before_attach: false,
+    }
+}
+
+fn wire_start(server: &Server, wire: &Wire<'_>) -> u32 {
+    let run = server.psql(&format!(
+        "SELECT wire_run('{}', 'argus', $yaml${}$yaml$, {}, {}, {}, {}, {})",
+        wire.db,
+        wire.yaml,
+        wire.max_rows,
+        wire.max_bytes,
+        wire.max_label,
+        wire.query_ms,
+        wire.exit_before_attach
+    ));
+    run.unwrap().parse().unwrap()
+}
+
+struct WireRun {
+    lines: Vec<String>,
+}
+
+#[derive(Debug)]
+struct WireJob {
+    outcome: String,
+    series: u64,
+    labels: String,
+    /// label, label_too_long, conversion, duplicate.
+    dropped: String,
+    replaced: u64,
+}
+
+fn wire_finished(server: &Server, run: u32) -> WireRun {
+    let prefix = format!("pg_argus test: wire {run} ");
+    wait_log(server, &format!("{prefix}launcher done"));
+    let lines = server
+        .log()
+        .lines()
+        .filter(|line| line.contains(&prefix))
+        .map(str::to_owned)
+        .collect();
+    WireRun { lines }
+}
+
+impl WireRun {
+    fn context(&self) -> String {
+        self.lines.join("\n")
+    }
+
+    /// The text after `marker` in the first line that has it.
+    fn after(&self, marker: &str) -> &str {
+        self.lines
+            .iter()
+            .find_map(|line| line.split_once(marker).map(|(_, rest)| rest))
+            .unwrap_or_else(|| panic!("no \"{marker}\":\n{}", self.context()))
+    }
+
+    fn field<'a>(text: &'a str, name: &str) -> &'a str {
+        text.split(' ')
+            .find_map(|word| word.strip_prefix(&format!("{name}=")))
+            .unwrap_or_else(|| panic!("{name} in {text}"))
+    }
+
+    fn job(&self, name: &str) -> WireJob {
+        let rest = self.after(&format!(" job {name}: "));
+        let (outcome, _) = rest.split_once(" series=").unwrap();
+        WireJob {
+            outcome: outcome.to_owned(),
+            series: Self::field(rest, "series").parse().unwrap(),
+            labels: Self::field(rest, "labels").to_owned(),
+            dropped: Self::field(rest, "dropped").to_owned(),
+            replaced: Self::field(rest, "replaced").parse().unwrap(),
+        }
+    }
+
+    fn received(&self, name: &str) -> u64 {
+        Self::field(self.after(" received "), name).parse().unwrap()
+    }
+}
+
+/// A label column and a gauge for each query key.
+fn gauges(queries: &[(&str, &str)]) -> String {
+    queries
+        .iter()
+        .map(|(key, sql)| {
+            format!(
+                "{key}:\n  query: \"{sql}\"\n  metrics:\n    - l: {{usage: LABEL}}\n    - v: {{usage: GAUGE}}\n"
+            )
+        })
+        .collect()
+}
+
+/// Design 3.3 (T3.2).
+#[test]
+fn a_run_streams_results_over_the_queue() {
+    let server = &primary(&options(&[]));
+    let yaml = gauges(&[
+        ("a_first", "SELECT 'x' AS l, 1 AS v FROM pg_sleep(1)"),
+        ("b_second", "SELECT 'y' AS l, 2.5::float8 AS v"),
+    ]);
+    let run = wire_finished(server, wire_start(server, &wire("postgres", &yaml)));
+    let context = run.context();
+    assert_eq!(
+        (run.received("results"), run.received("ends")),
+        (2, 2),
+        "{context}"
+    );
+    let first = run.job("a_first");
+    let second = run.job("b_second");
+    assert_eq!(
+        (first.outcome.as_str(), first.series),
+        ("ok", 1),
+        "{context}"
+    );
+    assert_eq!(
+        (second.outcome.as_str(), second.series),
+        ("ok", 1),
+        "{context}"
+    );
+    assert_eq!(
+        (first.labels.as_str(), second.labels.as_str()),
+        ("78", "79")
+    );
+    // The launcher polled while the first job slept, and no poll waited.
+    assert!(run.received("pending_polls") >= 1, "{context}");
+    assert!(run.received("longest_poll_ms") < 100, "{context}");
+    wait_until("the collector has exited", || {
+        server
+            .psql("SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'pg_argus collector'")
+            .as_deref()
+            == Ok("0")
+    });
+    assert!(
+        !server.log().contains("\"pg_argus collector\" (PID"),
+        "an exit code other than 0:\n{}",
+        server.log()
+    );
+    server.assert_no_crash_restart();
+}
+
+/// Design 3.3 (T3.3).
+#[test]
+fn a_collector_that_dies_before_attaching_is_seen_at_once() {
+    let server = &primary(&options(&[]));
+    let yaml = gauges(&[
+        ("a", "SELECT 'x' AS l, 1 AS v"),
+        ("b", "SELECT 'y' AS l, 2 AS v"),
+    ]);
+    let request = Wire {
+        exit_before_attach: true,
+        ..wire("postgres", &yaml)
+    };
+    let run = wire_finished(server, wire_start(server, &request));
+    let context = run.context();
+    let detached: u64 = run
+        .after(" detached ")
+        .split(' ')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(detached < 1_000, "{context}");
+    assert_eq!(
+        (run.received("results"), run.received("ends")),
+        (0, 0),
+        "{context}"
+    );
+    assert_eq!(run.job("a").outcome, "error", "{context}");
+    assert_eq!(run.job("b").outcome, "error", "{context}");
+    server.assert_no_crash_restart();
+}
+
+/// Design 6.1 and A239 (T3.4): CNPG reads the predicate's rows to the end.
+#[test]
+fn a_predicate_failing_after_its_first_batch_is_an_error() {
+    let server = &primary(&options(&[]));
+    let yaml = "p:\n  query: \"SELECT 'x' AS l, 1 AS v\"\n  predicate_query: \"SELECT g = 1 OR 1/(g-1500) > 0 FROM generate_series(1,2000) g\"\n  metrics:\n    - l: {usage: LABEL}\n    - v: {usage: GAUGE}\n";
+    let run = wire_finished(server, wire_start(server, &wire("postgres", yaml)));
+    let job = run.job("p");
+    assert_eq!(job.outcome, "error 22012", "{}", run.context());
+    assert_eq!(job.series, 0);
+    server.assert_no_crash_restart();
+}
+
+/// Design 6.8 and 4.3 (T3.5).
+#[test]
+fn row_and_byte_caps_give_capped() {
+    let server = &primary(&options(&[]));
+    let yaml = "rows:\n  query: \"SELECT g AS v FROM generate_series(1, 6) g\"\n  metrics:\n    - v: {usage: GAUGE}\n\
+                bytes:\n  query: \"SELECT 1 AS v, repeat('x', 2000) AS big\"\n  metrics:\n    - v: {usage: GAUGE}\n    - big: {usage: DISCARD}\n\
+                fits:\n  query: \"SELECT g AS v FROM generate_series(1, 5) g\"\n  metrics:\n    - v: {usage: GAUGE}\n";
+    let request = Wire {
+        max_rows: 5,
+        max_bytes: 1024,
+        ..wire("postgres", yaml)
+    };
+    let run = wire_finished(server, wire_start(server, &request));
+    let context = run.context();
+    let rows = run.job("rows");
+    let bytes = run.job("bytes");
+    assert_eq!(
+        (rows.outcome.as_str(), rows.series),
+        ("capped", 0),
+        "{context}"
+    );
+    assert_eq!(
+        (bytes.outcome.as_str(), bytes.series),
+        ("capped", 0),
+        "{context}"
+    );
+    let fits = run.job("fits");
+    assert_eq!((fits.outcome.as_str(), fits.series), ("ok", 1), "{context}");
+    server.assert_no_crash_restart();
+}
+
+/// Design 6.8 step 5 and 4.3 (T3.6).
+#[test]
+fn a_long_label_is_rejected_before_detoast() {
+    let server = &primary(&options(&[]));
+    server
+        .psql(
+            "CREATE TABLE public.labels (l text, v int, pad text);
+             ALTER TABLE public.labels ALTER l SET STORAGE EXTERNAL;
+             ALTER TABLE public.labels ALTER pad SET STORAGE PLAIN;
+             ALTER TABLE public.labels SET (toast_tuple_target = 128);
+             -- The padding takes the row past the threshold at which the
+             -- toaster starts.
+             INSERT INTO public.labels VALUES
+                 (repeat('x', 2000), 1, repeat('p', 100)), ('short', 2, '');
+             GRANT SELECT ON public.labels TO argus;",
+        )
+        .unwrap();
+    // Out of line: only its toast pointer is in the row.
+    let toast = server
+        .psql("SELECT reltoastrelid::regclass FROM pg_class WHERE relname = 'labels'")
+        .unwrap();
+    let chunks: u32 = server
+        .psql(&format!("SELECT count(*) FROM {toast}"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(chunks > 0, "{toast}");
+    let yaml = gauges(&[("long", "SELECT l, v FROM public.labels ORDER BY v")]);
+    let run = wire_finished(server, wire_start(server, &wire("postgres", &yaml)));
+    let context = run.context();
+    let job = run.job("long");
+    assert_eq!(job.outcome, "ok", "{context}");
+    assert_eq!(job.series, 1, "{context}");
+    assert_eq!(job.labels, "73686f7274", "{context}");
+    assert_eq!(job.dropped, "0,1,0,0", "{context}");
+    assert!(
+        server
+            .log()
+            .contains("pg_argus test: label rejected before detoast"),
+        "{context}"
+    );
+    server.assert_no_crash_restart();
+}
+
+/// Design 6.3 (T3.7).
+#[test]
+fn text_is_converted_to_utf8() {
+    let server = &primary(&options(&[]));
+    server
+        .psql(
+            "CREATE DATABASE latin ENCODING 'LATIN1' LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0;
+             CREATE DATABASE ascii ENCODING 'SQL_ASCII' LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0;",
+        )
+        .unwrap();
+    let latin = gauges(&[("latin", "SELECT chr(233) AS l, 1 AS v")]);
+    let run = wire_finished(server, wire_start(server, &wire("latin", &latin)));
+    let job = run.job("latin");
+    assert_eq!(job.outcome, "ok", "{}", run.context());
+    assert_eq!(
+        (job.labels.as_str(), job.replaced),
+        ("c3a9", 0),
+        "{}",
+        run.context()
+    );
+    let ascii = gauges(&[(
+        "ascii",
+        "SELECT convert_from(decode('ff', 'hex'), 'SQL_ASCII') AS l, 1 AS v",
+    )]);
+    let run = wire_finished(server, wire_start(server, &wire("ascii", &ascii)));
+    let job = run.job("ascii");
+    assert_eq!(job.outcome, "ok", "{}", run.context());
+    assert_eq!(
+        (job.labels.as_str(), job.replaced),
+        ("efbfbd", 1),
+        "{}",
+        run.context()
+    );
+    server.assert_no_crash_restart();
+}
+
+/// Design S4 and B22 (T3.8).
+#[test]
+fn drop_database_ends_a_collector_on_19() {
+    let server = &primary(&options(&[]));
+    server.psql("CREATE DATABASE doomed").unwrap();
+    let yaml = "sleep:\n  query: \"SELECT 1 AS v FROM pg_sleep(30)\"\n  metrics:\n    - v: {usage: GAUGE}\n";
+    let request = Wire {
+        query_ms: 60_000,
+        ..wire("doomed", yaml)
+    };
+    let run = wire_start(server, &request);
+    wait_log(server, &format!("pg_argus test: wire {run} connected"));
+    let start = Instant::now();
+    let dropped = server.psql("\\set VERBOSITY verbose\nDROP DATABASE doomed");
+    let took = start.elapsed();
+    if cfg!(feature = "pg19") {
+        assert!(dropped.is_ok(), "{dropped:?}");
+        assert!(took < Duration::from_secs(5), "{took:?}");
+        let finished = wire_finished(server, run);
+        assert_eq!(
+            finished.job("sleep").outcome,
+            "error",
+            "{}",
+            finished.context()
+        );
+    } else {
+        let error = dropped.unwrap_err();
+        assert!(error.contains("55006"), "{error}");
+        let finished = wire_finished(server, run);
+        assert_eq!(
+            finished.job("sleep").outcome,
+            "ok",
+            "{}",
+            finished.context()
+        );
+        server.psql("DROP DATABASE doomed").unwrap();
+    }
     server.assert_no_crash_restart();
 }

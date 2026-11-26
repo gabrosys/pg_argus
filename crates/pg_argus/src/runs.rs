@@ -1,0 +1,180 @@
+//! The launcher's side of a collector run (design section 3.3): the
+//! segment, the dynamic worker and the queue, read without blocking.
+#![cfg_attr(
+    not(feature = "test-hooks"),
+    expect(dead_code, reason = "the launcher starts runs from task T6 on")
+)]
+#![expect(unsafe_code, reason = "dynamic workers and shm_mq through pg_sys")]
+
+use std::ffi::CStr;
+
+use argus_core::clock::Mono;
+use argus_core::result::RunResult;
+use argus_core::wire::{self, JobResult, Message, Outcome, RunDef};
+use pgrx::pg_sys;
+
+use crate::collector;
+use crate::segment::Segment;
+
+pub(crate) struct Run {
+    segment: Segment,
+    queue: *mut pg_sys::shm_mq_handle,
+    worker: *mut pg_sys::BackgroundWorkerHandle,
+    results: Vec<Option<JobResult>>,
+    ended: Vec<bool>,
+    done: bool,
+    received: (u32, u32),
+}
+
+pub(crate) enum Poll {
+    Pending,
+    /// One result per job, in order. A job without an end marker is an
+    /// `error`, and its partial result is discarded.
+    Done(Vec<JobResult>),
+}
+
+impl Run {
+    /// `None` at the limit of DSM segments.
+    pub(crate) fn create(def: &RunDef) -> Option<Run> {
+        let segment = Segment::create(&wire::encode_run(def))?;
+        let queue = segment.receive_queue();
+        let jobs = def.jobs.len();
+        Some(Run {
+            segment,
+            queue,
+            worker: std::ptr::null_mut(),
+            results: vec![None; jobs],
+            ended: vec![false; jobs],
+            done: false,
+            received: (0, 0),
+        })
+    }
+
+    /// False when no worker slot is free.
+    pub(crate) fn start(&mut self, function: &CStr) -> bool {
+        let mut worker = collector::worker(function, pg_sys::Datum::from(self.segment.handle()));
+        // SAFETY: `worker` is complete; the handle is allocated in
+        // TopMemoryContext, which `close` frees it from. Passing it to the
+        // queue makes a collector that dies before it attaches be seen at
+        // once (shm_mq.c:1179 on 18.7).
+        unsafe {
+            let caller = pg_sys::MemoryContextSwitchTo(pg_sys::TopMemoryContext);
+            let registered = pg_sys::RegisterDynamicBackgroundWorker(&mut worker, &mut self.worker);
+            pg_sys::MemoryContextSwitchTo(caller);
+            if registered {
+                pg_sys::shm_mq_set_handle(self.queue, self.worker);
+            }
+            registered
+        }
+    }
+
+    pub(crate) fn connected(&self) -> Option<Mono> {
+        self.segment.connected()
+    }
+
+    pub(crate) fn terminate(&self) {
+        if !self.worker.is_null() {
+            // SAFETY: the handle came from the registration; the call only
+            // marks the slot.
+            unsafe { pg_sys::TerminateBackgroundWorker(self.worker) };
+        }
+    }
+
+    /// Reads what the queue holds and returns at once.
+    pub(crate) fn poll(&mut self) -> Poll {
+        while !self.done {
+            let mut len: usize = 0;
+            let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
+            // SAFETY: the receiver's handle; with `nowait` the call does not
+            // wait. The data lives until the next receive.
+            let status = unsafe { pg_sys::shm_mq_receive(self.queue, &mut len, &mut data, true) };
+            match status {
+                pg_sys::shm_mq_result::SHM_MQ_SUCCESS => {
+                    // SAFETY: `len` bytes at `data`, as the queue returned
+                    // them.
+                    let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len) };
+                    if !self.take(wire::decode_message(bytes)) {
+                        self.terminate();
+                        self.done = true;
+                    }
+                    if self.ended.iter().all(|ended| *ended) {
+                        self.done = true;
+                    }
+                }
+                pg_sys::shm_mq_result::SHM_MQ_WOULD_BLOCK => return Poll::Pending,
+                _ => self.done = true,
+            }
+        }
+        Poll::Done(self.finish())
+    }
+
+    /// The results and the end markers received.
+    pub(crate) fn received(&self) -> (u32, u32) {
+        self.received
+    }
+
+    /// False for a message that the collector cannot have sent.
+    fn take(&mut self, message: Result<Message, wire::WireError>) -> bool {
+        let index = |job: u32| usize::try_from(job).ok();
+        match &message {
+            Ok(Message::Result(_)) => self.received.0 = self.received.0.saturating_add(1),
+            Ok(Message::End { .. }) => self.received.1 = self.received.1.saturating_add(1),
+            Err(_) => {}
+        }
+        match message {
+            Ok(Message::Result(result)) => {
+                match index(result.job).and_then(|job| self.results.get_mut(job)) {
+                    Some(slot) => {
+                        *slot = Some(result);
+                        true
+                    }
+                    None => false,
+                }
+            }
+            Ok(Message::End { job }) => match index(job).and_then(|job| self.ended.get_mut(job)) {
+                Some(ended) => {
+                    *ended = true;
+                    true
+                }
+                None => false,
+            },
+            Err(_) => false,
+        }
+    }
+
+    fn finish(&mut self) -> Vec<JobResult> {
+        let results = std::mem::take(&mut self.results);
+        (0_u32..)
+            .zip(results)
+            .zip(&self.ended)
+            .map(|((job, result), ended)| match result {
+                Some(result) if *ended => result,
+                _ => JobResult {
+                    job,
+                    outcome: Outcome::Error { sqlstate: 0 },
+                    rows: 0,
+                    duration: std::time::Duration::ZERO,
+                    text_replaced: 0,
+                    result: RunResult {
+                        series: Vec::new(),
+                        dropped: argus_core::result::Dropped::default(),
+                        capped_series: None,
+                    },
+                },
+            })
+            .collect()
+    }
+
+    /// Detaching ends a collector's sends with `SHM_MQ_DETACHED`.
+    pub(crate) fn close(self) {
+        // SAFETY: the handles are this run's; the queue is detached before
+        // its segment, and the worker handle is a palloc'd chunk.
+        unsafe {
+            pg_sys::shm_mq_detach(self.queue);
+            if !self.worker.is_null() {
+                pg_sys::pfree(self.worker.cast());
+            }
+        }
+        self.segment.detach();
+    }
+}

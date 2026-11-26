@@ -1,0 +1,205 @@
+//! The DSM segment of a collector run (design section 3.3): a header, the
+//! encoded jobs and the result queue.
+#![cfg_attr(
+    not(feature = "test-hooks"),
+    expect(dead_code, reason = "the launcher starts runs from task T6 on")
+)]
+#![expect(unsafe_code, reason = "DSM segments and shm_mq through pg_sys")]
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use argus_core::clock::Mono;
+use argus_core::wire::VERSION;
+use pgrx::pg_sys;
+
+/// Room for the results of a run in flight (appendix B.6).
+const QUEUE_BYTES: usize = 256 * 1024;
+
+#[repr(C)]
+struct Header {
+    version: u32,
+    launcher_pid: i32,
+    /// `Mono` nanoseconds when the collector connected; 0 before.
+    connected: AtomicU64,
+    jobs_len: u64,
+}
+
+const fn maxalign(n: usize) -> usize {
+    n.next_multiple_of(8)
+}
+
+const JOBS_AT: usize = maxalign(size_of::<Header>());
+
+fn queue_at(jobs_len: usize) -> usize {
+    maxalign(JOBS_AT.saturating_add(jobs_len))
+}
+
+/// Mapped without a resource owner: the mapping lasts until `detach` or the
+/// exit, not until the end of a transaction.
+pub(crate) struct Segment {
+    seg: *mut pg_sys::dsm_segment,
+}
+
+/// Restores the resource owner, also when the call in between raises.
+struct NoOwner(pg_sys::ResourceOwner);
+
+impl NoOwner {
+    fn new() -> NoOwner {
+        // SAFETY: a pointer of this process that only its thread writes;
+        // with it NULL, dsm_create and dsm_attach pin the mapping (dsm.c
+        // 508-513 on 18.7).
+        unsafe {
+            let owner = pg_sys::CurrentResourceOwner;
+            pg_sys::CurrentResourceOwner = std::ptr::null_mut();
+            NoOwner(owner)
+        }
+    }
+}
+
+impl Drop for NoOwner {
+    fn drop(&mut self) {
+        // SAFETY: as in `new`; a plain store, no call into PostgreSQL.
+        unsafe { pg_sys::CurrentResourceOwner = self.0 };
+    }
+}
+
+impl Segment {
+    /// The launcher's side: `None` at the limit of DSM segments.
+    pub(crate) fn create(jobs: &[u8]) -> Option<Segment> {
+        let queue = queue_at(jobs.len());
+        let size = queue.saturating_add(QUEUE_BYTES);
+        let owner = NoOwner::new();
+        // SAFETY: the flag is a valid one; the result is checked.
+        let seg = unsafe {
+            pg_sys::dsm_create(
+                size,
+                i32::try_from(pg_sys::DSM_CREATE_NULL_IF_MAXSEGMENTS).unwrap_or(0),
+            )
+        };
+        drop(owner);
+        if seg.is_null() {
+            return None;
+        }
+        // SAFETY: the segment is `size` bytes, mapped at an address aligned
+        // for any type; the header, the jobs and the queue fit at their
+        // offsets. No other process has it yet.
+        unsafe {
+            let base = pg_sys::dsm_segment_address(seg).cast::<u8>();
+            base.cast::<Header>().write(Header {
+                version: VERSION,
+                launcher_pid: pg_sys::MyProcPid,
+                connected: AtomicU64::new(0),
+                jobs_len: u64::try_from(jobs.len()).unwrap_or(u64::MAX),
+            });
+            std::ptr::copy_nonoverlapping(jobs.as_ptr(), base.add(JOBS_AT), jobs.len());
+            let mq = pg_sys::shm_mq_create(base.add(queue).cast(), QUEUE_BYTES);
+            pg_sys::shm_mq_set_receiver(mq, pg_sys::MyProc);
+        }
+        Some(Segment { seg })
+    }
+
+    /// The collector's side: `None` when the segment is gone or not of this
+    /// format.
+    pub(crate) fn attach(handle: pg_sys::dsm_handle) -> Option<Segment> {
+        let owner = NoOwner::new();
+        // SAFETY: any handle is accepted; an unknown one gives NULL.
+        let seg = unsafe { pg_sys::dsm_attach(handle) };
+        drop(owner);
+        if seg.is_null() {
+            return None;
+        }
+        let segment = Segment { seg };
+        // SAFETY: the mapping is at least as long as the launcher made it;
+        // the header is read only once its length is checked.
+        let fits = unsafe {
+            let len = pg_sys::dsm_segment_map_length(seg);
+            len >= JOBS_AT && {
+                let header = &*segment.header();
+                let jobs = usize::try_from(header.jobs_len).unwrap_or(usize::MAX);
+                header.version == VERSION
+                    && queue_at(jobs).saturating_add(QUEUE_BYTES) <= len
+                    && jobs <= len
+            }
+        };
+        if fits {
+            Some(segment)
+        } else {
+            segment.detach();
+            None
+        }
+    }
+
+    fn header(&self) -> *const Header {
+        // SAFETY: a mapped segment starts with its header.
+        unsafe { pg_sys::dsm_segment_address(self.seg).cast_const().cast() }
+    }
+
+    pub(crate) fn handle(&self) -> pg_sys::dsm_handle {
+        // SAFETY: `seg` is mapped.
+        unsafe { pg_sys::dsm_segment_handle(self.seg) }
+    }
+
+    pub(crate) fn jobs(&self) -> &[u8] {
+        // SAFETY: `attach` or `create` checked that the jobs fit; they do not
+        // change once the collector starts.
+        unsafe {
+            let len = usize::try_from((*self.header()).jobs_len).unwrap_or(0);
+            std::slice::from_raw_parts(self.header().cast::<u8>().add(JOBS_AT), len)
+        }
+    }
+
+    fn queue(&self) -> *mut pg_sys::shm_mq {
+        // SAFETY: as in `jobs`; the queue follows them.
+        unsafe {
+            let len = usize::try_from((*self.header()).jobs_len).unwrap_or(0);
+            pg_sys::dsm_segment_address(self.seg)
+                .cast::<u8>()
+                .add(queue_at(len))
+                .cast()
+        }
+    }
+
+    /// The receiver, in the launcher, which `create` made the receiver.
+    pub(crate) fn receive_queue(&self) -> *mut pg_sys::shm_mq_handle {
+        // SAFETY: the queue exists; detaching the segment detaches it.
+        unsafe { pg_sys::shm_mq_attach(self.queue(), self.seg, std::ptr::null_mut()) }
+    }
+
+    /// The sender, in the collector.
+    pub(crate) fn send_queue(&self) -> *mut pg_sys::shm_mq_handle {
+        // SAFETY: as above; the sender is set before the attach, in this
+        // process (shm_mq.c:224 on 18.7).
+        unsafe {
+            pg_sys::shm_mq_set_sender(self.queue(), pg_sys::MyProc);
+            pg_sys::shm_mq_attach(self.queue(), self.seg, std::ptr::null_mut())
+        }
+    }
+
+    pub(crate) fn connected(&self) -> Option<Mono> {
+        // SAFETY: the header lives while the segment is mapped.
+        let nanos = unsafe { (*self.header()).connected.load(Ordering::Acquire) };
+        (nanos != 0).then(|| Mono::from_nanos(nanos))
+    }
+
+    /// Design 3.3 step 4, in the collector.
+    pub(crate) fn mark_connected(&self) {
+        // SAFETY: the header lives while the segment is mapped;
+        // BackendPidGetProc returns null or the PGPROC of a live process,
+        // whose latch is in shared memory.
+        unsafe {
+            let header = &*self.header();
+            header
+                .connected
+                .store(Mono::now().as_nanos().max(1), Ordering::Release);
+            let launcher = pg_sys::BackendPidGetProc(header.launcher_pid);
+            if !launcher.is_null() {
+                pg_sys::SetLatch(&raw mut (*launcher).procLatch);
+            }
+        }
+    }
+
+    pub(crate) fn detach(self) {
+        // SAFETY: mapped by this process; the queue handles go with it.
+        unsafe { pg_sys::dsm_detach(self.seg) };
+    }
+}

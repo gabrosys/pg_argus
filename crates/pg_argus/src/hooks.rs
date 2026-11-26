@@ -132,6 +132,10 @@ pub(crate) mod collector {
     pub(crate) fn after_start() {}
     #[inline]
     pub(crate) fn interrupt_checked() {}
+    #[inline]
+    pub(crate) fn before_attach() {}
+    #[inline]
+    pub(crate) fn label_rejected_raw() {}
 }
 
 pub(crate) mod handoff {
