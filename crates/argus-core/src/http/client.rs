@@ -236,7 +236,7 @@ impl std::error::Error for ClientError {
 pub struct Cause(String);
 
 impl Cause {
-    fn new(text: impl fmt::Display) -> Self {
+    pub(crate) fn new(text: impl fmt::Display) -> Self {
         Self(
             text.to_string()
                 .chars()

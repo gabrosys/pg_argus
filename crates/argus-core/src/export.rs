@@ -209,6 +209,7 @@ mod tests {
     )]
 
     use super::*;
+    use crate::http::client::Cause;
     use crate::http::retry::Leftover;
 
     fn sent(state: State, accepted: u64, dropped: u64, unsent: u64) -> SendOutcome {
@@ -242,7 +243,18 @@ mod tests {
 
     #[test]
     fn kinds_group_the_failures_of_one_condition() {
+        let cause = || Cause::new("x");
         let cases = [
+            (Failure::Error(PostError::Connect(cause())), "unavailable"),
+            (Failure::Error(PostError::Timeout(cause())), "unavailable"),
+            (Failure::Error(PostError::Tls(cause())), "tls"),
+            (Failure::Error(PostError::Lookup(cause())), "lookup"),
+            (
+                Failure::Error(PostError::LookupUnavailable(cause())),
+                "lookup",
+            ),
+            (Failure::Error(PostError::Protocol(cause())), "exchange"),
+            (Failure::Error(PostError::Shutdown), "exchange"),
             (Failure::Status(502), "unavailable"),
             (Failure::Status(503), "unavailable"),
             (Failure::Status(504), "unavailable"),
