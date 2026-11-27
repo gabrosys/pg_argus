@@ -797,6 +797,8 @@ metadata:
 spec:
   instances: 3
   imageName: ghcr.io/cloudnative-pg/postgresql:18.7-minimal-trixie
+  storage:
+    size: 1Gi
   bootstrap:
     initdb:
       database: app
@@ -844,6 +846,7 @@ spec:
 - `pg_argus.default_database` repeats `initdb.database`. CNPG could set it from the `Cluster` in a later CNPG release.
 - The query files come from ConfigMaps mounted through `projectedVolumeTemplate` under `/projected`. The kubelet updates the mounted files about a minute after a ConfigMap change (55 and 65 s in the prototype) by swapping the `..data` link, and the launcher notices the new inode and modification time at its next planning round. A ConfigMap mounted without `items` projects all its keys, so a key added later appears in the running pods. Changing `projectedVolumeTemplate` itself, for example to add a ConfigMap or an item, makes CNPG roll the instances. `cnpg-default-monitoring` is the ConfigMap CNPG copies into the cluster's namespace.
 - CNPG sets `max_worker_processes = 32` by default, so no change is needed.
+- CNPG revokes CONNECT on the application database from PUBLIC and grants it only to its own exporter role, so an administrator runs `GRANT CONNECT ON DATABASE app TO argus_monitor` once (section 11.4). CNPG creates the managed role after PostgreSQL starts, so the launcher's first rounds find no role and plan nothing until it exists (section 3.2, step 4).
 
 ### 11.3 Upgrades
 
