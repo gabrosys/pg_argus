@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# A kind cluster with the CNPG operator for the CNPG tests (plan phase 5).
+# Usage: kind.sh create NAME | load NAME IMAGE... | delete NAME
+# Local images go into the node's containerd (`pullPolicy: Never`); registry images
+# (operator, operands) are pulled by the node.
+set -euo pipefail
+
+export PATH=$HOME/.local/bin:$PATH
+node_image=kindest/node:v1.37.0
+cnpg_repo=${CNPG_REPO:-$HOME/Develop/repositories/cloudnative-pg}
+cnpg_commit=1a61c1ac
+cnpg_manifest=releases/cnpg-1.31.0-rc1.yaml
+
+usage() {
+    echo "usage: $0 create NAME | load NAME IMAGE... | delete NAME" >&2
+    exit 2
+}
+
+# `kind load docker-image` first; the archive route when the docker image store
+# hands kind an image it cannot import.
+load() {
+    local name=$1 image
+    shift
+    for image in "$@"; do
+        docker image inspect "$image" >/dev/null 2>&1 || docker pull --quiet "$image" >/dev/null
+        if kind load docker-image --name "$name" "$image" >/dev/null 2>&1; then
+            echo "loaded $image with kind load docker-image" >&2
+        else
+            local tar
+            tar=$(mktemp --suffix=.tar)
+            docker save --platform linux/amd64 -o "$tar" "$image"
+            kind load image-archive --name "$name" "$tar" >/dev/null
+            echo "loaded $image with kind load image-archive" >&2
+            rm -f "$tar"
+        fi
+    done
+}
+
+[[ $# -ge 2 ]] || usage
+command=$1 name=$2
+shift 2
+case $command in
+create)
+    kind create cluster --name "$name" --image "$node_image" --wait 120s >&2
+    # A fresh control plane can answer "etcdserver: request timed out"; apply is idempotent.
+    for attempt in 1 2 3; do
+        git -C "$cnpg_repo" show "$cnpg_commit:$cnpg_manifest" |
+            kubectl --context "kind-$name" apply --server-side -f - >/dev/null && break
+        [[ $attempt -lt 3 ]] || exit 1
+        sleep 10
+    done
+    kubectl --context "kind-$name" -n cnpg-system rollout status deployment/cnpg-controller-manager --timeout=180s >&2
+    ;;
+load)
+    [[ $# -ge 1 ]] || usage
+    load "$name" "$@"
+    ;;
+delete)
+    # Right after a failed step docker can refuse to kill the node; a stop first helps.
+    kind delete cluster --name "$name" >&2 || {
+        docker stop -t 5 "$name-control-plane" >/dev/null 2>&1 || true
+        kind delete cluster --name "$name" >&2
+    }
+    ;;
+*)
+    usage
+    ;;
+esac
