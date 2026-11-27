@@ -125,6 +125,8 @@ type Answer = dyn Fn(u64, &ExportMetricsServiceRequest) -> Reply + Send + Sync;
 struct Shared {
     answer: Box<Answer>,
     received: Mutex<Vec<Received>>,
+    /// Path and `User-Agent` of the requests to any path but `/v1/metrics`.
+    others: Mutex<Vec<(String, String)>>,
     count: AtomicU64,
     in_flight: AtomicU64,
     max_in_flight: AtomicU64,
@@ -155,6 +157,7 @@ impl Receiver {
         let shared = Arc::new(Shared {
             answer: Box::new(answer),
             received: Mutex::new(Vec::new()),
+            others: Mutex::new(Vec::new()),
             count: AtomicU64::new(0),
             in_flight: AtomicU64::new(0),
             max_in_flight: AtomicU64::new(0),
@@ -180,6 +183,12 @@ impl Receiver {
         self.shared.received.lock().unwrap().clone()
     }
 
+    /// Path and `User-Agent` of each request that was not for `/v1/metrics`:
+    /// answered 200, not decoded, not counted.
+    pub fn others(&self) -> Vec<(String, String)> {
+        self.shared.others.lock().unwrap().clone()
+    }
+
     pub fn count(&self) -> u64 {
         self.shared.count.load(SeqCst)
     }
@@ -190,14 +199,23 @@ impl Receiver {
     }
 }
 
-/// The body and whether it was gzip; `None` at the end of the connection.
-fn read_request(reader: &mut BufReader<TcpStream>) -> Option<(Vec<u8>, bool)> {
+struct Request {
+    path: String,
+    user_agent: String,
+    body: Vec<u8>,
+    gzip: bool,
+}
+
+/// `None` at the end of the connection.
+fn read_request(reader: &mut BufReader<TcpStream>) -> Option<Request> {
     let mut length = None;
     let mut gzip = false;
+    let mut user_agent = String::new();
     let mut line = String::new();
     if reader.read_line(&mut line).ok()? == 0 {
         return None;
     }
+    let path = line.split(' ').nth(1).unwrap_or("").to_owned();
     loop {
         line.clear();
         if reader.read_line(&mut line).ok()? == 0 {
@@ -213,17 +231,39 @@ fn read_request(reader: &mut BufReader<TcpStream>) -> Option<(Vec<u8>, bool)> {
             length = value.parse::<usize>().ok();
         } else if name.eq_ignore_ascii_case("content-encoding") {
             gzip = value.eq_ignore_ascii_case("gzip");
+        } else if name.eq_ignore_ascii_case("user-agent") {
+            value.clone_into(&mut user_agent);
         }
     }
     let mut body = vec![0_u8; length.expect("the request has a Content-Length")];
     reader.read_exact(&mut body).ok()?;
-    Some((body, gzip))
+    Some(Request {
+        path,
+        user_agent,
+        body,
+        gzip,
+    })
 }
 
 fn serve(stream: TcpStream, shared: &Shared) {
     let mut writer = stream.try_clone().unwrap();
     let mut reader = BufReader::new(stream);
-    while let Some((body, gzip)) = read_request(&mut reader) {
+    while let Some(Request {
+        path,
+        user_agent,
+        body,
+        gzip,
+    }) = read_request(&mut reader)
+    {
+        // Logs and traces, from pg_argus or CNPG's instance manager, are not metrics.
+        if path.ends_with("/v1/logs") || path.ends_with("/v1/traces") {
+            shared.others.lock().unwrap().push((path, user_agent));
+            let ok = "HTTP/1.1 200 X\r\nContent-Length: 0\r\n\r\n";
+            if writer.write_all(ok.as_bytes()).is_err() {
+                return;
+            }
+            continue;
+        }
         let wall = SystemTime::now();
         let in_flight = shared.in_flight.fetch_add(1, SeqCst) + 1;
         shared.max_in_flight.fetch_max(in_flight, SeqCst);
