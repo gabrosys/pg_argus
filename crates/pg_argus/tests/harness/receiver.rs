@@ -4,7 +4,7 @@
 #![allow(dead_code, reason = "each test file uses a part of it")]
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -131,6 +131,7 @@ struct Shared {
 }
 
 pub struct Receiver {
+    ip: IpAddr,
     port: u16,
     shared: Arc<Shared>,
 }
@@ -141,7 +142,15 @@ impl Receiver {
     pub fn start(
         answer: impl Fn(u64, &ExportMetricsServiceRequest) -> Reply + Send + Sync + 'static,
     ) -> Receiver {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        Receiver::start_on(IpAddr::V4(Ipv4Addr::LOCALHOST), answer)
+    }
+
+    /// As `start`, on a free port of `ip`: an address that pods reach.
+    pub fn start_on(
+        ip: IpAddr,
+        answer: impl Fn(u64, &ExportMetricsServiceRequest) -> Reply + Send + Sync + 'static,
+    ) -> Receiver {
+        let listener = TcpListener::bind((ip, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let shared = Arc::new(Shared {
             answer: Box::new(answer),
@@ -157,11 +166,14 @@ impl Receiver {
                 thread::spawn(move || serve(stream, &shared));
             }
         });
-        Receiver { port, shared }
+        Receiver { ip, port, shared }
     }
 
     pub fn url(&self) -> String {
-        format!("http://127.0.0.1:{}/v1/metrics", self.port)
+        format!(
+            "http://{}/v1/metrics",
+            std::net::SocketAddr::new(self.ip, self.port)
+        )
     }
 
     pub fn received(&self) -> Vec<Received> {
