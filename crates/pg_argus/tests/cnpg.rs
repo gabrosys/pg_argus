@@ -239,6 +239,21 @@ fn wait_for(timeout: Duration, mut done: impl FnMut() -> bool) -> Option<Duratio
     }
 }
 
+/// The operator's rollout can end before its webhook answers, and etcd can time
+/// out, on a loaded host.
+fn apply_retrying(kind: &Kind, what: &str, yaml: &str) {
+    let file = std::env::temp_dir().join(format!("argus-t2-{MAJOR}-{what}.yaml"));
+    std::fs::write(&file, yaml).unwrap();
+    let mut refused = String::new();
+    let applied = wait_for(Duration::from_secs(180), || {
+        let output = kind.try_kubectl(&["apply", "-f", file.to_str().unwrap()]);
+        refused = String::from_utf8_lossy(&output.stderr).into_owned();
+        output.status.success()
+    });
+    std::fs::remove_file(&file).unwrap();
+    assert!(applied.is_some(), "kubectl apply of the {what}: {refused}");
+}
+
 const COLLECTOR_YAML: &str = "apiVersion: v1
 kind: ConfigMap
 metadata: {name: otelcol}
@@ -351,17 +366,7 @@ stringData: {headers: 'x-test=t2'}
             base_url(&second)
         ),
     );
-    let file = std::env::temp_dir().join(format!("argus-t2-{MAJOR}-cluster.yaml"));
-    std::fs::write(&file, cluster).unwrap();
-    // The operator's rollout can end before its webhook answers on a loaded host.
-    let mut refused = String::new();
-    let applied = wait_for(Duration::from_secs(180), || {
-        let output = kind.try_kubectl(&["apply", "-f", file.to_str().unwrap()]);
-        refused = String::from_utf8_lossy(&output.stderr).into_owned();
-        output.status.success()
-    });
-    std::fs::remove_file(&file).unwrap();
-    assert!(applied.is_some(), "kubectl apply of the Cluster: {refused}");
+    apply_retrying(&kind, "cluster", &cluster);
     let healthy = kind.wait_healthy("pg", Duration::from_secs(300));
     eprintln!("cluster pg healthy after {healthy:?}");
     let pod = "pg-1";
@@ -474,7 +479,11 @@ stringData: {headers: 'x-test=t2'}
         );
 
         // T2.3 an_opentelemetry_collector_accepts_the_export
-        kind.apply(&COLLECTOR_YAML.replace("@IMAGE@", COLLECTOR));
+        apply_retrying(
+            &kind,
+            "collector",
+            &COLLECTOR_YAML.replace("@IMAGE@", COLLECTOR),
+        );
         kind.kubectl(&["rollout", "status", "deployment/otelcol", "--timeout=120s"]);
         let ip = kind.jsonpath("service", "otelcol", "{.spec.clusterIP}");
         let endpoint = format!("http://{ip}:4318");
