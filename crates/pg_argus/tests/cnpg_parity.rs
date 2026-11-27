@@ -673,6 +673,20 @@ fn the_page_examples_have_the_same_series() {
             .psql(POD, "postgres", &format!("CREATE DATABASE {db}"));
     }
     let mut failures = bench.check("page04");
+    // page/04 gives the same series as the default `pg_replication`, so only the
+    // duplicate count shows that pg_argus took the page's version.
+    let duplicates = bench
+        .receiver
+        .received()
+        .iter()
+        .flat_map(|r| r.numbers("argus_self_config_duplicate_queries_total"))
+        .map(|(_, v)| v)
+        .fold(0.0, f64::max);
+    if duplicates < 1.0 {
+        failures.push(format!(
+            "page04: pg_argus counts no duplicate query, so page/04 was not loaded: {duplicates}"
+        ));
+    }
     let rows = |labels: &[(&str, &str)]| -> Key {
         key(
             "cnpg_some_query_rows",
