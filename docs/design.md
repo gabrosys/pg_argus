@@ -846,7 +846,7 @@ spec:
 - `pg_argus.default_database` repeats `initdb.database`. CNPG could set it from the `Cluster` in a later CNPG release.
 - The query files come from ConfigMaps mounted through `projectedVolumeTemplate` under `/projected`. The kubelet updates the mounted files about a minute after a ConfigMap change (55 and 65 s in the prototype) by swapping the `..data` link, and the launcher notices the new inode and modification time at its next planning round. A ConfigMap mounted without `items` projects all its keys, so a key added later appears in the running pods. Changing `projectedVolumeTemplate` itself, for example to add a ConfigMap or an item, makes CNPG roll the instances. `cnpg-default-monitoring` is the ConfigMap CNPG copies into the cluster's namespace.
 - CNPG sets `max_worker_processes = 32` by default, so no change is needed.
-- CNPG revokes CONNECT on the application database from PUBLIC and grants it only to its own exporter role, so an administrator runs `GRANT CONNECT ON DATABASE app TO argus_monitor` once (section 11.4). CNPG creates the managed role after PostgreSQL starts, so the launcher's first rounds find no role and plan nothing until it exists (section 3.2, step 4).
+- CNPG revokes CONNECT from PUBLIC on the application database, `postgres` and `template1`, and grants it only to its own exporter role (`metrics_exporter_role.go:35-56` at 1a61c1ac), so an administrator runs `GRANT CONNECT ON DATABASE app, postgres, template1 TO argus_monitor` once (section 11.4); without it the queries that target those databases plan nothing there. CNPG creates the managed role after PostgreSQL starts, so the launcher's first rounds find no role and plan nothing until it exists (section 3.2, step 4).
 
 ### 11.3 Upgrades
 
@@ -863,7 +863,7 @@ CNPG's instance manager keeps its own metrics endpoint. It runs its queries when
 | `metricsQueriesTTL` | `pg_argus.default_interval` and `pg_argus.query_intervals` |
 | `cnpg.io/reload` label on the ConfigMap or Secret | Not needed: the kubelet updates the mounted file (section 11.2) |
 | `tls`, `enablePodMonitor` and the relabelings | Not applicable: pg_argus pushes over OTLP and serves no endpoint |
-| `cnpg_metrics_exporter` role | `pg_argus.role`. CNPG grants CONNECT to its own role on new databases where it revokes CONNECT from PUBLIC; `pg_argus.role` needs that grant from an administrator |
+| `cnpg_metrics_exporter` role | `pg_argus.role`. CNPG grants CONNECT to its own role on the databases where it revokes CONNECT from PUBLIC, the application database, `postgres` and `template1` included; `pg_argus.role` needs that grant from an administrator |
 
 With `pg_argus.metric_prefix = 'cnpg'` both exporters produce the same names, and a backend that receives both stores every series twice under different resource attributes or job labels. Keep the default prefix while both are in use, or stop scraping CNPG's endpoint. The Cluster-derived metrics of section 1.2 come only from CNPG. Collectors appear in the `backends` query as sessions of `pg_argus.role` with application name `pg_argus.application_name`; the launcher, which reports no state, does not. The limits of section 4.3 can cap a query that CNPG exports in full.
 
