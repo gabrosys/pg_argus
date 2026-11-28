@@ -1329,7 +1329,11 @@ fn an_immediate_stop_during_a_lookup_writes_no_core_file() {
     assert_eq!(soft(&child_limits), "0", "{child_limits}");
     bench.server.stop("immediate");
     let start = Instant::now();
-    ended_within(child, start, Duration::from_secs(5));
+    let took = ended_within(child, start, Duration::from_secs(5));
+    assert!(
+        took < Duration::from_secs(5),
+        "the lookup child ended {took:?} after the stop"
+    );
     sleep(Duration::from_secs(1));
     let found: Vec<String> = core_files(&cores)
         .into_iter()
