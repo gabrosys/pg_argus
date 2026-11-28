@@ -1,10 +1,7 @@
 //! Collector processes (design section 3.3).
 #![cfg_attr(
     not(feature = "test-hooks"),
-    expect(
-        dead_code,
-        reason = "nothing starts a collector without the test hooks yet: the launcher plans runs from task T6 on"
-    )
+    expect(dead_code, reason = "some items are used only by the test hooks")
 )]
 #![expect(
     unsafe_code,

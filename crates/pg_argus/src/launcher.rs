@@ -424,10 +424,10 @@ impl Launcher {
         self.last.as_ref()
     }
 
-    /// What the export tick encodes (task T7).
+    /// What the export tick encodes.
     #[cfg_attr(
         not(feature = "test-hooks"),
-        expect(dead_code, reason = "the export tick reads it, from task T7 on")
+        expect(dead_code, reason = "only the test hooks read it")
     )]
     pub(crate) fn snapshot(&self) -> &Snapshot {
         &self.snapshot

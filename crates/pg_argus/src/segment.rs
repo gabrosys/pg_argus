@@ -2,7 +2,7 @@
 //! encoded jobs and the result queue.
 #![cfg_attr(
     not(feature = "test-hooks"),
-    expect(dead_code, reason = "the launcher starts runs from task T6 on")
+    expect(dead_code, reason = "some items are used only by the test hooks")
 )]
 #![expect(unsafe_code, reason = "DSM segments and shm_mq through pg_sys")]
 

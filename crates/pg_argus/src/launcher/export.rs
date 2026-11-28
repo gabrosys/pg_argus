@@ -2,7 +2,7 @@
 //! request per hand-off, every request of an export with the same deadline.
 #![cfg_attr(
     not(feature = "test-hooks"),
-    expect(dead_code, reason = "the launcher calls it from task T6 on")
+    expect(dead_code, reason = "some items are used only by the test hooks")
 )]
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

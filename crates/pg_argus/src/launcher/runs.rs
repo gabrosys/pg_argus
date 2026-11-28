@@ -44,7 +44,7 @@ pub(crate) fn register_exit() {
     unsafe { pg_sys::before_shmem_exit(Some(terminate_all), pg_sys::Datum::from(0)) };
 }
 
-/// Kept in launcher memory; the self-metrics export them (task T9).
+/// Kept in launcher memory; the self-metrics export them.
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct Counters {
     pub(crate) started: u64,
