@@ -82,14 +82,14 @@ pub(crate) static OTLP_MAX_REQUEST_BYTES: Int = Int::new(16 << 20);
 pub(crate) static SERVICE_NAME: Text = Text::new(Some(c""));
 pub(crate) static RESOURCE_ATTRIBUTES: Text = Text::new(Some(c""));
 
-// The ranges of confirm row N1.
+// The ranges of the settings.
 const SECONDS: (i32, i32) = check::INTERVAL_SECONDS;
 const MILLIS: (i32, i32) = (1, 3_600_000);
 const COUNT: (i32, i32) = (1, i32::MAX);
 const BYTES: (i32, i32) = (1 << 10, 1 << 30);
 
 /// Every setting is defined before the prefix is reserved, which drops the
-/// placeholders of the names not defined by then (B83).
+/// placeholders of the names not defined by then.
 pub(crate) fn register() {
     let plain = GucFlags::empty();
     let (s, ms, bytes) = (GucFlags::UNIT_S, GucFlags::UNIT_MS, GucFlags::UNIT_BYTE);

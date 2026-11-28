@@ -1169,7 +1169,7 @@ fn gauges(queries: &[(&str, &str)]) -> String {
         .collect()
 }
 
-/// Design 3.3 (T3.2).
+/// Design 3.3.
 #[test]
 fn a_run_streams_results_over_the_queue() {
     let server = &primary(&options(&[]));
@@ -1217,7 +1217,7 @@ fn a_run_streams_results_over_the_queue() {
     server.assert_no_crash_restart();
 }
 
-/// Design 3.3 (T3.3).
+/// Design 3.3.
 #[test]
 fn a_collector_that_dies_before_attaching_is_seen_at_once() {
     let server = &primary(&options(&[]));
@@ -1249,7 +1249,7 @@ fn a_collector_that_dies_before_attaching_is_seen_at_once() {
     server.assert_no_crash_restart();
 }
 
-/// Design 6.1 and A239 (T3.4): CNPG reads the predicate's rows to the end.
+/// Design 6.1: CNPG reads the predicate's rows to the end.
 #[test]
 fn a_predicate_failing_after_its_first_batch_is_an_error() {
     let server = &primary(&options(&[]));
@@ -1261,7 +1261,7 @@ fn a_predicate_failing_after_its_first_batch_is_an_error() {
     server.assert_no_crash_restart();
 }
 
-/// Design 6.8 and 4.3 (T3.5).
+/// Design 6.8 and 4.3.
 #[test]
 fn row_and_byte_caps_give_capped() {
     let server = &primary(&options(&[]));
@@ -1292,7 +1292,7 @@ fn row_and_byte_caps_give_capped() {
     server.assert_no_crash_restart();
 }
 
-/// Design 6.8 step 5 and 4.3 (T3.6).
+/// Design 6.8 step 5 and 4.3.
 #[test]
 fn a_long_label_is_rejected_before_detoast() {
     let server = &primary(&options(&[]));
@@ -1336,7 +1336,7 @@ fn a_long_label_is_rejected_before_detoast() {
     server.assert_no_crash_restart();
 }
 
-/// Design 6.3 (T3.7).
+/// Design 6.3.
 #[test]
 fn text_is_converted_to_utf8() {
     let server = &primary(&options(&[]));
@@ -1372,7 +1372,7 @@ fn text_is_converted_to_utf8() {
     server.assert_no_crash_restart();
 }
 
-/// Design S4 and B22 (T3.8).
+/// Design S4.
 #[test]
 fn drop_database_ends_a_collector_on_19() {
     let server = &primary(&options(&[]));

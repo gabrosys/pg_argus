@@ -60,7 +60,7 @@ pub(crate) struct ExportState {
     counts: Counts,
 }
 
-/// The deadline of every request of an export (A354).
+/// The deadline of every request of an export.
 fn deadline_after(interval: Duration) -> Duration {
     interval
         .saturating_mul(9)

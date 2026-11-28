@@ -753,7 +753,7 @@ pub extern "C-unwind" fn pg_argus_test_collector_main(_arg: pg_sys::Datum) {
     log!("pg_argus test: run {run} done");
 }
 
-/// For T3.3: as a collector that dies before it attaches to its queue.
+/// As a collector that dies before it attaches to its queue.
 pub(crate) fn before_attach() {
     if locked::wire_read().exit_before_attach != 0 {
         TIMES.get().exit_at.store(monotonic_ns(), Relaxed);

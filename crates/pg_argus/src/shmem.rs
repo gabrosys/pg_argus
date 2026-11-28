@@ -443,7 +443,7 @@ struct Header {
     epoch: u64,
     id: u64,
     len: u64,
-    /// Data points or log records in the request (B104).
+    /// Data points or log records in the request.
     points: u64,
 }
 

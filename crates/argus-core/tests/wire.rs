@@ -184,7 +184,7 @@ fn assert_refused<T: std::fmt::Debug>(
     let _ = decode(&noise);
 }
 
-/// Design 3.3 (T3.1).
+/// Design 3.3.
 #[test]
 fn jobs_and_results_round_trip() {
     let queries = compiled();

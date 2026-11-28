@@ -359,7 +359,7 @@ pub(crate) struct Launcher {
     epoch: u64,
     export: ExportState,
     /// Databases whose collector ended before it connected, with the last
-    /// start there: one run per plan interval until one connects (B108).
+    /// start there: one run per plan interval until one connects.
     denied: BTreeMap<String, Mono>,
     /// The last outcome of each job, by (query, database).
     outcomes: BTreeMap<(String, String), &'static str>,

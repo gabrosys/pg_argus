@@ -1014,7 +1014,7 @@ fn control_without_close_on_exec_the_child_gets_the_stray_descriptor() {
     );
 }
 
-/// A592: a server started while a stray test starts its own does not inherit its file.
+/// A server started while a stray test starts its own does not inherit its file.
 #[test]
 fn a_server_started_beside_a_stray_test_inherits_nothing() {
     let stray = thread::spawn(|| stray_bench("beside", &[]));
