@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# A kind cluster with the CNPG operator for the CNPG tests (plan phase 5).
+# A kind cluster with the CNPG operator for the CNPG tests.
 # Usage: kind.sh create NAME | load NAME IMAGE... | delete NAME
 # Local images go into the node's containerd (`pullPolicy: Never`); registry images
 # (operator, operands) are pulled by the node.

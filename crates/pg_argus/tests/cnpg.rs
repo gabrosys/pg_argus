@@ -96,7 +96,6 @@ stringData: {headers: 'x-test=t1'}
             failures.push(format!("{what}: {seen}"));
         }
     };
-    // T1.1
     let preload = kind.psql(pod, "app", "SHOW shared_preload_libraries");
     check(
         "T1.1 shared_preload_libraries",
@@ -130,7 +129,6 @@ stringData: {headers: 'x-test=t1'}
         pids_seen.trim() == "t",
         &pids_seen,
     );
-    // T1.2
     // Design 11.4: CNPG revokes CONNECT from PUBLIC; an administrator grants it to pg_argus.role.
     kind.psql(pod, "app", "GRANT CONNECT ON DATABASE app TO argus_monitor");
     let collector = kind.try_psql(pod, "app", COLLECTOR_SEEN);
@@ -317,7 +315,8 @@ fn prometheus_sum(text: &str, name: &str) -> Option<f64> {
     found
 }
 
-/// Phase 5 T2: T2.1 on every major; T2.2 to T2.4 on 18, in the same cluster.
+/// The resource on every major; the env endpoint, the Collector and a ConfigMap
+/// change on 18, in the same cluster.
 #[test]
 #[ignore = "needs kind and docker"]
 fn exports_from_cnpg() {
@@ -358,7 +357,7 @@ stringData: {headers: 'x-test=t2'}
         ],
     }
     .yaml()
-    // T2.2: CNPG's own export variable, which pg_argus must ignore.
+    // CNPG's own export variable, which pg_argus must ignore.
     .replace(
         "  env:\n",
         &format!(
@@ -385,7 +384,7 @@ stringData: {headers: 'x-test=t2'}
         }
     };
 
-    // T2.1 a_cnpg_instance_exports_with_its_resource
+    // The resource of the export.
     let before = first.count();
     let arrived = wait_for(Duration::from_secs(3), || first.count() > before);
     check(
@@ -422,7 +421,7 @@ stringData: {headers: 'x-test=t2'}
         }
     }
 
-    // T2.2 cnpg_env_endpoints_are_ignored: the second has been the env endpoint since
+    // The env endpoint is ignored: the second has been the env endpoint since
     // the pod started; 3 more export intervals with the first receiving.
     let before = first.count();
     std::thread::sleep(Duration::from_secs(3));
@@ -448,7 +447,7 @@ stringData: {headers: 'x-test=t2'}
     );
 
     if MAJOR == 18 {
-        // T2.4 a_configmap_change_reaches_the_plan
+        // A ConfigMap change reaches the plan.
         let probe = "cnpg_t2_probe_value";
         let seen_before = first
             .received()
@@ -463,7 +462,7 @@ stringData: {headers: 'x-test=t2'}
             "--type",
             "merge",
             "-p",
-            r#"{"data":{"t2.metrics.yaml":"t2_probe:\n  query: SELECT 1 AS value\n  metrics:\n    - value:\n        usage: GAUGE\n        description: T2.4 probe\n"}}"#,
+            r#"{"data":{"t2.metrics.yaml":"t2_probe:\n  query: SELECT 1 AS value\n  metrics:\n    - value:\n        usage: GAUGE\n        description: ConfigMap probe\n"}}"#,
         ]);
         let arrived = wait_for(Duration::from_secs(150), || {
             first
@@ -478,7 +477,7 @@ stringData: {headers: 'x-test=t2'}
             "not arrived",
         );
 
-        // T2.3 an_opentelemetry_collector_accepts_the_export
+        // An OpenTelemetry Collector accepts the export.
         apply_retrying(
             &kind,
             "collector",

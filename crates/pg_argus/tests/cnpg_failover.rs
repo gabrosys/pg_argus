@@ -1,5 +1,5 @@
-//! Failover of a three-instance CNPG cluster (design 13.5, S1, S8; decision C8:
-//! no load, no event conditions). `PG_ARGUS_PACKAGES_DIR` is
+//! Failover of a three-instance CNPG cluster (design 13.5, S1, S8),
+//! without load and without the event conditions. `PG_ARGUS_PACKAGES_DIR` is
 //! `$CARGO_TARGET_DIR/packages` after `tools/package/oci.sh`.
 #![allow(
     clippy::unwrap_used,
@@ -247,7 +247,7 @@ fn primary_only_queries_follow_the_failover() {
         }
     };
 
-    // T4.1 before: every instance exports, only the primary the primary-only metric.
+    // Before: every instance exports, only the primary the primary-only metric.
     let all_export = wait_until(Duration::from_secs(60), || {
         let seen = exports(&receiver);
         instances
@@ -324,7 +324,7 @@ fn primary_only_queries_follow_the_failover() {
         ),
     }
 
-    // T4.2: the old primary comes back as a replica after pg_rewind.
+    // The old primary comes back as a replica after pg_rewind.
     let mut old_log = String::new();
     let rewound = wait_until(REWIND_TIMEOUT.saturating_sub(deleted.elapsed()), || {
         let output = kind.try_kubectl(&["logs", &old, "-c", "postgres"]);
@@ -364,7 +364,7 @@ fn primary_only_queries_follow_the_failover() {
     );
     sleep(3 * PROMOTION_BOUND);
 
-    // T4.1 after: no standby exports the primary-only metric. The old primary's
+    // After: no standby exports the primary-only metric. The old primary's
     // own requests (its pod UID) may still arrive after the delete.
     let wrong: Vec<Export> = exports(&receiver)
         .into_iter()
@@ -376,7 +376,7 @@ fn primary_only_queries_follow_the_failover() {
         format!("{wrong:?}"),
     );
 
-    // T4.2: no crash restart caused by pg_argus; a launcher on every instance.
+    // No crash restart caused by pg_argus; a launcher on every instance.
     for pod in &instances {
         logs.push((format!("{pod} at the end"), kind.log(pod)));
         let launcher = kind.try_psql(

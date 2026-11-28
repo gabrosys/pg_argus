@@ -1,4 +1,4 @@
-//! Series parity with CNPG Monitoring (design 1.1, plan phase 5 T3, rule C3):
+//! Series parity with CNPG Monitoring (design 1.1):
 //! per round, scrape A of CNPG's `/metrics`, the pg_argus points observed after
 //! A, then scrape B. `PG_ARGUS_PACKAGES_DIR` as in `cnpg.rs`.
 //! `PG_ARGUS_PARITY_RECORD=dir` keeps the inputs of every round;
@@ -64,11 +64,11 @@ type Series = BTreeMap<Key, Seen>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tier {
-    /// R3: settings, counts of objects, start times, built-ins.
+    /// Settings, counts of objects, start times, built-ins.
     Exact,
-    /// R4: counters and growing values, A <= pg_argus <= B.
+    /// Counters and growing values, A <= pg_argus <= B.
     Between,
-    /// R5: sizes, lags and ages.
+    /// Sizes, lags and ages.
     Present,
 }
 
@@ -76,7 +76,7 @@ fn label<'a>(labels: &'a [(String, String)], key: &str) -> &'a str {
     labels.iter().find(|(k, _)| k == key).map_or("", |(_, v)| v)
 }
 
-/// C4 with the code names of C5, and C6.
+/// Series that differ by design or by timing (design 1.2).
 fn excluded((name, labels): &Key) -> bool {
     const NAMES: &[&str] = &[
         // Cluster-derived (1.2), the deprecated backup timestamps included.
@@ -93,9 +93,9 @@ fn excluded((name, labels): &Key) -> bool {
         "cnpg_cache_miss",
         "cnpg_last_update_timestamp",
         "cnpg_errors_total",
-        // C6.
+        // The `collector` label values differ from CNPG's.
         "cnpg_collector_collection_errors_total",
-        // Found on the first run (with C6, P54): CNPG counts its scrapes,
+        // CNPG counts its scrapes,
         // pg_argus its planning rounds.
         "cnpg_collector_collections_total",
     ];
@@ -117,7 +117,7 @@ fn excluded((name, labels): &Key) -> bool {
             ))
 }
 
-/// The tier of a gauge, from the C3 rule applied to the default queries, the
+/// The tier of a gauge, from the parity rule applied to the default queries, the
 /// built-ins and the page examples; `None` for a gauge nobody classified.
 fn gauge_tier((name, labels): &Key) -> Option<Tier> {
     use Tier::{Between, Exact, Present};
@@ -229,7 +229,7 @@ fn same(x: f64, y: f64) -> bool {
     x == y || (x.is_nan() && y.is_nan())
 }
 
-/// T3.1 and T3.2 on one round; the failures, one line each.
+/// Series set, types and values on one round; the failures, one line each.
 fn compare(a: &Series, argus: &Series, b: &Series) -> Vec<String> {
     let keep = |s: &Series| -> Series {
         s.iter()
@@ -603,7 +603,7 @@ impl Bench {
         round
     }
 
-    /// T3.1 and T3.2, repeated once after a stats reset in the window.
+    /// The checks of one round, repeated once after a stats reset in the window.
     fn check(&self, label: &str) -> Vec<String> {
         let first = self.round(label);
         let failures = first.failures();
@@ -631,7 +631,7 @@ fn assert_none(failures: &[String]) {
     );
 }
 
-/// T3.1, T3.2.
+/// The default queries.
 #[test]
 #[ignore = "needs kind and docker"]
 fn default_queries_have_the_same_series() {
@@ -651,7 +651,7 @@ const SOME_TABLE: &str = "CREATE TABLE some_table (some_bool boolean);
 INSERT INTO some_table VALUES (true);
 GRANT SELECT ON some_table TO pg_monitor;";
 
-/// T3.3: page/04, then page/05, 06 and 07 corrected (C7), one at a time.
+/// The page examples: page/04, then page/05, 06 and 07 corrected, one at a time.
 #[test]
 #[ignore = "needs kind and docker"]
 fn the_page_examples_have_the_same_series() {
