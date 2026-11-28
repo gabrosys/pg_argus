@@ -44,7 +44,7 @@ Rust 1.99.0 is excluded because on x86_64 it can miscompile `extern "C"` functio
 
 ## 2. Safety requirements
 
-A crash in a pg_argus process restarts every backend of the server, and a pg_argus process that does not exit holds up a shutdown. The requirements below exist to rule that out. Section 13 gives the test for each.
+A crash in a pg_argus process restarts every backend of the server, and a pg_argus process that does not exit holds up a shutdown. The requirements below rule that out. Section 13 gives the test for each.
 
 | ID | Requirement |
 |---|---|

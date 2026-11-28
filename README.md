@@ -4,7 +4,7 @@
 
 A PostgreSQL extension that runs SQL queries on a schedule and pushes their results as OpenTelemetry metrics over OTLP/HTTP. It runs inside the server as background workers, which connect without a password, a `pg_hba.conf` entry or a client connection slot. Query files use the CNPG Monitoring custom-query format, so files written for CloudNativePG work unchanged.
 
-Metrics are built. Events (query rows as log records) and server logs are specified in the [design](docs/design.md) and not built yet.
+pg_argus exports metrics today. Events (query rows as log records) and server logs are specified in the [design](docs/design.md) but not built yet.
 
 ## How it works
 
