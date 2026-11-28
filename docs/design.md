@@ -924,7 +924,7 @@ The harness is a program in the repository, run with `cargo xtask stress --tier 
 - The receiver decodes every request, checks it against the OTLP schema, and can delay, refuse, cut or rate-limit responses. Tier M also runs once against the OpenTelemetry Collector.
 - The runs of tiers S to L contain no hostile tables or queries. A separate hostile run of tier M adds tables under exclusive locks, 10 000-partition tables, values of 100 MB and queries that return a million rows. It uses the default limits, so a query over the 10 000-partition tables is expected to end as `capped`. It has no latency targets; its pass conditions are those of section 13.5.
 
-A run compares the server with and without pg_argus on the same machine, in alternating order, five pairs of five minutes after a warm-up. The harness first runs the server without pg_argus against itself, and reports that difference as the noise. A result within the noise counts as no difference. A run whose noise in TPS exceeds 1 % is repeated at most three times and is then reported as noisy. CI keeps a baseline report per tier and fails on a regression of more than 10 % in any figure of section 13.4. A noisy run fails no nightly job and is reported with its noise. At a phase exit (section 14) every target of section 13.4 must be met by a run that is not noisy, so a noisy run there holds the exit until a repeat on a quiet machine is not noisy.
+A run compares the server with and without pg_argus on the same machine, in alternating order, five pairs of five minutes after a warm-up. The harness first runs the server without pg_argus against itself, and reports that difference as the noise. A result within the noise counts as no difference. A run whose noise in TPS exceeds 1 % is repeated at most three times and is then reported as noisy. CI keeps a baseline report per tier and fails on a regression of more than 10 % in any figure of section 13.4. A noisy run fails no nightly job and is reported with its noise. At a phase exit (sections 14 and 14 bis) every target of section 13.4 must be met by a run that is not noisy, so a noisy run there holds the exit until a repeat on a quiet machine is not noisy.
 
 ### 13.4 Performance targets
 
@@ -976,7 +976,7 @@ Each fault below is injected for two minutes while tier M runs, and five minutes
 | System clock moved forward and back by an hour | 2 | no | No crash; schedules and counters recover within two intervals; events are repeated, and only the two bounds of section 7.3 may delay or skip rows |
 | Log rotation every second, and `log_truncate_on_rotation` | 4 | yes | Only records that PostgreSQL truncated unread are lost, and they are counted |
 
-The phase is the first phase of section 14 that builds what the fault acts on. The faults of phase 2 are the metric faults named in the exit criteria of phases 2 and 6, and a pass condition about events or server logs applies from phase 3 or 4. The pull-request draw picks only among the faults marked for it whose phase is built. The others need a standby, a CNPG cluster, a memory cgroup or a change of the system clock, or last an hour, and run every night.
+The phase is the first phase of section 14 that builds what the fault acts on. The faults of phase 2 are the metric faults named for phases 2 and 6 in section 14 bis, and a pass condition about events or server logs applies from phase 3 or 4. The pull-request draw picks only among the faults marked for it whose phase is built. The others need a standby, a CNPG cluster, a memory cgroup or a change of the system clock, or last an hour, and run every night.
 
 Delivery is checked record by record. Metrics are checked for gaps (a series whose winner stopped during an export may be missing from that one, section 6.3), for decreasing counters without a new start time, and for series that should have disappeared.
 
@@ -995,13 +995,29 @@ Paired comparisons run on a dedicated machine; shared runners are used for funct
 |---|---|---|
 | 0. Prototype (thrown away) | The questions of section 15 | Done 2026-11-24; every item answered with a measurement or a test |
 | 1. Core crate | Pull-request and release pipelines; parser, definitions, conversion, snapshot, OTLP encoding, HTTP client, pattern matcher | Unit, fuzz and conformance tests pass in the pipeline |
-| 2. Metrics in PostgreSQL 18 and 19 | Launcher, collectors, metrics exporter, built-ins, self-metrics, `argus.status()`; deb, rpm and OCI extension image built and published on release | Every package installs and loads on 18 and 19, amd64 and arm64; integration and end-to-end tests; S1 to S8 targets met; tiers S and M of section 13.4 and the metric faults of section 13.5 pass; tier L and the 24-hour soak are not run in this phase |
+| 2. Metrics in PostgreSQL 18 and 19 | Launcher, collectors, metrics exporter, built-ins, self-metrics, `argus.status()`; deb, rpm and OCI extension image | Every package installs and loads on 18 and 19, amd64; integration and end-to-end tests, which check S1 to S8 without load |
 | 3. Events | Logs exporter, event files, both modes, cursor store | Integration tests for windows, caps and crash between export and cursor write; event load and faults of sections 13.4 and 13.5 pass |
 | 4. Server logs | `jsonlog` reading in the logs exporter | End-to-end test on a self-managed server; rotation and restart tests; server log load and faults of sections 13.4 and 13.5 pass |
-| 5. CNPG | CNPG example and verification of the OCI extension image | CNPG end-to-end test; series parity with the target CNPG Monitoring page, and the failover fault of section 13.5 pass |
-| 6. PostgreSQL 16 and 17 | Build matrix, `LOGIN` role on 16, `pg_stat_wal` columns of 16 and 17 | Phase 2 tests on 16 and 17, stress tiers S and M and metric faults included |
+| 5. CNPG | CNPG example and verification of the OCI extension image | CNPG end-to-end test on kind; series parity with the target CNPG Monitoring page; the failover fault of section 13.5 without load passes |
+| 6. PostgreSQL 16 and 17 | Build matrix, `LOGIN` role on 16, `pg_stat_wal` columns of 16 and 17 | Phase 2 tests on 16 and 17 |
+
+Section 14 bis lists the exit criteria of phases 2, 5 and 6 that need more than a development machine.
 
 The order of the phases is 1, 2, 5, 6, 3, 4. Phases 3 and 4 run their tests on PostgreSQL 16 to 19, and phase 4 also checks the log shape on CNPG. Tier XL and the 7-day soak run once, after phase 4 and before the first full release.
+
+## 14 bis. Checks run later
+
+These exit criteria of phases 2, 5 and 6 need an arm64 runner, the release pipeline, CI or the dedicated machine of section 13.5. A phase is complete when its row in section 14 and its rows here pass.
+
+| Check | Phase | Runs on |
+|---|---|---|
+| Every package installs and loads on 18 and 19, arm64 | 2 | CI, arm64 runner |
+| The deb, rpm and OCI extension image are published on release | 2 | Release pipeline |
+| S1 to S8 targets met under load, S6 included | 2 | Dedicated machine |
+| Tiers S and M of section 13.4 and the metric faults of section 13.5 pass; tier L and the 24-hour soak are not run in this phase | 2 | CI and the dedicated machine, as section 13.5 assigns them |
+| The CNPG end-to-end test runs in CI (section 13.1) | 5 | CI |
+| The failover fault of section 13.5 under tier M load, with its event conditions | 5 | Dedicated machine, after phase 3 |
+| Stress tiers S and M and the metric faults on 16 and 17 | 6 | CI and the dedicated machine |
 
 ## 15. Prototype results
 
