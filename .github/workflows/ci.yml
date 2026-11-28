@@ -544,12 +544,15 @@ jobs:
           # 19 of amd64 is built with liburing. The other servers have no
           # io_uring, so the test of the io_uring descriptors, which fails
           # without PG_ARGUS_IO_URING, is skipped for them by name.
-          skip=()
+          # The package tests need the packages of tools/package in
+          # PG_ARGUS_PACKAGES_DIR, which this job does not build.
+          skip=(--skip the_deb_installs_and_loads --skip the_rpm_installs_and_loads
+            --skip the_oci_image_has_the_layout)
           if [[ $MAJOR == 19 && $ARCH == amd64 ]]; then
             export PG_ARGUS_IO_URING=1
           else
             unset PG_ARGUS_IO_URING
-            skip=(--skip with_io_uring_the_child_gets_only_its_own_descriptors)
+            skip+=(--skip with_io_uring_the_child_gets_only_its_own_descriptors)
           fi
           # The debug profile runs every test, with the debug assertions; the
           # release profile the load of the library, its allocator and the
