@@ -4,6 +4,8 @@
 
 A PostgreSQL extension that runs SQL queries on a schedule and pushes their results as OpenTelemetry metrics over OTLP/HTTP. It runs inside the server as background workers, which connect without a password, a `pg_hba.conf` entry or a client connection slot. Query files use the CNPG Monitoring custom-query format, so files written for CloudNativePG work unchanged.
 
+Metrics are built. Events (query rows as log records) and server logs are specified in the [design](docs/design.md) and not built yet.
+
 ## How it works
 
 ```
@@ -11,15 +13,15 @@ query files --> launcher --> collectors (one database each) --> launcher --> met
 ```
 
 - The launcher reads the query files, plans which query runs in which database, and starts a collector per database when its queries are due.
-- A collector connects to one database as `pg_argus.role`, runs its queries in read-only transactions with a statement timeout and a lock timeout, streams the rows back to the launcher, and exits.
+- A collector connects to one database as `pg_argus.role`, runs its queries in read-only transactions with a statement timeout and a lock timeout, converts the rows to samples, sends them to the launcher, and exits.
 - The launcher keeps the latest series in shared memory and builds the OTLP requests. It does no network I/O.
 - The metrics exporter sends the requests. A slow or unreachable endpoint never delays the queries.
-- Built-in metrics (server up, version, WAL, archive status, large objects) and self-metrics (`argus_self_*`) are exported with the query metrics. `argus.status()` shows the state of the workers.
+- Built-in metrics (collector up, PostgreSQL version, WAL, archive status, large objects, sync replicas) and self-metrics (`argus_self_*`) are exported with the query metrics. `argus.status()` shows the state of the workers.
 
 ## Compatibility
 
 - PostgreSQL 18 and 19.
-- Linux, amd64.
+- Linux, amd64 (arm64 is planned).
 - CloudNativePG 1.31 (tested with 1.31.0-rc1) as an image-volume extension, which needs PostgreSQL 18 or later.
 
 ## Install
