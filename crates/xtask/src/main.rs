@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use xtask::report::Arm;
 use xtask::stress::{self, FaultSelection, Options};
 use xtask::tier::TierName;
 
@@ -35,6 +36,10 @@ enum Command {
         /// Build the environment, check that pg_argus exports, report and stop the server.
         #[arg(long)]
         setup_only: bool,
+        /// Build the environment, run one load of the tier's pair length in
+        /// this arm, without warm-up, and check its TPS and failures.
+        #[arg(long, value_enum, value_name = "ARM", conflicts_with = "setup_only")]
+        load_only: Option<Arm>,
     },
 }
 
@@ -45,6 +50,7 @@ fn main() -> ExitCode {
         seed,
         faults,
         setup_only,
+        load_only,
     } = Cli::parse().command;
     let options = Options {
         tier,
@@ -52,6 +58,7 @@ fn main() -> ExitCode {
         seed,
         faults,
         setup_only,
+        load_only,
     };
     match stress::run(&options) {
         Ok(()) => ExitCode::SUCCESS,

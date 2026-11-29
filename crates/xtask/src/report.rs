@@ -54,7 +54,7 @@ pub struct Machine {
 }
 
 /// An arm of a pair.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum Arm {
     /// `shared_preload_libraries` does not name pg_argus.

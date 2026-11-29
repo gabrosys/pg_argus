@@ -28,7 +28,7 @@ pub fn max_connections(tier: &Tier) -> u32 {
 
 /// The clients that reconnect for every transaction, rounded up; 0 for a
 /// share with denominator 0, which `Tier::load` refuses.
-fn reconnecting(clients: u32, share: Share) -> u32 {
+pub(crate) fn reconnecting(clients: u32, share: Share) -> u32 {
     if share.denominator == 0 {
         return 0;
     }

@@ -6,6 +6,7 @@ use std::str::FromStr;
 use std::time::Instant;
 
 use crate::env::{EnvError, Environment};
+use crate::load::{self, LoadError, LoadResult};
 use crate::report::Arm;
 use crate::tier::{self, Tier, TierError, TierName};
 
@@ -56,6 +57,9 @@ pub struct Options {
     pub faults: FaultSelection,
     /// Build the environment, check that pg_argus exports, and stop.
     pub setup_only: bool,
+    /// Build the environment, run one load of the tier's pair length in this
+    /// arm, check its figures, and stop.
+    pub load_only: Option<Arm>,
 }
 
 /// A run that cannot go on.
@@ -67,6 +71,8 @@ pub enum StressError {
     Tier(TierError),
     /// The environment cannot be built or used.
     Env(EnvError),
+    /// The load cannot be run or read.
+    Load(LoadError),
     /// The part of the run named is not built yet.
     NotBuilt(&'static str),
 }
@@ -77,6 +83,7 @@ impl fmt::Display for StressError {
             Self::Root => f.write_str("the workspace root is not found"),
             Self::Tier(err) => write!(f, "tier: {err}"),
             Self::Env(err) => write!(f, "environment: {err}"),
+            Self::Load(err) => write!(f, "load: {err}"),
             Self::NotBuilt(what) => write!(f, "{what} is not built yet"),
         }
     }
@@ -87,6 +94,7 @@ impl std::error::Error for StressError {
         match self {
             Self::Tier(err) => Some(err),
             Self::Env(err) => Some(err),
+            Self::Load(err) => Some(err),
             Self::Root | Self::NotBuilt(_) => None,
         }
     }
@@ -106,6 +114,9 @@ pub fn run(options: &Options) -> Result<(), StressError> {
     if options.setup_only {
         return setup_only(env, &tier, &options.data_dir).map_err(StressError::Env);
     }
+    if let Some(arm) = options.load_only {
+        return load_only(env, &tier, arm, seed, &options.data_dir);
+    }
     // The steps of a run, in order:
     // 1. environment: the package, the server in `options.data_dir`, the
     //    databases and tables of `tier`, the query file, the receiver;
@@ -117,7 +128,89 @@ pub fn run(options: &Options) -> Result<(), StressError> {
     // 5. faults: `options.faults`, drawn from `seed`;
     // 6. the report, `report::Report::write`.
     drop(env);
-    Err(StressError::NotBuilt("the load driver"))
+    Err(StressError::NotBuilt("the measurements"))
+}
+
+/// Runs the load of `tier` at its rate for `seconds` in the arm that `env`
+/// runs, seeded from `seed`, with its logs in `run_dir`, which is created.
+pub fn load_phase(
+    env: &Environment,
+    tier: &Tier,
+    seed: u64,
+    run_dir: &Path,
+    seconds: u32,
+) -> Result<LoadResult, StressError> {
+    let hot_count = usize::try_from(tier.hot_databases).unwrap_or(usize::MAX);
+    let hot = env.databases().get(..hot_count).ok_or_else(|| {
+        StressError::Env(EnvError::Check(format!(
+            "{} hot databases of {}",
+            tier.hot_databases,
+            env.databases().len()
+        )))
+    })?;
+    let processes = load::split(
+        hot,
+        tier.clients,
+        tier.reconnecting_share,
+        Some(tier.rate_tps),
+        seed,
+    );
+    std::fs::create_dir_all(run_dir)
+        .map_err(|err| StressError::Load(LoadError::Io(run_dir.to_owned(), err)))?;
+    for process in &processes {
+        let args: Vec<String> = process
+            .args(run_dir, seconds)
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        println!("pgbench {}", args.join(" "));
+    }
+    load::run(env.server(), &processes, run_dir, seconds).map_err(StressError::Load)
+}
+
+/// Runs one load of `tier.pair_length_s` in `arm`, without warm-up, prints
+/// its figures and checks that its TPS reaches [`load::RATE_TOLERANCE`] of
+/// the rate with no failed transaction; stops the server.
+fn load_only(
+    mut env: Environment,
+    tier: &Tier,
+    arm: Arm,
+    seed: u64,
+    data_dir: &Path,
+) -> Result<(), StressError> {
+    if env.arm() != Some(arm) {
+        if env.arm().is_some() {
+            env.stop().map_err(StressError::Env)?;
+        }
+        env.start(arm).map_err(StressError::Env)?;
+    }
+    let arm_name = match arm {
+        Arm::Without => "without",
+        Arm::With => "with",
+    };
+    let run_dir = data_dir.join("stress").join(format!("load-{arm_name}"));
+    let result = load_phase(&env, tier, seed, &run_dir, tier.pair_length_s)?;
+    env.stop().map_err(StressError::Env)?;
+    let floor = load::RATE_TOLERANCE * f64::from(tier.rate_tps);
+    println!(
+        "load {arm_name} pg_argus, {} s at -R {}: {} transactions, {:.2} TPS (floor {floor:.2}), {} failed ({} aborted clients), p99 latency {}",
+        result.seconds,
+        tier.rate_tps,
+        result.transactions,
+        result.tps,
+        result.failed,
+        result.aborted_clients,
+        result
+            .p99_latency_s
+            .map_or_else(|| "none".to_owned(), |s| format!("{:.3} ms", s * 1e3))
+    );
+    if result.failed > 0 || result.tps < floor {
+        return Err(StressError::Env(EnvError::Check(format!(
+            "load {arm_name} pg_argus: {:.2} TPS against a floor of {floor:.2}, {} failed",
+            result.tps, result.failed
+        ))));
+    }
+    Ok(())
 }
 
 /// Checks the environment that `build` left running without pg_argus, then
