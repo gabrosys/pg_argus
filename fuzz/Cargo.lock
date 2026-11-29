@@ -36,6 +36,7 @@ dependencies = [
  "rustls-native-certs",
  "sha2",
  "ureq",
+ "zeroize",
 ]
 
 [[package]]
