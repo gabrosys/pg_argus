@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
+pub mod env;
 pub mod report;
 pub mod stress;
 pub mod tier;

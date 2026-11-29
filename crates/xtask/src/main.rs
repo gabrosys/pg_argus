@@ -32,6 +32,9 @@ enum Command {
         /// Faults to inject: none, pr (those marked for pull requests), all, or NAME,...
         #[arg(long, default_value = "none")]
         faults: FaultSelection,
+        /// Build the environment, check that pg_argus exports, report and stop the server.
+        #[arg(long)]
+        setup_only: bool,
     },
 }
 
@@ -41,12 +44,14 @@ fn main() -> ExitCode {
         data_dir,
         seed,
         faults,
+        setup_only,
     } = Cli::parse().command;
     let options = Options {
         tier,
         data_dir,
         seed,
         faults,
+        setup_only,
     };
     match stress::run(&options) {
         Ok(()) => ExitCode::SUCCESS,

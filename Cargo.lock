@@ -1712,8 +1712,10 @@ dependencies = [
 name = "xtask"
 version = "0.0.0"
 dependencies = [
+ "argus-core",
  "clap",
  "fastrand",
+ "otlp-receiver",
  "regex-lite",
  "serde",
  "serde_json",
