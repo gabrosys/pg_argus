@@ -1765,3 +1765,57 @@ fn the_lookup_passes_res_options_and_keeps_its_cap() {
     assert_eq!(endpoint.requests.load(Ordering::SeqCst), 5);
     bench.server.assert_no_crash_restart();
 }
+
+const EXPORT_LAUNCHER: &str = "pg_argus test export launcher";
+
+/// Design 10.1: a request whose sender cannot be set up, here for a CA file
+/// without PEM, is dropped with its points. The test export launcher sends one
+/// request of 5 gauges per export.
+#[test]
+fn setup_failure_drops_points() {
+    let ca = harness::new_directory().join("ca.txt");
+    fs::write(&ca, "not a certificate\n").unwrap();
+    let server = Server::start(&Options {
+        conf: vec![
+            "pg_argus.test_exporter = on".to_owned(),
+            "pg_argus.otlp_metrics_endpoint = 'https://127.0.0.1:9/v1/metrics'".to_owned(),
+            format!("pg_argus.otlp_ca_file = '{}'", ca.display()),
+            "pg_argus.export_interval = '5s'".to_owned(),
+        ],
+        ..Options::default()
+    });
+    let functions = "
+CREATE FUNCTION export_series(bigint) RETURNS bool LANGUAGE c STRICT
+    AS 'pg_argus', 'pg_argus_test_export_series_wrapper';
+CREATE FUNCTION export_state() RETURNS text LANGUAGE c STRICT
+    AS 'pg_argus', 'pg_argus_test_export_state_wrapper';
+SELECT export_series(5);
+";
+    server
+        .psql(&format!("{}{functions}", harness::HANDOFF_SQL))
+        .expect("create the functions");
+    harness::start_test_launcher(
+        &server,
+        EXPORT_LAUNCHER,
+        || Ok(harness::handoff_state(&server)?.pid("launcher_pid")),
+        || {
+            let started = server.psql(&format!(
+                "SELECT start_handoff('pg_argus_test_export_launcher_main', '{EXPORT_LAUNCHER}', 0)"
+            ));
+            assert_eq!(started.as_deref(), Ok("t"));
+        },
+    );
+    let s = harness::wait_state(
+        "one export failed",
+        || Ok(State::parse(&server.psql("SELECT export_state()")?)),
+        |s: &State| s.n("error") >= 1,
+    );
+    assert_eq!(
+        (s.n("error"), s.n("undelivered"), s.n("not_exported")),
+        (1, 5, 5),
+        "{s:?}"
+    );
+    let log = server.log();
+    assert!(log.contains("could not set up the client"), "{log}");
+    server.assert_no_crash_restart();
+}

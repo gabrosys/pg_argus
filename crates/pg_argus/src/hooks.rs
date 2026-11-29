@@ -101,7 +101,7 @@ pub(crate) mod launcher {
 
 pub(crate) mod export {
     #[inline]
-    pub(crate) fn offer_refused(_id: u64) -> bool {
+    pub(crate) fn offer_refused(_id: u64, _body: &[u8]) -> bool {
         false
     }
 }

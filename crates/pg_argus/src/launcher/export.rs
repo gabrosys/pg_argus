@@ -223,7 +223,7 @@ impl ExportState {
             let segment = Created::new(key, &request.body, points);
             match segment {
                 Some(segment)
-                    if !crate::hooks::export::offer_refused(key.id)
+                    if !crate::hooks::export::offer_refused(key.id, &request.body)
                         && shmem::offer(Exporter::Metrics, key, segment.handle(), deadline) =>
                 {
                     current.requests = current.requests.saturating_add(1);
@@ -241,6 +241,10 @@ impl ExportState {
                         .saturating_add(points);
                     if first {
                         self.counts.skipped = self.counts.skipped.saturating_add(1);
+                        // The next export starts after this request, so that
+                        // one that always fails keeps no other series from
+                        // being sent (design section 9.3).
+                        self.resume = current.cursor.position();
                         self.current = None;
                     } else {
                         self.counts.dropped_points =

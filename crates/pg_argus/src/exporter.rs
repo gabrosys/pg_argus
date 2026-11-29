@@ -446,7 +446,9 @@ impl Worker {
                 Ok(sender) => sender,
                 Err(why) => {
                     write(condition.failed("setup", why));
-                    totals.leave(todo.iter().map(|(_, n)| *n).sum());
+                    // Dropped with the request, as for a headers file that
+                    // cannot be used (design section 10.1).
+                    totals.drop_unsent(todo.iter().map(|(_, n)| *n).sum());
                     break;
                 }
             };

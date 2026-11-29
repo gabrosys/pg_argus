@@ -40,6 +40,8 @@ CREATE FUNCTION exporter_set(text, bigint) RETURNS bool LANGUAGE c STRICT
     AS 'pg_argus', 'pg_argus_test_exporter_set_wrapper';
 CREATE FUNCTION export_refuse_offer(bigint) RETURNS bool LANGUAGE c STRICT
     AS 'pg_argus', 'pg_argus_test_export_refuse_offer_wrapper';
+CREATE FUNCTION export_refuse_series(bigint) RETURNS bool LANGUAGE c STRICT
+    AS 'pg_argus', 'pg_argus_test_export_refuse_series_wrapper';
 ";
 
 const EXPORTED: &str = "otel.sdk.exporter.metric_data_point.exported";
@@ -300,6 +302,37 @@ fn a_failed_offer_resumes_at_the_unsent_request() {
         Some("000010"),
         "the next export starts with the 11th point: {next:?}"
     );
+    server.assert_no_crash_restart();
+}
+
+/// Design 9.3: the request that holds the first series is never handed over;
+/// the next export starts after it, and the other series reach the endpoint.
+#[test]
+fn refused_first_offer_moves_on() {
+    let receiver = Receiver::start(|_, _| Reply::Status(200));
+    // Five requests of 10 points per export; the first one is refused at
+    // every offer.
+    let server = start(
+        &receiver,
+        50,
+        &[
+            "pg_argus.export_interval = '2s'",
+            "pg_argus.otlp_max_points_per_request = 10",
+        ],
+        "SELECT export_refuse_series(0)",
+    );
+    wait_received(&receiver, "the four other requests", |r| r.len() >= 4);
+    let s = state(&server).unwrap();
+    assert!(s.n("skipped") >= 1, "the refused first request: {s:?}");
+    let first = labels(&receiver, 0);
+    assert_eq!(
+        first.first().map(String::as_str),
+        Some("000010"),
+        "the next export starts after the refused request: {first:?}"
+    );
+    let sent: Vec<String> = (0..4).flat_map(|i| labels(&receiver, i)).collect();
+    let expected: Vec<String> = (10..50).map(|i| format!("{i:06}")).collect();
+    assert_eq!(sent, expected, "{s:?}");
     server.assert_no_crash_restart();
 }
 
