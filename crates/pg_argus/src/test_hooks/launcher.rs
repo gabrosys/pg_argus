@@ -74,6 +74,7 @@ pub(crate) struct Control {
     encoded: AtomicU64,
     fail_run_segments: AtomicU64,
     fail_request_segments: AtomicU64,
+    hold_reads: AtomicBool,
 }
 
 // SAFETY: atomics only, which work across processes that map the same memory.
@@ -468,15 +469,24 @@ thread_local! {
     static OBSERVED: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     /// The decoded results that the launcher holds now, and the most at once.
     static HELD: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+    /// Every result decoded.
+    static DECODED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// A result decoded from a collector's queue.
 pub(crate) fn result_decoded() {
+    DECODED.with(|d| d.set(d.get().saturating_add(1)));
     HELD.with(|h| {
         let (now, most) = h.get();
         let now = now.saturating_add(1);
         h.set((now, most.max(now)));
     });
+}
+
+/// While `hold_reads` is set, the launcher reads no queue, so that a test has
+/// messages wait in several queues at once.
+pub(crate) fn reads_queues() -> bool {
+    !control().hold_reads.load(SeqCst)
 }
 
 /// A decoded result applied to the snapshot or discarded.
@@ -537,6 +547,7 @@ pub(crate) fn observe(launcher: &Launcher) {
         c.started, c.no_slot, c.failed, c.deadline_connect, c.deadline_run, c.exits
     );
     let _ = writeln!(text, "held most={}", HELD.with(|h| h.get().1));
+    let _ = writeln!(text, "decoded {}", DECODED.with(std::cell::Cell::get));
     let changed = OBSERVED.with(|o| {
         let mut o = o.borrow_mut();
         let changed = *o != text;
@@ -618,6 +629,7 @@ fn pg_argus_test_launcher_set(name: &str, value: i64) -> bool {
         "die" => c.die.store(u32::try_from(value).unwrap_or(0), SeqCst),
         "fail_run_segment" => c.fail_run_segments.store(value, SeqCst),
         "fail_request_segment" => c.fail_request_segments.store(value, SeqCst),
+        "hold_reads" => c.hold_reads.store(value != 0, SeqCst),
         "gap_reset" => {
             c.gap_reset.fetch_add(1, SeqCst);
         }

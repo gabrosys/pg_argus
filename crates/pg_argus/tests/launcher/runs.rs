@@ -398,3 +398,64 @@ fn the_launcher_holds_one_result_at_a_time() {
     assert_eq!(most(&text), 1, "{text}");
     server.assert_no_crash_restart();
 }
+
+/// Design 6.9: while one collector's result waits for its end marker, no other
+/// queue is read, also when other queues hold results.
+#[test]
+fn a_result_waiting_for_its_end_stops_the_other_queues() {
+    let dir = query_dir();
+    let cluster = cluster(
+        false,
+        &dir,
+        &[
+            "pg_argus.max_collectors = 2",
+            "pg_argus.collector_run_budget = '60s'",
+        ],
+    );
+    let server = &cluster.primary;
+    sql(server, "CREATE DATABASE two_db");
+    let databases = ["postgres", "two_db"];
+    let beside = |what: &str, database: &str| {
+        server
+            .data()
+            .join(format!("../pg_argus_test_{what}_{database}"))
+    };
+    for database in databases {
+        fs::write(beside("hold_end", database), "").unwrap();
+    }
+    set(server, "hold_reads", 1);
+    write(
+        &dir.join("a.yaml"),
+        "q:\n  query: \"SELECT current_database() AS d, 1 AS v\"\n  target_databases: ['postgres', 'two_db']\n  metrics:\n    - d: {usage: LABEL}\n    - v: {usage: GAUGE}\n",
+    );
+    wait_until_within(
+        Duration::from_secs(30),
+        "both results in their queues",
+        || databases.iter().all(|d| beside("at_end", d).exists()),
+    );
+    set(server, "hold_reads", 0);
+    let decoded = |t: &str| -> u64 {
+        t.lines()
+            .find_map(|l| l.strip_prefix("decoded "))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0)
+    };
+    let most = |t: &str| -> u32 {
+        t.lines()
+            .find_map(|l| l.strip_prefix("held most="))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0)
+    };
+    // Both results wait in their queues: one read decodes both, or one.
+    let text = wait_observed(server, "a decoded result", |t| decoded(t) >= 1);
+    assert_eq!((decoded(&text), most(&text)), (1, 1), "{text}");
+    for database in databases {
+        fs::remove_file(beside("hold_end", database)).unwrap();
+    }
+    let text = wait_observed(server, "both outcomes", |t| {
+        databases.iter().all(|d| outcome(t, "q", d) == Some("ok"))
+    });
+    assert!(decoded(&text) >= 2, "{text}");
+    assert_eq!(most(&text), 1, "{text}");
+    server.assert_no_crash_restart();
+}

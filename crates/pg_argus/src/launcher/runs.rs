@@ -157,12 +157,16 @@ impl Runs {
     /// so that one result at a time is in the launcher's memory (design
     /// section 6.9).
     pub(crate) fn next(&mut self) -> Option<Event> {
+        if !crate::hooks::launcher::reads_queues() {
+            return None;
+        }
         let holding = self.active.iter().position(|a| a.run.holds());
         let mut i = holding.unwrap_or(0);
         loop {
             let a = self.active.get_mut(i)?;
             match a.run.poll() {
-                Poll::Pending if holding.is_some() => return None,
+                // Also when this poll decoded the result that waits.
+                Poll::Pending if holding.is_some() || a.run.holds() => return None,
                 Poll::Pending => i = i.saturating_add(1),
                 Poll::Result(result) => {
                     let job = usize::try_from(result.job)

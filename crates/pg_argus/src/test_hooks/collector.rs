@@ -767,6 +767,21 @@ pub(crate) fn before_attach() {
     }
 }
 
+/// Holds each end marker while `../pg_argus_test_hold_end_<database>` exists
+/// beside the data directory, and writes `../pg_argus_test_at_end_<database>`
+/// first, so that a test knows that the result is in the queue without its end.
+pub(crate) fn before_end(database: &str) {
+    let gate = format!("../pg_argus_test_hold_end_{database}");
+    if !std::path::Path::new(&gate).exists() {
+        return;
+    }
+    let _ = std::fs::write(format!("../pg_argus_test_at_end_{database}"), b"");
+    while std::path::Path::new(&gate).exists() {
+        latch_wait(Some(Duration::from_millis(10)), pg_sys::PG_WAIT_EXTENSION);
+        pgrx::check_for_interrupts();
+    }
+}
+
 pub(crate) fn label_rejected_raw() {
     log!("pg_argus test: label rejected before detoast");
 }

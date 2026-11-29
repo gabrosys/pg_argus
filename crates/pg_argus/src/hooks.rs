@@ -76,6 +76,10 @@ pub(crate) mod launcher {
     #[inline]
     pub(crate) fn result_released() {}
     #[inline]
+    pub(crate) fn reads_queues() -> bool {
+        true
+    }
+    #[inline]
     pub(crate) fn observe(_launcher: &Launcher) {}
     #[inline]
     pub(crate) fn on_wake() {}
@@ -166,6 +170,8 @@ pub(crate) mod collector {
     pub(crate) fn before_attach() {}
     #[inline]
     pub(crate) fn label_rejected_raw() {}
+    #[inline]
+    pub(crate) fn before_end(_database: &str) {}
 }
 
 pub(crate) mod handoff {
