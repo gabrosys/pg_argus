@@ -19,19 +19,20 @@ usage() {
 # `kind load docker-image` first; the archive route when the docker image store
 # hands kind an image it cannot import.
 load() {
-    local name=$1 image
+    local name=$1 image tmp=
+    trap '[[ -z $tmp ]] || rm -rf "$tmp"' EXIT
     shift
     for image in "$@"; do
         docker image inspect "$image" >/dev/null 2>&1 || docker pull --quiet "$image" >/dev/null
         if kind load docker-image --name "$name" "$image" >/dev/null 2>&1; then
             echo "loaded $image with kind load docker-image" >&2
         else
-            local tar
-            tar=$(mktemp --suffix=.tar)
-            docker save --platform linux/amd64 -o "$tar" "$image"
-            kind load image-archive --name "$name" "$tar" >/dev/null
+            tmp=$(mktemp -d "${TMPDIR:-/tmp}/kind-load.XXXXXXXXXX")
+            docker save --platform linux/amd64 -o "$tmp/image.tar" "$image"
+            kind load image-archive --name "$name" "$tmp/image.tar" >/dev/null
             echo "loaded $image with kind load image-archive" >&2
-            rm -f "$tar"
+            rm -rf "$tmp"
+            tmp=
         fi
     done
 }
@@ -42,6 +43,10 @@ shift 2
 case $command in
 create)
     cnpg_repo=${CNPG_REPO:?CNPG_REPO must name a cloudnative-pg checkout}
+    git -C "$cnpg_repo" cat-file -e "$cnpg_commit^{commit}" 2>/dev/null ||
+        { echo "kind.sh: commit $cnpg_commit is not in $cnpg_repo; fetch it there first" >&2; exit 1; }
+    git -C "$cnpg_repo" cat-file -e "$cnpg_commit:$cnpg_manifest" 2>/dev/null ||
+        { echo "kind.sh: $cnpg_manifest is not in commit $cnpg_commit of $cnpg_repo" >&2; exit 1; }
     kind create cluster --name "$name" --image "$node_image" --wait 120s >&2
     # A fresh control plane can answer "etcdserver: request timed out"; apply is idempotent.
     for attempt in 1 2 3; do

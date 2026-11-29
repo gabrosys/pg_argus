@@ -69,7 +69,7 @@ fetch() {
         git -C "$new" remote add origin "$url"
         git -C "$new" fetch --quiet --depth=1 --filter=blob:none origin "$commit"
         git -C "$new" checkout --quiet --detach FETCH_HEAD
-        mv -T -- "$new" "$dir"
+        mv -- "$new" "$dir"
     fi
     # The directory itself, not a repository around it.
     [[ $(git -C "$dir" rev-parse --show-toplevel) == "$dir" ]] ||

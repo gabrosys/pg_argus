@@ -5,6 +5,9 @@
 # Usage: oci.sh MAJOR OPERAND_IMAGE
 # Output: image pg_argus:<version>-pg<major>, saved as
 # $CARGO_TARGET_DIR/packages/pg_argus-<version>-pg<major>.tar.
+# PG_ARGUS_TAG_SUFFIX, when set, is appended to the tag and to the tar name
+# (pg_argus:<version>-pg<major><suffix>), so a parallel or experimental build
+# does not retag the image other runs use. Unset, the names are as above.
 set -eu
 major=${1:?usage: oci.sh MAJOR OPERAND_IMAGE}
 operand=${2:?usage: oci.sh MAJOR OPERAND_IMAGE}
@@ -21,6 +24,7 @@ rm -rf "$stage"
 mkdir -p "$stage/lib" "$stage/share/extension"
 cp "$tree/lib/postgresql/$major/lib/pg_argus.so" "$stage/lib/"
 cp "$tree/share/postgresql/$major/extension/"pg_argus* "$stage/share/extension/"
-tag=pg_argus:$version-pg$major
+suffix=${PG_ARGUS_TAG_SUFFIX:-}
+tag=pg_argus:$version-pg$major$suffix
 docker build --quiet --target oci -t "$tag" -f "$here/Dockerfile" "$stage" >/dev/null
-docker save -o "$out/pg_argus-$version-pg$major.tar" "$tag"
+docker save -o "$out/pg_argus-$version-pg$major$suffix.tar" "$tag"

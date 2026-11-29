@@ -1,4 +1,13 @@
 //! Worker functions and fault injection of the server tests.
+//!
+//! Notes for the end-to-end tests:
+//!
+//! - In a test-hooks build the real exporter registers only when
+//!   `pg_argus.test_exporter = on`, so an end-to-end test must set it.
+//! - A debug build cannot export 50 000 series within a 1 s interval (the
+//!   exports are cut), so that test runs in release only.
+//! - The `observe` hook of the launcher keeps a text copy of the whole snapshot
+//!   and rewrites a file on every change, which is costly for a large snapshot.
 #![expect(
     unsafe_code,
     reason = "exported worker functions and GUC hooks of the tests"
