@@ -361,3 +361,45 @@ fn left_out_is_reported_when_it_starts_and_clears() {
     let changes = reported.update(t.reload(&fixed, &options).disabled);
     assert_eq!((changes.started, changes.cleared), (vec![], vec![disabled]));
 }
+
+/// Design 4.1 and 6.7: time with `pg_argus.enabled = off` is no wait for a slot.
+#[test]
+fn disabled_time_is_no_slot_wait() {
+    let t = Mono::from_nanos(0);
+    let interval = Duration::from_secs(30);
+    let mut schedule = Schedule::new(1);
+    schedule.set_plan(&[job("a", "d1", 30_000), job("j", "d2", 30_000)], t);
+    schedule.run_once(["a"], t);
+    let first = schedule.poll(t);
+    assert_eq!(first.started.len(), 1, "{first:?}");
+    schedule.run_once(["j"], t);
+    let queued = schedule.poll(t);
+    assert!(queued.started.is_empty(), "{queued:?}");
+    assert!(queued.skipped.is_empty(), "{queued:?}");
+
+    schedule.pause(t);
+    let back = t.saturating_add(interval * 2);
+    schedule.resume(back);
+    let resumed = schedule.poll(back);
+    assert!(
+        !resumed
+            .skipped
+            .iter()
+            .any(|s| s.query == "j" && s.reason == SkipReason::NoSlot),
+        "{resumed:?}"
+    );
+    assert!(resumed.started.is_empty(), "{resumed:?}");
+
+    schedule.finished(first.started[0].id, back);
+    let freed = schedule.poll(back);
+    assert_eq!(freed.started.len(), 1, "{freed:?}");
+    assert_eq!(freed.started[0].database, "d2");
+    assert_eq!(
+        freed.started[0]
+            .jobs
+            .iter()
+            .map(|(q, _)| q.as_str())
+            .collect::<Vec<_>>(),
+        ["j"]
+    );
+}

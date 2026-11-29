@@ -373,6 +373,8 @@ pub struct Schedule {
     queue: VecDeque<Waiting>,
     running: BTreeMap<u64, Vec<(String, String)>>,
     next_id: u64,
+    /// When [`Schedule::pause`] stopped the waits for a slot.
+    paused: Option<Mono>,
 }
 
 impl Schedule {
@@ -385,6 +387,31 @@ impl Schedule {
             queue: VecDeque::new(),
             running: BTreeMap::new(),
             next_id: 0,
+            paused: None,
+        }
+    }
+
+    /// Stops the waits for a slot at `now` (`pg_argus.enabled = off`, design
+    /// section 4.1): until [`Schedule::resume`], the time does not count
+    /// towards `no_slot`. A second call before the resume does nothing.
+    pub fn pause(&mut self, now: Mono) {
+        self.paused.get_or_insert(now);
+    }
+
+    /// Takes the waits for a slot up again at `now`: each waiting job has
+    /// waited as long as it had when the schedule was paused, and one queued
+    /// while it was paused has not waited yet.
+    pub fn resume(&mut self, now: Mono) {
+        let Some(paused) = self.paused.take() else {
+            return;
+        };
+        let off = now.saturating_since(paused);
+        for w in &mut self.queue {
+            w.since = if w.since < paused {
+                w.since.saturating_add(off)
+            } else {
+                now
+            };
         }
     }
 

@@ -10,8 +10,8 @@ mod fs;
 mod runs;
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
-use std::ffi::{CString, c_int};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{CStr, CString, c_int};
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -257,6 +257,27 @@ const BUILTIN_FILE: &[u8] = include_bytes!("builtin.yaml");
 /// The built-in whose failed run reports -1, as CNPG does.
 const SYNC_REPLICAS: &str = "builtin_sync_replicas";
 
+/// A condition of the role, held with the role that it was logged for (design
+/// section 10.2): `Some(true)` when it starts for `role`, `Some(false)` when it
+/// clears for the same role. A change of the role ends the condition of the
+/// old one without a line; `holds` is `None` when the round cannot tell.
+fn held(held: &mut Option<CString>, role: &CStr, holds: Option<bool>) -> Option<bool> {
+    if held.as_deref().is_some_and(|h| h != role) {
+        *held = None;
+    }
+    match (held.is_some(), holds?) {
+        (false, true) => {
+            *held = Some(role.to_owned());
+            Some(true)
+        }
+        (true, false) => {
+            *held = None;
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
 fn bump<K: Ord>(map: &mut BTreeMap<K, u64>, key: K) {
     let count = map.entry(key).or_default();
     *count = count.saturating_add(1);
@@ -349,12 +370,13 @@ pub(crate) struct Launcher {
     failing: bool,
     failed_rounds: u64,
     last: Option<Catalogs>,
-    /// The role last logged as missing, until a round finds a role.
+    /// The role logged as missing, until it exists or the role changes.
     missing_role: Option<CString>,
-    /// The role last logged without the privileges of `pg_monitor`, until a
-    /// round finds a role that has them.
+    /// The role logged without the privileges of `pg_monitor`, until it has
+    /// them or the role changes.
     no_monitor: Option<CString>,
-    superuser: bool,
+    /// The role logged as a superuser, until it is none or the role changes.
+    superuser: Option<CString>,
     files: FileSet,
     table: QueryTable,
     schedule: Schedule,
@@ -414,7 +436,7 @@ impl Launcher {
             last: None,
             missing_role: None,
             no_monitor: None,
-            superuser: false,
+            superuser: None,
             files: FileSet::new(),
             table: QueryTable::new(),
             schedule: Schedule::new(usize_of(guc::count(&guc::MAX_COLLECTORS))),
@@ -553,42 +575,34 @@ impl Launcher {
                 self.plan(catalogs);
                 self.last = Some(catalogs.clone());
                 let role = guc::text(&guc::ROLE);
-                if catalogs.role.is_none() {
-                    if self.missing_role.as_ref() != Some(&role) {
-                        logged(|| {
-                            log!(
-                                "pg_argus: role \"{}\" does not exist",
-                                role.to_string_lossy()
-                            );
-                        });
-                        self.missing_role = Some(role.clone());
-                    }
-                } else if self.missing_role.take().is_some() {
-                    logged(|| {
+                match held(&mut self.missing_role, &role, Some(catalogs.role.is_none())) {
+                    Some(true) => logged(|| {
+                        log!(
+                            "pg_argus: role \"{}\" does not exist",
+                            role.to_string_lossy()
+                        );
+                    }),
+                    Some(false) => logged(|| {
                         log!("pg_argus: role \"{}\" exists now", role.to_string_lossy());
-                    });
+                    }),
+                    None => {}
                 }
-                match &catalogs.role {
-                    Some(r) if !r.monitor => {
-                        if self.no_monitor.as_ref() != Some(&role) {
-                            logged(|| {
-                                log!(
-                                    "pg_argus: role \"{}\" does not have the privileges of pg_monitor",
-                                    role.to_string_lossy()
-                                );
-                            });
-                            self.no_monitor = Some(role);
-                        }
-                    }
-                    Some(_) if self.no_monitor.take().is_some() => {
-                        logged(|| {
-                            log!(
-                                "pg_argus: role \"{}\" has the privileges of pg_monitor now",
-                                role.to_string_lossy()
-                            );
-                        });
-                    }
-                    _ => {}
+                // A missing role leaves the condition as it is.
+                let no_monitor = catalogs.role.as_ref().map(|r| !r.monitor);
+                match held(&mut self.no_monitor, &role, no_monitor) {
+                    Some(true) => logged(|| {
+                        log!(
+                            "pg_argus: role \"{}\" does not have the privileges of pg_monitor",
+                            role.to_string_lossy()
+                        );
+                    }),
+                    Some(false) => logged(|| {
+                        log!(
+                            "pg_argus: role \"{}\" has the privileges of pg_monitor now",
+                            role.to_string_lossy()
+                        );
+                    }),
+                    None => {}
                 }
                 if std::mem::take(&mut self.failing) {
                     logged(|| {
@@ -648,30 +662,35 @@ impl Launcher {
             self.prefix.clone_from(&options.prefix);
         }
         let mut diff = self.table.reload(&merged, &options);
-        let changes = self.disabled.update(std::mem::take(&mut diff.disabled));
+        let disabled = std::mem::take(&mut diff.disabled);
+        let still: BTreeSet<String> = disabled.iter().map(|(q, _)| q.clone()).collect();
+        let changes = self.disabled.update(disabled);
         for (query, why) in &changes.started {
             logged(|| log!("pg_argus: query \"{query}\" is disabled: {why}"));
         }
+        // A query that is gone, with its file or from it, clears without a
+        // line; one disabled for another reason logs only its new start.
         for (query, _) in &changes.cleared {
-            logged(|| log!("pg_argus: query \"{query}\" is no longer disabled"));
+            if merged.queries.contains_key(query) && !still.contains(query) {
+                logged(|| log!("pg_argus: query \"{query}\" is no longer disabled"));
+            }
         }
         let superuser = catalogs.superuser();
-        if superuser != self.superuser {
-            let role = guc::text(&guc::ROLE);
-            logged(|| {
-                if superuser {
-                    log!(
-                        "pg_argus: role \"{}\" is a superuser or has the privileges of one: no query runs",
-                        role.to_string_lossy()
-                    );
-                } else {
-                    log!(
-                        "pg_argus: role \"{}\" is no longer a superuser",
-                        role.to_string_lossy()
-                    );
-                }
-            });
-            self.superuser = superuser;
+        let role = guc::text(&guc::ROLE);
+        match held(&mut self.superuser, &role, Some(superuser)) {
+            Some(true) => logged(|| {
+                log!(
+                    "pg_argus: role \"{}\" is a superuser or has the privileges of one: no query runs",
+                    role.to_string_lossy()
+                );
+            }),
+            Some(false) => logged(|| {
+                log!(
+                    "pg_argus: role \"{}\" is no longer a superuser",
+                    role.to_string_lossy()
+                );
+            }),
+            None => {}
         }
         let plan = match catalogs.server {
             Some(server) if !superuser && catalogs.role.is_some() => {
@@ -749,9 +768,12 @@ impl Launcher {
             }
             check();
         }
+        // Time while disabled is no wait for a slot (design sections 4.1, 6.7).
         if !guc::ENABLED.get() {
+            self.schedule.pause(now);
             return;
         }
+        self.schedule.resume(now);
         let polled = self.schedule.poll(now);
         for skip in polled.skipped {
             let key = (skip.query, skip.database);
@@ -968,7 +990,7 @@ impl Launcher {
 
     /// The checks of `argus_self_check` (design 10.1), true when one fails.
     fn checks(&self) -> Vec<(&'static str, bool)> {
-        let mut checks = vec![("superuser", self.superuser)];
+        let mut checks = vec![("superuser", self.superuser.is_some())];
         let Some(catalogs) = &self.last else {
             return checks;
         };
@@ -1034,7 +1056,7 @@ impl Launcher {
             text_replaced: self.text_replaced,
         };
         let points = selfmetrics::self_points(&inputs, &self.endpoints);
-        let builtins = if guc::BUILTIN_METRICS.get() && !self.superuser {
+        let builtins = if guc::BUILTIN_METRICS.get() && self.superuser.is_none() {
             let last_error = self
                 .outcomes
                 .values()
@@ -1185,7 +1207,7 @@ fn sync_replicas_failed(table: &QueryTable, query: &str) -> RunResult {
 
 /// A log write can wait for the storage (section 3.1): the test hooks take
 /// its time out of the gaps between two wakes that they bound.
-fn logged(write: impl FnOnce()) {
+pub(crate) fn logged(write: impl FnOnce()) {
     let start = Mono::now();
     write();
     hooks::logged(Mono::now().saturating_since(start));

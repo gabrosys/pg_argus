@@ -107,3 +107,43 @@ fn dsm_error(standby: bool) {
     assert!(!log.contains("exited with exit code 1"), "{log}");
     server.assert_no_crash_restart();
 }
+
+/// Design 10.2: failed creates are logged when they start and when they clear.
+#[test]
+fn segment_failure_logged_once() {
+    let dir = plan::query_dir();
+    plan::write(&dir.join("a.yaml"), &plan::gauge("q", "SELECT 1 AS v", ""));
+    let cluster = plan::cluster(false, &dir, &[]);
+    let server = &cluster.primary;
+    let starts = |t: &str, outcome: &str| {
+        self_value(
+            t,
+            "argus_self_collector_starts_total",
+            &format!("{{outcome={outcome}}}"),
+        )
+        .unwrap_or(0.0)
+    };
+    let text = plan::wait_observed(server, "a collector start", |t| starts(t, "started") >= 1.0);
+    let failed = starts(&text, "failed");
+    set(server, "fail_run_segment", 3);
+    let text = plan::wait_observed(server, "3 failed starts", |t| {
+        starts(t, "failed") >= failed + 3.0
+    });
+    assert_eq!(starts(&text, "failed"), failed + 3.0, "{text}");
+    let started = starts(&text, "started");
+    plan::wait_observed(server, "a start after the failures", |t| {
+        starts(t, "started") > started
+    });
+    let failure = "pg_argus: could not create a shared memory segment: ";
+    let cleared = "pg_argus: shared memory segments can be created again";
+    wait_log(server, cleared);
+    let log = server.log();
+    let lines: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains(failure) || l.contains(cleared))
+        .collect();
+    assert_eq!(lines.len(), 2, "{log}");
+    let (_, message) = lines[0].split_once(failure).expect("the start line first");
+    assert!(!message.trim().is_empty(), "{log}");
+    assert!(lines[1].contains(cleared), "{log}");
+}

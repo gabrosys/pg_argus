@@ -453,3 +453,61 @@ fn left_out_jobs_are_logged_once() {
         assert_eq!(log.matches(line).count(), 1, "{line}:\n{log}");
     }
 }
+
+/// Design 6.5 and 10.2: a disabled query that is no longer loaded is not logged
+/// as no longer disabled.
+#[test]
+fn removed_disabled_query_logs_nothing() {
+    let dir = query_dir();
+    // Its metric names start with `argus_self_`.
+    write(
+        &dir.join("a.yaml"),
+        &gauge("q", "SELECT 1 AS v", "  name: self\n"),
+    );
+    write(&dir.join("b.yaml"), &gauge("p", "SELECT 1 AS v", ""));
+    let cluster = cluster(false, &dir, &[]);
+    let server = &cluster.primary;
+    let disabled = "pg_argus: query \"q\" is disabled";
+    wait_log(server, disabled);
+    reloaded(
+        server,
+        &format!(
+            "ALTER SYSTEM SET pg_argus.metrics_files = '{}/b.yaml';",
+            dir.display()
+        ),
+    );
+    rounds_pass(server, 3);
+    let log = server.log();
+    assert_eq!(log.matches(disabled).count(), 1, "{log}");
+    assert!(
+        !log.contains("pg_argus: query \"q\" is no longer disabled"),
+        "{log}"
+    );
+}
+
+/// Design 10.2: a query that stays disabled for another reason logs the new
+/// reason, not a clear.
+#[test]
+fn changed_disable_reason_logs_no_clear() {
+    let dir = query_dir();
+    // Its metric names start with `argus_self_`.
+    write(
+        &dir.join("a.yaml"),
+        &gauge("q", "SELECT 1 AS v", "  name: self\n"),
+    );
+    let cluster = cluster(false, &dir, &[]);
+    let server = &cluster.primary;
+    let reserved = "pg_argus: query \"q\" is disabled: metric names start with \"argus_self_\"";
+    wait_log(server, reserved);
+    replace(&dir.join("a.yaml"), &gauge("q", "", ""));
+    let empty = "pg_argus: query \"q\" is disabled: query text is empty";
+    wait_log(server, empty);
+    rounds_pass(server, 3);
+    let log = server.log();
+    assert_eq!(log.matches(reserved).count(), 1, "{log}");
+    assert_eq!(log.matches(empty).count(), 1, "{log}");
+    assert!(
+        !log.contains("pg_argus: query \"q\" is no longer disabled"),
+        "{log}"
+    );
+}
