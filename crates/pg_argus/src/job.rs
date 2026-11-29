@@ -712,6 +712,8 @@ fn convert(encoding: Encoding, text: &[u8]) -> Option<String> {
     let mut out = Vec::with_capacity(text.len());
     let mut rest = text;
     while !rest.is_empty() {
+        // Design S3: one interrupt check per piece, as per CHECK_BYTES read.
+        interrupt_check();
         let piece = rest.len().min(CONVERT_PIECE);
         // SAFETY: `rest` has `piece` bytes to read, and `buffer` has
         // `capacity` bytes, at least `piece * MAX_CONVERSION_GROWTH + 1`, so

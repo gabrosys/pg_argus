@@ -637,6 +637,38 @@ fn rows_are_converted_in_bounded_memory() {
     server.assert_no_crash_restart();
 }
 
+/// Design S3: a text value converted to UTF-8 has an interrupt check per
+/// 64 KiB piece of its conversion, on top of those of its raw size.
+#[test]
+fn conversion_checks_interrupts() {
+    let server = &primary(&options(&[]));
+    server
+        .psql("CREATE DATABASE latin ENCODING 'LATIN1' LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0;")
+        .unwrap();
+    // The same raw size: chr(233) is one byte in LATIN1, and only it converts.
+    let jobs = vec![
+        job("ascii", "SELECT repeat('x', 1048576)").flags("keep=0"),
+        job("latin", "SELECT repeat(chr(233), 1048576)").flags("keep=0"),
+    ];
+    let request = Request {
+        db: "latin",
+        ..Request::jobs(jobs)
+    };
+    let run = finished(server, collect(server, &request));
+    let context = run.lines.join("\n");
+    let ascii = run.assert_ran("ascii", "ok");
+    let latin = run.assert_ran("latin", "ok");
+    assert_eq!((ascii.rows, latin.rows), (1, 1), "{context}");
+    assert!(
+        latin.checks >= ascii.checks + 1_048_576 / 65_536,
+        "{} checks converted, {} not: {context}",
+        latin.checks,
+        ascii.checks
+    );
+    assert_eq!(run.exit_code(), 0, "{context}");
+    server.assert_no_crash_restart();
+}
+
 /// Design 3.3 and S3: the bound runs from the signal to the interrupt check that sees
 /// it; the exit writes the FATAL line, which a stalled disk holds (3.1).
 #[test]
