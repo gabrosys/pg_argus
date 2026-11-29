@@ -25,6 +25,8 @@ pub mod result;
 pub mod selfmetrics;
 pub mod settings;
 pub mod snapshot;
+#[cfg(test)]
+mod testing;
 pub mod value;
 pub mod version;
 pub mod wire;

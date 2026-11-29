@@ -849,26 +849,30 @@ impl View {
             }
         }
         hashed.sort_unstable();
+        let mut named = Vec::new();
         for equal in hashed.chunk_by(|a, b| a.hash == b.hash) {
             if equal.len() < 2 {
                 continue;
             }
-            for item in equal {
-                let Some((metric, _)) = places.identity(item.series()) else {
+            named.clear();
+            named.extend(equal.iter().filter_map(|item| {
+                let (metric, _) = places.identity(item.series())?;
+                Some((metric, places.rank(item.series()), item.series()))
+            }));
+            // By name, so that a hash that collides is passed by, and of a
+            // name the first one first.
+            named.sort_unstable_by(|(a, a_rank, _), (b, b_rank, _)| {
+                a.name.cmp(&b.name).then(a_rank.cmp(b_rank))
+            });
+            for same in named.chunk_by(|(a, ..), (b, ..)| a.name == b.name) {
+                let Some((first, ..)) = same.first() else {
                     continue;
                 };
-                // The first with the name; a hash that collides is passed by.
-                let first = equal
-                    .iter()
-                    .filter_map(|other| {
-                        let (m, _) = places.identity(other.series())?;
-                        (m.name == metric.name).then_some((places.rank(other.series()), m))
-                    })
-                    .min_by_key(|(rank, _)| *rank)
-                    .map(|(_, m)| m);
-                if first.is_some_and(|other| other.kind != metric.kind) {
-                    for series in places.group(item.series()) {
-                        self.set_dropped(series);
+                for (metric, _, series) in same {
+                    if metric.kind != first.kind {
+                        for series in places.group(*series) {
+                            self.set_dropped(series);
+                        }
                     }
                 }
             }
@@ -904,23 +908,34 @@ impl View {
             }
         }
         hashed.sort_unstable();
+        let mut ranked = Vec::new();
+        let mut kept: Vec<(&MetricDef, Labels<'_>)> = Vec::new();
         for equal in hashed.chunk_by(|a, b| a.hash == b.hash) {
             if equal.len() < 2 {
                 continue;
             }
-            for item in equal {
-                let Some((metric, labels)) = places.identity(item.series()) else {
+            ranked.clear();
+            ranked.extend(
+                equal
+                    .iter()
+                    .map(|item| (places.rank(item.series()), item.series())),
+            );
+            ranked.sort_unstable();
+            // The first in rank of each name and labels that the hash stands
+            // for: more than one only for a hash that collides. Being the
+            // same is transitive, so a series repeats one of these or none.
+            kept.clear();
+            for &(_, series) in &ranked {
+                let Some((metric, labels)) = places.identity(series) else {
                     continue;
                 };
-                let rank = places.rank(item.series());
-                // Of many that are the same, the first one matches.
-                let repeated = equal
+                if kept
                     .iter()
-                    .filter(|other| places.rank(other.series()) < rank)
-                    .filter_map(|other| places.identity(other.series()))
-                    .any(|(m, l)| m.name == metric.name && l.same(&labels));
-                if repeated {
-                    self.set_dropped(item.series());
+                    .any(|(m, l)| m.name == metric.name && l.same(&labels))
+                {
+                    self.set_dropped(series);
+                } else {
+                    kept.push((metric, labels));
                 }
             }
         }
@@ -999,5 +1014,138 @@ impl<'a> Places<'a> {
             .unwrap_or_default();
         let len = rest.chunk_by(same_metric).next().map_or(0, <[Stored]>::len);
         (series..).take(len)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::arithmetic_side_effects,
+        reason = "a test reports a failure by panicking, and its sizes are small constants"
+    )]
+
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::testing::within;
+
+    /// The default of `pg_argus.max_series_total` (design section 4.3).
+    const MAX_SERIES_TOTAL: usize = 50_000;
+
+    fn def(kind: Kind, class: EntryClass) -> Arc<QueryDef> {
+        named("m", kind, class)
+    }
+
+    /// One metric, `name`, with the label `l`.
+    fn named(name: &str, kind: Kind, class: EntryClass) -> Arc<QueryDef> {
+        Arc::new(QueryDef {
+            fingerprint: [0; 32],
+            metrics: vec![MetricDef {
+                name: name.to_owned(),
+                kind,
+                description: Arc::from(""),
+            }],
+            labels: vec!["l".to_owned()],
+            class,
+        })
+    }
+
+    /// An exported entry of `def` with one series, of label `label`.
+    fn entry(def: &Arc<QueryDef>, label: &str) -> Entry {
+        let mut entry = Entry::empty(Arc::clone(def));
+        entry.series = Box::new([Stored {
+            labels: Arc::new(LabelSet::new([label])),
+            sample: Sample::Gauge {
+                metric: 0,
+                value: 1.0,
+            },
+        }]);
+        entry.exported = true;
+        entry
+    }
+
+    fn query(i: usize) -> EntryKey {
+        EntryKey::new("q", format!("{i:05}"))
+    }
+
+    /// The time that the view of `s` takes to build.
+    fn build(s: &Snapshot) -> Duration {
+        let t = Instant::now();
+        s.view();
+        t.elapsed()
+    }
+
+    #[test]
+    fn kinds_view_is_bounded() {
+        let (gauge, counter) = (
+            def(Kind::Gauge, EntryClass::Query),
+            def(Kind::Counter, EntryClass::Query),
+        );
+        let other = MAX_SERIES_TOTAL / 2;
+        let mut s = Snapshot::new(MAX_SERIES_TOTAL);
+        for i in 0..MAX_SERIES_TOTAL {
+            let def = if i == other { &counter } else { &gauge };
+            s.entries.insert(query(i), entry(def, &i.to_string()));
+        }
+        let took = build(&s);
+        assert!(took < within(Duration::from_millis(100)), "{took:?}");
+        assert_eq!(s.dropped_duplicates_total(), 1);
+        assert_eq!(s.dropped_duplicates(&query(other)), 1);
+        assert_eq!(s.iter().count(), MAX_SERIES_TOTAL - 1);
+        assert!(s.iter().all(|e| *e.key != query(other)));
+    }
+
+    #[test]
+    fn repeated_view_is_bounded() {
+        let gauge = def(Kind::Gauge, EntryClass::Query);
+        let mut s = Snapshot::new(MAX_SERIES_TOTAL);
+        for i in 0..MAX_SERIES_TOTAL - 1 {
+            s.entries.insert(query(i), entry(&gauge, "x"));
+        }
+        // Last in the order of the export, and first in rank.
+        let own = EntryKey::new("z", "");
+        let own_def = def(Kind::Gauge, EntryClass::SelfMetrics);
+        s.entries.insert(own.clone(), entry(&own_def, "x"));
+        let took = build(&s);
+        assert!(took < within(Duration::from_millis(100)), "{took:?}");
+        assert_eq!(s.dropped_duplicates_total(), MAX_SERIES_TOTAL - 1);
+        let kept: Vec<&EntryKey> = s.iter().map(|e| e.key).collect();
+        assert_eq!(kept, [&own]);
+    }
+
+    #[test]
+    fn kind_conflict_order() {
+        use crate::selfmetrics::{Point, Table, builtin_descs};
+
+        let table = Table::new(&builtin_descs("argus"), "builtin:");
+        let builtin = table
+            .build(vec![Point::new("collector_up", &["c"], 1.0)])
+            .into_iter()
+            .find(|b| !b.result.series.is_empty())
+            .unwrap();
+        assert_eq!(&*builtin.key.query, "builtin:collector_up");
+        let query = EntryKey::new("a", "app");
+        assert!(query < builtin.key, "the query entry comes first");
+        let mut s = Snapshot::new(100);
+        // The name of a gauge built-in, as a counter.
+        let counter = named("argus_collector_up", Kind::Counter, EntryClass::Query);
+        s.entries.insert(query.clone(), entry(&counter, "x"));
+        s.hold(builtin.key.clone(), Arc::clone(&builtin.def));
+        assert_eq!(
+            s.apply(&builtin.key, &builtin.def.fingerprint, 1, builtin.result),
+            Applied::Replaced
+        );
+        let exported: Vec<(&EntryKey, &str, Kind)> = s
+            .iter()
+            .map(|e| (e.key, e.metric.name.as_str(), e.metric.kind))
+            .collect();
+        assert_eq!(
+            exported,
+            [(&builtin.key, "argus_collector_up", Kind::Gauge)]
+        );
+        assert_eq!(s.dropped_duplicates(&query), 1);
+        assert_eq!(s.dropped_duplicates(&builtin.key), 0);
+        assert_eq!(s.dropped_duplicates_total(), 1);
     }
 }
