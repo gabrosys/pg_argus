@@ -8,7 +8,7 @@ use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
 use opentelemetry_proto::tonic::resource::v1::Resource as ProtoResource;
 use prost::Message;
 
-use crate::percent::{PairError, PercentError, parse_pairs};
+use crate::percent::{PairError, PercentError, pairs_valid, parse_pairs};
 
 /// The attributes of the table of section 9.6. The extra attributes cannot
 /// take any of these keys, also when the table leaves one out.
@@ -194,4 +194,11 @@ pub fn parse_resource_attributes(
         |_, _| Ok(()),
         |_, _| Ok(()),
     )
+}
+
+/// Whether [`parse_resource_attributes`] takes `list`, without allocating or
+/// raising: for the check hook of `pg_argus.resource_attributes`.
+#[must_use]
+pub fn resource_attributes_valid(list: &str) -> bool {
+    pairs_valid(list)
 }

@@ -342,7 +342,8 @@ fn missing_role_logged(standby: bool) {
     three_rounds(server);
     assert_eq!(role_lines(server), [missing_a, missing_b]);
 
-    sql(server, "CREATE ROLE b");
+    // With pg_monitor, so that the role logs no line of its own.
+    sql(server, "CREATE ROLE b IN ROLE pg_monitor");
     let exists_b = "\"b\" exists now";
     wait_log(server, exists_b);
     three_rounds(server);
@@ -370,4 +371,38 @@ fn a_superuser_skip_replans_at_once() {
     plan::wait_observed(server, "the superuser check", |t| {
         self_value(t, "argus_self_check", "{check=superuser}") == Some(1.0)
     });
+}
+
+/// Design 3.2 step 4 and 10.2: a role without the privileges of `pg_monitor`
+/// fails its check and is logged once, and once again when it clears.
+#[test]
+fn a_role_without_pg_monitor_is_logged_once() {
+    let dir = plan::query_dir();
+    let cluster = plan::cluster(false, &dir, &[]);
+    let server = &cluster.primary;
+    set(server, "round_ms", 200);
+    let monitor_lines = || -> Vec<String> {
+        role_lines(server)
+            .into_iter()
+            .filter(|l| l.contains("pg_monitor"))
+            .collect()
+    };
+    let check = |value: f64| {
+        move |t: &str| self_value(t, "argus_self_check", "{check=pg_monitor}") == Some(value)
+    };
+    plan::wait_observed(server, "the role with pg_monitor", check(0.0));
+
+    sql(server, "REVOKE pg_monitor FROM argus_monitor");
+    let lacking = "\"argus_monitor\" does not have the privileges of pg_monitor";
+    wait_log(server, lacking);
+    plan::wait_observed(server, "the failed check", check(1.0));
+    three_rounds(server);
+    assert_eq!(monitor_lines(), [lacking]);
+
+    sql(server, "GRANT pg_monitor TO argus_monitor");
+    let has = "\"argus_monitor\" has the privileges of pg_monitor now";
+    wait_log(server, has);
+    plan::wait_observed(server, "the check passing again", check(0.0));
+    three_rounds(server);
+    assert_eq!(monitor_lines(), [lacking, has]);
 }

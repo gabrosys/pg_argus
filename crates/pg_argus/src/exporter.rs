@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::Relaxed};
 use std::time::Duration;
 
 use argus_core::clock::{Deadline, Mono, SystemClock};
-use argus_core::export::{Condition, Log, Totals};
+use argus_core::export::{self, Condition, Log, Totals};
 use argus_core::handoff::Outcome;
 use argus_core::http::client::{Client, ClientOptions, Compression};
 use argus_core::http::endpoint::{Headers, Signal};
@@ -402,7 +402,7 @@ impl Worker {
         {
             Some(Err(why)) => {
                 write(self.condition.failed("headers", &why));
-                totals.leave(items);
+                totals.drop_unsent(items);
                 None
             }
             Some(Ok(headers)) => Some(headers),
@@ -491,10 +491,14 @@ impl Worker {
         } else {
             200
         };
+        let key = shmem::DurationKey {
+            status,
+            error: failed.then(|| {
+                u8::try_from(export::error_type(totals.last_failure())).unwrap_or_default()
+            }),
+        };
         let [metrics, _] = &shmem::COUNTERS.get().durations;
-        let [ok, error] = metrics;
-        let cell = if failed { error } else { ok };
-        cell.observe(Mono::now().saturating_since(started), status);
+        key.observe(metrics, Mono::now().saturating_since(started));
         outcome
     }
 

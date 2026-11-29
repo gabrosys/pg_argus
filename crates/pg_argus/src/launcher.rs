@@ -351,6 +351,9 @@ pub(crate) struct Launcher {
     last: Option<Catalogs>,
     /// The role last logged as missing, until a round finds a role.
     missing_role: Option<CString>,
+    /// The role last logged without the privileges of `pg_monitor`, until a
+    /// round finds a role that has them.
+    no_monitor: Option<CString>,
     superuser: bool,
     files: FileSet,
     table: QueryTable,
@@ -410,6 +413,7 @@ impl Launcher {
             failed_rounds: 0,
             last: None,
             missing_role: None,
+            no_monitor: None,
             superuser: false,
             files: FileSet::new(),
             table: QueryTable::new(),
@@ -557,12 +561,34 @@ impl Launcher {
                                 role.to_string_lossy()
                             );
                         });
-                        self.missing_role = Some(role);
+                        self.missing_role = Some(role.clone());
                     }
                 } else if self.missing_role.take().is_some() {
                     logged(|| {
                         log!("pg_argus: role \"{}\" exists now", role.to_string_lossy());
                     });
+                }
+                match &catalogs.role {
+                    Some(r) if !r.monitor => {
+                        if self.no_monitor.as_ref() != Some(&role) {
+                            logged(|| {
+                                log!(
+                                    "pg_argus: role \"{}\" does not have the privileges of pg_monitor",
+                                    role.to_string_lossy()
+                                );
+                            });
+                            self.no_monitor = Some(role);
+                        }
+                    }
+                    Some(_) if self.no_monitor.take().is_some() => {
+                        logged(|| {
+                            log!(
+                                "pg_argus: role \"{}\" has the privileges of pg_monitor now",
+                                role.to_string_lossy()
+                            );
+                        });
+                    }
+                    _ => {}
                 }
                 if std::mem::take(&mut self.failing) {
                     logged(|| {

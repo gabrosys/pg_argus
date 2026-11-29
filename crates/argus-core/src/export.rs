@@ -34,6 +34,28 @@ pub fn kind(failure: &Failure) -> &'static str {
     }
 }
 
+/// The values of `error.type` of a failed export (design 10.1): `_OTHER`
+/// for a request that failed without a failure of its sends, then those of
+/// [`kind`].
+pub const ERROR_TYPES: [&str; 8] = [
+    "_OTHER",
+    "unavailable",
+    "tls",
+    "lookup",
+    "exchange",
+    "refused",
+    "too large",
+    "undecodable",
+];
+
+/// The index in [`ERROR_TYPES`] of the failure of a failed request.
+#[must_use]
+pub fn error_type(failure: Option<&Failure>) -> usize {
+    failure
+        .and_then(|f| ERROR_TYPES.iter().position(|t| *t == kind(f)))
+        .unwrap_or(0)
+}
+
 /// A line for the log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Log {
@@ -145,6 +167,13 @@ impl Totals {
         self.unsent = self.unsent.saturating_add(items);
     }
 
+    /// `items` points of a request that failed before it was sent: dropped
+    /// with it (design 10.1), and not sent again.
+    pub fn drop_unsent(&mut self, items: u64) {
+        self.leave(items);
+        self.dropped = self.dropped.saturating_add(items);
+    }
+
     /// A new round of sends, after a reload, for what the last one left.
     pub fn next_round(&mut self) {
         self.all_done = true;
@@ -161,6 +190,12 @@ impl Totals {
     #[must_use]
     pub fn undelivered(&self) -> u64 {
         self.dropped.saturating_add(self.expired)
+    }
+
+    /// The last failure of the sends.
+    #[must_use]
+    pub const fn last_failure(&self) -> Option<&Failure> {
+        self.last_failure.as_ref()
     }
 
     /// The HTTP status of the last failed attempt, when it had one.

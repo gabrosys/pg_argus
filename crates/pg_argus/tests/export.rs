@@ -389,3 +389,24 @@ fn retry_rules_in_a_worker() {
     }
     server.assert_no_crash_restart();
 }
+
+/// Design 10.1 and 9.3: a request that an unreadable headers file fails is
+/// dropped with its points, in the counter that the launcher adds to
+/// `argus_self_export_dropped_points_total`: every point not exported.
+#[test]
+fn a_bad_headers_file_counts_as_undelivered() {
+    let receiver = Receiver::start(|_, _| Reply::Status(200));
+    let server = start(&receiver, 5, &["pg_argus.export_interval = '1s'"], "");
+    let file = server.data().join("no-such-headers");
+    server
+        .psql(&format!(
+            "ALTER SYSTEM SET pg_argus.otlp_headers_file = '{}'; SELECT pg_reload_conf();",
+            file.display()
+        ))
+        .unwrap();
+    let s = wait_state(&server, "requests failed by the headers file", |s| {
+        s.n("error") >= 2 && s.n("undelivered") >= 5 && s.n("undelivered") == s.n("not_exported")
+    });
+    assert_eq!(s.n("undelivered") % 5, 0, "{s:?}");
+    server.assert_no_crash_restart();
+}

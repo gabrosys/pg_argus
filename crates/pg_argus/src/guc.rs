@@ -344,10 +344,11 @@ pub(crate) fn register() {
         c"service.name of the resource.",
         &SERVICE_NAME,
     );
-    define_text(
+    define_checked(
         c"pg_argus.resource_attributes",
         c"Extra resource attributes, key=value comma separated.",
         &RESOURCE_ATTRIBUTES,
+        Some(check_resource_attributes),
     );
 
     crate::hooks::register_gucs();
@@ -460,6 +461,16 @@ unsafe extern "C-unwind" fn check_intervals(
 ) -> bool {
     // SAFETY: called by PostgreSQL as a string check hook.
     unsafe { new_value(newval) }.is_some_and(check::intervals)
+}
+
+/// An invalid element refuses the whole list (design section 9.6).
+unsafe extern "C-unwind" fn check_resource_attributes(
+    newval: *mut *mut c_char,
+    _extra: *mut *mut c_void,
+    _source: pg_sys::GucSource::Type,
+) -> bool {
+    // SAFETY: called by PostgreSQL as a string check hook.
+    unsafe { new_value(newval) }.is_some_and(argus_core::otlp::resource_attributes_valid)
 }
 
 // Accessors for the workers. Reading a string allocates: no hook calls them.
