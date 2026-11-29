@@ -1639,3 +1639,113 @@ fn under_docker_init_an_orphaned_lookup_goes_to_init() {
     assert_eq!(row["untracked"], "0", "{row:?}");
     assert_eq!(row["child_left"], "0", "{row:?}");
 }
+
+/// A `getent` that records its environment and answers 127.0.0.1, or hangs while
+/// the file `hang` exists.
+fn answer_script(dir: &Path) -> PathBuf {
+    let path = dir.join("getent");
+    let d = dir.display();
+    fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\n/usr/bin/tr '\\0' '\\n' < /proc/$$/environ > '{d}/env'\n\
+             echo $$ >> '{d}/spawned'\n\
+             if [ -e '{d}/hang' ]; then exec /bin/sleep 60; fi\n\
+             echo '127.0.0.1 STREAM collector.test'\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+fn spawned(dir: &Path) -> Vec<i32> {
+    fs::read_to_string(dir.join("spawned"))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| line.parse().unwrap())
+        .collect()
+}
+
+/// Design 9.1: the child gets `RES_OPTIONS` and `LOCALDOMAIN` and no other variable.
+/// With previous addresses a lookup that hangs ends at a quarter of the 8 s timeout,
+/// the previous addresses are used, and no lookup starts in the next 10 s.
+#[test]
+fn the_lookup_passes_res_options_and_keeps_its_cap() {
+    let endpoint = Endpoint::start(Mode::Answer(200));
+    let dir = directory("resolver");
+    let getent = answer_script(&dir);
+    let opts = Options {
+        conf: vec![
+            "pg_argus.test_exporter = on".to_owned(),
+            format!(
+                "pg_argus.test_exporter_url = '{}'",
+                endpoint.url("collector.test", "http")
+            ),
+            format!("pg_argus.test_exporter_getent = '{}'", getent.display()),
+            "pg_argus.test_exporter_timeout = 8000".to_owned(),
+        ],
+        env: vec![
+            ("RES_OPTIONS".to_owned(), "timeout:3 attempts:4".to_owned()),
+            ("LOCALDOMAIN".to_owned(), "example.test".to_owned()),
+            ("ARGUS_NOT_PASSED".to_owned(), "1".to_owned()),
+        ],
+        ..Options::default()
+    };
+    let bench = Bench::with(Server::start(&opts), dir);
+    let deliver = |bench: &Bench| {
+        let before = bench.request(30_000);
+        let after = bench.outcome(&before);
+        assert_eq!(after.i("last_outcome"), 1, "accepted: {after:?}");
+    };
+    deliver(&bench);
+    let found = Instant::now();
+    let mut env: Vec<String> = fs::read_to_string(bench.dir.join("env"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    env.sort();
+    assert_eq!(
+        env,
+        [
+            "LOCALDOMAIN=example.test",
+            "RES_OPTIONS=timeout:3 attempts:4"
+        ]
+    );
+    assert_eq!(spawned(&bench.dir).len(), 1);
+
+    // The addresses are cached for 60 s.
+    let left = Duration::from_secs(61).saturating_sub(found.elapsed());
+    sleep(left);
+    fs::write(bench.dir.join("hang"), "").unwrap();
+    let start = Instant::now();
+    deliver(&bench);
+    let took = start.elapsed();
+    let children = spawned(&bench.dir);
+    assert_eq!(children.len(), 2, "{children:?}");
+    assert!(!alive(children[1]), "the lookup child is left");
+    eprintln!("request with a hanging lookup: {took:?}, load {}", load());
+    assert!(
+        took >= Duration::from_secs(2) && took < Duration::from_secs(3),
+        "a quarter of 8 s: {took:?}"
+    );
+
+    // The failure, at 2 s or later, is remembered for 10 s: no lookup, the previous
+    // addresses, right after it and 9 s after it at most.
+    deliver(&bench);
+    sleep(Duration::from_secs(11).saturating_sub(start.elapsed()));
+    deliver(&bench);
+    assert_eq!(
+        spawned(&bench.dir).len(),
+        2,
+        "a lookup within 10 s of the failure"
+    );
+    fs::remove_file(bench.dir.join("hang")).unwrap();
+    let after = took + Duration::from_millis(10_500);
+    sleep(after.saturating_sub(start.elapsed()));
+    deliver(&bench);
+    assert_eq!(spawned(&bench.dir).len(), 3, "a lookup after 10 s");
+    assert_eq!(endpoint.requests.load(Ordering::SeqCst), 5);
+    bench.server.assert_no_crash_restart();
+}
