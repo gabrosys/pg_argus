@@ -1,15 +1,16 @@
 #!/bin/sh
 # The life of one test server, in a process of its own: the test process can
 # end in any way, and the end of this one's standard input then ends the
-# server. Usage: supervisor.sh BIN BASE LIMIT WAIT
+# server. Usage: supervisor.sh BIN BASE LIMIT WAIT [GATE]
 #   BIN    directory of the server's programs
 #   BASE   directory of the server: data, lib, log
 #   LIMIT  seconds of the fast stop
 #   WAIT   seconds that killed processes get to go, the harness's limit
+#   GATE   a file to wait for, up to WAIT seconds, before the start
 # Start, report, wait for the end of the test, fast stop, immediate stop,
 # SIGKILL for what is left. Exit code 1 if a process is left even then, or
 # the shared memory of a killed postmaster could not be removed.
-bin=${1:?} base=${2:?} limit=${3:?} wait=${4:?}
+bin=${1:?} base=${2:?} limit=${3:?} wait=${4:?} gate=${5:-}
 data=$base/data
 # A test that ends leaves this process's pipes without a reader: a write
 # to them must fail, not end the process before the server is stopped.
@@ -39,6 +40,11 @@ stop() { # MODE SECONDS
     "$bin/pg_ctl" -D "$data" -m "$1" -t "$2" -w stop >>"$base/stop" 2>&1
 }
 
+tries=0
+while [ -n "$gate" ] && [ ! -e "$gate" ] && [ "$tries" -lt $((wait * 100)) ]; do
+    tries=$((tries + 1))
+    sleep 0.01
+done
 "$bin/pg_ctl" -D "$data" -l "$base/log" -t 120 -w start </dev/null >"$base/start" 2>&1
 echo "$?"
 while read -r _; do :; done

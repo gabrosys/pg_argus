@@ -33,6 +33,8 @@ pub(crate) struct Control {
     skip_acl: AtomicBool,
     keep_timeouts: AtomicBool,
     hold_start: AtomicBool,
+    hold_rounds: AtomicBool,
+    rounds_held: AtomicU64,
     starts: AtomicU32,
     pid: AtomicI32,
     epoch: AtomicU64,
@@ -100,7 +102,14 @@ pub(crate) fn checks_interrupts() -> bool {
     !control().nocheck.load(SeqCst)
 }
 
+/// A round that is due while `hold_rounds` is set is skipped and counted, so that a
+/// test knows when no round runs and none can start.
 pub(crate) fn rounds_run() -> bool {
+    let c = control();
+    if c.hold_rounds.load(SeqCst) {
+        c.rounds_held.fetch_add(1, SeqCst);
+        return false;
+    }
     checks_interrupts()
 }
 
@@ -601,6 +610,7 @@ fn pg_argus_test_launcher_set(name: &str, value: i64) -> bool {
         "skip_acl" => c.skip_acl.store(value != 0, SeqCst),
         "keep_timeouts" => c.keep_timeouts.store(value != 0, SeqCst),
         "hold_start" => c.hold_start.store(value != 0, SeqCst),
+        "hold_rounds" => c.hold_rounds.store(value != 0, SeqCst),
         "inner_ms" => c.inner_ms.store(value, SeqCst),
         "probe" => {
             c.probes.fetch_add(1, SeqCst);
@@ -617,7 +627,7 @@ fn pg_argus_test_launcher_set(name: &str, value: i64) -> bool {
     true
 }
 
-fn values() -> [(&'static str, u64); 45] {
+fn values() -> [(&'static str, u64); 46] {
     let block = shmem::snapshot(shmem::Exporter::Metrics);
     let (block_pid, block_epoch) = (block.launcher_pid, block.epoch);
     let c = control();
@@ -630,6 +640,7 @@ fn values() -> [(&'static str, u64); 45] {
         ("epoch", c.epoch.load(SeqCst)),
         ("timeouts_zero", c.timeouts_zero.load(SeqCst).into()),
         ("rounds_started", c.rounds_started.load(SeqCst)),
+        ("rounds_held", c.rounds_held.load(SeqCst)),
         ("rounds_ok", c.rounds_ok.load(SeqCst)),
         ("rounds_failed", c.rounds_failed.load(SeqCst)),
         ("rounds_timed_out", c.rounds_timed_out.load(SeqCst)),

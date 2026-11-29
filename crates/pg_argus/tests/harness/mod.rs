@@ -43,6 +43,9 @@ pub struct Options {
     /// A file that only the supervisor's child opens, at 9 or above without close-on-exec,
     /// so that no other server of the test binary inherits it.
     pub stray: Option<PathBuf>,
+    /// A file that the supervisor waits for before it starts the server: a test holds
+    /// the start open while it does something else.
+    pub start_gate: Option<PathBuf>,
 }
 
 impl Default for Options {
@@ -54,6 +57,7 @@ impl Default for Options {
             package: false,
             env: Vec::new(),
             stray: None,
+            start_gate: None,
         }
     }
 }
@@ -781,6 +785,7 @@ fn spawn_supervisor(bin: &Path, base: &Path, opts: &Options, stdin: Stdio, stdou
         .arg(base)
         .arg("30")
         .arg(LIMIT.as_secs().to_string())
+        .arg(opts.start_gate.as_deref().unwrap_or(Path::new("")))
         .envs(opts.env.iter().map(|(name, value)| (name, value)))
         .stdin(stdin)
         .stdout(stdout)

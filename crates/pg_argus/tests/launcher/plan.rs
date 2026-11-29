@@ -370,14 +370,11 @@ fn a_superuser_role_plans_nothing() {
     let cluster = cluster(false, &dir, &[]);
     let server = &cluster.primary;
     wait_observed(server, "the query exported", |t| exported(t, "q"));
-    // The round under way when the grant commits may miss it; the next may not.
+    // The first round that starts after the grant commits plans nothing.
     let granted = rounds_after(server, "ALTER ROLE argus_monitor SUPERUSER");
     let text = wait_observed(server, "no job", |t| jobs(t).is_empty());
     let (rounds, _) = round(&text);
-    assert!(
-        rounds <= granted + 1,
-        "no job from round {rounds}, granted in {granted}"
-    );
+    assert_eq!(rounds, granted + 1, "no job from round {rounds}");
     // Self-metrics only (tests/builtin.rs checks their names).
     let all: Vec<&str> = text.lines().filter(|l| l.starts_with("series ")).collect();
     assert!(
@@ -391,10 +388,7 @@ fn a_superuser_role_plans_nothing() {
     let revoked = rounds_after(server, "ALTER ROLE argus_monitor NOSUPERUSER");
     let text = wait_observed(server, "jobs again", |t| !jobs(t).is_empty());
     let (rounds, _) = round(&text);
-    assert!(
-        rounds <= revoked + 1,
-        "jobs from round {rounds}, revoked in {revoked}"
-    );
+    assert_eq!(rounds, revoked + 1, "jobs from round {rounds}");
     assert_eq!(jobs(&text), ["q postgres"], "{text}");
     let text = wait_observed(server, "exported again", |t| exported(t, "q"));
     assert!(
@@ -403,17 +397,17 @@ fn a_superuser_role_plans_nothing() {
     );
 }
 
-/// Runs `statement` and reads the started rounds right after its commit.
+/// Runs `statement` while no round runs and none can start, and returns the count of
+/// started rounds, the last of which ended before the commit; rounds resume after.
 fn rounds_after(server: &Server, statement: &str) -> u64 {
-    sql(
-        server,
-        &format!("{statement}; SELECT launcher_value('rounds_started');"),
-    )
-    .lines()
-    .last()
-    .unwrap()
-    .parse()
-    .unwrap()
+    let held = state(server).n("rounds_held");
+    set(server, "hold_rounds", 1);
+    // A due round skipped for the hold: the one before it has ended.
+    wait_state(server, "a round held", |s| s.n("rounds_held") > held);
+    sql(server, statement);
+    let started = state(server).n("rounds_started");
+    set(server, "hold_rounds", 0);
+    started
 }
 
 /// Waits for `n` more rounds to start, so that the ones before have ended.

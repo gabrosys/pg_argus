@@ -290,11 +290,13 @@ fn signal(pid: i32, signal: i32) {
     assert_eq!(unsafe { libc::kill(pid, signal) }, 0, "kill {pid}");
 }
 
+/// The time from `start` to the end of `pid`; fails once `limit` has passed.
 fn ended_within(pid: i32, start: Instant, limit: Duration) -> Duration {
     while alive(pid) {
         assert!(
-            start.elapsed() < limit.max(Duration::from_secs(30)),
-            "{pid} still runs"
+            start.elapsed() < limit,
+            "{pid} still runs {limit:?} after the start, load {}",
+            load()
         );
         sleep(Duration::from_millis(1));
     }
@@ -947,12 +949,18 @@ struct StrayRun {
 
 fn stray_bench(name: &str, extra: &[&str]) -> StrayRun {
     let dir = directory(name);
+    stray_bench_in(dir, extra, None)
+}
+
+/// With `gate`, the server starts only once that file exists.
+fn stray_bench_in(dir: PathBuf, extra: &[&str], gate: Option<PathBuf>) -> StrayRun {
     let file = dir.join("stray.txt");
     let mut lines = exporter_conf(&dir, "http://collector.test:4318/v1/metrics");
     lines.extend(extra.iter().map(|l| (*l).to_owned()));
     let opts = Options {
         conf: lines,
         stray: Some(file.clone()),
+        start_gate: gate,
         ..Options::default()
     };
     let bench = Bench::with(Server::start(&opts), dir);
@@ -1017,10 +1025,18 @@ fn control_without_close_on_exec_the_child_gets_the_stray_descriptor() {
 /// A server started while a stray test starts its own does not inherit its file.
 #[test]
 fn a_server_started_beside_a_stray_test_inherits_nothing() {
-    let stray = thread::spawn(|| stray_bench("beside", &[]));
-    // Its supervisor starts after its initdb, inside the start of the stray server.
+    let dir = directory("beside");
+    let (file, gate) = (dir.join("stray.txt"), dir.join("gate"));
+    let stray = {
+        let gate = gate.clone();
+        thread::spawn(move || stray_bench_in(dir, &[], Some(gate)))
+    };
+    // The file exists once the stray server's supervisor runs, and that server's start
+    // waits for the gate: the whole start of this server is inside it.
+    wait_until("the stray supervisor runs", || file.exists());
     let server = Server::start(&Options::default());
     let fds = descriptors(server.postmaster());
+    fs::write(&gate, "").unwrap();
     let run = stray.join().unwrap();
     assert!(
         run.exporter.iter().any(|(_, t)| *t == run.target),
