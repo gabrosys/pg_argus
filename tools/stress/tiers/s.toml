@@ -1,0 +1,30 @@
+# Tier S (design section 13.3).
+databases = 10
+tables = 50
+queries = "cnpg_default"
+interval_s = 30
+series = 5000
+rate_tps = 1000
+saturation = true
+clients = 200
+hot_databases = 10
+reconnecting_share = { numerator = 1, denominator = 4 }
+pairs = 5
+pair_length_s = 300
+warm_up_s = 60
+
+# pg_argus settings raised for the tier; an absent one keeps its default.
+[limits]
+
+[switches]
+hostile = false
+collector = false
+churn = false
+interval_search = false
+# The event and server log loads run from phases 3 and 4; phase 2 runs metric work only.
+events = false
+server_logs = false
+
+[extra_load]
+event_rows_per_s = 100
+server_log_records_per_s = 100

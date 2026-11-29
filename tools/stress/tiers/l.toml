@@ -1,0 +1,34 @@
+# Tier L (design section 13.3).
+databases = 500
+tables = 50
+queries = { generated = { per_database = 10, cluster_wide = 40 } }
+interval_s = 30
+series = 500000
+rate_tps = 1000
+saturation = true
+clients = 200
+hot_databases = 20
+reconnecting_share = { numerator = 1, denominator = 4 }
+pairs = 5
+pair_length_s = 300
+warm_up_s = 60
+
+# pg_argus settings raised for the tier; an absent one keeps its default.
+# Section 13.3 raises max_series_total, max_databases, max_collectors,
+# max_rows_per_query, max_series_per_query and max_snapshot_bytes to fit,
+# without figures, so none is set yet. The tier also runs once with the
+# default limits.
+[limits]
+
+[switches]
+hostile = false
+collector = false
+churn = false
+interval_search = false
+# The event and server log loads run from phases 3 and 4; phase 2 runs metric work only.
+events = false
+server_logs = false
+
+[extra_load]
+event_rows_per_s = 1000
+server_log_records_per_s = 10000
