@@ -300,7 +300,8 @@ fn root_error(e: &ReadError) -> RootErrorKind {
 }
 
 /// The certificates of a PEM file; a malformed section ends the file, and a
-/// file without a PEM section is a warning too.
+/// file without a PEM section is a warning too. Sections of other kinds add
+/// nothing.
 fn add_pem(
     path: &Path,
     content: &[u8],
@@ -322,7 +323,14 @@ fn add_pem(
             }
         }
     }
-    if sections == 0 {
+    // rustls-pki-types skips a section of a label it does not know, such as
+    // `TRUSTED CERTIFICATE`, without an error; a file that parsed has one when
+    // a line starts a section (lines end at `\n` or `\r`, as in its parser).
+    if sections == 0
+        && !content
+            .split(|b| *b == b'\n' || *b == b'\r')
+            .any(|line| line.starts_with(b"-----BEGIN "))
+    {
         errors.push(RootError::at(path, RootErrorKind::NoPem));
     }
 }
@@ -433,7 +441,7 @@ fn read_identity(
         path: key.to_path_buf(),
         reason,
     };
-    // Wiped when dropped (design section 12).
+    // The file buffer is wiped when dropped; the decoded key is not.
     let content = read::read_secret_file(key).map_err(|e| key_err(e.to_string()))?;
     let key = PrivateKeyDer::from_pem_slice(&content).map_err(|e| {
         key_err(match e {
@@ -965,6 +973,23 @@ mod tests {
         let n = name("[2001:db8::1]");
         assert_eq!(n.to_str(), "2001:db8::1");
         assert!(matches!(n, ServerName::IpAddress(_)));
+    }
+
+    #[test]
+    fn trusted_certificate_file_is_no_warning() {
+        let path = Path::new("/roots/trusted.pem");
+        let pem =
+            b"-----BEGIN TRUSTED CERTIFICATE-----\nMAA=\n-----END TRUSTED CERTIFICATE-----\r\n\
+                    -----BEGIN TRUSTED CERTIFICATE-----\nMAA=\n-----END TRUSTED CERTIFICATE-----\n";
+        let (mut certs, mut errors) = (Vec::new(), Vec::new());
+        add_pem(path, pem, &mut certs, &mut errors);
+        assert!(certs.is_empty());
+        assert!(errors.is_empty(), "{errors:?}");
+
+        add_pem(path, b"no section here\n", &mut certs, &mut errors);
+        assert!(certs.is_empty());
+        let kinds: Vec<RootErrorKind> = errors.iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, [RootErrorKind::NoPem]);
     }
 
     #[test]
