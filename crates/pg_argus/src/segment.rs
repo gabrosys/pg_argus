@@ -50,9 +50,9 @@ pub(crate) enum Purpose {
 /// resource owner.
 pub(crate) fn create(size: usize, purpose: Purpose) -> Option<*mut pg_sys::dsm_segment> {
     let flags = i32::try_from(pg_sys::DSM_CREATE_NULL_IF_MAXSEGMENTS).unwrap_or(0);
+    let size = crate::hooks::launcher::dsm_size(purpose, size);
     let owner = Owner::new();
     let created = PgTryBuilder::new(|| {
-        crate::hooks::launcher::before_dsm_create(purpose);
         // SAFETY: on the process's only thread, not in the postmaster; the
         // flag is a valid one, and the caller checks the result. pgrx puts
         // back the current memory context before it turns an ERROR into a

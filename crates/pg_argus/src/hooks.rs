@@ -94,7 +94,9 @@ pub(crate) mod launcher {
     #[inline]
     pub(crate) fn logged(_took: Duration) {}
     #[inline]
-    pub(crate) fn before_dsm_create(_purpose: crate::segment::Purpose) {}
+    pub(crate) fn dsm_size(_purpose: crate::segment::Purpose, size: usize) -> usize {
+        size
+    }
 }
 
 pub(crate) mod export {

@@ -75,6 +75,9 @@ pub(crate) struct Control {
     fail_run_segments: AtomicU64,
     fail_request_segments: AtomicU64,
     hold_reads: AtomicBool,
+    dsm_burst: AtomicU64,
+    dsm_bursts: AtomicU64,
+    dsm_growth: AtomicU64,
 }
 
 // SAFETY: atomics only, which work across processes that map the same memory.
@@ -406,6 +409,12 @@ pub(crate) fn on_wake() {
         // The probe took time: no gap of its own.
         c.last_check.store(Mono::now().as_nanos(), SeqCst);
     }
+    let burst = c.dsm_burst.swap(0, SeqCst);
+    if burst != 0 {
+        c.dsm_growth.store(failed_creates(burst), SeqCst);
+        c.dsm_bursts.fetch_add(1, SeqCst);
+        c.last_check.store(Mono::now().as_nanos(), SeqCst);
+    }
     match c.die.swap(0, SeqCst) {
         1 => {
             ereport!(
@@ -426,9 +435,12 @@ pub(crate) fn on_wake() {
     }
 }
 
-/// Raises, in place of `dsm_create`, the ERROR it raises when `/dev/shm` is
-/// full (ENOSPC, dsm_impl.c:309 and 911 on 18.7), once per count set.
-pub(crate) fn before_dsm_create(purpose: Purpose) {
+/// Far more than any `/dev/shm` holds.
+const UNFIT: usize = 1 << 40;
+
+/// A size that does not fit, once per count set, so that `dsm_create` raises
+/// its own ERROR: ENOSPC from `posix_fallocate` (dsm_impl.c:309 on 18.7).
+pub(crate) fn dsm_size(purpose: Purpose, size: usize) -> usize {
     let c = control();
     let left = match purpose {
         Purpose::Run => &c.fail_run_segments,
@@ -438,12 +450,41 @@ pub(crate) fn before_dsm_create(purpose: Purpose) {
         .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
         .is_ok()
     {
-        ereport!(
-            ERROR,
-            PgSqlErrorCode::ERRCODE_DISK_FULL,
-            "pg_argus test: could not resize shared memory segment: No space left on device"
-        );
+        UNFIT
+    } else {
+        size
     }
+}
+
+/// The bytes in use in TopMemoryContext itself, without its children.
+fn top_used() -> usize {
+    let mut counters = pg_sys::MemoryContextCounters::default();
+    // SAFETY: TopMemoryContext lives as long as the process; without a print
+    // function, `stats` only reads the context and adds to `counters`.
+    unsafe {
+        let top = pg_sys::TopMemoryContext;
+        if let Some(stats) = (*(*top).methods).stats {
+            stats(top, None, std::ptr::null_mut(), &mut counters, false);
+        }
+    }
+    counters.totalspace.saturating_sub(counters.freespace)
+}
+
+/// The growth of TopMemoryContext over `n` creates that fail, after one that
+/// is not counted.
+fn failed_creates(n: u64) -> u64 {
+    let fail = || {
+        if let Some(seg) = crate::segment::create(UNFIT, Purpose::Request) {
+            // SAFETY: the mapping that the call above made.
+            unsafe { pg_sys::dsm_detach(seg) };
+        }
+    };
+    fail();
+    let before = top_used();
+    for _ in 0..n {
+        fail();
+    }
+    u64::try_from(top_used().saturating_sub(before)).unwrap_or(u64::MAX)
 }
 
 pub(crate) fn run_started(database: &str) {
@@ -630,6 +671,7 @@ fn pg_argus_test_launcher_set(name: &str, value: i64) -> bool {
         "fail_run_segment" => c.fail_run_segments.store(value, SeqCst),
         "fail_request_segment" => c.fail_request_segments.store(value, SeqCst),
         "hold_reads" => c.hold_reads.store(value != 0, SeqCst),
+        "dsm_burst" => c.dsm_burst.store(value, SeqCst),
         "gap_reset" => {
             c.gap_reset.fetch_add(1, SeqCst);
         }
@@ -639,7 +681,7 @@ fn pg_argus_test_launcher_set(name: &str, value: i64) -> bool {
     true
 }
 
-fn values() -> [(&'static str, u64); 46] {
+fn values() -> [(&'static str, u64); 48] {
     let block = shmem::snapshot(shmem::Exporter::Metrics);
     let (block_pid, block_epoch) = (block.launcher_pid, block.epoch);
     let c = control();
@@ -702,6 +744,8 @@ fn values() -> [(&'static str, u64); 46] {
             "fail_request_segments",
             c.fail_request_segments.load(SeqCst),
         ),
+        ("dsm_bursts", c.dsm_bursts.load(SeqCst)),
+        ("dsm_growth", c.dsm_growth.load(SeqCst)),
         ("now", Mono::now().as_nanos()),
     ]
 }

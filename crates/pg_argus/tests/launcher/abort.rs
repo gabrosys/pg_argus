@@ -1,5 +1,6 @@
-//! A SIGTERM that arrives while the abort of a failed round runs, and an ERROR
-//! of `dsm_create` (design sections 3.3 and 9.3).
+//! A SIGTERM that arrives while the abort of a failed round runs, and the ERROR
+//! that `dsm_create` raises for a segment that does not fit (design sections
+//! 3.3 and 9.3).
 
 use super::*;
 
@@ -93,6 +94,11 @@ fn dsm_error(standby: bool) {
     plan::wait_observed(server, "a start and an export after the errors", |t| {
         starts(t, "started") > started && exports(t, "ok") > ok
     });
+    // Each failed create frees what it allocated: 50 more leave
+    // TopMemoryContext as it was, where each would keep a descriptor.
+    set(server, "dsm_burst", 50);
+    let burst = wait_state(server, "50 failed creates", |s| s.n("dsm_bursts") == 1);
+    assert!(burst.n("dsm_growth") < 1024, "{burst:?}");
     let after = state(server);
     assert_eq!(after.pid("pid"), pid, "{after:?}");
     assert_eq!(after.n("starts"), before.n("starts"), "{after:?}");
