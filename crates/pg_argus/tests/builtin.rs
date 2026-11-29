@@ -316,6 +316,44 @@ fn launcher_builtins() {
     server.assert_no_crash_restart();
 }
 
+/// The started planning rounds as of `text`, from the hook's `round` line.
+fn rounds(text: &str) -> u64 {
+    text.lines()
+        .find_map(|l| l.strip_prefix("round "))
+        .and_then(|l| l.split(' ').next())
+        .unwrap_or_else(|| panic!("no round: {text}"))
+        .parse()
+        .unwrap()
+}
+
+/// Design 6.10: `collections_total` counts the planning rounds, failed ones too.
+#[test]
+fn collections_total_counts_every_round() {
+    let dir = query_dir();
+    let (server, _) = start(&dir, &[]);
+    let total = |t: &str| -> Option<u64> {
+        value(t, "argus_collector_collections_total", "{}").map(|v| v.parse().unwrap())
+    };
+    let before = wait_observed(&server, "collections_total", |t| total(t).is_some());
+    sql(&server, "SELECT launcher_set('fail_rounds', 2)");
+    let errors = |t: &str| {
+        value(
+            t,
+            "argus_collector_collection_errors_total",
+            "{collector=Collect.up}",
+        )
+    };
+    let after = wait_observed(&server, "two failed rounds and one more", |t| {
+        errors(t).as_deref() == Some("2") && rounds(t) >= rounds(&before) + 3
+    });
+    assert_eq!(
+        total(&after).unwrap() - total(&before).unwrap(),
+        rounds(&after) - rounds(&before),
+        "before:\n{before}\nafter:\n{after}"
+    );
+    server.assert_no_crash_restart();
+}
+
 /// The attribute names of each phase 2 row of design 10.1.
 const PHASE_2: &[(&str, &[&str])] = &[
     (
