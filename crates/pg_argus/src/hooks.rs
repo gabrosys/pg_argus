@@ -77,6 +77,15 @@ pub(crate) mod launcher {
     pub(crate) fn on_wake() {}
     #[inline]
     pub(crate) fn logged(_took: Duration) {}
+    #[inline]
+    pub(crate) fn before_dsm_create(_purpose: crate::segment::Purpose) {}
+}
+
+pub(crate) mod export {
+    #[inline]
+    pub(crate) fn offer_refused(_id: u64) -> bool {
+        false
+    }
 }
 
 pub(crate) mod exporter {

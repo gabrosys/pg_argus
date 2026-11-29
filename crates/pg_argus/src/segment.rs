@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use argus_core::clock::Mono;
 use argus_core::wire::VERSION;
-use pgrx::pg_sys;
+use pgrx::{PgTryBuilder, pg_sys};
 
 /// Room for the results of a run in flight (appendix B.6).
 const QUEUE_BYTES: usize = 256 * 1024;
@@ -32,6 +32,44 @@ const JOBS_AT: usize = maxalign(size_of::<Header>());
 
 fn queue_at(jobs_len: usize) -> usize {
     maxalign(JOBS_AT.saturating_add(jobs_len))
+}
+
+/// What a new segment is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    /// The segment of a collector run.
+    Run,
+    /// The segment of an OTLP request handed to an exporter.
+    Request,
+}
+
+/// `dsm_create`, with `None` at the limit of segments and in place of the
+/// ERROR it raises when a segment does not fit (ENOSPC, dsm_impl.c:309 and
+/// 911 on 18.7, also with `DSM_CREATE_NULL_IF_MAXSEGMENTS`): one collector
+/// start or one export fails, and the launcher goes on.
+pub(crate) fn create(size: usize, purpose: Purpose) -> Option<*mut pg_sys::dsm_segment> {
+    let flags = i32::try_from(pg_sys::DSM_CREATE_NULL_IF_MAXSEGMENTS).unwrap_or(0);
+    // SAFETY: a plain read of a pointer that only this thread writes.
+    let context = unsafe { pg_sys::CurrentMemoryContext };
+    let created = PgTryBuilder::new(|| {
+        crate::hooks::launcher::before_dsm_create(purpose);
+        // SAFETY: on the process's only thread, not in the postmaster; the
+        // flag is a valid one, and the caller checks the result.
+        Ok(unsafe { pg_sys::dsm_create(size, flags) })
+    })
+    .catch_others(|_| Err(()))
+    .execute();
+    match created {
+        Ok(seg) => (!seg.is_null()).then_some(seg),
+        Err(()) => {
+            // SAFETY: an ERROR leaves ErrorContext current (elog.c errfinish
+            // on 18.7), which the catch flushed; `context` is the caller's,
+            // which outlives this call.
+            unsafe { pg_sys::MemoryContextSwitchTo(context) };
+            crate::shmem::release_after_caught_error();
+            None
+        }
+    }
 }
 
 /// Mapped without a resource owner: the mapping lasts until `detach` or the
@@ -69,17 +107,9 @@ impl Segment {
         let queue = queue_at(jobs.len());
         let size = queue.saturating_add(QUEUE_BYTES);
         let owner = NoOwner::new();
-        // SAFETY: the flag is a valid one; the result is checked.
-        let seg = unsafe {
-            pg_sys::dsm_create(
-                size,
-                i32::try_from(pg_sys::DSM_CREATE_NULL_IF_MAXSEGMENTS).unwrap_or(0),
-            )
-        };
+        let seg = create(size, Purpose::Run);
         drop(owner);
-        if seg.is_null() {
-            return None;
-        }
+        let seg = seg?;
         // SAFETY: the segment is `size` bytes, mapped at an address aligned
         // for any type; the header, the jobs and the queue fit at their
         // offsets. No other process has it yet.

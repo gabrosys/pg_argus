@@ -33,6 +33,8 @@ pub(crate) struct Control {
     error: AtomicU64,
     skipped: AtomicU64,
     dropped: AtomicU64,
+    /// The ID of the request whose offer is refused once; 0 for none.
+    refuse_offer: AtomicU64,
     /// Deadline minus tick of each request, in nanoseconds.
     offsets: [AtomicU64; RECORDED],
 }
@@ -54,6 +56,25 @@ fn pg_argus_test_export_series(series: i64) -> bool {
         .series
         .store(u64::try_from(series).unwrap_or(0), SeqCst);
     true
+}
+
+/// Refuses the offer of request `id` of the test launcher, once.
+#[pg_extern(sql = false)]
+fn pg_argus_test_export_refuse_offer(id: i64) -> bool {
+    CONTROL
+        .get()
+        .refuse_offer
+        .store(u64::try_from(id).unwrap_or(0), SeqCst);
+    true
+}
+
+pub(crate) fn offer_refused(id: u64) -> bool {
+    id != 0
+        && CONTROL
+            .get()
+            .refuse_offer
+            .compare_exchange(id, 0, SeqCst, SeqCst)
+            .is_ok()
 }
 
 /// Adds the launcher's export self-metrics to the snapshot.

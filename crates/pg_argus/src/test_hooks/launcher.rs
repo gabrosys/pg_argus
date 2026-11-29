@@ -10,6 +10,7 @@ use pgrx::prelude::*;
 use pgrx::{PGRXSharedMemory, PgAtomic, pg_shmem_init};
 
 use crate::launcher::{Catalogs, Failure, Launcher};
+use crate::segment::Purpose;
 use crate::shmem;
 use crate::wait::latch_wait;
 
@@ -67,6 +68,8 @@ pub(crate) struct Control {
     max_gap_less_log_us: AtomicU64,
     gap_reset_seen: AtomicU64,
     last_wake: AtomicU64,
+    fail_run_segments: AtomicU64,
+    fail_request_segments: AtomicU64,
 }
 
 // SAFETY: atomics only, which work across processes that map the same memory.
@@ -375,6 +378,26 @@ pub(crate) fn on_wake() {
     }
 }
 
+/// Raises, in place of `dsm_create`, the ERROR it raises when `/dev/shm` is
+/// full (ENOSPC, dsm_impl.c:309 and 911 on 18.7), once per count set.
+pub(crate) fn before_dsm_create(purpose: Purpose) {
+    let c = control();
+    let left = match purpose {
+        Purpose::Run => &c.fail_run_segments,
+        Purpose::Request => &c.fail_request_segments,
+    };
+    if left
+        .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+        .is_ok()
+    {
+        ereport!(
+            ERROR,
+            PgSqlErrorCode::ERRCODE_DISK_FULL,
+            "pg_argus test: could not resize shared memory segment: No space left on device"
+        );
+    }
+}
+
 pub(crate) fn run_started(database: &str) {
     log!(
         "pg_argus test: run started in {database} at {} ms",
@@ -525,6 +548,8 @@ fn pg_argus_test_launcher_set(name: &str, value: i64) -> bool {
             c.probes.fetch_add(1, SeqCst);
         }
         "die" => c.die.store(u32::try_from(value).unwrap_or(0), SeqCst),
+        "fail_run_segment" => c.fail_run_segments.store(value, SeqCst),
+        "fail_request_segment" => c.fail_request_segments.store(value, SeqCst),
         "gap_reset" => {
             c.gap_reset.fetch_add(1, SeqCst);
         }
@@ -534,7 +559,7 @@ fn pg_argus_test_launcher_set(name: &str, value: i64) -> bool {
     true
 }
 
-fn values() -> [(&'static str, u64); 42] {
+fn values() -> [(&'static str, u64); 44] {
     let block = shmem::snapshot(shmem::Exporter::Metrics);
     let (block_pid, block_epoch) = (block.launcher_pid, block.epoch);
     let c = control();
@@ -589,6 +614,11 @@ fn values() -> [(&'static str, u64); 42] {
         ),
         ("reload_at", c.reload_at.load(SeqCst)),
         ("acl_calls", c.acl_calls.load(SeqCst)),
+        ("fail_run_segments", c.fail_run_segments.load(SeqCst)),
+        (
+            "fail_request_segments",
+            c.fail_request_segments.load(SeqCst),
+        ),
         ("now", Mono::now().as_nanos()),
     ]
 }

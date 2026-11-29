@@ -195,6 +195,7 @@ impl ExportState {
             let Some(current) = self.current.as_mut() else {
                 return;
             };
+            let before = current.cursor.position();
             let Some(request) = self.encoder.next_request(
                 snapshot,
                 &self.resource,
@@ -221,7 +222,8 @@ impl ExportState {
             let segment = Created::new(key, &request.body, points);
             match segment {
                 Some(segment)
-                    if shmem::offer(Exporter::Metrics, key, segment.handle(), deadline) =>
+                    if !crate::hooks::export::offer_refused(key.id)
+                        && shmem::offer(Exporter::Metrics, key, segment.handle(), deadline) =>
                 {
                     current.requests = current.requests.saturating_add(1);
                     self.in_flight = Some(InFlight { key, segment });
@@ -243,7 +245,8 @@ impl ExportState {
                         self.counts.dropped_points =
                             self.counts.dropped_points.saturating_add(left);
                         current.complete = false;
-                        self.resume = current.cursor.position();
+                        // Not handed over: the next export starts with it.
+                        self.resume = before;
                         self.end();
                     }
                 }

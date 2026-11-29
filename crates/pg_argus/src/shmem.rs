@@ -460,14 +460,9 @@ impl Created {
     pub(crate) fn new(key: RequestKey, payload: &[u8], points: u64) -> Option<Created> {
         let size = HEADER.checked_add(payload.len())?;
         let len = u64::try_from(payload.len()).ok()?;
-        let flags = pg_sys::DSM_CREATE_NULL_IF_MAXSEGMENTS as c_int;
-        // SAFETY: called on the process's only thread. Without a resource
-        // owner the mapping stays until it is detached; dsm_pin_mapping makes
-        // that so when the caller has one.
-        let seg = unsafe { pg_sys::dsm_create(size, flags) };
-        if seg.is_null() {
-            return None;
-        }
+        // Without a resource owner the mapping stays until it is detached;
+        // dsm_pin_mapping below makes that so when the caller has one.
+        let seg = crate::segment::create(size, crate::segment::Purpose::Request)?;
         // SAFETY: `seg` is a new mapping of `size` bytes, aligned to a page,
         // which nothing else uses yet.
         unsafe {

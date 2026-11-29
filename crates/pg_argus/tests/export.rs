@@ -38,6 +38,8 @@ CREATE FUNCTION export_self_metrics(bool) RETURNS bool LANGUAGE c STRICT
     AS 'pg_argus', 'pg_argus_test_export_self_metrics_wrapper';
 CREATE FUNCTION exporter_set(text, bigint) RETURNS bool LANGUAGE c STRICT
     AS 'pg_argus', 'pg_argus_test_exporter_set_wrapper';
+CREATE FUNCTION export_refuse_offer(bigint) RETURNS bool LANGUAGE c STRICT
+    AS 'pg_argus', 'pg_argus_test_export_refuse_offer_wrapper';
 ";
 
 const EXPORTED: &str = "otel.sdk.exporter.metric_data_point.exported";
@@ -269,5 +271,34 @@ fn a_cut_export_resumes_after_the_last_sent_series() {
     // 30 left at each deadline, 10 given up with each hanging request.
     assert!(s.n("dropped") >= 60, "{s:?}");
     assert!(s.n("undelivered") >= 10, "{s:?}");
+    server.assert_no_crash_restart();
+}
+
+#[test]
+fn a_failed_offer_resumes_at_the_unsent_request() {
+    let receiver = Receiver::start(|_, _| Reply::Status(200));
+    // Five requests of 10 points per export; the second one is never handed over.
+    let server = start(
+        &receiver,
+        50,
+        &[
+            "pg_argus.export_interval = '2s'",
+            "pg_argus.otlp_max_points_per_request = 10",
+        ],
+        "SELECT export_refuse_offer(2)",
+    );
+    let s = wait_state(&server, "the cut export and the next one", |s| {
+        s.n("partial") >= 1 && s.n("ok") >= 1
+    });
+    assert_eq!((s.n("partial"), s.n("error")), (1, 0), "{s:?}");
+    let first = labels(&receiver, 0);
+    assert_eq!(first.len(), 10, "{first:?}");
+    assert_eq!(first.first().map(String::as_str), Some("000000"));
+    let next = labels(&receiver, 1);
+    assert_eq!(
+        next.first().map(String::as_str),
+        Some("000010"),
+        "the next export starts with the 11th point: {next:?}"
+    );
     server.assert_no_crash_restart();
 }

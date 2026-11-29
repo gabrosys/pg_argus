@@ -1,4 +1,5 @@
-//! A SIGTERM that arrives while the abort of a failed round runs.
+//! A SIGTERM that arrives while the abort of a failed round runs, and an ERROR
+//! of `dsm_create` (design sections 3.3 and 9.3).
 
 use super::*;
 
@@ -32,5 +33,71 @@ fn sigterm_in_abort(standby: bool) {
         "{log}"
     );
     assert_eq!(exit_lines(&log, pid), 1, "{log}");
+    server.assert_no_crash_restart();
+}
+
+primary!(
+    a_dsm_error_fails_one_start_and_keeps_the_launcher,
+    dsm_error
+);
+
+fn dsm_error(standby: bool) {
+    let receiver = Receiver::start(|_, _| Reply::Status(200));
+    let dir = plan::query_dir();
+    plan::write(&dir.join("a.yaml"), &plan::gauge("q", "SELECT 1 AS v", ""));
+    let endpoint = format!("pg_argus.otlp_metrics_endpoint = '{}'", receiver.url());
+    let cluster = plan::cluster(
+        standby,
+        &dir,
+        &[
+            endpoint.as_str(),
+            "pg_argus.test_exporter = on",
+            "pg_argus.export_interval = 1s",
+        ],
+    );
+    let server = cluster.target();
+    let before = running(server);
+    let pid = before.pid("pid");
+    let starts = |t: &str, outcome: &str| {
+        self_value(
+            t,
+            "argus_self_collector_starts_total",
+            &format!("{{outcome={outcome}}}"),
+        )
+        .unwrap_or(0.0)
+    };
+    let exports = |t: &str, outcome: &str| {
+        self_value(
+            t,
+            "argus_self_exports_total",
+            &format!("{{outcome={outcome}}}"),
+        )
+        .unwrap_or(0.0)
+    };
+    let text = plan::wait_observed(server, "a collector start and an export", |t| {
+        starts(t, "started") >= 1.0 && exports(t, "ok") >= 1.0
+    });
+    let (failed, skipped) = (starts(&text, "failed"), exports(&text, "skipped"));
+    set(server, "fail_run_segment", 1);
+    set(server, "fail_request_segment", 1);
+    let raised = wait_state(server, "both segments raised", |s| {
+        s.n("fail_run_segments") + s.n("fail_request_segments") == 0
+    });
+    assert_eq!(raised.pid("pid"), pid, "{raised:?}");
+    let text = plan::wait_observed(server, "the failed start and the skipped tick", |t| {
+        starts(t, "failed") > failed && exports(t, "skipped") > skipped
+    });
+    assert_eq!(starts(&text, "failed"), failed + 1.0, "{text}");
+    // The launcher goes on: later starts and exports succeed.
+    let (started, ok) = (starts(&text, "started"), exports(&text, "ok"));
+    plan::wait_observed(server, "a start and an export after the errors", |t| {
+        starts(t, "started") > started && exports(t, "ok") > ok
+    });
+    let after = state(server);
+    assert_eq!(after.pid("pid"), pid, "{after:?}");
+    assert_eq!(after.n("starts"), before.n("starts"), "{after:?}");
+    assert_eq!(server.worker_pid(NAME), Some(pid));
+    let log = server.log();
+    assert!(!log.contains("exited with exit code 1"), "{log}");
     server.assert_no_crash_restart();
 }
