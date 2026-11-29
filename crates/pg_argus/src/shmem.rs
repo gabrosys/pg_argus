@@ -121,12 +121,14 @@ pub(crate) struct Counters {
     pub(crate) exported: [AtomicU64; 2],
     pub(crate) not_exported: [AtomicU64; 2],
     /// `otel.sdk.exporter.operation.duration`, by exporter: one series per
-    /// status and `error.type`, in the order they came.
+    /// status and `error.type`, in the order they came, and the last one for
+    /// those that came once the others were taken.
     pub(crate) durations: [[Durations; DURATION_SERIES]; 2],
 }
 
-/// The duration series an exporter keeps; an operation of another status
-/// and `error.type` once all are taken is not observed.
+/// The duration series an exporter keeps. The last one is kept for the
+/// operations whose status and `error.type` find no other free series: they
+/// are observed in it as `error.type="_OTHER"` without a status.
 pub(crate) const DURATION_SERIES: usize = 32;
 
 /// The bounds of the duration histogram, in seconds.
@@ -170,20 +172,42 @@ impl DurationKey {
         Some(Self { status, error })
     }
 
+    /// The key of the last series: `error.type` index 0 is `_OTHER` in
+    /// `argus_core::export::ERROR_TYPES`, status 0 is none.
+    pub(crate) const OVERFLOW: Self = Self {
+        status: 0,
+        error: Some(0),
+    };
+
     /// Observes `length` in the series of this key among `series`, which it
-    /// takes when none has the key yet. One process writes a set of series.
+    /// takes when none has the key yet, else in the last series, which has
+    /// [`DurationKey::OVERFLOW`]. One process writes a set of series.
     pub(crate) fn observe(self, series: &[Durations], length: std::time::Duration) {
+        let Some((overflow, cells)) = series.split_last() else {
+            return;
+        };
         let key = self.encode();
-        for cell in series {
-            let found = match cell.key.compare_exchange(0, key, Relaxed, Relaxed) {
-                Ok(_) => true,
-                Err(taken) => taken == key,
-            };
-            if found {
-                cell.observe(length);
-                return;
+        let overflow_key = Self::OVERFLOW.encode();
+        // An operation of the overflow key has its series in the last one,
+        // so that no two series have the same attributes.
+        if key != overflow_key {
+            for cell in cells {
+                let found = match cell.key.compare_exchange(0, key, Relaxed, Relaxed) {
+                    Ok(_) => true,
+                    Err(taken) => taken == key,
+                };
+                if found {
+                    cell.observe(length);
+                    return;
+                }
             }
         }
+        // Only this function writes the key of the last series, and only
+        // with the overflow key.
+        let _ = overflow
+            .key
+            .compare_exchange(0, overflow_key, Relaxed, Relaxed);
+        overflow.observe(length);
     }
 }
 
