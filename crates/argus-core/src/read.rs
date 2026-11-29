@@ -194,7 +194,14 @@ pub fn server_owner() -> u32 {
 /// be written by the group or other users.
 pub fn open_query_file(path: &Path, owner: u32) -> Result<Opened, ReadError> {
     let opened = open_checked(path)?;
-    let s = &opened.status;
+    check_query_file(&opened.status, owner)?;
+    Ok(opened)
+}
+
+/// The owner and mode tests of [`open_query_file`] on the status of an open
+/// file: `owner` or root owns the file and its directory, and neither can be
+/// written by the group or other users.
+pub fn check_query_file(s: &FileStatus, owner: u32) -> Result<(), ReadError> {
     let owned = |uid: u32| uid == owner || uid == 0;
     if !owned(s.uid) {
         return Err(ReadError::Owner { uid: s.uid });
@@ -208,7 +215,7 @@ pub fn open_query_file(path: &Path, owner: u32) -> Result<Opened, ReadError> {
     if s.dir_mode & 0o022 != 0 {
         return Err(ReadError::DirWritable { mode: s.dir_mode });
     }
-    Ok(opened)
+    Ok(())
 }
 
 /// Opens, checks and reads a query file (see [`open_query_file`]).
