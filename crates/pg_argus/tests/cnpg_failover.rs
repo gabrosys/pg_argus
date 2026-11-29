@@ -17,23 +17,14 @@ mod kube;
 #[path = "harness/receiver.rs"]
 mod receiver;
 
-use std::net::IpAddr;
-use std::path::PathBuf;
-use std::process::Command;
+use std::io::Read as _;
 use std::thread::sleep;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use kube::{ClusterSpec, Kind};
+use kube::{ClusterSpec, Kind, MAJOR, OPERAND, extension_image};
 use opentelemetry_proto::tonic::common::v1::any_value::Value;
 use receiver::{Receiver, Reply};
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
-const MAJOR: u32 = if cfg!(feature = "pg19") { 19 } else { 18 };
-const OPERAND: &str = if cfg!(feature = "pg19") {
-    "ghcr.io/cloudnative-pg/postgresql:19.0-minimal-trixie"
-} else {
-    "ghcr.io/cloudnative-pg/postgresql:18.7-minimal-trixie"
-};
 const CLUSTER: &str = "pg";
 const PRIMARY_ONLY: &str = "cnpg_failover_primary_value";
 const EVERYWHERE: &str = "cnpg_failover_any_value";
@@ -67,45 +58,11 @@ metadata: {name: otlp-auth}
 stringData: {headers: 'x-test=t4'}
 ";
 
-/// The extension image, loaded from its archive so that the tag is the one built.
-fn extension_image() -> String {
-    let dir = std::env::var_os("PG_ARGUS_PACKAGES_DIR").unwrap_or_else(|| {
-        panic!("PG_ARGUS_PACKAGES_DIR is not set: run tools/package/oci.sh and set it to $CARGO_TARGET_DIR/packages")
-    });
-    let archive = PathBuf::from(dir).join(format!("pg_argus-{VERSION}-pg{MAJOR}.tar"));
-    let status = Command::new("docker")
-        .args(["load", "--quiet", "--input"])
-        .arg(&archive)
-        .status()
-        .unwrap();
-    assert!(status.success(), "docker load {}", archive.display());
-    format!("pg_argus:{VERSION}-pg{MAJOR}")
-}
-
-/// The host's address on the kind network, which pods reach through the node.
-fn kind_gateway() -> IpAddr {
-    let output = Command::new("docker")
-        .args([
-            "network",
-            "inspect",
-            "kind",
-            "--format",
-            "{{range .IPAM.Config}}{{.Gateway}} {{end}}",
-        ])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "docker network inspect kind");
-    String::from_utf8_lossy(&output.stdout)
-        .split_whitespace()
-        .filter_map(|ip| ip.parse::<IpAddr>().ok())
-        .find(IpAddr::is_ipv4)
-        .expect("an IPv4 gateway on the kind network")
-}
-
 /// What one resource of one request says.
 #[derive(Debug)]
 struct Export {
     at: Instant,
+    wall: SystemTime,
     pod: String,
     uid: String,
     primary_only: bool,
@@ -137,6 +94,7 @@ fn exports(receiver: &Receiver) -> Vec<Export> {
             };
             out.push(Export {
                 at: received.at,
+                wall: received.wall,
                 pod: attribute("k8s.pod.name"),
                 uid: attribute("k8s.pod.uid"),
                 primary_only: has(PRIMARY_ONLY),
@@ -178,21 +136,45 @@ fn has_rewind_entry(log: &str) -> bool {
     })
 }
 
-/// Child-exit lines of the postmaster that name a pg_argus process and count as a
-/// crash (S1): a signal, or an exit code other than 0 and 1.
+/// Child-exit lines of the postmaster that count as a crash (S1), a signal or an
+/// exit code other than 0 and 1, of a pg_argus process or of a backend that was
+/// running an `argus.` function ("Failed process was running: ...").
 fn argus_crash_lines(log: &str) -> Vec<String> {
     log.lines()
         .filter_map(|line| {
             let v = serde_json::from_str::<serde_json::Value>(line).ok()?;
             let message = v.pointer("/record/message")?.as_str()?;
+            let detail = v
+                .pointer("/record/detail")
+                .and_then(|d| d.as_str())
+                .unwrap_or("");
             let exit_code = message
                 .split_once("exited with exit code ")
                 .map(|(_, code)| code.trim());
             let crash = message.contains("terminated by signal")
                 || exit_code.is_some_and(|code| code != "0" && code != "1");
-            (message.contains("pg_argus") && crash).then(|| line.to_owned())
+            let argus = message.contains("pg_argus") || detail.contains("argus.");
+            (argus && crash).then(|| line.to_owned())
         })
         .collect()
+}
+
+/// When `pod` logged "received promote request", from its PostgreSQL log.
+fn promote_request(kind: &Kind, pod: &str) -> Option<SystemTime> {
+    let log_time = kind.log(pod).lines().find_map(|line| {
+        let v = serde_json::from_str::<serde_json::Value>(line).ok()?;
+        (v.pointer("/record/message")?.as_str()? == "received promote request")
+            .then(|| v.pointer("/record/log_time")?.as_str().map(str::to_owned))?
+    })?;
+    let seconds: f64 = kind
+        .psql(
+            pod,
+            "app",
+            &format!("SELECT extract(epoch FROM timestamptz '{log_time}')"),
+        )
+        .parse()
+        .unwrap();
+    Some(UNIX_EPOCH + Duration::from_secs_f64(seconds))
 }
 
 #[test]
@@ -201,14 +183,14 @@ fn primary_only_queries_follow_the_failover() {
     let image = extension_image();
     let kind = Kind::create(&format!("argus-t4-{MAJOR}"));
     kind.load(&[OPERAND, &image]);
-    let receiver = Receiver::start_on(kind_gateway(), |_, _| Reply::Status(200));
+    let receiver = Receiver::start_on(kind.gateway(), |_, _| Reply::Status(200));
     kind.apply(CONFIG);
     let cluster = ClusterSpec {
         name: CLUSTER,
         instances: 3,
         operand_image: OPERAND,
         extension_image: &image,
-        otlp_endpoint: &receiver.url(),
+        otlp_endpoint: &receiver.base_url(),
         parameters: &[
             ("pg_argus.plan_interval", "1s"),
             ("pg_argus.default_interval", "1s"),
@@ -216,17 +198,7 @@ fn primary_only_queries_follow_the_failover() {
         ],
     }
     .yaml();
-    let file = std::env::temp_dir().join(format!("argus-t4-{MAJOR}-cluster.yaml"));
-    std::fs::write(&file, cluster).unwrap();
-    // The operator's rollout can end before its webhook answers on a loaded host.
-    let mut refused = String::new();
-    let applied = wait_until(Duration::from_secs(180), || {
-        let output = kind.try_kubectl(&["apply", "-f", file.to_str().unwrap()]);
-        refused = String::from_utf8_lossy(&output.stderr).into_owned();
-        output.status.success()
-    });
-    std::fs::remove_file(&file).unwrap();
-    assert!(applied, "kubectl apply of the Cluster: {refused}");
+    kind.apply(&cluster);
     let healthy = kind.wait_healthy(CLUSTER, Duration::from_secs(600));
     eprintln!("cluster healthy after {healthy:?}");
     let old = kind.current_primary(CLUSTER);
@@ -239,6 +211,13 @@ fn primary_only_queries_follow_the_failover() {
     );
     let instances = pods(&kind);
     assert_eq!(instances.len(), 3, "instance pods: {instances:?}");
+    // The old primary's log up to its container's end, the delete included.
+    let mut follow = kind.follow_log(&old);
+    let mut stream = follow.stdout.take().unwrap();
+    let streamed = std::thread::spawn(move || {
+        let mut log = String::new();
+        stream.read_to_string(&mut log).map(|_| log)
+    });
 
     let mut failures = Vec::new();
     let mut check = |what: &str, ok: bool, seen: String| {
@@ -281,6 +260,7 @@ fn primary_only_queries_follow_the_failover() {
     let old_uid = kind.jsonpath("pod", &old, "{.metadata.uid}");
     let mut logs: Vec<(String, String)> = instances
         .iter()
+        .filter(|pod| **pod != old)
         .map(|pod| (format!("{pod} before the failover"), kind.log(pod)))
         .collect();
 
@@ -324,6 +304,32 @@ fn primary_only_queries_follow_the_failover() {
         ),
     }
 
+    // While a standby, the new primary exports no primary-only metric; checked once it
+    // exported as a primary.
+    let mut promote = None;
+    wait_until(Duration::from_secs(30), || {
+        promote = promote_request(&kind, &new);
+        promote.is_some()
+    });
+    match promote {
+        Some(promoted) => {
+            let early: Vec<Export> = exports(&receiver)
+                .into_iter()
+                .filter(|e| e.pod == new && e.primary_only && e.wall < promoted)
+                .collect();
+            check(
+                "T4.1 before promotion: primary-only metric from the new primary",
+                early.is_empty(),
+                format!("{early:?}"),
+            );
+        }
+        None => check(
+            "T4.1 the new primary's promote request",
+            false,
+            format!("no \"received promote request\" in the log of {new}"),
+        ),
+    }
+
     // The old primary comes back as a replica after pg_rewind.
     let mut old_log = String::new();
     let rewound = wait_until(REWIND_TIMEOUT.saturating_sub(deleted.elapsed()), || {
@@ -350,6 +356,20 @@ fn primary_only_queries_follow_the_failover() {
         );
     }
     kind.wait_healthy(CLUSTER, Duration::from_secs(300));
+    let ended = follow.try_wait().unwrap().is_some();
+    if !ended {
+        follow.kill().unwrap();
+        follow.wait().unwrap();
+    }
+    check(
+        "T4.2 the log stream of the old primary ended with its container",
+        ended,
+        format!("kubectl logs --follow {old} still running"),
+    );
+    logs.push((
+        format!("{old} up to the delete"),
+        streamed.join().unwrap().unwrap(),
+    ));
     let replica = kind.psql(&old, "app", "SELECT pg_is_in_recovery()");
     check("T4.2 the old primary is a replica", replica == "t", replica);
     let back = wait_until(Duration::from_secs(60), || {

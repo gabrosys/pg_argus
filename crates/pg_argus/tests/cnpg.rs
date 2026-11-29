@@ -8,40 +8,21 @@
     clippy::disallowed_macros,
     clippy::disallowed_types,
     clippy::arithmetic_side_effects,
+    clippy::float_cmp,
     reason = "a test reports a failure by panicking"
 )]
 
 #[path = "harness/kube.rs"]
 mod kube;
+#[path = "harness/receiver.rs"]
+mod receiver;
 
-use std::path::PathBuf;
+use std::collections::BTreeMap;
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use kube::{ClusterSpec, Kind};
-
-const VERSION: &str = env!("CARGO_PKG_VERSION");
-const MAJOR: u32 = if cfg!(feature = "pg19") { 19 } else { 18 };
-const OPERAND: &str = if cfg!(feature = "pg19") {
-    "ghcr.io/cloudnative-pg/postgresql:19.0-minimal-trixie"
-} else {
-    "ghcr.io/cloudnative-pg/postgresql:18.7-minimal-trixie"
-};
-
-/// The extension image, loaded from its archive so that the tag is the one built.
-fn extension_image() -> String {
-    let dir = std::env::var_os("PG_ARGUS_PACKAGES_DIR").unwrap_or_else(|| {
-        panic!("PG_ARGUS_PACKAGES_DIR is not set: run tools/package/oci.sh and set it to $CARGO_TARGET_DIR/packages")
-    });
-    let archive = PathBuf::from(dir).join(format!("pg_argus-{VERSION}-pg{MAJOR}.tar"));
-    let status = Command::new("docker")
-        .args(["load", "--quiet", "--input"])
-        .arg(&archive)
-        .status()
-        .unwrap();
-    assert!(status.success(), "docker load {}", archive.display());
-    format!("pg_argus:{VERSION}-pg{MAJOR}")
-}
+use kube::{ClusterSpec, Kind, MAJOR, OPERAND, extension_image};
+use receiver::{Receiver, Reply};
 
 const COLLECTOR_SEEN: &str = "DO $$ BEGIN
   FOR i IN 1..600 LOOP
@@ -173,40 +154,7 @@ stringData: {headers: 'x-test=t1'}
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-#[path = "harness/receiver.rs"]
-mod receiver;
-
-use std::collections::BTreeMap;
-use std::time::Instant;
-
-use receiver::{Receiver, Reply};
-
 const COLLECTOR: &str = "otel/opentelemetry-collector:0.165.0";
-
-/// The IPv4 gateway of the kind network: the host as the pods reach it.
-fn kind_gateway() -> std::net::IpAddr {
-    let output = Command::new("docker")
-        .args([
-            "network",
-            "inspect",
-            "kind",
-            "-f",
-            "{{range .IPAM.Config}}{{.Gateway}} {{end}}",
-        ])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "docker network inspect kind");
-    String::from_utf8(output.stdout)
-        .unwrap()
-        .split_whitespace()
-        .find_map(|g| g.parse::<std::net::Ipv4Addr>().ok())
-        .expect("an IPv4 gateway on the kind network")
-        .into()
-}
-
-fn base_url(receiver: &Receiver) -> String {
-    receiver.url().trim_end_matches("/v1/metrics").to_owned()
-}
 
 /// The string resource attributes of every resource of the request.
 fn resource(received: &receiver::Received) -> BTreeMap<String, String> {
@@ -237,21 +185,6 @@ fn wait_for(timeout: Duration, mut done: impl FnMut() -> bool) -> Option<Duratio
     }
 }
 
-/// The operator's rollout can end before its webhook answers, and etcd can time
-/// out, on a loaded host.
-fn apply_retrying(kind: &Kind, what: &str, yaml: &str) {
-    let file = std::env::temp_dir().join(format!("argus-t2-{MAJOR}-{what}.yaml"));
-    std::fs::write(&file, yaml).unwrap();
-    let mut refused = String::new();
-    let applied = wait_for(Duration::from_secs(180), || {
-        let output = kind.try_kubectl(&["apply", "-f", file.to_str().unwrap()]);
-        refused = String::from_utf8_lossy(&output.stderr).into_owned();
-        output.status.success()
-    });
-    std::fs::remove_file(&file).unwrap();
-    assert!(applied.is_some(), "kubectl apply of the {what}: {refused}");
-}
-
 const COLLECTOR_YAML: &str = "apiVersion: v1
 kind: ConfigMap
 metadata: {name: otelcol}
@@ -262,10 +195,10 @@ data:
         protocols:
           http: {endpoint: 0.0.0.0:4318}
     exporters:
-      debug: {}
+      otlp_http: {endpoint: @FORWARD@}
     service:
       pipelines:
-        metrics: {receivers: [otlp], exporters: [debug]}
+        metrics: {receivers: [otlp], exporters: [otlp_http]}
       telemetry:
         metrics:
           readers:
@@ -328,7 +261,7 @@ fn exports_from_cnpg() {
     } else {
         kind.load(&[&image]);
     }
-    let gateway = kind_gateway();
+    let gateway = kind.gateway();
     let first = Receiver::start_on(gateway, |_, _| Reply::Status(200));
     let second = Receiver::start_on(gateway, |_, _| Reply::Status(200));
     kind.apply(
@@ -343,7 +276,7 @@ metadata: {name: otlp-auth}
 stringData: {headers: 'x-test=t2'}
 ",
     );
-    let first_url = base_url(&first);
+    let first_url = first.base_url();
     let cluster = ClusterSpec {
         name: "pg",
         instances: 1,
@@ -362,10 +295,10 @@ stringData: {headers: 'x-test=t2'}
         "  env:\n",
         &format!(
             "  env:\n    - name: OTEL_EXPORTER_OTLP_ENDPOINT\n      value: {}\n",
-            base_url(&second)
+            second.base_url()
         ),
     );
-    apply_retrying(&kind, "cluster", &cluster);
+    kind.apply(&cluster);
     let healthy = kind.wait_healthy("pg", Duration::from_secs(300));
     eprintln!("cluster pg healthy after {healthy:?}");
     let pod = "pg-1";
@@ -478,10 +411,12 @@ stringData: {headers: 'x-test=t2'}
         );
 
         // An OpenTelemetry Collector accepts the export.
-        apply_retrying(
-            &kind,
-            "collector",
-            &COLLECTOR_YAML.replace("@IMAGE@", COLLECTOR),
+        // The Collector forwards what it accepts, pg_argus's self-metrics included.
+        let forwarded = Receiver::start_on(gateway, |_, _| Reply::Status(200));
+        kind.apply(
+            &COLLECTOR_YAML
+                .replace("@IMAGE@", COLLECTOR)
+                .replace("@FORWARD@", &forwarded.base_url()),
         );
         kind.kubectl(&["rollout", "status", "deployment/otelcol", "--timeout=120s"]);
         let ip = kind.jsonpath("service", "otelcol", "{.spec.clusterIP}");
@@ -524,6 +459,47 @@ stringData: {headers: 'x-test=t2'}
             "T2.3 refused = 0",
             refused == Some(0.0),
             &format!("{refused:?}"),
+        );
+        // pg_argus's own count of failed exports, since its start.
+        let last = |name: &str| -> Vec<(Vec<(String, String)>, f64)> {
+            forwarded
+                .received()
+                .iter()
+                .rev()
+                .map(|r| r.numbers(name))
+                .find(|points| !points.is_empty())
+                .unwrap_or_default()
+        };
+        wait_for(Duration::from_secs(30), || {
+            !last("argus_self_exports_total").is_empty()
+        });
+        let exports = last("argus_self_exports_total");
+        eprintln!("T2.3 argus_self_exports_total: {exports:?}");
+        check(
+            "T2.3 pg_argus counts ok exports",
+            exports
+                .iter()
+                .any(|(a, v)| a.contains(&("outcome".into(), "ok".into())) && *v > 0.0),
+            &format!("{exports:?}"),
+        );
+        let failed: Vec<_> = exports
+            .iter()
+            .filter(|(a, v)| {
+                *v != 0.0
+                    && a.iter()
+                        .any(|(k, o)| k == "outcome" && (o == "error" || o == "partial"))
+            })
+            .collect();
+        check(
+            "T2.3 pg_argus's failed exports = 0",
+            failed.is_empty(),
+            &format!("{failed:?}"),
+        );
+        let dropped = last("argus_self_export_dropped_points_total");
+        check(
+            "T2.3 pg_argus's dropped points = 0",
+            dropped.iter().all(|(_, v)| *v == 0.0),
+            &format!("{dropped:?}"),
         );
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));

@@ -127,7 +127,7 @@ type Answer = dyn Fn(u64, &ExportMetricsServiceRequest) -> Reply + Send + Sync;
 struct Shared {
     answer: Box<Answer>,
     received: Mutex<Vec<Received>>,
-    /// Path and `User-Agent` of the requests to any path but `/v1/metrics`.
+    /// Path and `User-Agent` of the requests to `/v1/logs` and `/v1/traces`.
     others: Mutex<Vec<(String, String)>>,
     count: AtomicU64,
     in_flight: AtomicU64,
@@ -181,17 +181,19 @@ impl Receiver {
     }
 
     pub fn url(&self) -> String {
-        format!(
-            "http://{}/v1/metrics",
-            std::net::SocketAddr::new(self.ip, self.port)
-        )
+        format!("{}/v1/metrics", self.base_url())
+    }
+
+    /// The URL without a path, for `pg_argus.otlp_endpoint`.
+    pub fn base_url(&self) -> String {
+        format!("http://{}", std::net::SocketAddr::new(self.ip, self.port))
     }
 
     pub fn received(&self) -> Vec<Received> {
         self.shared.received.lock().unwrap().clone()
     }
 
-    /// Path and `User-Agent` of each request that was not for `/v1/metrics`:
+    /// Path and `User-Agent` of each request to `/v1/logs` or `/v1/traces`:
     /// answered 200, not decoded, not counted.
     pub fn others(&self) -> Vec<(String, String)> {
         self.shared.others.lock().unwrap().clone()
@@ -257,7 +259,9 @@ fn read_request(reader: &mut BufReader<TcpStream>) -> Option<Request> {
             value.clone_into(&mut user_agent);
         }
     }
-    let mut body = vec![0_u8; length.expect("the request has a Content-Length")];
+    // Without `Content-Length` (or with a chunked body, not decoded here) the
+    // request is recorded with an empty body.
+    let mut body = vec![0_u8; length.unwrap_or(0)];
     reader.read_exact(&mut body).ok()?;
     Some(Request {
         started,
