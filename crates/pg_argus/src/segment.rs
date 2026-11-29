@@ -46,28 +46,75 @@ pub(crate) enum Purpose {
 /// `dsm_create`, with `None` at the limit of segments and in place of the
 /// ERROR it raises when a segment does not fit (ENOSPC, dsm_impl.c:309 and
 /// 911 on 18.7, also with `DSM_CREATE_NULL_IF_MAXSEGMENTS`): one collector
-/// start or one export fails, and the launcher goes on.
+/// start or one export fails, and the launcher goes on. The mapping has no
+/// resource owner.
 pub(crate) fn create(size: usize, purpose: Purpose) -> Option<*mut pg_sys::dsm_segment> {
     let flags = i32::try_from(pg_sys::DSM_CREATE_NULL_IF_MAXSEGMENTS).unwrap_or(0);
-    // SAFETY: a plain read of a pointer that only this thread writes.
-    let context = unsafe { pg_sys::CurrentMemoryContext };
+    let owner = Owner::new();
     let created = PgTryBuilder::new(|| {
         crate::hooks::launcher::before_dsm_create(purpose);
         // SAFETY: on the process's only thread, not in the postmaster; the
-        // flag is a valid one, and the caller checks the result.
+        // flag is a valid one, and the caller checks the result. pgrx puts
+        // back the current memory context before it turns an ERROR into a
+        // panic (pgrx-pg-sys 0.20.1 ffi.rs:205), and the catch flushes the
+        // error state.
         Ok(unsafe { pg_sys::dsm_create(size, flags) })
     })
     .catch_others(|_| Err(()))
     .execute();
-    match created {
-        Ok(seg) => (!seg.is_null()).then_some(seg),
+    let seg = match created {
+        Ok(seg) => seg,
         Err(()) => {
-            // SAFETY: an ERROR leaves ErrorContext current (elog.c errfinish
-            // on 18.7), which the catch flushed; `context` is the caller's,
-            // which outlives this call.
-            unsafe { pg_sys::MemoryContextSwitchTo(context) };
             crate::shmem::release_after_caught_error();
-            None
+            std::ptr::null_mut()
+        }
+    };
+    if !seg.is_null() {
+        // SAFETY: a mapping that `owner` holds and has not released yet.
+        unsafe { pg_sys::dsm_pin_mapping(seg) };
+    }
+    owner.release();
+    (!seg.is_null()).then_some(seg)
+}
+
+/// The resource owner of one `dsm_create`: dsm_create allocates its descriptor
+/// in TopMemoryContext and lists it before it can raise (dsm.c:537 and 576 on
+/// 18.7), and only the release of an owner frees it then.
+struct Owner {
+    previous: pg_sys::ResourceOwner,
+    owner: pg_sys::ResourceOwner,
+}
+
+impl Owner {
+    fn new() -> Owner {
+        // SAFETY: on the process's only thread; an owner without a parent,
+        // which `release` deletes.
+        unsafe {
+            let previous = pg_sys::CurrentResourceOwner;
+            let owner =
+                pg_sys::ResourceOwnerCreate(std::ptr::null_mut(), c"pg_argus dsm_create".as_ptr());
+            pg_sys::CurrentResourceOwner = owner;
+            Owner { previous, owner }
+        }
+    }
+
+    /// Detaches and frees what the owner still holds: the descriptor of a
+    /// create that raised.
+    fn release(self) {
+        // SAFETY: the owner that `new` made, which is not current when it is
+        // deleted (resowner.c ResourceOwnerDelete on 18.7). With `isTopLevel`
+        // the lock phase does nothing for an owner without a parent, as for
+        // the owner of an auxiliary process (ReleaseAuxProcessResources).
+        unsafe {
+            pg_sys::CurrentResourceOwner = self.previous;
+            for phase in [
+                pg_sys::ResourceReleasePhase::RESOURCE_RELEASE_BEFORE_LOCKS,
+                pg_sys::ResourceReleasePhase::RESOURCE_RELEASE_LOCKS,
+                pg_sys::ResourceReleasePhase::RESOURCE_RELEASE_AFTER_LOCKS,
+            ] {
+                pg_sys::ResourceOwnerRelease(self.owner, phase, false, true);
+            }
+            pg_sys::ResourceOwnerDelete(self.owner);
         }
     }
 }
@@ -84,8 +131,8 @@ struct NoOwner(pg_sys::ResourceOwner);
 impl NoOwner {
     fn new() -> NoOwner {
         // SAFETY: a pointer of this process that only its thread writes;
-        // with it NULL, dsm_create and dsm_attach pin the mapping (dsm.c
-        // 508-513 on 18.7).
+        // with it NULL, dsm_attach makes a mapping without an owner
+        // (dsm_create_descriptor, dsm.c 1201-1219 on 18.7).
         unsafe {
             let owner = pg_sys::CurrentResourceOwner;
             pg_sys::CurrentResourceOwner = std::ptr::null_mut();
@@ -106,10 +153,7 @@ impl Segment {
     pub(crate) fn create(jobs: &[u8]) -> Option<Segment> {
         let queue = queue_at(jobs.len());
         let size = queue.saturating_add(QUEUE_BYTES);
-        let owner = NoOwner::new();
-        let seg = create(size, Purpose::Run);
-        drop(owner);
-        let seg = seg?;
+        let seg = create(size, Purpose::Run)?;
         // SAFETY: the segment is `size` bytes, mapped at an address aligned
         // for any type; the header, the jobs and the queue fit at their
         // offsets. No other process has it yet.

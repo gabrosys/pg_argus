@@ -507,13 +507,11 @@ impl Created {
     pub(crate) fn new(key: RequestKey, payload: &[u8], points: u64) -> Option<Created> {
         let size = HEADER.checked_add(payload.len())?;
         let len = u64::try_from(payload.len()).ok()?;
-        // Without a resource owner the mapping stays until it is detached;
-        // dsm_pin_mapping below makes that so when the caller has one.
+        // Without a resource owner: the mapping stays until it is detached.
         let seg = crate::segment::create(size, crate::segment::Purpose::Request)?;
         // SAFETY: `seg` is a new mapping of `size` bytes, aligned to a page,
         // which nothing else uses yet.
         unsafe {
-            pg_sys::dsm_pin_mapping(seg);
             let base = pg_sys::dsm_segment_address(seg).cast::<u8>();
             base.cast::<Header>().write(Header {
                 epoch: key.epoch,
