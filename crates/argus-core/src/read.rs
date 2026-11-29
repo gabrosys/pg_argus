@@ -242,7 +242,8 @@ pub fn read_file(path: &Path) -> Result<Vec<u8>, ReadError> {
 }
 
 /// Reads a file that holds a secret, as [`read_file`] does, into a buffer
-/// wiped when it is dropped (design section 12).
+/// wiped when it is dropped. Other copies of the key, such as the one that
+/// rustls keeps, are not wiped.
 pub fn read_secret_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, ReadError> {
     open_checked(path)?.read_secret()
 }
