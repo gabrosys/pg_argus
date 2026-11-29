@@ -203,6 +203,8 @@ struct Transport {
     settings: Settings,
     cache: Arc<AddressCache>,
     sender: Result<Sender, String>,
+    /// What failed while the system roots were read, for the warnings.
+    root_warnings: Vec<String>,
 }
 
 fn postmaster_is_init() -> bool {
@@ -251,11 +253,23 @@ impl Transport {
             Some(old) if old.settings.getent == settings.getent => Arc::clone(&old.cache),
             _ => Transport::cache(&settings, wait),
         };
-        let sender = Transport::sender(&settings, wait, &cache);
+        let (sender, root_warnings) = match Transport::sender(&settings, wait, &cache) {
+            Ok((sender, warnings)) => (Ok(sender), warnings),
+            Err(why) => (Err(why), Vec::new()),
+        };
         Transport {
             settings,
             cache,
             sender,
+            root_warnings,
+        }
+    }
+
+    /// The warnings of the TLS roots, at start and at each reload (design
+    /// sections 9.4 and 10.2).
+    fn warn(&self) {
+        for warning in &self.root_warnings {
+            warning!("pg_argus: {warning}");
         }
     }
 
@@ -288,7 +302,7 @@ impl Transport {
         settings: &Settings,
         wait: &Arc<dyn Wait>,
         cache: &Arc<AddressCache>,
-    ) -> Result<Sender, String> {
+    ) -> Result<(Sender, Vec<String>), String> {
         let target = settings
             .target
             .as_ref()
@@ -306,7 +320,15 @@ impl Transport {
             Arc::clone(cache),
         )
         .map_err(|e| format!("could not set up the client: {e}"))?;
-        Ok(Sender::new(client, Arc::clone(wait), settings.otlp_timeout))
+        let warnings = client
+            .root_errors()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        Ok((
+            Sender::new(client, Arc::clone(wait), settings.otlp_timeout),
+            warnings,
+        ))
     }
 }
 
@@ -362,6 +384,7 @@ impl Worker {
         if settings != self.transport.settings {
             self.transport = Transport::new(settings, &self.wait, Some(&self.transport));
         }
+        self.transport.warn();
     }
 
     fn handle(&mut self, taken: &Taken) {
@@ -536,6 +559,7 @@ pub extern "C-unwind" fn pg_argus_metrics_exporter_main(_arg: pg_sys::Datum) {
     // SAFETY: the main function of the worker, after the handler of SIGTERM.
     let wait: Arc<dyn Wait> = Arc::new(unsafe { PgWait::new() });
     let transport = Transport::new(Settings::current(), &wait, None);
+    transport.warn();
     let mut worker = Worker {
         wait,
         transport,

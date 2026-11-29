@@ -410,3 +410,54 @@ fn a_bad_headers_file_counts_as_undelivered() {
     assert_eq!(s.n("undelivered") % 5, 0, "{s:?}");
     server.assert_no_crash_restart();
 }
+
+/// A root that rustls can parse; the connector does not check its dates.
+const ROOT_PEM: &str = "-----BEGIN CERTIFICATE-----
+MIIBkTCCATegAwIBAgIUKKJI0rubp+FhUEqAuwFP89mpqqkwCgYIKoZIzj0EAwIw
+HTEbMBkGA1UEAwwScGdfYXJndXMgdGVzdCByb290MCAXDTI2MTEyOTA0MzkxOFoY
+DzIxMjYxMTA1MDQzOTE4WjAdMRswGQYDVQQDDBJwZ19hcmd1cyB0ZXN0IHJvb3Qw
+WTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASI/EFC6DY3kTrlXDmMxqUbr/THWJhF
+cTlHdDvDrg6EiNYtlBRrKD1DarsvDQK4qIU0MVRz1p+GSwuBMjdYiZzWo1MwUTAd
+BgNVHQ4EFgQUCVHl7Y8znIX5wO+BlUwo1ofUX3swHwYDVR0jBBgwFoAUCVHl7Y8z
+nIX5wO+BlUwo1ofUX3swDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNIADBF
+AiEAktPCq6I8tHc8qzY4SjJypilRsGaT1yWhnr+uhofPwmQCIFUiJA3tHn7nLoLp
+ENc3y8Ob6CaSlqvMXtW1aiBQHiNB
+-----END CERTIFICATE-----
+";
+
+/// Design 9.4 and 10.2: a file of `SSL_CERT_DIR` with no PEM block is one
+/// warning naming it, at start and again at each reload; the other root is kept.
+#[test]
+fn a_root_file_without_pem_block_is_logged_at_start_and_reload() {
+    let certs = harness::new_directory().join("certs");
+    std::fs::create_dir(&certs).unwrap();
+    std::fs::write(certs.join("root.pem"), ROOT_PEM).unwrap();
+    let notes = certs.join("notes.txt");
+    std::fs::write(&notes, "not a certificate\n").unwrap();
+    let mut server = Server::start(&Options {
+        conf: vec![
+            "pg_argus.test_exporter = on".to_owned(),
+            "pg_argus.otlp_metrics_endpoint = 'https://127.0.0.1:9/v1/metrics'".to_owned(),
+        ],
+        env: vec![("SSL_CERT_DIR".to_owned(), certs.display().to_string())],
+        ..Options::default()
+    });
+    let name = format!("\"{}\"", notes.display());
+    let warnings = |server: &Server| {
+        server
+            .log()
+            .lines()
+            .filter(|l| l.contains("WARNING:") && l.contains("pg_argus: ") && l.contains(&name))
+            .count()
+    };
+    harness::wait_until("the warning at start", || warnings(&server) >= 1);
+    sleep(Duration::from_secs(1));
+    assert_eq!(warnings(&server), 1, "{}", server.log());
+    server.kill_postmaster(harness::SIGHUP);
+    harness::wait_until("the warning after the reload", || warnings(&server) >= 2);
+    sleep(Duration::from_secs(1));
+    assert_eq!(warnings(&server), 2, "{}", server.log());
+    let log = server.log();
+    assert!(!log.contains("could not set up the client"), "{log}");
+    server.assert_no_crash_restart();
+}
