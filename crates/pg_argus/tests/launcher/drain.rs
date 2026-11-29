@@ -19,7 +19,7 @@ const KEEP_WAL: &str = "wal_keep_size = '64MB'";
 
 /// The window holds a drain, a reload and an encode; the receiver takes the requests.
 fn cluster(standby: bool) -> (Cluster, Receiver) {
-    let receiver = Receiver::start(|_, _| Reply::Status(200));
+    let receiver = Receiver::start(|_, _| Reply::Status(200)).unwrap();
     let endpoint = format!("pg_argus.otlp_metrics_endpoint = '{}'", receiver.url());
     let conf = [KEEP_WAL, endpoint.as_str(), "pg_argus.export_interval = 1s"];
     (Cluster::new(standby, &conf), receiver)

@@ -41,7 +41,7 @@ primary!(
 );
 
 fn dsm_error(standby: bool) {
-    let receiver = Receiver::start(|_, _| Reply::Status(200));
+    let receiver = Receiver::start(|_, _| Reply::Status(200)).unwrap();
     let dir = plan::query_dir();
     plan::write(&dir.join("a.yaml"), &plan::gauge("q", "SELECT 1 AS v", ""));
     let endpoint = format!("pg_argus.otlp_metrics_endpoint = '{}'", receiver.url());
@@ -150,7 +150,7 @@ fn segment_failure_logged_once() {
 /// segments are created log one start line and no clear line.
 #[test]
 fn request_segment_failure_logged_once() {
-    let receiver = Receiver::start(|_, _| Reply::Status(200));
+    let receiver = Receiver::start(|_, _| Reply::Status(200)).unwrap();
     let dir = plan::query_dir();
     plan::write(&dir.join("a.yaml"), &plan::gauge("q", "SELECT 1 AS v", ""));
     let endpoint = format!("pg_argus.otlp_metrics_endpoint = '{}'", receiver.url());

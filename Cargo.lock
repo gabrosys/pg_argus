@@ -741,6 +741,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "otlp-receiver"
+version = "0.0.0"
+dependencies = [
+ "flate2",
+ "opentelemetry-proto",
+ "prost",
+ "rustix",
+]
+
+[[package]]
 name = "owo-colors"
 version = "4.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -768,9 +778,9 @@ version = "0.0.0"
 dependencies = [
  "argus-core",
  "base64",
- "flate2",
  "libc",
  "opentelemetry-proto",
+ "otlp-receiver",
  "pgrx",
  "prost",
  "serde_json",

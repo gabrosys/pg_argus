@@ -16,8 +16,6 @@
 )]
 
 mod harness;
-#[path = "harness/receiver.rs"]
-mod receiver;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -25,7 +23,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use harness::{Options, Server, observed, wait_observed};
-use receiver::{Receiver, Reply};
+use otlp_receiver::{Recording as Receiver, Reply};
 
 const FUNCTIONS: &str = "
 CREATE FUNCTION launcher_set(text, bigint) RETURNS bool LANGUAGE c STRICT
@@ -456,7 +454,7 @@ fn missing(text: &str) -> Vec<&'static str> {
 
 #[test]
 fn self_metrics_of_phase_2() {
-    let receiver = Receiver::start(|_, _| Reply::Status(200));
+    let receiver = Receiver::start(|_, _| Reply::Status(200)).unwrap();
     let dir = query_dir();
     let logs = receiver.url().replace("/v1/metrics", "/v1/logs");
     let endpoint = format!("pg_argus.otlp_metrics_endpoint = '{}'", receiver.url());
@@ -512,7 +510,8 @@ fn one_series_per_status_code() {
         } else {
             Reply::Status(503)
         }
-    });
+    })
+    .unwrap();
     let dir = query_dir();
     write(&dir.join("a.yaml"), &gauge("q", "SELECT 1 AS v", ""));
     let endpoint = format!("pg_argus.otlp_metrics_endpoint = '{}'", receiver.url());
@@ -574,7 +573,7 @@ fn wait_status(
 #[test]
 #[ignore = "needs PG_ARGUS_PACKAGE"]
 fn status_reads_the_block() {
-    let receiver = Receiver::start(|_, _| Reply::Status(200));
+    let receiver = Receiver::start(|_, _| Reply::Status(200)).unwrap();
     let dir = query_dir();
     write(&dir.join("a.yaml"), &gauge("bad", "SELECT 1/0 AS v", ""));
     let endpoint = format!("pg_argus.otlp_metrics_endpoint = '{}'", receiver.url());
