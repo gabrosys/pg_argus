@@ -18,9 +18,12 @@ usage() {
 
 # `kind load docker-image` first; the archive route when the docker image store
 # hands kind an image it cannot import.
+# The archive directory of load, global so that the EXIT trap still sees it
+# after the function has returned.
+tmp=
+trap '[[ -z $tmp ]] || rm -rf "$tmp"' EXIT
 load() {
-    local name=$1 image tmp=
-    trap '[[ -z $tmp ]] || rm -rf "$tmp"' EXIT
+    local name=$1 image
     shift
     for image in "$@"; do
         docker image inspect "$image" >/dev/null 2>&1 || docker pull --quiet "$image" >/dev/null
