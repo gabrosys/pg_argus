@@ -300,8 +300,8 @@ fn a_client_certificate_is_accepted() {
     }
 }
 
-/// The holder of the key file content wipes it when dropped: it is `ZeroizeOnDrop`, and the wipe its drop runs leaves
-/// nothing of the key.
+/// The holder of the key file content wipes it when dropped: it is
+/// `ZeroizeOnDrop`, and the wipe its drop runs leaves nothing of the key.
 #[test]
 fn the_client_key_is_wiped_after_parsing() {
     fn wiped_on_drop<T: ZeroizeOnDrop>(_: &T) {}
