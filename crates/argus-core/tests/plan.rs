@@ -12,12 +12,12 @@
 use std::time::Duration;
 
 use argus_core::clock::Mono;
-use argus_core::definition::{CompileOptions, parse_file};
+use argus_core::definition::{CompileOptions, Disabled, parse_file};
 use argus_core::files::{Merged, QueryTable};
 use argus_core::pattern::Pattern;
 use argus_core::plan::{
-    Connect, Database, Job, LeftOut, Reason, Schedule, Server, Settings, SkipReason, next_tick,
-    phase, plan,
+    Connect, Database, Job, LeftOut, Reason, Reported, Schedule, Server, Settings, SkipReason,
+    next_tick, phase, plan,
 };
 use argus_core::version::PgVersion;
 
@@ -278,4 +278,86 @@ fn the_self_metric_share_stops_planning_at_a_quarter() {
     );
     assert_eq!(p.reserved_series, 8);
     assert_eq!(p.query_series_room, 32);
+}
+
+#[test]
+fn a_job_readded_during_its_run_does_not_run_twice() {
+    let zero = Mono::from_nanos(0);
+    let j = job("q", "app", 30_000);
+    let mut schedule = Schedule::new(4);
+    schedule.set_plan(std::slice::from_ref(&j), zero);
+    let t1 = schedule.next_due().unwrap();
+    let first = schedule.poll(t1);
+    assert_eq!(first.started.len(), 1);
+    schedule.set_plan(&[], t1);
+    schedule.set_plan(std::slice::from_ref(&j), t1);
+    let t2 = schedule.next_due().unwrap();
+    let during = schedule.poll(t2);
+    assert!(during.started.is_empty(), "{during:?}");
+    assert_eq!(
+        during.skipped.iter().map(|s| s.reason).collect::<Vec<_>>(),
+        [SkipReason::InProgress]
+    );
+    schedule.finished(first.started[0].id, t2);
+    let t3 = schedule.next_due().unwrap();
+    let after = schedule.poll(t3);
+    assert_eq!(after.started.len(), 1, "{after:?}");
+    assert_eq!(after.started[0].jobs.len(), 1);
+    assert!(after.skipped.is_empty(), "{after:?}");
+}
+
+#[test]
+fn left_out_is_reported_when_it_starts_and_clears() {
+    // A job past `max_databases`.
+    let yaml = query("q", &["db_*"]);
+    let t = table(&yaml);
+    let databases = [db(b"db_a", false), db(b"db_b", false)];
+    let mut s = settings();
+    s.max_databases = 1;
+    let mut reported = Reported::new();
+    let left = LeftOut {
+        query: "q".to_owned(),
+        database: "db_b".to_owned(),
+        reason: Reason::MaxDatabases,
+    };
+    let round = |s: &Settings| plan(&t, &databases, &SERVER, s).left_out;
+    let changes = reported.update(round(&s));
+    assert_eq!(
+        (changes.started, changes.cleared),
+        (vec![left.clone()], vec![])
+    );
+    for _ in 0..3 {
+        let changes = reported.update(round(&s));
+        assert_eq!((changes.started, changes.cleared), (vec![], vec![]));
+    }
+    s.max_databases = 2;
+    let changes = reported.update(round(&s));
+    assert_eq!((changes.started, changes.cleared), (vec![], vec![left]));
+
+    // A disabled query.
+    let options = CompileOptions {
+        prefix: "argus".to_owned(),
+        exclude_metrics: Vec::new(),
+        max_labels: 32,
+    };
+    let merged = |yaml: &str| Merged {
+        queries: parse_file(yaml.as_bytes()).unwrap().queries,
+        duplicates: 0,
+    };
+    let broken = merged("q:\n  query: \"\"\n  metrics:\n    - v:\n        usage: GAUGE\n");
+    let fixed = merged(&query("q", &[]));
+    let mut t = QueryTable::new();
+    let mut reported = Reported::new();
+    let disabled = ("q".to_owned(), Disabled::EmptyQuery);
+    let changes = reported.update(t.reload(&broken, &options).disabled);
+    assert_eq!(
+        (changes.started, changes.cleared),
+        (vec![disabled.clone()], vec![])
+    );
+    for _ in 0..3 {
+        let changes = reported.update(t.reload(&broken, &options).disabled);
+        assert_eq!((changes.started, changes.cleared), (vec![], vec![]));
+    }
+    let changes = reported.update(t.reload(&fixed, &options).disabled);
+    assert_eq!((changes.started, changes.cleared), (vec![], vec![disabled]));
 }

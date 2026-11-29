@@ -85,7 +85,7 @@ pub struct Job {
 }
 
 /// Why planning created no job for a target, to log.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Reason {
     /// The database named exactly does not exist, allows no connections or
     /// denies CONNECT.
@@ -96,8 +96,20 @@ pub enum Reason {
     SelfMetricShare,
 }
 
+impl std::fmt::Display for Reason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unavailable => {
+                "the database does not exist, allows no connections or denies CONNECT"
+            }
+            Self::MaxDatabases => "past pg_argus.max_databases",
+            Self::SelfMetricShare => "past the self-metric share of pg_argus.max_series_total",
+        })
+    }
+}
+
 /// A target that got no job.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct LeftOut {
     /// The key of the query.
     pub query: String,
@@ -118,6 +130,49 @@ pub struct Plan {
     pub reserved_series: u64,
     /// What `max_series_total` leaves for query series.
     pub query_series_room: u64,
+}
+
+/// Conditions that are logged when they start and when they clear, not at
+/// every round (design section 10.2).
+#[derive(Debug)]
+pub struct Reported<K> {
+    held: BTreeSet<K>,
+}
+
+/// What [`Reported::update`] found.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Changes<K> {
+    /// The conditions that hold now and did not before.
+    pub started: Vec<K>,
+    /// The conditions that held before and do not now.
+    pub cleared: Vec<K>,
+}
+
+impl<K: Ord + Clone> Reported<K> {
+    /// No condition holds.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            held: BTreeSet::new(),
+        }
+    }
+
+    /// Takes the conditions that hold now.
+    pub fn update(&mut self, now: impl IntoIterator<Item = K>) -> Changes<K> {
+        let now: BTreeSet<K> = now.into_iter().collect();
+        let changes = Changes {
+            started: now.difference(&self.held).cloned().collect(),
+            cleared: self.held.difference(&now).cloned().collect(),
+        };
+        self.held = now;
+        changes
+    }
+}
+
+impl<K: Ord + Clone> Default for Reported<K> {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Plans the jobs of `queries` over `databases`.
@@ -353,11 +408,13 @@ impl Schedule {
                     e.version = job.version;
                     e
                 }
+                // A job planned again while a run of it from an earlier plan
+                // is going waits for that run.
                 None => Entry {
                     interval: job.interval,
                     version: job.version,
                     due: next_tick(&job.database, job.interval, now),
-                    busy: false,
+                    busy: self.running.values().any(|keys| keys.contains(&key)),
                     once_after: false,
                 },
             };

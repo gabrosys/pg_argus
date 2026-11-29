@@ -19,10 +19,12 @@ use std::time::Duration;
 
 use argus_core::clock::Mono;
 use argus_core::convert::LabelSet;
-use argus_core::definition::{self as definition, CompileOptions, QueryFile};
+use argus_core::definition::{self as definition, CompileOptions, Disabled, QueryFile};
 use argus_core::files::{FileSet, QueryTable};
 use argus_core::pattern::Pattern;
-use argus_core::plan::{self, Connect, Job, Plan, Schedule, Settings, SkipReason, Start};
+use argus_core::plan::{
+    self, Connect, Job, LeftOut, Plan, Reported, Schedule, Settings, SkipReason, Start,
+};
 use argus_core::result::{RunResult, SampleValue, Series};
 use argus_core::selfmetrics::{self as selfm, Table};
 use argus_core::snapshot::{Applied, EntryKey, QueryDef, Snapshot};
@@ -364,6 +366,10 @@ pub(crate) struct Launcher {
     denied: BTreeMap<String, Mono>,
     /// The last outcome of each job, by (query, database).
     outcomes: BTreeMap<(String, String), &'static str>,
+    /// The targets that planning left out, as last logged.
+    left_out: Reported<LeftOut>,
+    /// The queries that get no metric, as last logged.
+    disabled: Reported<(String, Disabled)>,
 }
 
 impl Launcher {
@@ -414,6 +420,8 @@ impl Launcher {
             export: ExportState::new(epoch, Mono::now()),
             denied: BTreeMap::new(),
             outcomes: BTreeMap::new(),
+            left_out: Reported::new(),
+            disabled: Reported::new(),
         }
     }
 
@@ -591,7 +599,14 @@ impl Launcher {
             self.builtin_table = Table::new(&selfm::builtin_descs(&options.prefix), "builtin:");
             self.prefix.clone_from(&options.prefix);
         }
-        let diff = self.table.reload(&merged, &options);
+        let mut diff = self.table.reload(&merged, &options);
+        let changes = self.disabled.update(std::mem::take(&mut diff.disabled));
+        for (query, why) in &changes.started {
+            logged(|| log!("pg_argus: query \"{query}\" is disabled: {why}"));
+        }
+        for (query, _) in &changes.cleared {
+            logged(|| log!("pg_argus: query \"{query}\" is no longer disabled"));
+        }
         let superuser = catalogs.superuser();
         if superuser != self.superuser {
             let role = guc::text(&guc::ROLE);
@@ -612,7 +627,30 @@ impl Launcher {
         }
         let plan = match catalogs.server {
             Some(server) if !superuser && catalogs.role.is_some() => {
-                plan::plan(&self.table, &catalogs.databases, &server, &plan_settings())
+                let plan = plan::plan(&self.table, &catalogs.databases, &server, &plan_settings());
+                // A round that plans nothing for another reason, which it
+                // logs, leaves these as they are.
+                let changes = self.left_out.update(plan.left_out.iter().cloned());
+                for l in &changes.started {
+                    logged(|| {
+                        log!(
+                            "pg_argus: query \"{}\" is left out of database \"{}\": {}",
+                            l.query,
+                            l.database,
+                            l.reason
+                        );
+                    });
+                }
+                for l in &changes.cleared {
+                    logged(|| {
+                        log!(
+                            "pg_argus: query \"{}\" is no longer left out of database \"{}\"",
+                            l.query,
+                            l.database
+                        );
+                    });
+                }
+                plan
             }
             _ => Plan::default(),
         };

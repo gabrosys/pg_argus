@@ -415,3 +415,47 @@ fn rounds_after(server: &Server, statement: &str) -> u64 {
     .parse()
     .unwrap()
 }
+
+/// Waits for `n` more rounds to start, so that the ones before have ended.
+fn rounds_pass(server: &Server, n: u64) {
+    let seen = state(server).n("rounds_started");
+    wait_state(server, "more rounds", |s| s.n("rounds_started") > seen + n);
+}
+
+#[test]
+fn left_out_jobs_are_logged_once() {
+    let dir = query_dir();
+    let q = gauge("q", "SELECT 1 AS v", "  target_databases: ['db_*']\n");
+    write(&dir.join("a.yaml"), &format!("{q}{}", gauge("bad", "", "")));
+    let cluster = cluster(false, &dir, &["pg_argus.max_databases = 1"]);
+    let server = &cluster.primary;
+    sql(server, "CREATE DATABASE db_a");
+    sql(server, "CREATE DATABASE db_b");
+    let left = "pg_argus: query \"q\" is left out of database \"db_b\"";
+    let disabled = "pg_argus: query \"bad\" is disabled";
+    wait_until_within(EVENT, "both conditions logged", || {
+        let log = server.log();
+        log.contains(left) && log.contains(disabled)
+    });
+    rounds_pass(server, 3);
+    let log = server.log();
+    assert_eq!(log.matches(left).count(), 1, "{log}");
+    assert_eq!(log.matches(disabled).count(), 1, "{log}");
+
+    reload(server, "ALTER SYSTEM SET pg_argus.max_databases = 2;");
+    replace(
+        &dir.join("a.yaml"),
+        &format!("{q}{}", gauge("bad", "SELECT 1 AS v", "")),
+    );
+    let left_cleared = "pg_argus: query \"q\" is no longer left out of database \"db_b\"";
+    let disabled_cleared = "pg_argus: query \"bad\" is no longer disabled";
+    wait_until_within(EVENT, "both conditions cleared", || {
+        let log = server.log();
+        log.contains(left_cleared) && log.contains(disabled_cleared)
+    });
+    rounds_pass(server, 3);
+    let log = server.log();
+    for line in [left, disabled, left_cleared, disabled_cleared] {
+        assert_eq!(log.matches(line).count(), 1, "{line}:\n{log}");
+    }
+}

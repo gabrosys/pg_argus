@@ -835,8 +835,9 @@ impl View {
         }
     }
 
-    /// Drops the series whose metric name an earlier one has with another
-    /// kind. One hash stands for the series of a metric in an entry.
+    /// Drops the series whose metric name one that wins over it
+    /// ([`Places::rank`]) has with another kind. One hash stands for the
+    /// series of a metric in an entry.
     fn drop_kinds(&mut self, places: &Places<'_>, hashed: &mut Vec<Hashed>, hasher: &RandomState) {
         for (first, entry) in places.entries() {
             let mut start = first;
@@ -849,16 +850,23 @@ impl View {
         }
         hashed.sort_unstable();
         for equal in hashed.chunk_by(|a, b| a.hash == b.hash) {
-            for item in equal.iter().skip(1) {
+            if equal.len() < 2 {
+                continue;
+            }
+            for item in equal {
                 let Some((metric, _)) = places.identity(item.series()) else {
                     continue;
                 };
                 // The first with the name; a hash that collides is passed by.
                 let first = equal
                     .iter()
-                    .filter_map(|other| places.identity(other.series()))
-                    .find(|(other, _)| other.name == metric.name);
-                if first.is_some_and(|(other, _)| other.kind != metric.kind) {
+                    .filter_map(|other| {
+                        let (m, _) = places.identity(other.series())?;
+                        (m.name == metric.name).then_some((places.rank(other.series()), m))
+                    })
+                    .min_by_key(|(rank, _)| *rank)
+                    .map(|(_, m)| m);
+                if first.is_some_and(|other| other.kind != metric.kind) {
                     for series in places.group(item.series()) {
                         self.set_dropped(series);
                     }
@@ -897,14 +905,18 @@ impl View {
         }
         hashed.sort_unstable();
         for equal in hashed.chunk_by(|a, b| a.hash == b.hash) {
-            for (n, item) in equal.iter().enumerate().skip(1) {
+            if equal.len() < 2 {
+                continue;
+            }
+            for item in equal {
                 let Some((metric, labels)) = places.identity(item.series()) else {
                     continue;
                 };
+                let rank = places.rank(item.series());
                 // Of many that are the same, the first one matches.
                 let repeated = equal
                     .iter()
-                    .take(n)
+                    .filter(|other| places.rank(other.series()) < rank)
                     .filter_map(|other| places.identity(other.series()))
                     .any(|(m, l)| m.name == metric.name && l.same(&labels));
                 if repeated {
@@ -962,6 +974,16 @@ impl<'a> Places<'a> {
         let after = self.entries.partition_point(|e| e.place() <= series);
         let entry = *self.entries.get(after.checked_sub(1)?)?;
         Some((entry, series.checked_sub(entry.place())?))
+    }
+
+    /// Which of two series wins: the launcher's own entries (built-ins and
+    /// self-metrics) before those of queries (design section 6.10), then
+    /// the order of the export.
+    fn rank(&self, series: usize) -> (bool, usize) {
+        let query = self
+            .find(series)
+            .is_none_or(|(entry, _)| entry.def.class == EntryClass::Query);
+        (query, series)
     }
 
     fn identity(&self, series: usize) -> Option<(&'a MetricDef, Labels<'a>)> {
