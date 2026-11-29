@@ -57,7 +57,7 @@ pub(crate) struct Control {
     inner_active: AtomicBool,
     inner_end: AtomicU64,
     max_gap_us: AtomicU64,
-    log_since_wake: AtomicU64,
+    log_since_check: AtomicU64,
     round_start: AtomicU64,
     round_end: AtomicU64,
     log_in_round: AtomicU64,
@@ -67,7 +67,9 @@ pub(crate) struct Control {
     max_round_faults: AtomicU64,
     max_gap_less_log_us: AtomicU64,
     gap_reset_seen: AtomicU64,
-    last_wake: AtomicU64,
+    last_check: AtomicU64,
+    waiting: AtomicBool,
+    encoded: AtomicU64,
     fail_run_segments: AtomicU64,
     fail_request_segments: AtomicU64,
 }
@@ -214,7 +216,7 @@ pub(crate) fn reloaded() {
 pub(crate) fn logged(took: Duration) {
     let us = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
     let c = control();
-    c.log_since_wake.fetch_add(us, SeqCst);
+    c.log_since_check.fetch_add(us, SeqCst);
     c.log_in_round.fetch_add(us, SeqCst);
 }
 
@@ -324,12 +326,14 @@ pub(crate) fn round_ended(launcher: &Launcher, result: &Result<Catalogs, Failure
     debug_assert!(result.is_err() || launcher.last().is_some());
 }
 
-pub(crate) fn on_wake() {
+/// An interrupt check of the launcher: the gap since the one before, less its log
+/// writes, which a stalled disk holds and no timer bounds (3.1).
+pub(crate) fn checked() {
     let c = control();
     let now = Mono::now().as_nanos();
     let reset = c.gap_reset.load(SeqCst);
-    let last = c.last_wake.swap(now, SeqCst);
-    let logged = c.log_since_wake.swap(0, SeqCst);
+    let last = c.last_check.swap(now, SeqCst);
+    let logged = c.log_since_check.swap(0, SeqCst);
     if c.gap_reset_seen.swap(reset, SeqCst) != reset {
         c.max_gap_us.store(0, SeqCst);
         c.max_gap_less_log_us.store(0, SeqCst);
@@ -342,6 +346,39 @@ pub(crate) fn on_wake() {
         c.max_gap_less_log_us
             .fetch_max(gap.saturating_sub(logged), SeqCst);
     }
+}
+
+/// A latch wait, or a round, whose lock wait checks interrupts at every latch wake
+/// under the round timer (3.2): its time is no gap. `round_ended` bounds the round.
+pub(crate) fn wait_begins() {
+    control().waiting.store(true, SeqCst);
+}
+
+pub(crate) fn wait_ends() {
+    let c = control();
+    c.last_check.store(Mono::now().as_nanos(), SeqCst);
+    c.log_since_check.store(0, SeqCst);
+    c.waiting.store(false, SeqCst);
+}
+
+pub(crate) fn request_encoded() {
+    control().encoded.fetch_add(1, SeqCst);
+}
+
+/// The gap open now, with and without its log writes.
+fn open_gap(c: &Control) -> (u64, u64) {
+    if c.waiting.load(SeqCst) {
+        return (0, 0);
+    }
+    let open = Mono::now()
+        .as_nanos()
+        .saturating_sub(c.last_check.load(SeqCst))
+        / 1000;
+    (open, open.saturating_sub(c.log_since_check.load(SeqCst)))
+}
+
+pub(crate) fn on_wake() {
+    let c = control();
     if !checks_interrupts() {
         return;
     }
@@ -349,14 +386,15 @@ pub(crate) fn on_wake() {
     if inner != 0 {
         inner_wait(Duration::from_millis(inner));
         c.inner_end.store(Mono::now().as_nanos(), SeqCst);
-        c.last_wake.store(Mono::now().as_nanos(), SeqCst);
+        // It checks interrupts at every wake.
+        c.last_check.store(Mono::now().as_nanos(), SeqCst);
     }
     if c.probes.load(SeqCst) > c.probes_done.load(SeqCst) {
         probe();
         c.probe_end.store(Mono::now().as_nanos(), SeqCst);
         c.probes_done.fetch_add(1, SeqCst);
         // The probe took time: no gap of its own.
-        c.last_wake.store(Mono::now().as_nanos(), SeqCst);
+        c.last_check.store(Mono::now().as_nanos(), SeqCst);
     }
     match c.die.swap(0, SeqCst) {
         1 => {
@@ -579,10 +617,11 @@ fn pg_argus_test_launcher_set(name: &str, value: i64) -> bool {
     true
 }
 
-fn values() -> [(&'static str, u64); 44] {
+fn values() -> [(&'static str, u64); 45] {
     let block = shmem::snapshot(shmem::Exporter::Metrics);
     let (block_pid, block_epoch) = (block.launcher_pid, block.epoch);
     let c = control();
+    let open = open_gap(c);
     [
         ("block_pid", u64::try_from(block_pid).unwrap_or(0)),
         ("block_epoch", block_epoch),
@@ -609,12 +648,13 @@ fn values() -> [(&'static str, u64); 44] {
         ("probes_done", c.probes_done.load(SeqCst)),
         ("probe_end", c.probe_end.load(SeqCst)),
         ("max_gap_us", c.max_gap_us.load(SeqCst)),
-        ("last_wake", c.last_wake.load(SeqCst)),
+        ("open_gap_us", open.0),
+        ("open_gap_less_log_us", open.1),
+        ("encoded", c.encoded.load(SeqCst)),
         ("max_gap_less_log_us", c.max_gap_less_log_us.load(SeqCst)),
         ("fail_rounds_left", c.fail_rounds.load(SeqCst)),
         ("scans_held", c.scans_held.load(SeqCst)),
         ("conflicts", c.conflicts.load(SeqCst)),
-        ("log_since_wake", c.log_since_wake.load(SeqCst)),
         (
             "max_round_less_log_us",
             c.max_round_less_log_us.load(SeqCst),

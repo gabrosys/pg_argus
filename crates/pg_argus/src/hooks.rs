@@ -80,6 +80,14 @@ pub(crate) mod launcher {
     #[inline]
     pub(crate) fn on_wake() {}
     #[inline]
+    pub(crate) fn checked() {}
+    #[inline]
+    pub(crate) fn wait_begins() {}
+    #[inline]
+    pub(crate) fn wait_ends() {}
+    #[inline]
+    pub(crate) fn request_encoded() {}
+    #[inline]
     pub(crate) fn logged(_took: Duration) {}
     #[inline]
     pub(crate) fn before_dsm_create(_purpose: crate::segment::Purpose) {}

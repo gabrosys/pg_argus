@@ -215,9 +215,21 @@ impl RoundTimer {
 /// Waits on the latch for at most `timeout`, without sleeping when work is
 /// pending: a wait inside PostgreSQL may have consumed the latch of a signal.
 fn sleep(timeout: Duration) {
+    check();
     let timeout = if pending() { Duration::ZERO } else { timeout };
+    // A signal sets the latch, so the check after the wait takes it at once.
+    hooks::wait_begins();
     crate::wait::latch_wait(Some(timeout), pg_sys::PG_WAIT_EXTENSION);
+    hooks::wait_ends();
+    check();
+}
+
+/// An interrupt check after each piece of work: a result, a start, a reload, an
+/// encoded request. Each is short, so the launcher checks at least every 100 ms
+/// (design section 3.1).
+fn check() {
     if hooks::checks_interrupts() {
+        hooks::checked();
         pgrx::check_for_interrupts();
     }
 }
@@ -499,6 +511,10 @@ impl Launcher {
             });
         }
         let acl_ready = Cell::new(self.acl_ready);
+        check();
+        // Its lock wait checks interrupts at every latch wake, and its timer bounds it
+        // (section 3.2).
+        hooks::wait_begins();
         let result = self.timer.run(|| {
             hooks::in_round();
             if !acl_ready.get() {
@@ -507,6 +523,8 @@ impl Launcher {
             }
             catalog::read()
         });
+        hooks::wait_ends();
+        check();
         self.acl_ready = acl_ready.get();
         let ended = Mono::now();
         self.rounds.total = self.rounds.total.saturating_add(1);
@@ -703,6 +721,7 @@ impl Launcher {
                 }
                 Event::Finished(finished) => self.finish(finished, now),
             }
+            check();
         }
         if !guc::ENABLED.get() {
             return;
@@ -724,6 +743,7 @@ impl Launcher {
         }
         for start in polled.started {
             self.start(start, now);
+            check();
         }
     }
 
@@ -823,6 +843,7 @@ impl Launcher {
                 continue;
             };
             self.apply(database, job, observed_unix_nanos, result);
+            check();
         }
     }
 
@@ -1068,6 +1089,7 @@ impl Launcher {
                 self.endpoints = Endpoints::of(&exporter::resolve());
                 hooks::reloaded();
                 next_round = Mono::now();
+                check();
             }
             // The second check of a changed file is a round of its own.
             if let Some(check) = self.files.next_check() {
@@ -1079,6 +1101,7 @@ impl Launcher {
                 if guc::ENABLED.get() && hooks::rounds_run() {
                     let result = self.round();
                     hooks::round_ended(self, &result);
+                    check();
                 }
                 let interval =
                     hooks::plan_interval().unwrap_or_else(|| guc::seconds(&guc::PLAN_INTERVAL));
@@ -1094,9 +1117,11 @@ impl Launcher {
             // Only the launcher that the block names offers requests: a test
             // launcher may have taken its place.
             self.publish();
+            check();
             let export = if shmem::published(self.epoch) {
                 let export = self.export.wake(&self.snapshot, Mono::now());
                 self.exported();
+                check();
                 export
             } else {
                 None

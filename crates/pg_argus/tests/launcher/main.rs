@@ -270,10 +270,11 @@ fn sample(pid: i32, seconds: u32) -> String {
          {}SELECT current_setting('argus_test.waits');
          {}SELECT launcher_value('now');
          SELECT launcher_value('max_gap_us');
-         SELECT (launcher_value('now') - launcher_value('last_wake')) / 1000;
+         SELECT launcher_value('open_gap_us');
          SELECT launcher_value('max_gap_less_log_us');
-         SELECT greatest((launcher_value('now') - launcher_value('last_wake')) / 1000
-                         - launcher_value('log_since_wake'), 0);\n",
+         SELECT launcher_value('open_gap_less_log_us');
+         SELECT launcher_value('encoded');
+         SELECT launcher_value('reloads');\n",
         mark("waits"),
         mark("released"),
     )

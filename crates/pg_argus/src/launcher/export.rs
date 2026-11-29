@@ -206,6 +206,7 @@ impl ExportState {
                 self.end();
                 return;
             };
+            crate::hooks::launcher::request_encoded();
             let dropped = u64::try_from(request.dropped).unwrap_or(0);
             self.counts.dropped_points = self.counts.dropped_points.saturating_add(dropped);
             current.complete &= dropped == 0;
