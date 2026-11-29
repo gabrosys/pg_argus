@@ -147,3 +147,47 @@ fn segment_failure_logged_once() {
     assert!(!message.trim().is_empty(), "{log}");
     assert!(lines[1].contains(cleared), "{log}");
 }
+
+/// Design 10.2: export segments that fail at every export while collector
+/// segments are created log one start line and no clear line.
+#[test]
+fn request_segment_failure_logged_once() {
+    let receiver = Receiver::start(|_, _| Reply::Status(200));
+    let dir = plan::query_dir();
+    plan::write(&dir.join("a.yaml"), &plan::gauge("q", "SELECT 1 AS v", ""));
+    let endpoint = format!("pg_argus.otlp_metrics_endpoint = '{}'", receiver.url());
+    let cluster = plan::cluster(
+        false,
+        &dir,
+        &[
+            endpoint.as_str(),
+            "pg_argus.test_exporter = on",
+            "pg_argus.export_interval = 1s",
+        ],
+    );
+    let server = &cluster.primary;
+    let starts = |t: &str| {
+        self_value(t, "argus_self_collector_starts_total", "{outcome=started}").unwrap_or(0.0)
+    };
+    let skipped =
+        |t: &str| self_value(t, "argus_self_exports_total", "{outcome=skipped}").unwrap_or(0.0);
+    let text = plan::wait_observed(server, "a collector start and an export", |t| {
+        starts(t) >= 1.0
+            && self_value(t, "argus_self_exports_total", "{outcome=ok}").unwrap_or(0.0) >= 1.0
+    });
+    let (started, before) = (starts(&text), skipped(&text));
+    set(server, "fail_request_segment", 1_000_000);
+    plan::wait_observed(server, "3 skipped exports and a collector start", |t| {
+        skipped(t) >= before + 3.0 && starts(t) > started
+    });
+    let failure = "pg_argus: could not create a shared memory segment: ";
+    let cleared = "pg_argus: shared memory segments can be created again";
+    wait_log(server, failure);
+    let log = server.log();
+    let lines: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains(failure) || l.contains(cleared))
+        .collect();
+    assert_eq!(lines.len(), 1, "{log}");
+    assert!(lines[0].contains(failure), "{log}");
+}

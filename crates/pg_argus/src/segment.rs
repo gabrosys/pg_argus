@@ -47,8 +47,8 @@ pub(crate) enum Purpose {
 /// ERROR it raises when a segment does not fit (ENOSPC, dsm_impl.c:309 and
 /// 911 on 18.7, also with `DSM_CREATE_NULL_IF_MAXSEGMENTS`): one collector
 /// start or one export fails, and the launcher goes on. The mapping has no
-/// resource owner. The failures are logged when they start and when they
-/// clear (design section 10.2).
+/// resource owner. The failures of each purpose are logged when they start
+/// and when they clear (design section 10.2).
 pub(crate) fn create(size: usize, purpose: Purpose) -> Option<*mut pg_sys::dsm_segment> {
     let flags = i32::try_from(pg_sys::DSM_CREATE_NULL_IF_MAXSEGMENTS).unwrap_or(0);
     let size = crate::hooks::launcher::dsm_size(purpose, size);
@@ -78,7 +78,7 @@ pub(crate) fn create(size: usize, purpose: Purpose) -> Option<*mut pg_sys::dsm_s
         unsafe { pg_sys::dsm_pin_mapping(seg) };
     }
     owner.release();
-    report(failure.as_deref());
+    report(purpose, failure.as_deref());
     (!seg.is_null()).then_some(seg)
 }
 
@@ -86,20 +86,27 @@ pub(crate) fn create(size: usize, purpose: Purpose) -> Option<*mut pg_sys::dsm_s
 /// `DSM_CREATE_NULL_IF_MAXSEGMENTS` (dsm.c:626 on 18.7).
 const AT_LIMIT: &str = "too many dynamic shared memory segments";
 
-/// Whether the last `create` of this process failed. Only the process's
-/// thread uses it.
-static FAILING: AtomicBool = AtomicBool::new(false);
+/// Whether the last `create` of this process for each purpose failed, by
+/// [`Purpose::Run`] and [`Purpose::Request`]: a request segment that fails at
+/// every export is one condition, which the collector segments created in
+/// between do not clear. Only the process's thread uses it.
+static FAILING: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 
-/// Logs the first failure of a run of them, with its message, and the first
-/// success after it.
-fn report(failure: Option<&str>) {
+/// Logs the first failure of a run of them for `purpose`, with its message,
+/// and the first success for `purpose` after it.
+fn report(purpose: Purpose, failure: Option<&str>) {
+    let [run, request] = &FAILING;
+    let failing = match purpose {
+        Purpose::Run => run,
+        Purpose::Request => request,
+    };
     match failure {
-        Some(message) if !FAILING.swap(true, Ordering::Relaxed) => {
+        Some(message) if !failing.swap(true, Ordering::Relaxed) => {
             crate::launcher::logged(|| {
                 pgrx::log!("pg_argus: could not create a shared memory segment: {message}");
             });
         }
-        None if FAILING.swap(false, Ordering::Relaxed) => {
+        None if failing.swap(false, Ordering::Relaxed) => {
             crate::launcher::logged(|| {
                 pgrx::log!("pg_argus: shared memory segments can be created again");
             });
