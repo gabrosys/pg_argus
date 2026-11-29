@@ -909,22 +909,33 @@ The connect deadline of section 3.3 is tested on a primary with a held database 
 
 ### 13.3 Stress harness
 
-The harness will be a program in the repository, run with `cargo xtask stress --tier <tier>`. It will build the server, the databases, the load and the OTLP receiver, inject faults, and write one JSON report per run. Every figure in this section is a target.
+The harness is the crate `crates/xtask`, run on Linux with `cargo xtask stress --tier <tier>` (a cargo alias in `.cargo/config.toml`). It builds the release package with `cargo pgrx package`, creates the server, the databases, the load and the OTLP receiver, injects faults, and writes one JSON report per run. Every figure in this section is a target.
+
+Each tier is a file, `tools/stress/tiers/<tier>.toml`, so the tiers differ only in data: databases, tables, query set and interval, rate, clients, hot databases, share of reconnecting clients, pairs, pair length, warm-up, limits, and switches for the hostile run, the OpenTelemetry Collector run, churn, the interval search, the event load and the server log load. The event and server log loads of a tier run only from the phase that builds them (3 and 4), so in phase 2 every tier runs its metric work only.
 
 | Tier | Databases × tables | Metric work | Series | Application load | Extra load |
 |---|---|---|---|---|---|
+| XS | 2 × 10 | CNPG default queries every 30 s | 500 | 100 TPS, 20 clients | 10 event rows/s, 10 server log records/s |
 | S | 10 × 50 | CNPG default queries every 30 s | 5 000 | 1 000 TPS, then saturation | 100 event rows/s, 100 server log records/s |
 | M | 100 × 200 | 50 queries every 15 s: 10 in every database, 40 cluster-wide | 400 000 | 1 000 TPS, then saturation | 1 000 event rows/s, 2 000 server log records/s |
 | L | 500 × 50 | 10 queries in every database and 40 cluster-wide, every 30 s | 500 000 | 1 000 TPS, then saturation | 1 000 event rows/s, 10 000 server log records/s |
 | XL | 1 000 × 20 | as L, then shorter intervals until runs are skipped | 400 000 | 1 000 TPS | database and table churn |
 
-- The application load is `pgbench` with `-R 1000`, spread over 20 hot databases (all 10 in tier S) with 200 clients. A quarter of the clients reconnect for every transaction, so that the postmaster forks sessions and collectors at the same time. A saturation run has no rate limit.
+- Tier XS is for a development machine and the pull-request suite. Its pass conditions are those of sections 13.4 and 13.5 that are not figures: no skipped tick, no XID, the longest query, delivery, and the rows of the faults. Its comparison is two pairs of one minute after 30 s of warm-up.
+- The CNPG default queries are `config/manager/default-monitoring.yaml` of the cloudnative-pg checkout named by `CNPG_REPO`, at the target commit (`1a61c1ac`).
+- The harness builds one server from `PG_ARGUS_PG_CONFIG`, with its data directory on a local disk given as an argument. Without pg_argus means that `shared_preload_libraries` does not name it; every other setting is the same in both arms.
+- The application load is `pgbench` with `-R 1000`, spread over 20 hot databases (all 10 in tier S) with 200 clients. A quarter of the clients reconnect for every transaction, so that the postmaster forks sessions and collectors at the same time. Each hot database gets two `pgbench` processes: one with kept sessions, at three quarters of its clients and rate, and one with `-C` for the rest. Both write a log of every transaction, which gives the TPS and the p99 latency. A saturation run has no rate limit.
 - Tiers M to XL raise `max_series_total`, `max_databases`, `max_collectors`, `max_rows_per_query`, `max_series_per_query` and `max_snapshot_bytes` to fit. Each is also run once with the default limits, where the expected result is capping that is counted and logged, with no other effect.
 - The event source is a table that receives one row per transaction, in tier S one in every tenth transaction, with a sequence number. Log records carry one too. The receiver stores every sequence number, so that loss and duplicates are exact counts.
-- The receiver decodes every request, checks it against the OTLP schema, and can delay, refuse, cut or rate-limit responses. Tier M also runs once against the OpenTelemetry Collector.
+- The receiver is the crate `crates/otlp-receiver`, which the integration tests use too. It decodes every request, checks it against the OTLP schema, keeps track of every series to find gaps, counters that decrease without a new start time and series that should have disappeared, and can delay, refuse, cut or rate-limit responses. Tier M also runs once against the OpenTelemetry Collector.
 - The runs of tiers S to L contain no hostile tables or queries. A separate hostile run of tier M adds tables under exclusive locks, 10 000-partition tables, values of 100 MB and queries that return a million rows. It uses the default limits, so a query over the 10 000-partition tables is expected to end as `capped`. It has no latency targets; its pass conditions are those of section 13.5.
 
+- The figures of section 13.4 are taken as follows. Private memory is read from `/proc/<pid>/smaps_rollup` as for S5, as the peak of samples taken every second. The p99 collector run comes from `argus_self_query_last_duration_seconds` in every export, skipped ticks from `argus_self_query_skips_total`, the time to send one whole snapshot from the first and last request of an export at the receiver, the longest query from `pg_stat_activity` sampled every 100 ms, and the transaction IDs from `backend_xid` of the pg_argus sessions.
+- On a development machine the harness runs the faults of section 13.5 marked for pull requests that need neither root nor a container. The name server faults run when the harness runs in the container image of the integration tests. The memory cgroup and clock faults run on the dedicated machine only.
+
 A run compares the server with and without pg_argus on the same machine, in alternating order, five pairs of five minutes after a warm-up. The harness first runs the server without pg_argus against itself, and reports that difference as the noise. A result within the noise counts as no difference. A run whose noise in TPS exceeds 1 % is repeated at most three times and is then reported as noisy. CI keeps a baseline report per tier and fails on a regression of more than 10 % in any figure of section 13.4. A noisy run fails no nightly job and is reported with its noise. At a phase exit (sections 14 and 14 bis) every target of section 13.4 must be met by a run that is not noisy, so a noisy run there holds the exit until a repeat on a quiet machine is not noisy.
+
+The report is `target/stress/<tier>-<UTC time>.json`. It holds the machine, the PostgreSQL and pg_argus versions, the commit, the tier and its seed, the figures of every pair, the noise, a verdict per target, every fault with its pass conditions and result, and whether the run is noisy.
 
 ### 13.4 Performance targets
 
@@ -982,7 +993,7 @@ Delivery is checked record by record. Metrics are checked for gaps (a series who
 
 | Suite | When |
 |---|---|
-| Tier S without the paired comparison, with two faults chosen at random among those marked for pull requests, and the seed printed | Every pull request, within 15 minutes |
+| Tier XS, with two faults chosen at random among those marked for pull requests, and the seed printed | Every pull request, within 15 minutes |
 | Tier S with the comparison, tier M and all faults whose phase is built | Every night, on every supported PostgreSQL major |
 | Tier L and the 24-hour soak | Once after phase 4, before the first full release; then every week |
 | Tier XL and the 7-day soak | Once after phase 4, before the first full release; then before every release |
