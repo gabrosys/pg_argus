@@ -40,6 +40,7 @@ use argus_core::http::tls::{
     RootErrorKind, TlsConnector, TlsError, TlsSettings, TlsVersion, tls_error,
 };
 use argus_core::http::wait::TestWait;
+use argus_core::read::read_secret_file;
 use common::tls::{
     BOTH, Ca, Leaf, ONLY_12, ONLY_13, Tls, answer_once, client_leaf, close, handshake, leaf,
     provider, read_request, respond, root, scratch, serve, server_config, write,
@@ -59,6 +60,7 @@ use ureq::typestate::AgentScope;
 use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
 use ureq::unversioned::transport::{Buffers, ConnectionDetails, Connector, NextTimeout, Transport};
 use ureq::{Agent, Error};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 // ---- the client ----
 
@@ -296,6 +298,34 @@ fn a_client_certificate_is_accepted() {
         let (_, had_cert) = h.join().unwrap().unwrap();
         assert!(had_cert);
     }
+}
+
+/// The holder of the key file content wipes it when dropped (design
+/// section 12): it is `ZeroizeOnDrop`, and the wipe its drop runs leaves
+/// nothing of the key.
+#[test]
+fn the_client_key_is_wiped_after_parsing() {
+    fn wiped_on_drop<T: ZeroizeOnDrop>(_: &T) {}
+    let _l = lock();
+    let dir = scratch("key_wiped");
+    let pem = KeyPair::generate().unwrap().serialize_pem();
+    let path = write(&dir, "client.key", &pem);
+    let mut key = read_secret_file(&path).unwrap();
+    assert_eq!(key.as_slice(), pem.as_bytes());
+    let capacity = key.capacity();
+    wiped_on_drop(&key);
+    key.zeroize();
+    assert!(key.is_empty());
+    assert_eq!(key.capacity(), capacity, "the buffer is kept, not freed");
+    // The connector reads the key with the same holder and still parses it.
+    let ca = root("ca");
+    let cca = root("client-ca");
+    let cl = client_leaf(&cca, KeyPair::from_pem(&pem).unwrap());
+    let s = TlsSettings {
+        ca_file: Some(write(&dir, "ca.pem", &ca.pem)),
+        ..client_files(&dir, &cl, &pem)
+    };
+    TlsConnector::new(&s).unwrap();
 }
 
 #[test]
@@ -1405,6 +1435,20 @@ fn ssl_cert_file_and_dir_go_through_the_reader() {
     );
 }
 
+#[test]
+fn a_ca_file_without_pem_block_warns() {
+    let _l = lock();
+    let f = env_files("env_no_pem");
+    let certs = f.dir.join("certs");
+    write(
+        &certs,
+        "env-other.pem",
+        fs::read(f.dir.join("other.pem")).unwrap(),
+    );
+    write(&certs, "notes.txt", "not a certificate\n");
+    run_child("no_pem", &f, &[("SSL_CERT_DIR", certs)]);
+}
+
 /// The body of the cases above, run in a process of its own: the roots are
 /// read from the environment of the process, and a test cannot set
 /// variables for the others. Without `ARGUS_TLS_CASE` it does nothing.
@@ -1423,10 +1467,8 @@ fn child_env_case() {
         "load_errors" => {
             let c = TlsConnector::new(&plain).unwrap();
             assert_eq!(c.root_count(), 1);
-            assert_eq!(
-                c.root_errors(),
-                [RootErrorKind::Io(io::ErrorKind::NotFound)]
-            );
+            let kinds: Vec<_> = c.root_errors().iter().map(|e| e.kind).collect();
+            assert_eq!(kinds, [RootErrorKind::Io(io::ErrorKind::NotFound)]);
             assert_eq!(c.roots_ignored(), 0);
         }
         "reader" => {
@@ -1436,7 +1478,7 @@ fn child_env_case() {
             assert_eq!(c.root_count(), 1);
             let mut errors = HashMap::new();
             for e in c.root_errors() {
-                *errors.entry(*e).or_insert(0) += 1;
+                *errors.entry(e.kind).or_insert(0) += 1;
             }
             let want = HashMap::from([
                 (RootErrorKind::NotRegular, 1),
@@ -1444,6 +1486,18 @@ fn child_env_case() {
                 (RootErrorKind::Pem, 1),
             ]);
             assert_eq!(errors, want);
+        }
+        "no_pem" => {
+            let c = TlsConnector::new(&plain).unwrap();
+            // The two roots of the other files are kept.
+            assert_eq!(c.root_count(), 2);
+            let notes = dir.join("certs").join("notes.txt");
+            let [e] = c.root_errors() else {
+                panic!("one warning wanted: {:?}", c.root_errors());
+            };
+            assert_eq!(e.kind, RootErrorKind::NoPem);
+            assert_eq!(e.path.as_deref(), Some(notes.as_path()));
+            assert!(e.to_string().contains(&*notes.to_string_lossy()), "{e}");
         }
         "load_clean" => {
             let c = TlsConnector::new(&plain).unwrap();

@@ -10,6 +10,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use rustix::fs::{Mode, OFlags};
+use zeroize::Zeroizing;
 
 /// The largest file the reader accepts, in bytes.
 pub const MAX_FILE_SIZE: u64 = 1 << 20;
@@ -143,13 +144,30 @@ impl Opened {
     /// open.
     pub fn read(&mut self) -> Result<Vec<u8>, ReadError> {
         let mut content = Vec::new();
+        self.read_into(&mut content)?;
+        Ok(content)
+    }
+
+    /// The content of a file that holds a secret, in a buffer wiped when it
+    /// is dropped. The buffer is sized from the open, so that it does not
+    /// grow and leave a copy behind unless the file grew.
+    pub fn read_secret(&mut self) -> Result<Zeroizing<Vec<u8>>, ReadError> {
+        let size = self.status.size.min(MAX_FILE_SIZE).saturating_add(1);
+        let mut content = Zeroizing::new(Vec::with_capacity(
+            usize::try_from(size).unwrap_or_default(),
+        ));
+        self.read_into(&mut content)?;
+        Ok(content)
+    }
+
+    fn read_into(&mut self, content: &mut Vec<u8>) -> Result<(), ReadError> {
         (&self.file)
             .take(MAX_FILE_SIZE.saturating_add(1))
-            .read_to_end(&mut content)?;
+            .read_to_end(content)?;
         if content.len() as u64 > MAX_FILE_SIZE {
             return Err(ReadError::TooLarge);
         }
-        Ok(content)
+        Ok(())
     }
 }
 
@@ -214,6 +232,12 @@ pub fn open_file(path: &Path) -> Result<Opened, ReadError> {
 /// Reads a file that is not a query file (see [`open_file`]).
 pub fn read_file(path: &Path) -> Result<Vec<u8>, ReadError> {
     open_checked(path)?.read()
+}
+
+/// Reads a file that holds a secret, as [`read_file`] does, into a buffer
+/// wiped when it is dropped (design section 12).
+pub fn read_secret_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, ReadError> {
+    open_checked(path)?.read_secret()
 }
 
 /// Resolves the links, then `fstat` of the directory, `openat` of the name
