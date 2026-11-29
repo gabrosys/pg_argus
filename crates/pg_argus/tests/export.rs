@@ -461,3 +461,38 @@ fn a_root_file_without_pem_block_is_logged_at_start_and_reload() {
     assert!(!log.contains("could not set up the client"), "{log}");
     server.assert_no_crash_restart();
 }
+
+/// Design 9.4: the root files are read again at each reload, also when no
+/// setting changed: a file that loses its PEM block is then a warning.
+#[test]
+fn the_root_files_are_read_again_at_a_reload() {
+    let certs = harness::new_directory().join("certs");
+    std::fs::create_dir(&certs).unwrap();
+    std::fs::write(certs.join("root.pem"), ROOT_PEM).unwrap();
+    let other = certs.join("other.pem");
+    std::fs::write(&other, ROOT_PEM).unwrap();
+    let mut server = Server::start(&Options {
+        conf: vec![
+            "pg_argus.test_exporter = on".to_owned(),
+            "pg_argus.otlp_metrics_endpoint = 'https://127.0.0.1:9/v1/metrics'".to_owned(),
+            "pg_argus.export_interval = '1s'".to_owned(),
+        ],
+        env: vec![("SSL_CERT_DIR".to_owned(), certs.display().to_string())],
+        ..Options::default()
+    });
+    let name = format!("\"{}\"", other.display());
+    let warnings = |server: &Server| {
+        server
+            .log()
+            .lines()
+            .filter(|l| l.contains("WARNING:") && l.contains("pg_argus: ") && l.contains(&name))
+            .count()
+    };
+    // A failed export: the exporter has built its client.
+    harness::wait_log(&server, "pg_argus: metric export failed");
+    assert_eq!(warnings(&server), 0, "{}", server.log());
+    std::fs::write(&other, "not a certificate\n").unwrap();
+    server.kill_postmaster(harness::SIGHUP);
+    harness::wait_until("the warning after the reload", || warnings(&server) >= 1);
+    server.assert_no_crash_restart();
+}

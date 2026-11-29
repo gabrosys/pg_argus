@@ -380,10 +380,9 @@ struct Worker {
 
 impl Worker {
     fn reload(&mut self) {
-        let settings = Settings::current();
-        if settings != self.transport.settings {
-            self.transport = Transport::new(settings, &self.wait, Some(&self.transport));
-        }
+        // Built again also with the same settings: the TLS files are read at
+        // each reload (design section 9.4).
+        self.transport = Transport::new(Settings::current(), &self.wait, Some(&self.transport));
         self.transport.warn();
     }
 
