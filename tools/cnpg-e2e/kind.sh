@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # A kind cluster with the CNPG operator for the CNPG tests.
 # Usage: kind.sh create NAME | load NAME IMAGE... | delete NAME
+# CNPG_REPO names a cloudnative-pg checkout, which create reads the manifest from.
 # Local images go into the node's containerd (`pullPolicy: Never`); registry images
 # (operator, operands) are pulled by the node.
 set -euo pipefail
 
 export PATH=$HOME/.local/bin:$PATH
 node_image=kindest/node:v1.37.0
-cnpg_repo=${CNPG_REPO:-$HOME/Develop/repositories/cloudnative-pg}
 cnpg_commit=1a61c1ac
 cnpg_manifest=releases/cnpg-1.31.0-rc1.yaml
 
@@ -41,6 +41,7 @@ command=$1 name=$2
 shift 2
 case $command in
 create)
+    cnpg_repo=${CNPG_REPO:?CNPG_REPO must name a cloudnative-pg checkout}
     kind create cluster --name "$name" --image "$node_image" --wait 120s >&2
     # A fresh control plane can answer "etcdserver: request timed out"; apply is idempotent.
     for attempt in 1 2 3; do
