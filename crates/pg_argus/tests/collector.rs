@@ -1372,6 +1372,44 @@ fn text_is_converted_to_utf8() {
     server.assert_no_crash_restart();
 }
 
+/// Design 6.3: `MULE_INTERNAL` has no conversion to UTF-8, and the EUC_JP
+/// user-defined area no mapping to Unicode. 19 has no `MULE_INTERNAL`.
+#[test]
+fn an_unconvertible_label_drops_the_row() {
+    let server = &primary(&options(&[]));
+    let version: u32 = server
+        .psql("SHOW server_version_num")
+        .unwrap()
+        .parse()
+        .unwrap();
+    // 0x81 0xe9 is the LATIN1 e acute in MULE_INTERNAL.
+    let mut cases = vec![("eucjp", "EUC_JP", "f5a1")];
+    if version < 190_000 {
+        cases.push(("mule", "MULE_INTERNAL", "81e9"));
+    }
+    for (db, encoding, hex) in cases {
+        server
+            .psql(&format!(
+                "CREATE DATABASE {db} ENCODING '{encoding}' LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0;"
+            ))
+            .unwrap();
+        let sql = format!(
+            "SELECT convert_from(decode('{hex}', 'hex'), '{encoding}') AS l, 1 AS v UNION ALL SELECT 'a', 2"
+        );
+        let yaml = gauges(&[(db, sql.as_str())]);
+        let run = wire_finished(server, wire_start(server, &wire(db, &yaml)));
+        let context = run.context();
+        let job = run.job(db);
+        assert_eq!(job.outcome, "ok", "{context}");
+        assert_eq!(
+            (job.series, job.labels.as_str(), job.dropped.as_str()),
+            (1, "61", "1,0,0,0"),
+            "{context}"
+        );
+    }
+    server.assert_no_crash_restart();
+}
+
 /// Design S4.
 #[test]
 fn drop_database_ends_a_collector_on_19() {

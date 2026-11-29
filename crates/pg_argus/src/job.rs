@@ -419,7 +419,7 @@ struct Converter {
     columns: Vec<Option<ColumnPlan>>,
     limits: RowLimits,
     bytes: u64,
-    encoding: c_int,
+    encoding: Encoding,
     /// `Cap` when the sink refused the columns.
     flow: Flow,
     row_context: pg_sys::MemoryContext,
@@ -428,8 +428,7 @@ struct Converter {
 impl Converter {
     fn new(tupdesc: pg_sys::TupleDesc, limits: RowLimits, sink: &mut dyn RowSink) -> Converter {
         let typed = sink.typed();
-        // SAFETY: a plain read of the database's encoding, set at connection.
-        let encoding = unsafe { pg_sys::GetDatabaseEncoding() };
+        let encoding = Encoding::database();
         let mut names: Vec<String> = Vec::new();
         // SAFETY: `tupdesc` is the descriptor of a fetched batch. Every
         // query result's descriptor is the same for all batches. The output
@@ -448,7 +447,11 @@ impl Converter {
                 }
                 let type_oid = (*attribute).atttypid;
                 let name = CStr::from_ptr((*attribute).attname.data.as_ptr()).to_bytes();
-                names.push(to_utf8(encoding, name, &mut 0).into_owned());
+                let utf8 = to_utf8(encoding, name, &mut 0);
+                names.push(
+                    utf8.unwrap_or_else(|| String::from_utf8_lossy(name))
+                        .into_owned(),
+                );
                 let mut output = pg_sys::InvalidOid;
                 let mut varlena = false;
                 pg_sys::getTypeOutputInfo(type_oid, &mut output, &mut varlena);
@@ -588,7 +591,7 @@ unsafe fn raw_size(attlen: i16, datum: pg_sys::Datum) -> usize {
 unsafe fn cell<'r>(
     plan: &mut ColumnPlan,
     datum: pg_sys::Datum,
-    encoding: c_int,
+    encoding: Encoding,
     replaced: &mut u64,
 ) -> Converted<'r> {
     // SAFETY: as the function requires; each type matches its column's.
@@ -631,39 +634,110 @@ unsafe fn cell<'r>(
             Kind::Text => {}
         }
         let text = CStr::from_ptr(pg_sys::OutputFunctionCall(&mut plan.output, datum)).to_bytes();
-        Converted::Text(to_utf8(encoding, text, replaced))
+        to_utf8(encoding, text, replaced).map_or(Converted::Bytes(NOT_UTF8), Converted::Text)
     }
 }
 
-/// Text in the database encoding as UTF-8 (design 6.3). The conversion
-/// raises 22021 or 22P05 for text it cannot convert; `SQL_ASCII` has none,
-/// so invalid UTF-8 is replaced here and counted.
-fn to_utf8<'r>(encoding: c_int, text: &'r [u8], replaced: &mut u64) -> Cow<'r, str> {
-    let utf8 = c_int::try_from(pg_sys::pg_enc::PG_UTF8).unwrap_or(c_int::MAX);
-    let sql_ascii = c_int::try_from(pg_sys::pg_enc::PG_SQL_ASCII).unwrap_or(c_int::MAX);
-    let bytes: &'r [u8] = if encoding == utf8 || encoding == sql_ascii || text.is_ascii() {
-        text
-    } else {
-        // SAFETY: `text` is a string in the database encoding; the result
-        // is `text` itself or a NUL-terminated copy in the current context,
-        // the row context.
-        unsafe {
-            let len = c_int::try_from(text.len()).unwrap_or(c_int::MAX);
-            let converted = pg_sys::pg_server_to_any(text.as_ptr().cast(), len, utf8);
-            if converted.cast_const().cast::<u8>() == text.as_ptr() {
-                text
-            } else {
-                CStr::from_ptr(converted).to_bytes()
-            }
-        }
-    };
-    match std::str::from_utf8(bytes) {
+/// What an unconvertible text becomes: bytes that are not UTF-8, which drop
+/// a label's row (`label`) and a value's sample (`conversion`).
+const NOT_UTF8: &[u8] = &[0xff];
+
+/// The database encoding and its conversion to UTF-8.
+#[derive(Debug, Clone, Copy)]
+struct Encoding {
+    id: c_int,
+    /// `InvalidOid` where there is none, or none is needed.
+    to_utf8: pg_sys::Oid,
+}
+
+impl Encoding {
+    /// Inside the job's transaction, for the catalog lookup.
+    fn database() -> Encoding {
+        // SAFETY: a plain read of the database's encoding, set at connection.
+        let id = unsafe { pg_sys::GetDatabaseEncoding() };
+        let to_utf8 = if id == utf8_id() || id == sql_ascii_id() {
+            pg_sys::InvalidOid
+        } else {
+            // SAFETY: inside a transaction, as the catalog lookup needs; it
+            // returns InvalidOid where there is no conversion.
+            unsafe { pg_sys::FindDefaultConversionProc(id, utf8_id()) }
+        };
+        Encoding { id, to_utf8 }
+    }
+}
+
+fn utf8_id() -> c_int {
+    c_int::try_from(pg_sys::pg_enc::PG_UTF8).unwrap_or(c_int::MAX)
+}
+
+fn sql_ascii_id() -> c_int {
+    c_int::try_from(pg_sys::pg_enc::PG_SQL_ASCII).unwrap_or(c_int::MAX)
+}
+
+/// Text in the database encoding as UTF-8 (design 6.3), or `None` where
+/// it has no conversion. `SQL_ASCII` has none, so invalid UTF-8 is replaced
+/// here and counted.
+fn to_utf8<'r>(encoding: Encoding, text: &'r [u8], replaced: &mut u64) -> Option<Cow<'r, str>> {
+    if encoding.id != utf8_id() && encoding.id != sql_ascii_id() && !text.is_ascii() {
+        return convert(encoding, text).map(Cow::Owned);
+    }
+    Some(match std::str::from_utf8(text) {
         Ok(text) => Cow::Borrowed(text),
         Err(_) => {
             *replaced = replaced.saturating_add(1);
-            String::from_utf8_lossy(bytes)
+            String::from_utf8_lossy(text)
         }
+    })
+}
+
+/// Input bytes per conversion call, so that the output buffer's size fits a
+/// `c_int`.
+const CONVERT_PIECE: usize = 1 << 16;
+
+/// The conversion with `noError`, which stops at a character it cannot
+/// convert instead of raising 22021 or 22P05.
+fn convert(encoding: Encoding, text: &[u8]) -> Option<String> {
+    if encoding.to_utf8 == pg_sys::InvalidOid {
+        return None;
     }
+    let growth = usize::try_from(pg_sys::MAX_CONVERSION_GROWTH).ok()?;
+    let mut buffer = vec![
+        0_u8;
+        text.len()
+            .min(CONVERT_PIECE)
+            .saturating_mul(growth)
+            .saturating_add(1)
+    ];
+    let capacity = c_int::try_from(buffer.len()).ok()?;
+    let mut out = Vec::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let piece = rest.len().min(CONVERT_PIECE);
+        // SAFETY: `rest` has `piece` bytes to read, and `buffer` has
+        // `capacity` bytes, at least `piece * MAX_CONVERSION_GROWTH + 1`, so
+        // the whole piece is converted. The conversion only reads `src`. It
+        // returns the bytes read and NUL-terminates its output.
+        let read = unsafe {
+            pg_sys::pg_do_encoding_conversion_buf(
+                encoding.to_utf8,
+                encoding.id,
+                utf8_id(),
+                rest.as_ptr().cast_mut(),
+                c_int::try_from(piece).ok()?,
+                buffer.as_mut_ptr(),
+                capacity,
+                true,
+            )
+        };
+        // Nothing read: a character without conversion, or cut at the end.
+        let read = usize::try_from(read)
+            .ok()
+            .filter(|read| (1..=piece).contains(read))?;
+        let written = buffer.iter().position(|byte| *byte == 0)?;
+        out.extend_from_slice(buffer.get(..written)?);
+        rest = rest.get(read..)?;
+    }
+    String::from_utf8(out).ok()
 }
 
 fn column_number(index: usize) -> c_int {
