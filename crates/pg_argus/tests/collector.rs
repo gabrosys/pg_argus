@@ -297,7 +297,7 @@ CREATE FUNCTION public.become() RETURNS text LANGUAGE plpgsql
 CREATE DATABASE hang;
 CREATE FUNCTION collect(text, text, text, int, int, int, int) RETURNS int
     LANGUAGE c STRICT AS 'pg_argus', 'pg_argus_test_collect_wrapper';
-CREATE FUNCTION wire_run(text, text, text, bigint, bigint, bigint, int, bool) RETURNS int
+CREATE FUNCTION wire_run(text, text, text, bigint, bigint, bigint, int, int, text, bool) RETURNS int
     LANGUAGE c STRICT AS 'pg_argus', 'pg_argus_test_wire_wrapper';
 CREATE FUNCTION collector_times() RETURNS text
     LANGUAGE c STRICT AS 'pg_argus', 'pg_argus_test_collector_times_wrapper';
@@ -1061,35 +1061,44 @@ fn a_server_transaction_timeout_ends_a_connection_waiting_for_its_database() {
 /// A run of the real collector over its segment and queue (design 3.3).
 struct Wire<'a> {
     db: &'a str,
+    role: &'a str,
     yaml: String,
     max_rows: i64,
     max_bytes: i64,
     max_label: i64,
     query_ms: i32,
+    run_budget_ms: i32,
+    application_name: &'a str,
     exit_before_attach: bool,
 }
 
 fn wire<'a>(db: &'a str, yaml: &str) -> Wire<'a> {
     Wire {
         db,
+        role: "argus",
         yaml: yaml.to_owned(),
         max_rows: 10_000,
         max_bytes: 16 << 20,
         max_label: 1024,
         query_ms: 10_000,
+        run_budget_ms: 60_000,
+        application_name: "pg_argus",
         exit_before_attach: false,
     }
 }
 
 fn wire_start(server: &Server, wire: &Wire<'_>) -> u32 {
     let run = server.psql(&format!(
-        "SELECT wire_run('{}', 'argus', $yaml${}$yaml$, {}, {}, {}, {}, {})",
+        "SELECT wire_run('{}', '{}', $yaml${}$yaml$, {}, {}, {}, {}, {}, '{}', {})",
         wire.db,
+        wire.role,
         wire.yaml,
         wire.max_rows,
         wire.max_bytes,
         wire.max_label,
         wire.query_ms,
+        wire.run_budget_ms,
+        wire.application_name,
         wire.exit_before_attach
     ));
     run.unwrap().parse().unwrap()
@@ -1246,6 +1255,98 @@ fn a_collector_that_dies_before_attaching_is_seen_at_once() {
     );
     assert_eq!(run.job("a").outcome, "error", "{context}");
     assert_eq!(run.job("b").outcome, "error", "{context}");
+    server.assert_no_crash_restart();
+}
+
+/// Design 3.3 step 5: the first job outlasts the budget, so no further job starts.
+#[test]
+fn jobs_past_the_run_budget_are_skipped() {
+    let server = &primary(&options(&[]));
+    let yaml = gauges(&[
+        ("a_first", "SELECT 'x' AS l, 1 AS v FROM pg_sleep(2)"),
+        ("b_second", "SELECT 'y' AS l, 2 AS v"),
+        ("c_third", "SELECT 'z' AS l, 3 AS v"),
+    ]);
+    let request = Wire {
+        run_budget_ms: 2_000,
+        ..wire("postgres", &yaml)
+    };
+    let run = wire_finished(server, wire_start(server, &request));
+    let context = run.context();
+    assert_eq!(
+        (run.received("results"), run.received("ends")),
+        (3, 3),
+        "{context}"
+    );
+    let first = run.job("a_first");
+    assert_eq!(
+        (first.outcome.as_str(), first.series),
+        ("ok", 1),
+        "{context}"
+    );
+    for name in ["b_second", "c_third"] {
+        let job = run.job(name);
+        assert_eq!(
+            (job.outcome.as_str(), job.series),
+            ("skipped run_budget", 0),
+            "{name}: {context}"
+        );
+    }
+    server.assert_no_crash_restart();
+}
+
+/// Design 3.3 step 4 and S7: the real collector of a superuser session role runs no job.
+#[test]
+fn the_collector_of_a_superuser_role_skips_every_job() {
+    let server = &primary(&options(&[]));
+    let yaml = gauges(&[
+        ("a", "SELECT 'x' AS l, 1 AS v"),
+        ("b", "SELECT 'y' AS l, 2 AS v"),
+    ]);
+    let request = Wire {
+        role: "postgres",
+        ..wire("postgres", &yaml)
+    };
+    let run = wire_finished(server, wire_start(server, &request));
+    let context = run.context();
+    assert_eq!(
+        (run.received("results"), run.received("ends")),
+        (2, 2),
+        "{context}"
+    );
+    for name in ["a", "b"] {
+        let job = run.job(name);
+        assert_eq!(
+            (job.outcome.as_str(), job.series),
+            ("skipped superuser", 0),
+            "{name}: {context}"
+        );
+    }
+    server.assert_no_crash_restart();
+}
+
+/// Design 3.3 step 3: `pg_stat_activity` shows the collector with its name.
+#[test]
+fn the_collector_session_has_the_application_name() {
+    let server = &primary(&options(&[]));
+    let yaml = gauges(&[(
+        "a",
+        "SELECT application_name AS l, 1 AS v FROM pg_stat_activity \
+         WHERE pid = pg_backend_pid() AND backend_type = 'pg_argus collector'",
+    )]);
+    let request = Wire {
+        application_name: "argus test name",
+        ..wire("postgres", &yaml)
+    };
+    let run = wire_finished(server, wire_start(server, &request));
+    let context = run.context();
+    let job = run.job("a");
+    assert_eq!((job.outcome.as_str(), job.series), ("ok", 1), "{context}");
+    let hex: String = "argus test name"
+        .bytes()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(job.labels, hex, "{context}");
     server.assert_no_crash_restart();
 }
 

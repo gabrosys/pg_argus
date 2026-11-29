@@ -74,6 +74,8 @@ struct WireRequest {
     max_bytes: u64,
     max_label: u64,
     query_ms: u32,
+    run_budget_ms: u32,
+    application_name: [u8; NAME_BYTES],
     exit_before_attach: u32,
     yaml_len: u32,
     yaml: [u8; SCRIPT_BYTES],
@@ -88,6 +90,8 @@ impl WireRequest {
         max_bytes: 0,
         max_label: 0,
         query_ms: 0,
+        run_budget_ms: 0,
+        application_name: [0; NAME_BYTES],
         exit_before_attach: 0,
         yaml_len: 0,
         yaml: [0; SCRIPT_BYTES],
@@ -777,6 +781,8 @@ fn pg_argus_test_wire(
     max_bytes: i64,
     max_label: i64,
     query_ms: i32,
+    run_budget_ms: i32,
+    application_name: &str,
     exit_before_attach: bool,
 ) -> i32 {
     let mut request = WireRequest::EMPTY;
@@ -787,6 +793,8 @@ fn pg_argus_test_wire(
     request.max_bytes = count(max_bytes);
     request.max_label = count(max_label);
     request.query_ms = u32::try_from(query_ms).unwrap_or(0);
+    request.run_budget_ms = u32::try_from(run_budget_ms).unwrap_or(0);
+    request.application_name = fixed(application_name);
     request.exit_before_attach = u32::from(exit_before_attach);
     let Some(target) = request.yaml.get_mut(..yaml.len()) else {
         error!("query file longer than {SCRIPT_BYTES} bytes");
@@ -832,11 +840,13 @@ fn wire_def(request: &WireRequest) -> argus_core::wire::RunDef {
     argus_core::wire::RunDef {
         database: name(&request.database).to_string_lossy().into_owned(),
         role: name(&request.role).to_string_lossy().into_owned(),
-        application_name: "pg_argus".to_owned(),
+        application_name: name(&request.application_name)
+            .to_string_lossy()
+            .into_owned(),
         limits: argus_core::wire::RunLimits {
             query_timeout: duration_ms(request.query_ms),
             lock_timeout: Duration::from_secs(1),
-            run_budget: Duration::from_secs(60),
+            run_budget: duration_ms(request.run_budget_ms),
             max_rows: request.max_rows,
             max_bytes: request.max_bytes,
             max_series: 10_000,
