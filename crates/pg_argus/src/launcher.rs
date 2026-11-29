@@ -11,7 +11,7 @@ mod runs;
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::ffi::c_int;
+use std::ffi::{CString, c_int};
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -335,7 +335,8 @@ pub(crate) struct Launcher {
     failing: bool,
     failed_rounds: u64,
     last: Option<Catalogs>,
-    role_missing: bool,
+    /// The role last logged as missing, until a round finds a role.
+    missing_role: Option<CString>,
     superuser: bool,
     files: FileSet,
     table: QueryTable,
@@ -388,7 +389,7 @@ impl Launcher {
             failing: false,
             failed_rounds: 0,
             last: None,
-            role_missing: false,
+            missing_role: None,
             superuser: false,
             files: FileSet::new(),
             table: QueryTable::new(),
@@ -517,17 +518,22 @@ impl Launcher {
             Ok(catalogs) => {
                 self.plan(catalogs);
                 self.last = Some(catalogs.clone());
-                let missing = catalogs.role.is_none();
-                if missing && !self.role_missing {
-                    let role = guc::text(&guc::ROLE);
+                let role = guc::text(&guc::ROLE);
+                if catalogs.role.is_none() {
+                    if self.missing_role.as_ref() != Some(&role) {
+                        logged(|| {
+                            log!(
+                                "pg_argus: role \"{}\" does not exist",
+                                role.to_string_lossy()
+                            );
+                        });
+                        self.missing_role = Some(role);
+                    }
+                } else if self.missing_role.take().is_some() {
                     logged(|| {
-                        log!(
-                            "pg_argus: role \"{}\" does not exist",
-                            role.to_string_lossy()
-                        );
+                        log!("pg_argus: role \"{}\" exists now", role.to_string_lossy());
                     });
                 }
-                self.role_missing = missing;
                 if std::mem::take(&mut self.failing) {
                     logged(|| {
                         if self.failed_rounds == 1 {

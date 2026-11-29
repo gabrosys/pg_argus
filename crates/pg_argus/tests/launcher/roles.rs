@@ -298,3 +298,53 @@ fn settings_read(standby: bool) {
     });
     assert!(start.elapsed() <= Duration::from_secs(4));
 }
+
+primary!(
+    a_missing_role_is_logged_at_start_change_and_clear,
+    missing_role_logged
+);
+
+/// Each line of the log about a missing role, in order.
+fn role_lines(server: &Server) -> Vec<String> {
+    server
+        .log()
+        .lines()
+        .filter_map(|line| {
+            line.split_once("pg_argus: role ")
+                .map(|(_, rest)| rest.to_owned())
+        })
+        .collect()
+}
+
+fn three_rounds(server: &Server) {
+    for _ in 0..3 {
+        next_round(server);
+    }
+}
+
+fn missing_role_logged(standby: bool) {
+    let cluster = Cluster::new(standby, &["pg_argus.role = 'a'"]);
+    let server = cluster.target();
+    set(server, "round_ms", 200);
+    let missing_a = "\"a\" does not exist";
+    wait_log(server, missing_a);
+    three_rounds(server);
+    assert_eq!(role_lines(server), [missing_a]);
+
+    let reloads = state(server).n("reloads");
+    sql(
+        server,
+        "ALTER SYSTEM SET pg_argus.role = 'b'; SELECT pg_reload_conf();",
+    );
+    wait_state(server, "the reload", |s| s.n("reloads") > reloads);
+    let missing_b = "\"b\" does not exist";
+    wait_log(server, missing_b);
+    three_rounds(server);
+    assert_eq!(role_lines(server), [missing_a, missing_b]);
+
+    sql(server, "CREATE ROLE b");
+    let exists_b = "\"b\" exists now";
+    wait_log(server, exists_b);
+    three_rounds(server);
+    assert_eq!(role_lines(server), [missing_a, missing_b, exists_b]);
+}
