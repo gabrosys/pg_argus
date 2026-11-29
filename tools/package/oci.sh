@@ -4,7 +4,8 @@
 # against the operand's own PostgreSQL package version.
 # Usage: oci.sh MAJOR OPERAND_IMAGE
 # Output: image pg_argus:<version>-pg<major>, saved as
-# $CARGO_TARGET_DIR/packages/pg_argus-<version>-pg<major>.tar.
+# $CARGO_TARGET_DIR/packages/pg_argus-<version>-pg<major>.tar; the deb built on
+# the way and its record stay in packages/stage/oci-deb-<major>.
 # PG_ARGUS_TAG_SUFFIX, when set, is appended to the tag and to the tar name
 # (pg_argus:<version>-pg<major><suffix>), so a parallel or experimental build
 # does not retag the image other runs use. Unset, the names are as above.
@@ -15,7 +16,9 @@ here=$(cd "$(dirname "$0")" && pwd)
 out=${CARGO_TARGET_DIR:?}/packages
 
 pg_version=$(docker run --rm --entrypoint dpkg-query "$operand" -W -f '${Version}' "postgresql-$major")
-"$here/deb.sh" "$major" "$pg_version"
+# Its deb goes to its own directory, so that the deb of deb.sh, built against
+# the newest version, stays in packages.
+"$here/deb.sh" "$major" "$pg_version" "stage/oci-deb-$major"
 tree=$out/stage/deb-$major/usr
 version=$(sed -n "s/^default_version = '\\(.*\\)'$/\\1/p" \
     "$tree/share/postgresql/$major/extension/pg_argus.control")
