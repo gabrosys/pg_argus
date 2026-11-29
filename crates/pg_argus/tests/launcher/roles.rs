@@ -348,3 +348,26 @@ fn missing_role_logged(standby: bool) {
     three_rounds(server);
     assert_eq!(role_lines(server), [missing_a, missing_b, exists_b]);
 }
+
+/// Design 3.3 step 4: the collector's skip, not the next round, makes the
+/// launcher plan again.
+#[test]
+fn a_superuser_skip_replans_at_once() {
+    let dir = plan::query_dir();
+    plan::write(&dir.join("a.yaml"), &plan::gauge("q", "SELECT 1 AS v", ""));
+    let cluster = plan::cluster(false, &dir, &["pg_argus.plan_interval = 300s"]);
+    let server = &cluster.primary;
+    // The role came after the first round: a reload plans with it.
+    reloaded(server, "");
+    plan::wait_observed(server, "a run of q", |t| {
+        plan::outcome(t, "q", "postgres") == Some("ok")
+    });
+    let before = state(server).n("rounds_started");
+    sql(server, "ALTER ROLE argus_monitor SUPERUSER");
+    harness::wait_until_within(Duration::from_secs(2), "a new round within 2 s", || {
+        state(server).n("rounds_started") > before
+    });
+    plan::wait_observed(server, "the superuser check", |t| {
+        self_value(t, "argus_self_check", "{check=superuser}") == Some(1.0)
+    });
+}

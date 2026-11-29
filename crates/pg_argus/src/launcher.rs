@@ -356,6 +356,8 @@ pub(crate) struct Launcher {
     text_replaced: u64,
     endpoints: Endpoints,
     generation: u64,
+    /// A collector found the role a superuser: plan again at once.
+    replan: bool,
     seen: export::Counts,
     last_export_success: Option<f64>,
     runs: Runs,
@@ -412,7 +414,9 @@ impl Launcher {
             rounds: Rounds::default(),
             text_replaced: 0,
             endpoints: Endpoints::of(&exporter::resolve()),
-            generation: 0,
+            // The block keeps it across a launcher restart.
+            generation: shmem::processes().generation,
+            replan: false,
             seen: export::Counts::default(),
             last_export_success: None,
             runs: Runs::default(),
@@ -693,6 +697,9 @@ impl Launcher {
         for finished in self.runs.poll(now) {
             self.finish(finished, now);
         }
+        if !guc::ENABLED.get() {
+            return;
+        }
         let polled = self.schedule.poll(now);
         for skip in polled.skipped {
             let key = (skip.query, skip.database);
@@ -807,6 +814,13 @@ impl Launcher {
             else {
                 continue;
             };
+            if result.outcome == Outcome::Skipped(WireSkip::Superuser) {
+                self.replan = true;
+            }
+            // A result of a version that a reload replaced or removed.
+            if self.version(query) != *version {
+                continue;
+            }
             let key = EntryKey::new(query.as_str(), database);
             let mut name = outcome_name(result.outcome);
             let stats = self
@@ -1013,7 +1027,7 @@ impl Launcher {
     fn next_wake(&self, next_round: Mono) -> Mono {
         [
             Some(next_round),
-            self.schedule.next_due(),
+            self.schedule.next_due().filter(|_| guc::ENABLED.get()),
             self.runs.next_deadline(),
         ]
         .into_iter()
@@ -1054,6 +1068,9 @@ impl Launcher {
                 }
             }
             self.work();
+            if std::mem::take(&mut self.replan) {
+                next_round = Mono::now();
+            }
             // Only the launcher that the block names offers requests: a test
             // launcher may have taken its place.
             self.publish();

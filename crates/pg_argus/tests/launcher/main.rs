@@ -16,6 +16,8 @@
 
 #[path = "../harness/mod.rs"]
 mod harness;
+#[path = "../harness/receiver.rs"]
+mod receiver;
 
 use std::collections::HashMap;
 use std::fs;
@@ -24,6 +26,7 @@ use std::thread::{scope, sleep};
 use std::time::{Duration, Instant, SystemTime};
 
 use harness::{Options, Server, State, kill, runs_in, wait_log, wait_until};
+use receiver::{Receiver, Reply};
 
 const NAME: &str = harness::LAUNCHER;
 const SIGHUP: i32 = 1;
@@ -776,4 +779,120 @@ fn no_round_while_disabled() {
         "ALTER SYSTEM SET pg_argus.enabled = on; SELECT pg_reload_conf()",
     );
     wait_state(server, "rounds", |s| s.n("rounds_ok") >= 2);
+}
+
+/// The value of a self-metric in the text that the launcher's hook writes;
+/// `labels` as the hook writes them, `{k=v,...}`.
+fn self_value(text: &str, metric: &str, labels: &str) -> Option<f64> {
+    let middle = format!(" {metric} {labels} ");
+    text.lines()
+        .filter(|l| l.starts_with("series argus_self_"))
+        .find_map(|l| {
+            l.split_once(middle.as_str())?
+                .1
+                .split(' ')
+                .next()?
+                .parse()
+                .ok()
+        })
+}
+
+/// `argus.status()` of the library under test, which has no extension script.
+const STATUS: &str = "CREATE SCHEMA argus;
+CREATE FUNCTION argus.status() RETURNS TABLE (
+    launcher_pid int, launcher_state text, metrics_exporter_pid int,
+    metrics_exporter_state text, logs_exporter_pid int, logs_exporter_state text,
+    configuration_generation bigint, last_plan timestamptz, last_plan_age_seconds float8,
+    last_plan_outcome text, metrics_last_export timestamptz, metrics_last_export_outcome text,
+    logs_last_export timestamptz, logs_last_export_outcome text, last_error text,
+    last_error_time timestamptz)
+    LANGUAGE c VOLATILE AS 'pg_argus', 'status_wrapper';";
+
+fn reloaded(server: &Server, settings: &str) {
+    let before = state(server).n("reloads");
+    plan::reload(server, settings);
+    wait_state(server, "the reload", |s| s.n("reloads") > before);
+}
+
+/// Design 4.1.
+#[test]
+fn disabled_stops_collectors_and_export() {
+    let receiver = Receiver::start(|_, _| Reply::Status(200));
+    let dir = plan::query_dir();
+    plan::write(&dir.join("a.yaml"), &plan::gauge("q", "SELECT 1 AS v", ""));
+    let endpoint = format!("pg_argus.otlp_metrics_endpoint = '{}'", receiver.url());
+    let plan_interval = Duration::from_secs(5);
+    let cluster = plan::cluster(
+        false,
+        &dir,
+        &[
+            endpoint.as_str(),
+            "pg_argus.test_exporter = on",
+            "pg_argus.export_interval = 1s",
+            "pg_argus.plan_interval = 5s",
+        ],
+    );
+    let server = &cluster.primary;
+    sql(server, STATUS);
+    let started = |t: &str| {
+        self_value(t, "argus_self_collector_starts_total", "{outcome=started}").unwrap_or(0.0)
+    };
+    plan::wait_observed(server, "a collector start", |t| started(t) >= 1.0);
+    wait_until("an export", || receiver.count() >= 1);
+
+    reloaded(server, "ALTER SYSTEM SET pg_argus.enabled = off;");
+    // A request handed over before the reload may still be on its way.
+    harness::wait_for("the exporter is idle", || {
+        Ok(try_sql(server, "SELECT metrics_exporter_state FROM argus.status()")? == "idle")
+    });
+    let (requests, starts) = (receiver.count(), started(&plan::observed(server)));
+    sleep(Duration::from_secs(2));
+    assert_eq!(receiver.count(), requests, "no request while disabled");
+    let text = plan::observed(server);
+    assert_eq!(
+        started(&text),
+        starts,
+        "no collector start while disabled\n{text}"
+    );
+
+    let enabled = Instant::now();
+    plan::reload(server, "ALTER SYSTEM SET pg_argus.enabled = on;");
+    harness::wait_until_within(plan_interval, "a request after on", || {
+        receiver.count() > requests
+    });
+    harness::wait_until_within(
+        plan_interval.saturating_sub(enabled.elapsed()),
+        "a collector start after on",
+        || started(&plan::observed(server)) > starts,
+    );
+    server.assert_no_crash_restart();
+}
+
+/// Design 3.4 and 10.1.
+#[test]
+fn the_generation_survives_a_launcher_restart() {
+    let cluster = Cluster::new(false, &[]);
+    let server = cluster.target();
+    sql(server, STATUS);
+    reloaded(server, "");
+    reloaded(server, "");
+    // Frequent rounds of the new launcher rewrite the file: the text read is
+    // its own.
+    set(server, "round_ms", 200);
+    restart_launcher(server);
+    let file = server.data().join("../pg_argus_test_launcher.txt");
+    let _ = fs::remove_file(&file);
+    let text = plan::wait_observed(server, "the new launcher's self-metrics", |t| {
+        t.contains(" argus_self_config_info {")
+    });
+    let status = sql(
+        server,
+        "SELECT configuration_generation FROM argus.status()",
+    );
+    assert_eq!(status, "2");
+    let info = text
+        .lines()
+        .find(|l| l.contains(" argus_self_config_info {"))
+        .unwrap();
+    assert!(info.contains(&format!("{{generation={status},")), "{info}");
 }

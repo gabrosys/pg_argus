@@ -103,7 +103,7 @@ impl ExportState {
     /// its deadline.
     pub(crate) fn configure(&mut self) {
         let export = exporter::resolve();
-        self.enabled = export.metrics.is_some();
+        self.enabled = guc::ENABLED.get() && export.metrics.is_some();
         self.interval = guc::seconds(&guc::EXPORT_INTERVAL).max(Duration::from_secs(1));
         self.encoder.max_points = export.max_points;
         self.encoder.max_bytes = export.max_request_bytes;
