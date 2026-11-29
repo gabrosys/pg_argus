@@ -302,3 +302,90 @@ fn a_failed_offer_resumes_at_the_unsent_request() {
     );
     server.assert_no_crash_restart();
 }
+
+/// Design 4.6: the two settings reach the exporter. The first request hangs and
+/// the others are accepted.
+#[test]
+fn otlp_max_request_bytes_and_timeout_reach_the_exporter() {
+    let receiver = Receiver::start(|n, _| {
+        if n == 1 {
+            Reply::Hang
+        } else {
+            Reply::Status(200)
+        }
+    });
+    let server = start(
+        &receiver,
+        300,
+        &[
+            "pg_argus.export_interval = '5s'",
+            "pg_argus.otlp_max_request_bytes = '4kB'",
+            "pg_argus.otlp_timeout = '500ms'",
+        ],
+        "",
+    );
+    let s = wait_state(&server, "one export ended", |s| s.n("ok") >= 1);
+    let sizes = receiver.sizes();
+    assert!(
+        sizes.len() >= 3,
+        "the 300 series need several requests: {sizes:?}"
+    );
+    assert!(sizes.iter().all(|n| *n <= 4096), "{sizes:?}");
+    let points: usize = receiver.received()[1..].iter().map(Received::points).sum();
+    assert!(
+        points >= 300,
+        "every series after the hang: {points}; {s:?}"
+    );
+    let hung = receiver.hung();
+    eprintln!("sizes {sizes:?}, hung {hung:?}");
+    assert_eq!(hung.len(), 1, "{hung:?}");
+    assert!(
+        hung[0] >= Duration::from_millis(250) && hung[0] <= Duration::from_millis(1500),
+        "the hanging request ended after {:?}",
+        hung[0]
+    );
+    server.assert_no_crash_restart();
+}
+
+/// Design 9.3: a 429 with `Retry-After: 2`, then 503 until the deadline. The first
+/// wait is the `Retry-After`, longer than the first backoff; the backoff then grows
+/// from its second step, each wait from half to all of 1 s doubled per step.
+#[test]
+fn retry_rules_in_a_worker() {
+    let receiver = Receiver::start(|n, _| {
+        if n == 1 {
+            Reply::RetryAfter(429, 2)
+        } else {
+            Reply::Status(503)
+        }
+    });
+    let server = start(
+        &receiver,
+        5,
+        &[
+            "pg_argus.export_interval = '20s'",
+            "pg_argus.otlp_timeout = '5s'",
+        ],
+        "",
+    );
+    wait_state(&server, "the export ended", |s| s.n("error") >= 1);
+    let r = receiver.received();
+    let gaps: Vec<Duration> = r.windows(2).map(|w| w[1].at - w[0].at).collect();
+    eprintln!("waits {gaps:?}");
+    // Before the deadline at 18 s: 2 s, then from 1, 2 and 4 s up to 2, 4 and 8 s.
+    assert!(gaps.len() >= 4, "{gaps:?}");
+    let slack = Duration::from_secs(1);
+    let early = Duration::from_millis(20);
+    assert!(
+        gaps[0] + early >= Duration::from_secs(2) && gaps[0] <= Duration::from_secs(2) + slack,
+        "Retry-After: {gaps:?}"
+    );
+    for (step, gap) in gaps.iter().enumerate().skip(1).take(3) {
+        let base = Duration::from_secs(1 << step);
+        assert!(
+            *gap + early >= base / 2 && *gap <= base + slack,
+            "wait {step}: {gaps:?}"
+        );
+    }
+    server.assert_no_crash_restart();
+}
