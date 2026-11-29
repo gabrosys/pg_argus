@@ -10,13 +10,16 @@ use argus_core::wire::{self, JobResult, Message, Outcome, RunDef};
 use pgrx::pg_sys;
 
 use crate::collector;
+use crate::hooks::launcher as hooks;
 use crate::segment::Segment;
 
 pub(crate) struct Run {
     segment: Segment,
     queue: *mut pg_sys::shm_mq_handle,
     worker: *mut pg_sys::BackgroundWorkerHandle,
-    results: Vec<Option<JobResult>>,
+    /// The one result decoded and waiting for its end marker.
+    held: Option<JobResult>,
+    delivered: Vec<bool>,
     ended: Vec<bool>,
     done: bool,
     received: (u32, u32),
@@ -24,9 +27,20 @@ pub(crate) struct Run {
 
 pub(crate) enum Poll {
     Pending,
-    /// One result per job, in order. A job without an end marker is an
-    /// `error`, and its partial result is discarded.
+    /// A job's result, after its end marker. The next result stays in the
+    /// queue until the following poll (design section 6.9).
+    Result(JobResult),
+    /// The collector ended: an `error` for each job whose result did not
+    /// arrive with its end marker, whose partial result is discarded.
     Done(Vec<JobResult>),
+}
+
+/// What one message does to the run.
+enum Taken {
+    Next,
+    Result(JobResult),
+    /// A message that the collector cannot have sent.
+    Invalid,
 }
 
 impl Run {
@@ -39,7 +53,8 @@ impl Run {
             segment,
             queue,
             worker: std::ptr::null_mut(),
-            results: vec![None; jobs],
+            held: None,
+            delivered: vec![false; jobs],
             ended: vec![false; jobs],
             done: false,
             received: (0, 0),
@@ -81,7 +96,8 @@ impl Run {
         }
     }
 
-    /// Reads what the queue holds and returns at once.
+    /// Reads the queue up to the next result whose end marker arrived, and
+    /// returns at once.
     pub(crate) fn poll(&mut self) -> Poll {
         while !self.done {
             let mut len: usize = 0;
@@ -94,12 +110,17 @@ impl Run {
                     // SAFETY: `len` bytes at `data`, as the queue returned
                     // them.
                     let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len) };
-                    if !self.take(wire::decode_message(bytes)) {
-                        self.terminate();
-                        self.done = true;
-                    }
+                    let taken = self.take(wire::decode_message(bytes));
                     if self.ended.iter().all(|ended| *ended) {
                         self.done = true;
+                    }
+                    match taken {
+                        Taken::Next => {}
+                        Taken::Result(result) => return Poll::Result(result),
+                        Taken::Invalid => {
+                            self.terminate();
+                            self.done = true;
+                        }
                     }
                 }
                 pg_sys::shm_mq_result::SHM_MQ_WOULD_BLOCK => return Poll::Pending,
@@ -107,6 +128,11 @@ impl Run {
             }
         }
         Poll::Done(self.finish())
+    }
+
+    /// A decoded result is waiting for its end marker.
+    pub(crate) fn holds(&self) -> bool {
+        self.held.is_some()
     }
 
     /// Every job sent its end marker: the collector exits with code 0.
@@ -123,53 +149,76 @@ impl Run {
         self.received
     }
 
-    /// False for a message that the collector cannot have sent.
-    fn take(&mut self, message: Result<Message, wire::WireError>) -> bool {
+    /// Holds a result until its end marker, which hands it out.
+    fn take(&mut self, message: Result<Message, wire::WireError>) -> Taken {
         let index = |job: u32| usize::try_from(job).ok();
-        match &message {
-            Ok(Message::Result(_)) => self.received.0 = self.received.0.saturating_add(1),
-            Ok(Message::End { .. }) => self.received.1 = self.received.1.saturating_add(1),
-            Err(_) => {}
-        }
         match message {
             Ok(Message::Result(result)) => {
-                match index(result.job).and_then(|job| self.results.get_mut(job)) {
-                    Some(slot) => {
-                        *slot = Some(result);
-                        true
+                hooks::result_decoded();
+                self.received.0 = self.received.0.saturating_add(1);
+                let open = index(result.job)
+                    .and_then(|job| self.delivered.get(job))
+                    .is_some_and(|delivered| !delivered);
+                // A job out of range or already handed out, or a second
+                // result before the end marker of the first.
+                if !open || self.held.is_some() {
+                    hooks::result_released();
+                    self.discard();
+                    return Taken::Invalid;
+                }
+                self.held = Some(result);
+                Taken::Next
+            }
+            Ok(Message::End { job }) => {
+                self.received.1 = self.received.1.saturating_add(1);
+                let Some(slot) = index(job) else {
+                    return Taken::Invalid;
+                };
+                let Some(ended) = self.ended.get_mut(slot) else {
+                    return Taken::Invalid;
+                };
+                *ended = true;
+                match self.held.take() {
+                    Some(result) if result.job == job => {
+                        if let Some(delivered) = self.delivered.get_mut(slot) {
+                            *delivered = true;
+                        }
+                        Taken::Result(result)
                     }
-                    None => false,
+                    Some(_) => {
+                        hooks::result_released();
+                        Taken::Invalid
+                    }
+                    None => Taken::Next,
                 }
             }
-            Ok(Message::End { job }) => match index(job).and_then(|job| self.ended.get_mut(job)) {
-                Some(ended) => {
-                    *ended = true;
-                    true
-                }
-                None => false,
-            },
-            Err(_) => false,
+            Err(_) => Taken::Invalid,
         }
     }
 
+    /// Drops the result waiting for its end marker.
+    fn discard(&mut self) {
+        if self.held.take().is_some() {
+            hooks::result_released();
+        }
+    }
+
+    /// An `error` for each job whose result was not handed out.
     fn finish(&mut self) -> Vec<JobResult> {
-        let results = std::mem::take(&mut self.results);
+        self.discard();
         (0_u32..)
-            .zip(results)
-            .zip(&self.ended)
-            .map(|((job, result), ended)| match result {
-                Some(result) if *ended => result,
-                _ => JobResult {
-                    job,
-                    outcome: Outcome::Error { sqlstate: 0 },
-                    rows: 0,
-                    duration: std::time::Duration::ZERO,
-                    text_replaced: 0,
-                    result: RunResult {
-                        series: Vec::new(),
-                        dropped: argus_core::result::Dropped::default(),
-                        capped_series: None,
-                    },
+            .zip(&self.delivered)
+            .filter(|(_, delivered)| !**delivered)
+            .map(|(job, _)| JobResult {
+                job,
+                outcome: Outcome::Error { sqlstate: 0 },
+                rows: 0,
+                duration: std::time::Duration::ZERO,
+                text_replaced: 0,
+                result: RunResult {
+                    series: Vec::new(),
+                    dropped: argus_core::result::Dropped::default(),
+                    capped_series: None,
                 },
             })
             .collect()

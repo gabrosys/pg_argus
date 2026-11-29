@@ -28,7 +28,7 @@ use argus_core::plan::{
 use argus_core::result::{RunResult, SampleValue, Series};
 use argus_core::selfmetrics::{self as selfm, Table};
 use argus_core::snapshot::{Applied, EntryKey, QueryDef, Snapshot};
-use argus_core::wire::{JobDef, Outcome, RunDef, RunLimits, SkipReason as WireSkip};
+use argus_core::wire::{JobDef, JobResult, Outcome, RunDef, RunLimits, SkipReason as WireSkip};
 use pgrx::bgworkers::{BackgroundWorkerBuilder, BgWorkerStartTime};
 use pgrx::pg_sys::panic::CaughtError;
 use pgrx::prelude::*;
@@ -38,7 +38,7 @@ use crate::selfmetrics::{self, Builtins, Endpoints, Inputs, JobStats, Rounds};
 use crate::{exporter, guc, shmem, signals};
 pub(crate) use catalog::Catalogs;
 use export::ExportState;
-use runs::{Finished, Runs};
+use runs::{Event, Finished, Runs};
 
 pub(crate) const NAME: &str = "pg_argus launcher";
 
@@ -694,8 +694,15 @@ impl Launcher {
     /// Takes what the collectors sent and starts the runs that are due.
     fn work(&mut self) {
         let now = Mono::now();
-        for finished in self.runs.poll(now) {
-            self.finish(finished, now);
+        self.runs.enforce(now);
+        while let Some(event) = self.runs.next() {
+            match event {
+                Event::Result(r) => {
+                    self.apply(&r.database, &r.job, r.observed_unix_nanos, r.result);
+                    hooks::result_released();
+                }
+                Event::Finished(finished) => self.finish(finished, now),
+            }
         }
         if !guc::ENABLED.get() {
             return;
@@ -782,7 +789,8 @@ impl Launcher {
         }
     }
 
-    /// Applies each outcome to the snapshot (the table of design section 6.9).
+    /// Ends a run, and applies the outcomes of the jobs whose result did not
+    /// arrive.
     fn finish(&mut self, finished: runs::Finished, now: Mono) {
         let Finished {
             start,
@@ -808,86 +816,98 @@ impl Launcher {
             self.denied.insert(database.to_owned(), now);
         }
         for result in results {
-            let Some((query, version)) = usize::try_from(result.job)
+            let Some(job) = usize::try_from(result.job)
                 .ok()
                 .and_then(|j| start.jobs.get(j))
             else {
                 continue;
             };
-            if result.outcome == Outcome::Skipped(WireSkip::Superuser) {
-                self.replan = true;
-            }
-            // A result of a version that a reload replaced or removed.
-            if self.version(query) != *version {
-                continue;
-            }
-            let key = EntryKey::new(query.as_str(), database);
-            let mut name = outcome_name(result.outcome);
-            let stats = self
-                .stats
-                .entry((query.clone(), database.to_owned()))
-                .or_default();
-            let dropped = &result.result.dropped;
-            let d = &mut stats.dropped;
-            d.conversion = d.conversion.saturating_add(dropped.conversion);
-            d.label = d.label.saturating_add(dropped.label);
-            d.label_too_long = d.label_too_long.saturating_add(dropped.label_too_long);
-            d.duplicate = d.duplicate.saturating_add(dropped.duplicate);
-            let capped_series = result.result.capped_series;
-            let series = u64::try_from(result.result.series.len()).unwrap_or(u64::MAX);
-            self.text_replaced = self.text_replaced.saturating_add(result.text_replaced);
-            match result.outcome {
-                Outcome::Ok => {
-                    let applied =
-                        self.snapshot
-                            .apply(&key, version, observed_unix_nanos, result.result);
-                    if applied == Applied::Capped {
-                        name = "capped";
-                        stats.capped = Some(capped_series.unwrap_or(series));
-                    } else {
-                        stats.last_success = Some(unix_seconds());
-                    }
-                }
-                Outcome::Skipped(WireSkip::RunBudget) => {}
-                Outcome::Error { .. } | Outcome::Timeout { .. } if query == SYNC_REPLICAS => {
-                    let failed = sync_replicas_failed(&self.table, query);
-                    let _ = self
-                        .snapshot
-                        .apply(&key, version, observed_unix_nanos, failed);
-                }
-                _ => {
-                    let _ = self.snapshot.fail(&key, version);
-                }
-            }
-            if let Outcome::Capped = result.outcome {
-                stats.capped = Some(capped_series.unwrap_or(series));
-            }
-            match result.outcome {
-                Outcome::Skipped(WireSkip::RunBudget) => {
-                    bump(&mut stats.skips, "run_budget");
-                }
-                Outcome::Skipped(WireSkip::Superuser) => {
-                    bump(&mut stats.skips, "superuser");
-                }
-                _ => {
-                    bump(&mut stats.runs, name);
-                    stats.last_duration = Some(result.duration.as_secs_f64());
-                }
-            }
-            if matches!(
-                result.outcome,
-                Outcome::Error { .. } | Outcome::Timeout { .. } | Outcome::Denied
-            ) {
-                let message = format!(
-                    "query \"{query}\" in database \"{database}\": {}",
-                    sqlstate_text(result.outcome)
-                );
-                let unix = runs::unix_nanos();
-                shmem::update_status(|s| shmem::set_error(s, unix, &message));
-            }
-            self.outcomes
-                .insert((query.clone(), database.to_owned()), name);
+            self.apply(database, job, observed_unix_nanos, result);
         }
+    }
+
+    /// Applies one job's outcome to the snapshot (the table of design
+    /// section 6.9).
+    fn apply(
+        &mut self,
+        database: &str,
+        (query, version): &(String, [u8; 32]),
+        observed_unix_nanos: u64,
+        result: JobResult,
+    ) {
+        if result.outcome == Outcome::Skipped(WireSkip::Superuser) {
+            self.replan = true;
+        }
+        // A result of a version that a reload replaced or removed.
+        if self.version(query) != *version {
+            return;
+        }
+        let key = EntryKey::new(query.as_str(), database);
+        let mut name = outcome_name(result.outcome);
+        let stats = self
+            .stats
+            .entry((query.clone(), database.to_owned()))
+            .or_default();
+        let dropped = &result.result.dropped;
+        let d = &mut stats.dropped;
+        d.conversion = d.conversion.saturating_add(dropped.conversion);
+        d.label = d.label.saturating_add(dropped.label);
+        d.label_too_long = d.label_too_long.saturating_add(dropped.label_too_long);
+        d.duplicate = d.duplicate.saturating_add(dropped.duplicate);
+        let capped_series = result.result.capped_series;
+        let series = u64::try_from(result.result.series.len()).unwrap_or(u64::MAX);
+        self.text_replaced = self.text_replaced.saturating_add(result.text_replaced);
+        match result.outcome {
+            Outcome::Ok => {
+                let applied =
+                    self.snapshot
+                        .apply(&key, version, observed_unix_nanos, result.result);
+                if applied == Applied::Capped {
+                    name = "capped";
+                    stats.capped = Some(capped_series.unwrap_or(series));
+                } else {
+                    stats.last_success = Some(unix_seconds());
+                }
+            }
+            Outcome::Skipped(WireSkip::RunBudget) => {}
+            Outcome::Error { .. } | Outcome::Timeout { .. } if query == SYNC_REPLICAS => {
+                let failed = sync_replicas_failed(&self.table, query);
+                let _ = self
+                    .snapshot
+                    .apply(&key, version, observed_unix_nanos, failed);
+            }
+            _ => {
+                let _ = self.snapshot.fail(&key, version);
+            }
+        }
+        if let Outcome::Capped = result.outcome {
+            stats.capped = Some(capped_series.unwrap_or(series));
+        }
+        match result.outcome {
+            Outcome::Skipped(WireSkip::RunBudget) => {
+                bump(&mut stats.skips, "run_budget");
+            }
+            Outcome::Skipped(WireSkip::Superuser) => {
+                bump(&mut stats.skips, "superuser");
+            }
+            _ => {
+                bump(&mut stats.runs, name);
+                stats.last_duration = Some(result.duration.as_secs_f64());
+            }
+        }
+        if matches!(
+            result.outcome,
+            Outcome::Error { .. } | Outcome::Timeout { .. } | Outcome::Denied
+        ) {
+            let message = format!(
+                "query \"{query}\" in database \"{database}\": {}",
+                sqlstate_text(result.outcome)
+            );
+            let unix = runs::unix_nanos();
+            shmem::update_status(|s| shmem::set_error(s, unix, &message));
+        }
+        self.outcomes
+            .insert((query.clone(), database.to_owned()), name);
     }
 
     fn count_load(&mut self, source: String, outcome: &'static str) {

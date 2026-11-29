@@ -361,3 +361,40 @@ fn a_late_result_of_an_old_version_is_discarded() {
     assert_eq!(ok(&text), Some(1.0), "{text}");
     assert!(success(&text).is_some(), "{text}");
 }
+
+/// Design 6.9: one result in transit in the launcher's memory.
+#[test]
+fn the_launcher_holds_one_result_at_a_time() {
+    let dir = query_dir();
+    let queries: Vec<String> = (0..10).map(|i| format!("q{i}")).collect();
+    // The database as a label: the same series from two databases would be
+    // duplicates.
+    let file: String = queries
+        .iter()
+        .map(|q| {
+            format!(
+                "{q}:\n  query: \"SELECT current_database() AS d, 1 AS v FROM pg_sleep(0.05)\"\n  target_databases: ['postgres', 'two_db']\n  metrics:\n    - d: {{usage: LABEL}}\n    - v: {{usage: GAUGE}}\n"
+            )
+        })
+        .collect();
+    write(&dir.join("a.yaml"), &file);
+    let cluster = cluster(false, &dir, &["pg_argus.max_collectors = 2"]);
+    let server = &cluster.primary;
+    sql(server, "CREATE DATABASE two_db");
+    let all_reached = |t: &str| {
+        ["postgres", "two_db"].iter().all(|d| {
+            queries
+                .iter()
+                .all(|q| outcome(t, q, d) == Some("ok") && series(t, q, d).len() == 1)
+        })
+    };
+    let text = wait_observed(server, "every outcome in the snapshot", all_reached);
+    let most = |t: &str| -> u32 {
+        t.lines()
+            .find_map(|l| l.strip_prefix("held most="))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0)
+    };
+    assert_eq!(most(&text), 1, "{text}");
+    server.assert_no_crash_restart();
+}

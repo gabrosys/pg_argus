@@ -893,12 +893,21 @@ pub extern "C-unwind" fn pg_argus_test_wire_launcher_main(_arg: pg_sys::Datum) {
     let mut connected = false;
     let mut pending: u64 = 0;
     let mut longest = Duration::ZERO;
-    let results = loop {
+    let mut results = Vec::new();
+    loop {
         let before = Instant::now();
         let poll = run.poll();
         longest = longest.max(before.elapsed());
         match poll {
-            Poll::Done(results) => break results,
+            Poll::Done(missing) => {
+                results.extend(missing);
+                results.sort_by_key(|r| r.job);
+                break;
+            }
+            Poll::Result(result) => {
+                results.push(result);
+                continue;
+            }
             Poll::Pending => pending = pending.saturating_add(1),
         }
         if !connected && run.connected().is_some() {
@@ -910,11 +919,12 @@ pub extern "C-unwind" fn pg_argus_test_wire_launcher_main(_arg: pg_sys::Datum) {
         }
         if started.elapsed() > Duration::from_secs(100) {
             log!("{prefix} gave up");
-            break Vec::new();
+            results.clear();
+            break;
         }
         latch_wait(Some(Duration::from_millis(100)), pg_sys::PG_WAIT_EXTENSION);
         pgrx::check_for_interrupts();
-    };
+    }
     let done = Mono::now();
     let exit_at = TIMES.get().exit_at.load(Relaxed);
     if exit_at != 0 {

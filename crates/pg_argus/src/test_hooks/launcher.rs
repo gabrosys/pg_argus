@@ -419,6 +419,25 @@ pub(crate) fn collector_ended(connected: Option<Mono>, terminated: bool, at: Mon
 
 thread_local! {
     static OBSERVED: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// The decoded results that the launcher holds now, and the most at once.
+    static HELD: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// A result decoded from a collector's queue.
+pub(crate) fn result_decoded() {
+    HELD.with(|h| {
+        let (now, most) = h.get();
+        let now = now.saturating_add(1);
+        h.set((now, most.max(now)));
+    });
+}
+
+/// A decoded result applied to the snapshot or discarded.
+pub(crate) fn result_released() {
+    HELD.with(|h| {
+        let (now, most) = h.get();
+        h.set((now.saturating_sub(1), most));
+    });
 }
 
 /// The plan, the outcomes and the exported snapshot, as a file in the data
@@ -470,6 +489,7 @@ pub(crate) fn observe(launcher: &Launcher) {
         "counters started={} no_slot={} failed={} deadline_connect={} deadline_run={} exits={}",
         c.started, c.no_slot, c.failed, c.deadline_connect, c.deadline_run, c.exits
     );
+    let _ = writeln!(text, "held most={}", HELD.with(|h| h.get().1));
     let changed = OBSERVED.with(|o| {
         let mut o = o.borrow_mut();
         let changed = *o != text;

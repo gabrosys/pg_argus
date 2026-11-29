@@ -67,9 +67,23 @@ struct Active {
     unchecked: bool,
 }
 
+/// A job's result, handed out before the next one is read.
+pub(crate) struct Received {
+    pub(crate) database: String,
+    pub(crate) job: (String, [u8; 32]),
+    pub(crate) observed_unix_nanos: u64,
+    pub(crate) result: JobResult,
+}
+
+pub(crate) enum Event {
+    Result(Received),
+    Finished(Finished),
+}
+
 /// A run whose collector ended.
 pub(crate) struct Finished {
     pub(crate) start: Start,
+    /// The jobs whose result did not arrive.
     pub(crate) results: Vec<JobResult>,
     pub(crate) observed_unix_nanos: u64,
     pub(crate) connected: bool,
@@ -119,56 +133,82 @@ impl Runs {
         Ok(())
     }
 
-    /// Enforces the deadlines and takes the runs that ended, without waiting.
-    pub(crate) fn poll(&mut self, now: Mono) -> Vec<Finished> {
-        let mut finished = Vec::new();
-        let mut i = 0;
-        while let Some(a) = self.active.get_mut(i) {
-            if !a.terminated
-                && let Some(phase) = a.deadlines.passed(Some(a.started), a.run.connected(), now)
-            {
-                {
-                    a.run.terminate();
-                    a.terminated = true;
-                    crate::hooks::launcher::collector_ended(a.run.connected(), true, now);
-                    let counter = match phase {
-                        Phase::Connect => &mut self.counters.deadline_connect,
-                        Phase::Run => &mut self.counters.deadline_run,
-                    };
-                    *counter = counter.saturating_add(1);
-                }
-            }
-            let Poll::Done(mut results) = a.run.poll() else {
-                i = i.saturating_add(1);
-                continue;
-            };
-            let a = self.active.swap_remove(i);
-            let handle = a.run.worker() as usize;
-            RUNNING.with(|r| r.borrow_mut().retain(|h| *h != handle));
-            let connected = a.run.connected().is_some();
+    /// Terminates the collectors past a deadline.
+    pub(crate) fn enforce(&mut self, now: Mono) {
+        for a in &mut self.active {
             if a.terminated {
-                crate::hooks::launcher::collector_ended(a.run.connected(), false, Mono::now());
+                continue;
             }
-            if a.terminated || !a.run.complete() {
-                self.counters.exits_failed = self.counters.exits_failed.saturating_add(1);
+            if let Some(phase) = a.deadlines.passed(Some(a.started), a.run.connected(), now) {
+                a.run.terminate();
+                a.terminated = true;
+                crate::hooks::launcher::collector_ended(a.run.connected(), true, now);
+                let counter = match phase {
+                    Phase::Connect => &mut self.counters.deadline_connect,
+                    Phase::Run => &mut self.counters.deadline_run,
+                };
+                *counter = counter.saturating_add(1);
             }
-            a.run.close();
-            self.counters.exits = self.counters.exits.saturating_add(1);
-            // A collector that ends before it connects to a database kept
-            // without the check lacked CONNECT (design section 6.8).
-            if !connected && a.unchecked {
-                for r in &mut results {
-                    r.outcome = Outcome::Denied;
-                }
-            }
-            finished.push(Finished {
-                start: a.start,
-                results,
-                observed_unix_nanos: a.observed_unix_nanos,
-                connected,
-            });
         }
-        finished
+    }
+
+    /// The next result or ended run, without waiting. While a run holds a
+    /// decoded result that waits for its end marker, no other queue is read,
+    /// so that one result at a time is in the launcher's memory (design
+    /// section 6.9).
+    pub(crate) fn next(&mut self) -> Option<Event> {
+        let holding = self.active.iter().position(|a| a.run.holds());
+        let mut i = holding.unwrap_or(0);
+        loop {
+            let a = self.active.get_mut(i)?;
+            match a.run.poll() {
+                Poll::Pending if holding.is_some() => return None,
+                Poll::Pending => i = i.saturating_add(1),
+                Poll::Result(result) => {
+                    let job = usize::try_from(result.job)
+                        .ok()
+                        .and_then(|j| a.start.jobs.get(j));
+                    if let Some(job) = job {
+                        return Some(Event::Result(Received {
+                            database: a.start.database.clone(),
+                            job: job.clone(),
+                            observed_unix_nanos: a.observed_unix_nanos,
+                            result,
+                        }));
+                    }
+                    crate::hooks::launcher::result_released();
+                }
+                Poll::Done(results) => return Some(Event::Finished(self.end(i, results))),
+            }
+        }
+    }
+
+    fn end(&mut self, i: usize, mut results: Vec<JobResult>) -> Finished {
+        let a = self.active.swap_remove(i);
+        let handle = a.run.worker() as usize;
+        RUNNING.with(|r| r.borrow_mut().retain(|h| *h != handle));
+        let connected = a.run.connected().is_some();
+        if a.terminated {
+            crate::hooks::launcher::collector_ended(a.run.connected(), false, Mono::now());
+        }
+        if a.terminated || !a.run.complete() {
+            self.counters.exits_failed = self.counters.exits_failed.saturating_add(1);
+        }
+        a.run.close();
+        self.counters.exits = self.counters.exits.saturating_add(1);
+        // A collector that ends before it connects to a database kept
+        // without the check lacked CONNECT (design section 6.8).
+        if !connected && a.unchecked {
+            for r in &mut results {
+                r.outcome = Outcome::Denied;
+            }
+        }
+        Finished {
+            start: a.start,
+            results,
+            observed_unix_nanos: a.observed_unix_nanos,
+            connected,
+        }
     }
 
     /// The next deadline of a collector not yet terminated.

@@ -72,6 +72,10 @@ pub(crate) mod launcher {
     ) {
     }
     #[inline]
+    pub(crate) fn result_decoded() {}
+    #[inline]
+    pub(crate) fn result_released() {}
+    #[inline]
     pub(crate) fn observe(_launcher: &Launcher) {}
     #[inline]
     pub(crate) fn on_wake() {}
