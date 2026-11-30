@@ -161,12 +161,32 @@ fn sql_builtins() {
             .filter(|n| n.len() == 24 && n.bytes().all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'F')))
             .count()
     };
+    // Only a run that started after the files above were written. The text read
+    // now counts run n of a job; run n + 1 may have been running during the
+    // writes, and the launcher may also have started run n + 2 before it wrote
+    // the text for run n + 1. Run n + 3 starts only after run n + 2 is applied,
+    // in a later launcher wake than that text, so after this read.
+    let before = observed(&server);
+    let ok_runs = |t: &str, query: &str| -> u64 {
+        value(
+            t,
+            "argus_self_query_runs_total",
+            &format!("{{query={query},database=postgres,outcome=ok}}"),
+        )
+        .map_or(0, |v| v.parse().unwrap())
+    };
+    let fresh = |t: &str| {
+        ["builtin_pg_wal", "builtin_pg_wal_archive_status"]
+            .into_iter()
+            .all(|query| ok_runs(t, query) >= ok_runs(&before, query) + 3)
+    };
     // A segment can be added or recycled between a run and the read of the
     // directory here: the count of a run that matches a read is the one checked.
     let text = wait_observed(&server, "every SQL built-in", |t| {
         let lo = values(t, "cnpg_collector_lo_pages");
         let wal = values(t, "cnpg_collector_pg_wal");
-        lo.contains_key("{datname=postgres}")
+        fresh(t)
+            && lo.contains_key("{datname=postgres}")
             && lo.contains_key("{datname=b1}")
             && wal.len() == 6
             && wal.get("{value=count}") == Some(&segments().to_string())
