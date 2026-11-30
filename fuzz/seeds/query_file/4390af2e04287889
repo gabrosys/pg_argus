@@ -1,0 +1,5 @@
+a:
+  metrics:
+  - c:
+      metric_mapping:
+        x: !<tag:yaml.org,2002:int> 12

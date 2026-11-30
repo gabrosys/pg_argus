@@ -1,5 +1,0 @@
-a:
-  metrics:
-  - c:
-      metric_mapping:
-        x: !!int 1.0
