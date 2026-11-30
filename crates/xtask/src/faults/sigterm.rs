@@ -1,14 +1,24 @@
 //! The SIGTERM fault (section 13.5): every second, SIGTERM of a pg_argus
-//! process drawn from the run seed among those running.
+//! process drawn from the run seed among those running. A collector lives
+//! tens of milliseconds, so the draws seldom find one: when fewer than
+//! [`COLLECTORS`] collectors have been signalled by half the window, the
+//! fault waits for the next collector that has its database open, reading
+//! the postmaster's children every [`COLLECTOR_POLL`], and signals it, until
+//! that many have been or the window ends.
 //!
 //! Pass conditions: every process is back within 11 s, the restart time of
 //! the launcher and the exporter (10 s, section 3.1) plus 1 s: for each
 //! launcher or exporter killed, it exited and another process of its kind
 //! started within that time. A collector serves one run and is not
 //! restarted: its jobs end as `error` and the next run of its database
-//! comes at its tick. No segment leaks: the DSM segments in `/dev/shm`
-//! after the recovery are no more than before the fault.
+//! comes at its tick. So at least one collector is signalled, and each one
+//! signalled is back as the others are: it exited within 11 s, and another
+//! collector of its database, seen by the CPU poller, started within one
+//! query interval plus 11 s after the signal, which covers a launcher
+//! signalled meanwhile. No segment leaks: the DSM segments in
+//! `/dev/shm` after the recovery are no more than before the fault.
 
+use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -17,9 +27,16 @@ use rustix::process::{Pid, Signal, kill_process};
 
 use super::driver::{self, Context};
 use super::{Condition, Name, s1};
+use crate::measure::MeasureError;
 use crate::measure::cpu::Record;
-use crate::measure::procfs::Kind;
+use crate::measure::procfs::{self, Kind};
 use crate::stress::StressError;
+
+/// The collectors that the fault signals at least, when the window allows.
+pub const COLLECTORS: usize = 2;
+
+/// How often the wait for a collector reads the postmaster's children.
+pub const COLLECTOR_POLL: Duration = Duration::from_millis(2);
 
 /// The restart time of the launcher and the exporter, plus 1 s.
 pub const BACK_WITHIN: Duration = Duration::from_secs(11);
@@ -35,15 +52,141 @@ pub struct Kill {
     pub kind: Kind,
 }
 
-/// Sends `signal` to a pg_argus child of the postmaster `pm` drawn by
-/// `rng`; the one signalled, if any ran.
-pub fn signal_one(pm: u32, rng: &mut fastrand::Rng, signal: Signal) -> Option<Kill> {
-    let children = driver::argus_children(pm);
-    let (pid, kind) = rng.choice(children)?;
+/// Sends `signal` to `pid`, of `kind`.
+fn send(pid: u32, kind: Kind, signal: Signal) -> Option<Kill> {
     let target = Pid::from_raw(i32::try_from(pid).ok()?)?;
     let at = Mono::now();
     kill_process(target, signal).ok()?;
     Some(Kill { at, pid, kind })
+}
+
+/// Sends `signal` to a pg_argus child of the postmaster `pm` drawn by
+/// `rng`; the one signalled, if any ran.
+pub fn signal_one(pm: u32, rng: &mut fastrand::Rng, signal: Signal) -> Option<Kill> {
+    let (pid, kind) = rng.choice(driver::argus_children(pm))?;
+    send(pid, kind, signal)
+}
+
+/// What the next SIGTERM goes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// A pg_argus process drawn from the seed.
+    Any,
+    /// The next collector that has its database open.
+    Collector,
+}
+
+/// The target of the next SIGTERM, after `collectors` collectors were
+/// signalled, `elapsed` into a window of `window`.
+pub fn target(collectors: usize, elapsed: Duration, window: Duration) -> Target {
+    if collectors < COLLECTORS && elapsed >= window.checked_div(2).unwrap_or_default() {
+        Target::Collector
+    } else {
+        Target::Any
+    }
+}
+
+/// One SIGTERM and the database that a collector had open.
+pub type Signalled = (Kill, Option<u32>);
+
+/// SIGTERM of a pg_argus child of `pm` drawn by `rng`, with the database
+/// under `base` that it has open when it is a collector.
+fn signal_any(pm: u32, rng: &mut fastrand::Rng, base: &Path) -> Option<Signalled> {
+    let (pid, kind) = rng.choice(driver::argus_children(pm))?;
+    let database = (kind == Kind::Collector)
+        .then(|| procfs::open_database(pid, base))
+        .flatten();
+    Some((send(pid, kind, Signal::TERM)?, database))
+}
+
+/// SIGTERM of the next collector of `pm`, not in `done`, that has a
+/// database under `base` open, before `deadline`.
+fn signal_collector(
+    pm: u32,
+    base: &Path,
+    deadline: Instant,
+    done: &[Signalled],
+) -> Option<Signalled> {
+    while Instant::now() < deadline {
+        let next = driver::argus_children(pm)
+            .into_iter()
+            .filter(|(pid, kind)| {
+                *kind == Kind::Collector && !done.iter().any(|(k, _)| k.pid == *pid)
+            })
+            .find_map(|(pid, _)| Some((pid, procfs::open_database(pid, base)?)));
+        if let Some((pid, database)) = next {
+            return send(pid, Kind::Collector, Signal::TERM).map(|kill| (kill, Some(database)));
+        }
+        thread::sleep(COLLECTOR_POLL);
+    }
+    None
+}
+
+/// What the collector check reads besides the signals.
+#[derive(Clone, Copy, Debug)]
+pub struct Schedule<'a> {
+    /// The CPU poller's records.
+    pub records: &'a [Record],
+    /// The interval of every query.
+    pub interval: Duration,
+}
+
+/// The collector conditions from the signals `signalled` and `schedule`:
+/// each collector signalled exited within [`BACK_WITHIN`] of the signal,
+/// and another collector of its database started within one query
+/// interval plus [`BACK_WITHIN`] after it, which covers a launcher
+/// signalled meanwhile.
+pub fn collector_conditions(signalled: &[Signalled], schedule: &Schedule<'_>) -> Vec<Condition> {
+    let records = schedule.records;
+    let collectors: Vec<&Signalled> = signalled
+        .iter()
+        .filter(|(k, _)| k.kind == Kind::Collector)
+        .collect();
+    let next_within = schedule.interval.saturating_add(BACK_WITHIN);
+    let mut failed = Vec::new();
+    for (kill, database) in &collectors {
+        let record = records.iter().find(|r| r.pid == kill.pid);
+        let exited_by = kill.at.saturating_add(BACK_WITHIN);
+        let exited = record.is_some_and(|r| r.exited.is_some_and(|at| at <= exited_by));
+        let oid = database.or_else(|| record.and_then(|r| r.database_oid));
+        let bound = kill.at.saturating_add(next_within);
+        let next = oid.and_then(|oid| {
+            records
+                .iter()
+                .filter(|r| {
+                    r.kind == Kind::Collector
+                        && r.pid != kill.pid
+                        && r.database_oid == Some(oid)
+                        && kill.at < r.first_seen
+                        && r.first_seen <= bound
+                })
+                .min_by_key(|r| r.first_seen)
+        });
+        if !exited || next.is_none() {
+            failed.push(format!(
+                "{} of database {}: exited in time {exited}, next collector {}",
+                kill.pid,
+                oid.map_or_else(|| "unknown".to_owned(), |o| o.to_string()),
+                next.map_or_else(|| "none in time".to_owned(), |r| r.pid.to_string())
+            ));
+        }
+    }
+    vec![
+        Condition::new(
+            "at least one collector signalled",
+            format!("{} collectors signalled", collectors.len()),
+            !collectors.is_empty(),
+        ),
+        Condition::new(
+            format!(
+                "each collector signalled exited within {} s, and another of its database started within {} s after the signal",
+                BACK_WITHIN.as_secs(),
+                next_within.as_secs()
+            ),
+            format!("{} checked; failed {failed:?}", collectors.len()),
+            failed.is_empty(),
+        ),
+    ]
 }
 
 /// The row's conditions from the `kills`, the CPU poller's `records` and
@@ -94,20 +237,38 @@ pub fn conditions(kills: &[Kill], records: &[Record], shm: (usize, usize)) -> Ve
 /// Runs the fault.
 pub fn run(ctx: &mut Context<'_>) -> Result<Vec<Condition>, StressError> {
     let seed = ctx.seed;
+    let measure_err = |err: String| StressError::Measure(MeasureError(err));
+    let data = ctx.env.server().data_dir();
+    let base = std::fs::canonicalize(data)
+        .map_err(|err| measure_err(format!("{}: {err}", data.display())))?
+        .join("base");
     let shm_before = driver::shm_segments();
-    let observed = driver::observe(ctx, Name::Sigterm, move |env, deadline| {
+    let observed = driver::observe(ctx, Name::Sigterm, |env, deadline| {
         let mut rng = fastrand::Rng::with_seed(seed);
-        let mut kills = Vec::new();
+        let mut signalled: Vec<Signalled> = Vec::new();
         let Ok(pm) = env.server().pid() else {
-            return kills;
+            return signalled;
         };
-        let mut next = Instant::now();
+        let begin = Instant::now();
+        let window = deadline.saturating_duration_since(begin);
+        let mut next = begin;
         while next < deadline {
-            kills.extend(signal_one(pm, &mut rng, Signal::TERM));
-            next = next.checked_add(Duration::from_secs(1)).unwrap_or(deadline);
+            let collectors = signalled
+                .iter()
+                .filter(|(k, _)| k.kind == Kind::Collector)
+                .count();
+            let sent = match target(collectors, begin.elapsed(), window) {
+                Target::Any => signal_any(pm, &mut rng, &base),
+                Target::Collector => signal_collector(pm, &base, deadline, &signalled),
+            };
+            signalled.extend(sent);
+            next = next
+                .checked_add(Duration::from_secs(1))
+                .unwrap_or(deadline)
+                .max(Instant::now());
             thread::sleep(next.min(deadline).saturating_duration_since(Instant::now()));
         }
-        kills
+        signalled
     })?;
     let shm_after = driver::shm_segments();
     let records = observed
@@ -116,7 +277,15 @@ pub fn run(ctx: &mut Context<'_>) -> Result<Vec<Condition>, StressError> {
         .as_ref()
         .map(|polled| polled.records.as_slice())
         .unwrap_or_default();
-    let mut all = conditions(&observed.injected, records, (shm_before, shm_after));
+    let kills: Vec<Kill> = observed.injected.iter().map(|(k, _)| *k).collect();
+    let mut all = conditions(&kills, records, (shm_before, shm_after));
+    all.extend(collector_conditions(
+        &observed.injected,
+        &Schedule {
+            records,
+            interval: ctx.interval(),
+        },
+    ));
     all.extend(driver::common_of(
         ctx,
         Name::Sigterm,
@@ -192,5 +361,90 @@ mod tests {
         assert!(!conditions(&kills[2..], &records, (3, 3))[0].pass);
         // A segment left.
         assert!(!conditions(&kills, &records, (3, 4))[1].pass);
+    }
+
+    #[test]
+    fn sigterm_target() {
+        let window = Duration::from_secs(60);
+        let ms = Duration::from_millis;
+        assert_eq!(target(0, ms(29_999), window), Target::Any);
+        assert_eq!(target(0, ms(30_000), window), Target::Collector);
+        assert_eq!(target(1, ms(45_000), window), Target::Collector);
+        assert_eq!(target(2, ms(45_000), window), Target::Any);
+        assert_eq!(target(3, ms(0), window), Target::Any);
+        // The random picks still come from the seed.
+        let mut a = fastrand::Rng::with_seed(7);
+        let mut b = fastrand::Rng::with_seed(7);
+        assert_eq!(a.choice(0..10_u32), b.choice(0..10_u32));
+    }
+
+    fn at(ns: u64) -> Mono {
+        Mono::from_nanos(ns)
+    }
+
+    #[test]
+    fn sigterm_collector_back() {
+        let ms = 1_000_000_u64;
+        let oid = 16_384;
+        fn schedule(records: &[Record]) -> Schedule<'_> {
+            Schedule {
+                records,
+                interval: Duration::from_secs(30),
+            }
+        }
+        let collector = |pid, seen: u64, exited: Option<u64>, database| Record {
+            first_seen: at(seen),
+            exited: exited.map(at),
+            database_oid: database,
+            ..record(pid, Kind::Collector, 0, None)
+        };
+        let k = 100 * S;
+        let signalled = [(
+            Kill {
+                at: at(k),
+                pid: 30,
+                kind: Kind::Collector,
+            },
+            Some(oid),
+        )];
+        // The launcher killed meanwhile, so the next run comes 36 s after the
+        // signal, within one interval plus 11 s.
+        let back = [
+            collector(30, k - 10 * ms, Some(k + 20 * ms), Some(oid)),
+            collector(31, k + 36 * S, Some(k + 36 * S + 50 * ms), Some(oid)),
+        ];
+        let all = collector_conditions(&signalled, &schedule(&back));
+        assert!(all.iter().all(|c| c.pass), "{all:?}");
+        // 41 s is the bound; 1 ns later is not back.
+        let mut edge = back.clone();
+        edge[1].first_seen = at(k + 41 * S);
+        assert!(collector_conditions(&signalled, &schedule(&edge))[1].pass);
+        edge[1].first_seen = at(k + 41 * S + 1);
+        let late = collector_conditions(&signalled, &schedule(&edge));
+        assert!(!late[1].pass, "{late:?}");
+        // A collector of another database does not count.
+        let mut other = back.clone();
+        other[1].database_oid = Some(5);
+        assert!(!collector_conditions(&signalled, &schedule(&other))[1].pass);
+        // Exited 11 s after the signal at the latest.
+        let mut slow = back.clone();
+        slow[0].exited = Some(at(k + 11 * S));
+        assert!(collector_conditions(&signalled, &schedule(&slow))[1].pass);
+        slow[0].exited = Some(at(k + 11 * S + 1));
+        assert!(!collector_conditions(&signalled, &schedule(&slow))[1].pass);
+        slow[0].exited = None;
+        assert!(!collector_conditions(&signalled, &schedule(&slow))[1].pass);
+        // The database from the poller when the signal did not read it; an
+        // unknown database cannot be checked and fails.
+        let mut unread = signalled;
+        unread[0].1 = None;
+        assert!(collector_conditions(&unread, &schedule(&back))[1].pass);
+        let mut unknown = back.clone();
+        unknown[0].database_oid = None;
+        let unknown = collector_conditions(&unread, &schedule(&unknown));
+        assert!(!unknown[1].pass, "{unknown:?}");
+        // No collector signalled.
+        let none = collector_conditions(&[], &schedule(&back));
+        assert!(!none[0].pass, "{none:?}");
     }
 }

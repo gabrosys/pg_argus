@@ -36,9 +36,9 @@
 //! # Draw
 //!
 //! `--faults pr` draws two faults from the run seed among those that the
-//! machine can inject; the name server fault only inside the container image
-//! of the integration tests (`tools/container`), recognised by its
-//! `/usr/local/lib/dns.py`.
+//! machine can inject; the name server fault only inside a container,
+//! recognised by its `/.dockerenv`, where the harness may replace
+//! `/etc/resolv.conf` and serve the names itself.
 
 pub mod churn;
 pub mod delay;
@@ -48,6 +48,7 @@ pub mod endpoint;
 pub mod history;
 pub mod hostile;
 pub mod lock;
+pub mod nameserver;
 pub mod no_slots;
 pub mod s1;
 pub mod s2;
@@ -72,8 +73,8 @@ pub const RECOVER: Duration = Duration::from_secs(120);
 /// The faults that the pull-request draw picks.
 pub const DRAWN: usize = 2;
 
-/// A file of the container image of the integration tests.
-const CONTAINER_MARK: &str = "/usr/local/lib/dns.py";
+/// The file that Docker creates at the root of a container.
+const CONTAINER_MARK: &str = "/.dockerenv";
 
 /// A fault of section 13.5.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -143,8 +144,8 @@ impl Name {
         true
     }
 
-    /// Whether the fault needs the container image of the integration
-    /// tests.
+    /// Whether the fault needs a container: it replaces
+    /// `/etc/resolv.conf`.
     pub fn needs_container(self) -> bool {
         self == Self::Dns
     }
@@ -188,14 +189,13 @@ impl FromStr for Name {
     }
 }
 
-/// Whether the harness runs in the container image of the integration
-/// tests.
+/// Whether the harness runs in a container.
 pub fn in_container() -> bool {
     Path::new(CONTAINER_MARK).exists()
 }
 
 /// The faults that the machine can inject: the name server fault only in
-/// the container image.
+/// a container.
 fn injectable(in_container: bool) -> impl Iterator<Item = Name> {
     Name::ALL
         .into_iter()
@@ -262,9 +262,7 @@ impl FromStr for Selection {
 }
 
 fn skip_reason(name: Name) -> String {
-    format!(
-        "{name}: skipped, it runs only inside the container image of the integration tests (tools/container), not found here ({CONTAINER_MARK})"
-    )
+    format!("{name}: not built here: it runs only inside a container, which {CONTAINER_MARK} marks")
 }
 
 /// The faults of `selection` for a run with `seed`.
@@ -398,7 +396,7 @@ mod tests {
         }
         // Every fault but the name server's comes up.
         assert_eq!(seen.len(), Name::ALL.len() - 1);
-        // In the container image the name server fault is drawn too.
+        // In a container the name server fault is drawn too.
         assert!((0..500_u64).any(|seed| draw(seed, true).contains(&Name::Dns)));
         assert_eq!(
             draw_line(42, &[Name::Lock, Name::NoSlots]),
@@ -412,7 +410,8 @@ mod tests {
         let all = plan(&Selection::All, 1, false).unwrap_or_default();
         assert_eq!(all.run.len(), 10);
         assert_eq!(all.skipped.len(), 1);
-        assert!(all.skipped[0].1.contains("tools/container"));
+        assert!(all.skipped[0].1.contains("not built here"), "{all:?}");
+        assert!(all.skipped[0].1.contains("/.dockerenv"), "{all:?}");
         assert_eq!(plan(&Selection::All, 1, true).map(|p| p.run.len()), Ok(11));
         let named = Selection::Named(vec!["lock".into(), "dns".into(), "lock".into()]);
         let named = plan(&named, 1, false).unwrap_or_default();

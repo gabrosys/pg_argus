@@ -361,9 +361,19 @@ pub fn observe<R: Send>(
     name: Name,
     inject: impl FnOnce(&Environment, Instant) -> R + Send,
 ) -> Result<Observed<R>, StressError> {
+    observe_in(ctx, name, &ctx.fault_dir(name), inject)
+}
+
+/// [`observe`], with the files of the window and the recovery in `dir`:
+/// each window of a fault with several needs a directory of its own.
+pub fn observe_in<R: Send>(
+    ctx: &Context<'_>,
+    name: Name,
+    dir: &Path,
+    inject: impl FnOnce(&Environment, Instant) -> R + Send,
+) -> Result<Observed<R>, StressError> {
     let env: &Environment = ctx.env;
     let server = env.server();
-    let dir = ctx.fault_dir(name);
     let probes = Probes {
         cpu: Some(
             measure::cpu_options(server, Selector::PgArgus, false).map_err(StressError::Measure)?,
@@ -375,7 +385,7 @@ pub fn observe<R: Send>(
     let rate = Some(ctx.tier.rate_tps);
     let stop = AtomicBool::new(false);
     let ((injected, window, recovery, activity, start, end), measured) =
-        measure::during(server, &dir, &probes, || {
+        measure::during(server, dir, &probes, || {
             thread::scope(|scope| {
                 let stop = &stop;
                 let sampler = scope.spawn(|| sample_activity(server, stop));
@@ -562,12 +572,13 @@ pub fn s2_condition(env: &Environment, marks: &Marks) -> Result<Condition, Stres
 /// the range, and the range in words.
 pub type Checked = Option<((u64, u64), String)>;
 
-/// The exports that the delivery of `name` checks, for a fault window that
-/// starts at `start_ns` on the wall clock, and with `first_accepted` the
-/// time of the first accepted export after the window: see [`super`]. None
-/// when a fault that cuts delivery is followed by no accepted export.
-pub fn checked(name: Name, start_ns: u64, first_accepted: impl FnOnce() -> Option<u64>) -> Checked {
-    if !name.cuts_delivery() {
+/// The exports that the delivery checks, for a fault window that starts at
+/// `start_ns` on the wall clock, and with `first_accepted` the time of the
+/// first accepted export after the window: see [`super`]; `cuts` when the
+/// fault cuts delivery by design. None when a fault that cuts delivery is
+/// followed by no accepted export.
+pub fn checked(cuts: bool, start_ns: u64, first_accepted: impl FnOnce() -> Option<u64>) -> Checked {
+    if !cuts {
         return Some((
             (start_ns, u64::MAX),
             "the exports of the fault window and its recovery".to_owned(),
@@ -637,6 +648,44 @@ pub fn common(
     loads: Option<(&LoadOutcome, &LoadOutcome)>,
     expected: &s1::Expected,
 ) -> Result<Vec<Condition>, StressError> {
+    let observed = Shared {
+        window,
+        memory,
+        activity,
+        loads,
+    };
+    common_cutting(ctx, name, &observed, expected, name.cuts_delivery())
+}
+
+/// What [`common`] checks of a fault window.
+#[derive(Clone, Copy, Debug)]
+pub struct Shared<'a> {
+    /// The window.
+    pub window: Window<'a>,
+    /// The memory peaks over it and its recovery.
+    pub memory: Option<&'a Peaks>,
+    /// The S7 sampler over the same time.
+    pub activity: &'a Activity,
+    /// The loads of the window and the recovery, unless the fault stops the
+    /// server.
+    pub loads: Option<(&'a LoadOutcome, &'a LoadOutcome)>,
+}
+
+/// [`common`], with delivery checked as for a fault that cuts it when
+/// `cuts`: a case of a fault can keep delivery where the others cut it.
+pub fn common_cutting(
+    ctx: &Context<'_>,
+    name: Name,
+    observed: &Shared<'_>,
+    expected: &s1::Expected,
+    cuts: bool,
+) -> Result<Vec<Condition>, StressError> {
+    let Shared {
+        window,
+        memory,
+        activity,
+        loads,
+    } = *observed;
     let env: &Environment = ctx.env;
     let start = window.start;
     let log = log_since(env, start)?;
@@ -647,7 +696,7 @@ pub fn common(
         s7(activity),
         delivery(
             &env.delivery_counts(),
-            &checked(name, start.wall_ns, || {
+            &checked(cuts, start.wall_ns, || {
                 env.with_history(|h| h.accepted_export_after(window.end))
             }),
             &start.stats,
@@ -677,19 +726,29 @@ pub fn common_of<R>(
     observed: &Observed<R>,
     expected: &s1::Expected,
 ) -> Result<Vec<Condition>, StressError> {
+    common_of_cutting(ctx, name, observed, expected, name.cuts_delivery())
+}
+
+/// [`common_of`], with delivery checked as for a fault that cuts it when
+/// `cuts`.
+pub fn common_of_cutting<R>(
+    ctx: &Context<'_>,
+    name: Name,
+    observed: &Observed<R>,
+    expected: &s1::Expected,
+    cuts: bool,
+) -> Result<Vec<Condition>, StressError> {
     let loads = (!name.stops_server()).then_some((&observed.window, &observed.recovery));
-    common(
-        ctx,
-        name,
-        Window {
+    let shared = Shared {
+        window: Window {
             start: &observed.start,
             end: observed.end.at,
         },
-        observed.measured.memory.as_ref(),
-        &observed.activity,
+        memory: observed.measured.memory.as_ref(),
+        activity: &observed.activity,
         loads,
-        expected,
-    )
+    };
+    common_cutting(ctx, name, &shared, expected, cuts)
 }
 
 /// The report's entry for `name` with `conditions`.
@@ -868,7 +927,7 @@ mod tests {
             ..Stats::default()
         };
         // Lock: the window and the recovery, from the fault's start.
-        let window = checked(Name::Lock, 15, || None);
+        let window = checked(Name::Lock.cuts_delivery(), 15, || None);
         let condition = delivery(&counts, &window, &before, &before);
         assert!(!condition.pass, "{condition:?}");
         assert!(
@@ -877,10 +936,18 @@ mod tests {
             ),
             "{condition:?}"
         );
-        assert!(delivery(&counts, &checked(Name::Lock, 25, || None), &before, &before).pass);
+        assert!(
+            delivery(
+                &counts,
+                &checked(Name::Lock.cuts_delivery(), 25, || None),
+                &before,
+                &before
+            )
+            .pass
+        );
         // Endpoint: after the first accepted export that follows the window,
         // export 20; export 20 itself is not checked.
-        let after = checked(Name::Endpoint, 0, || Some(20));
+        let after = checked(Name::Endpoint.cuts_delivery(), 0, || Some(20));
         assert_eq!(
             after.as_ref().map(|(range, _)| *range),
             Some((21, u64::MAX))
@@ -896,7 +963,7 @@ mod tests {
         assert!(
             !delivery(
                 &counts,
-                &checked(Name::Sigterm, 0, || None),
+                &checked(Name::Sigterm.cuts_delivery(), 0, || None),
                 &before,
                 &before
             )
@@ -909,7 +976,15 @@ mod tests {
         };
         assert!(!delivery(&counts, &after, &before, &decreased).pass);
         // No export in the range.
-        assert!(!delivery(&counts, &checked(Name::Lock, 31, || None), &before, &before).pass);
+        assert!(
+            !delivery(
+                &counts,
+                &checked(Name::Lock.cuts_delivery(), 31, || None),
+                &before,
+                &before
+            )
+            .pass
+        );
         for name in Name::ALL {
             assert_eq!(
                 name.cuts_delivery(),

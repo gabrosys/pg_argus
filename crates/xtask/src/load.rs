@@ -288,6 +288,8 @@ pub enum LoadError {
     Pgbench(String),
     /// A log file is not a pgbench per-transaction log.
     Log(PathBuf, String),
+    /// The run directory holds this many logs of an earlier load.
+    Earlier(PathBuf, usize),
 }
 
 impl fmt::Display for LoadError {
@@ -296,6 +298,11 @@ impl fmt::Display for LoadError {
             Self::Io(path, err) => write!(f, "{}: {err}", path.display()),
             Self::Pgbench(why) => write!(f, "pgbench: {why}"),
             Self::Log(path, why) => write!(f, "{}: {why}", path.display()),
+            Self::Earlier(path, count) => write!(
+                f,
+                "{}: {count} pgbench log of an earlier load; each load needs a directory of its own",
+                path.display()
+            ),
         }
     }
 }
@@ -304,7 +311,7 @@ impl std::error::Error for LoadError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(_, err) => Some(err),
-            Self::Pgbench(_) | Self::Log(..) => None,
+            Self::Pgbench(_) | Self::Log(..) | Self::Earlier(..) => None,
         }
     }
 }
@@ -365,6 +372,7 @@ pub fn run(
     run_dir: &Path,
     seconds: u32,
 ) -> Result<LoadResult, LoadError> {
+    no_earlier_logs(run_dir, processes)?;
     let mut children = Vec::with_capacity(processes.len());
     for process in processes {
         match spawn(server, process, run_dir, seconds) {
@@ -407,23 +415,42 @@ pub fn run(
         return Err(LoadError::Pgbench(failures.join("; ")));
     }
     let mut counts = LogCounts::default();
+    for path in logs(run_dir, processes)? {
+        let text = fs::read_to_string(&path).map_err(|e| LoadError::Io(path.clone(), e))?;
+        counts.add(&text).map_err(|why| LoadError::Log(path, why))?;
+    }
+    Ok(summarize(counts, aborted, seconds))
+}
+
+/// The per-transaction logs of `processes` in `run_dir`.
+fn logs(run_dir: &Path, processes: &[Process]) -> Result<Vec<PathBuf>, LoadError> {
     let entries = fs::read_dir(run_dir).map_err(|e| LoadError::Io(run_dir.to_owned(), e))?;
     let prefixes: Vec<String> = processes
         .iter()
         .map(|process| format!("{}-{}", process.database, process.sessions.as_str()))
         .collect();
+    let mut found = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|e| LoadError::Io(run_dir.to_owned(), e))?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if !prefixes.iter().any(|prefix| is_log_of(name, prefix)) {
-            continue;
+        if prefixes.iter().any(|prefix| is_log_of(name, prefix)) {
+            found.push(entry.path());
         }
-        let path = entry.path();
-        let text = fs::read_to_string(&path).map_err(|e| LoadError::Io(path.clone(), e))?;
-        counts.add(&text).map_err(|why| LoadError::Log(path, why))?;
     }
-    Ok(summarize(counts, aborted, seconds))
+    Ok(found)
+}
+
+/// Refuses `run_dir` when it holds logs of `processes` already: pgbench
+/// names its logs by its PID, so the figures would count the earlier ones
+/// too.
+pub fn no_earlier_logs(run_dir: &Path, processes: &[Process]) -> Result<(), LoadError> {
+    let earlier = logs(run_dir, processes)?;
+    if earlier.is_empty() {
+        Ok(())
+    } else {
+        Err(LoadError::Earlier(run_dir.to_owned(), earlier.len()))
+    }
 }
 
 #[cfg(test)]
@@ -451,6 +478,23 @@ mod tests {
             .into_iter()
             .map(|arg| arg.into_string().unwrap())
             .collect()
+    }
+
+    #[test]
+    fn earlier_logs_refused() {
+        let dir = std::env::temp_dir().join(format!("xtask-load-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let processes = super::split(&hot(1), 4, QUARTER, Some(10), 1);
+        assert!(no_earlier_logs(&dir, &processes).is_ok());
+        let mut log = processes[0].log_prefix(&dir).into_os_string();
+        log.push(".123");
+        fs::write(&log, "").unwrap();
+        // Another file of the run is no log.
+        fs::write(dir.join("stress_1-kept-stdout.txt"), "").unwrap();
+        let refused = no_earlier_logs(&dir, &processes);
+        fs::remove_dir_all(&dir).unwrap();
+        let err = refused.unwrap_err().to_string();
+        assert!(err.contains("1 pgbench log of an earlier load"), "{err}");
     }
 
     #[test]
