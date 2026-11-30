@@ -52,6 +52,10 @@ pub enum Check {
     /// Figures from the self-metrics at the receiver.
     #[value(name = "self_metrics")]
     SelfMetrics,
+    /// A long window of the load, printing each series with a gap and what
+    /// the self-metrics and the server log say about runs and exports.
+    #[value(name = "delivery")]
+    Delivery,
 }
 
 impl Check {
@@ -65,6 +69,7 @@ impl Check {
             Self::XidCount => "xid_count",
             Self::LongestQuery => "longest_query",
             Self::SelfMetrics => "self_metrics",
+            Self::Delivery => "delivery",
         }
     }
 }
@@ -107,6 +112,10 @@ const CONTROL_DATABASE: &str = "postgres";
 
 /// The bytes that the memory control holds: 64 MiB.
 const MEMORY_CONTROL_BYTES: u64 = 64 << 20;
+
+/// The length of the delivery check's window: 20 export intervals of tier
+/// XS.
+const DELIVERY_WINDOW_S: u32 = 600;
 
 /// The least age of the sleep control: 2 s less one sample period.
 const SLEEP_CONTROL_FLOOR_S: f64 = 2.0 - super::longest::PERIOD_S;
@@ -161,16 +170,7 @@ impl Context<'_> {
         selector: Selector,
         full_scan: bool,
     ) -> Result<cpu::Options, MeasureError> {
-        let data = self.env.server().data_dir();
-        let base = std::fs::canonicalize(data)
-            .map_err(|err| MeasureError(format!("{}: {err}", data.display())))?
-            .join("base");
-        Ok(cpu::Options {
-            pm: self.env.server().pid()?,
-            selector,
-            base: Some(base),
-            full_scan,
-        })
+        super::cpu_options(self.env.server(), selector, full_scan)
     }
 
     /// The tier's load for one window, with `probes`.
@@ -183,7 +183,15 @@ impl Context<'_> {
         let seconds = self.window();
         let (env, tier, seed) = (&*self.env, self.tier, self.seed);
         during(env.server(), &dir, probes, || {
-            stress::load_phase(env, tier, seed, &dir.join("load"), seconds).map_err(env_err)
+            stress::load_phase(
+                env,
+                tier,
+                seed,
+                &dir.join("load"),
+                seconds,
+                Some(tier.rate_tps),
+            )
+            .map_err(env_err)
         })
     }
 
@@ -209,44 +217,15 @@ impl Context<'_> {
             return Ok((error, true));
         }
         self.ready(Controls::None)?;
-        let pm = self.env.server().pid()?;
-        let options = self.cpu_options(Selector::PgArgus, false)?;
         let seconds = self.window();
         let dir = self.run_dir("cpu-calibration");
-        let ((t0, c0, t1, c1), measured) = during(
-            self.env.server(),
-            &dir,
-            &Probes {
-                cpu: Some(options),
-                ..Probes::default()
-            },
-            || {
-                // The poller's first poll comes first.
-                thread::sleep(Duration::from_millis(50));
-                let read = || {
-                    procfs::read_stat(pm)
-                        .map(|stat| stat.cutime.saturating_add(stat.cstime))
-                        .map_err(|err| MeasureError(format!("postmaster {pm}: {err}")))
-                };
-                let (t0, c0) = (Mono::now(), read()?);
-                thread::sleep(Duration::from_secs(u64::from(seconds)));
-                let (t1, c1) = (Mono::now(), read()?);
-                Ok((t0, c0, t1, c1))
-            },
-        )?;
-        let polled = polled(&measured)?;
-        let reaped = polled
-            .records
-            .iter()
-            .filter(|r| r.exited.is_some_and(|at| t0 < at && at <= t1))
-            .count();
-        let ticks = c1.saturating_sub(c0);
-        let (sum, reference, error) =
-            cpu::calibration_error_s(polled.reaped_ns(t0, t1), ticks, procfs::ticks_per_second())
-                .ok_or_else(|| MeasureError("clock ticks per second: 0".to_owned()))?;
-        print_poller(polled);
+        let calibration = super::calibrate(self.env.server(), seconds, &dir)?;
+        let error = calibration.error_s;
+        let reaped = calibration.reaped;
+        print_poller(&calibration.polled);
         println!(
-            "cpu_calibration: idle {seconds} s, {reaped} pg_argus processes reaped: schedstat {sum:.4} s, postmaster cutime+cstime {ticks} ticks = {reference:.4} s, error {error:.4} s"
+            "cpu_calibration: idle {seconds} s, {reaped} pg_argus processes reaped: schedstat {:.4} s, postmaster cutime+cstime {} ticks = {:.4} s, error {error:.4} s",
+            calibration.polled_s, calibration.ticks, calibration.reference_s
         );
         self.calibration_s = Some(error);
         Ok((error, reaped > 0))
@@ -320,6 +299,7 @@ pub fn run(
             Check::XidCount => xid_count(&mut context),
             Check::LongestQuery => longest_query(&mut context),
             Check::SelfMetrics => self_metrics(&mut context),
+            Check::Delivery => delivery(&mut context),
         };
         match pass {
             Ok(pass) => {
@@ -349,10 +329,9 @@ fn psql(env: &Environment, statements: &[&str]) -> Result<String, MeasureError> 
 }
 
 fn memory_peak(c: &mut Context<'_>) -> Result<bool, MeasureError> {
-    // A collector of the default queries lives for some tens of
-    // milliseconds, which samples every second seldom catch; the sleep
-    // control keeps the collector of its database alive for 2 s.
-    c.ready(Controls::Sleep)?;
+    // The default queries only: a collector lives some tens of
+    // milliseconds, which the samples every 10 ms catch.
+    c.ready(Controls::None)?;
     let (_, measured) = c.load(
         "memory",
         &Probes {
@@ -362,9 +341,10 @@ fn memory_peak(c: &mut Context<'_>) -> Result<bool, MeasureError> {
     )?;
     let peaks = measured.memory.unwrap_or_default();
     println!(
-        "memory: XS load {} s with the pg_sleep(2) control, sampled every {} s: launcher peak {} ({} samples), collector peak {} ({} samples of {} collectors), exporters peak {}",
+        "memory: XS load {} s without control queries, sampled every {} s, collectors every {} ms: launcher peak {} ({} samples), collector peak {} ({} samples of {} collectors), exporters peak {}",
         c.window(),
         memory::PERIOD.as_secs(),
+        memory::COLLECTOR_PERIOD.as_millis(),
         mib(peaks.of(Kind::Launcher)),
         peaks.samples(Kind::Launcher),
         mib(peaks.of(Kind::Collector)),
@@ -645,4 +625,94 @@ fn self_metrics(c: &mut Context<'_>) -> Result<bool, MeasureError> {
         fmt_s(figures.snapshot_send_s),
     );
     Ok(figures.exports >= 1 && figures.run_p99_s.is_some() && figures.snapshot_send_s.is_some())
+}
+
+fn delivery(c: &mut Context<'_>) -> Result<bool, MeasureError> {
+    c.ready(Controls::None)?;
+    let log = c.env.server().log().to_owned();
+    let log_from = std::fs::metadata(&log).map_or(0, |m| m.len());
+    let before = c.env.receiver().stats();
+    let gapped_before = c.env.receiver().gapped();
+    c.env.reset_self_metrics();
+    let dir = c.run_dir("delivery");
+    let (env, tier, seed) = (&*c.env, c.tier, c.seed);
+    let (load, _) = during(env.server(), &dir, &Probes::default(), || {
+        stress::load_phase(
+            env,
+            tier,
+            seed,
+            &dir.join("load"),
+            DELIVERY_WINDOW_S,
+            Some(tier.rate_tps),
+        )
+        .map_err(env_err)
+    })?;
+    let arrived = env.wait_for_next_export();
+    let after = env.receiver().stats();
+    println!(
+        "delivery: XS load {DELIVERY_WINDOW_S} s ({:.1} TPS), next export {}: {} exports, {} series, {} gaps, {} counter decreases, {} schema errors, {} vanished",
+        load.tps,
+        if arrived { "arrived" } else { "did not arrive" },
+        after.exports.saturating_sub(before.exports),
+        after.series,
+        after.gaps.saturating_sub(before.gaps),
+        after.decreases.saturating_sub(before.decreases),
+        after.schema_errors.saturating_sub(before.schema_errors),
+        after.vanished.saturating_sub(before.vanished),
+    );
+    for (series, gaps) in env.receiver().gapped() {
+        let earlier = gapped_before
+            .iter()
+            .find(|(s, _)| *s == series)
+            .map_or(0, |(_, n)| *n);
+        if gaps > earlier {
+            println!(
+                "gap: {} in {} {:?} {:?}",
+                gaps.saturating_sub(earlier),
+                series.name,
+                series.resource,
+                series.attributes
+            );
+        }
+    }
+    let state = env.self_metrics_state();
+    for name in [
+        "argus_self_exports_total",
+        "argus_self_export_dropped_points_total",
+        super::selfmetrics::SKIPS,
+        super::selfmetrics::RUNS,
+    ] {
+        for (attributes, rise) in state.rises(name) {
+            if rise > 0.0 {
+                println!("self-metric: {name} {attributes:?} +{rise}");
+            }
+        }
+    }
+    let text =
+        std::fs::read(&log).map_err(|err| MeasureError(format!("{}: {err}", log.display())))?;
+    let start = usize::try_from(log_from)
+        .unwrap_or(usize::MAX)
+        .min(text.len());
+    let tail = String::from_utf8_lossy(text.get(start..).unwrap_or_default());
+    let notable: Vec<&str> = tail
+        .lines()
+        .filter(|line| {
+            ["WARNING", "ERROR", "FATAL", "PANIC", "terminated by signal"]
+                .iter()
+                .any(|word| line.contains(word))
+        })
+        .collect();
+    println!(
+        "server log: {} lines in the window, {} with WARNING, ERROR, FATAL, PANIC or a signal",
+        tail.lines().count(),
+        notable.len()
+    );
+    for line in notable.iter().take(30) {
+        println!("log: {line}");
+    }
+    Ok(arrived
+        && after.gaps == before.gaps
+        && after.decreases == before.decreases
+        && after.schema_errors == before.schema_errors
+        && after.vanished == before.vanished)
 }

@@ -25,6 +25,9 @@ use std::fmt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
+use std::time::Duration;
+
+use argus_core::clock::Mono;
 
 use crate::env::server::Server;
 use crate::load::LoadResult;
@@ -109,7 +112,9 @@ impl Measured {
             figures.collector_memory_bytes = peaks.of(Kind::Collector);
         }
         if let Some(sampled) = self.longest {
-            figures.longest_query_s = sampled.longest;
+            // Samples that never saw an active pg_argus query: none lasted
+            // a sample period, so the longest seen is 0 s.
+            figures.longest_query_s = sampled.longest.or((sampled.samples > 0).then_some(0.0));
         }
         // A negative count means that the load assigned fewer IDs than it
         // counts: no figure.
@@ -132,18 +137,39 @@ pub fn during<T>(
         .map_err(|err| MeasureError(format!("{}: {err}", run_dir.display())))?;
     let stop = AtomicBool::new(false);
     let stop = &stop;
+    // The memory sampler takes its processes from the CPU poller, which
+    // runs for it when the CPU figures are not asked for.
+    let mut poller_options = probes.cpu.clone();
+    let mut live = None;
+    if let Some(selector) = probes.memory {
+        let options = poller_options.get_or_insert(cpu::Options {
+            pm,
+            selector,
+            base: None,
+            full_scan: false,
+            live: None,
+        });
+        if options.selector == Selector::PgArgus && selector == Selector::All {
+            return Err(MeasureError(
+                "the memory sampler follows every child, the CPU poller only pg_argus".to_owned(),
+            ));
+        }
+        let shared = memory::Live::default();
+        options.live = Some(memory::Live::clone(&shared));
+        live = Some((shared, selector));
+    }
+    let keep_cpu = probes.cpu.is_some();
     thread::scope(|scope| {
-        let poller = probes
-            .cpu
-            .as_ref()
-            .map(|options| scope.spawn(move || cpu::poll(options, stop)));
-        let sampler = probes
-            .memory
-            .map(|selector| scope.spawn(move || memory::sample(pm, selector, stop)));
+        let poller = poller_options.map(|options| scope.spawn(move || cpu::poll(&options, stop)));
+        let sampler =
+            live.map(|(live, selector)| scope.spawn(move || memory::sample(&live, selector, stop)));
         let finish = |measured: &mut Measured| -> Result<(), MeasureError> {
             stop.store(true, Ordering::SeqCst);
             if let Some(poller) = poller {
-                measured.cpu = Some(join(poller)?);
+                let polled = join(poller)?;
+                if keep_cpu {
+                    measured.cpu = Some(polled);
+                }
             }
             if let Some(sampler) = sampler {
                 measured.memory = Some(join(sampler)?);
@@ -170,6 +196,91 @@ pub fn during<T>(
         let out = result?;
         finished?;
         Ok((out, measured))
+    })
+}
+
+/// The CPU poller's options for the children of `server` that `selector`
+/// follows, with a full `/proc` scan when `full_scan`.
+pub fn cpu_options(
+    server: &Server,
+    selector: Selector,
+    full_scan: bool,
+) -> Result<cpu::Options, MeasureError> {
+    let data = server.data_dir();
+    let base = std::fs::canonicalize(data)
+        .map_err(|err| MeasureError(format!("{}: {err}", data.display())))?
+        .join("base");
+    Ok(cpu::Options {
+        pm: server.pid()?,
+        selector,
+        base: Some(base),
+        full_scan,
+        live: None,
+    })
+}
+
+/// The error of the CPU figures from an idle window (design section 13.3).
+#[derive(Clone, Debug)]
+pub struct Calibration {
+    /// The pg_argus processes reaped in the window.
+    pub reaped: usize,
+    /// The change of the postmaster's `cutime + cstime`, in clock ticks.
+    pub ticks: u64,
+    /// The CPU time of the reaped processes from the poller, in seconds.
+    pub polled_s: f64,
+    /// `ticks` in seconds.
+    pub reference_s: f64,
+    /// Their absolute difference: the error of the CPU figures.
+    pub error_s: f64,
+    /// The poller's records.
+    pub polled: cpu::Polled,
+}
+
+/// Polls the pg_argus children of `server` for `seconds` without load, its
+/// files in `run_dir`, and compares the CPU time of those reaped with the
+/// change of the postmaster's `cutime + cstime`.
+pub fn calibrate(
+    server: &Server,
+    seconds: u32,
+    run_dir: &Path,
+) -> Result<Calibration, MeasureError> {
+    let pm = server.pid()?;
+    let probes = Probes {
+        cpu: Some(cpu_options(server, Selector::PgArgus, false)?),
+        ..Probes::default()
+    };
+    let ((t0, c0, t1, c1), measured) = during(server, run_dir, &probes, || {
+        // The poller's first poll comes first.
+        thread::sleep(Duration::from_millis(50));
+        let read = || {
+            procfs::read_stat(pm)
+                .map(|stat| stat.cutime.saturating_add(stat.cstime))
+                .map_err(|err| MeasureError(format!("postmaster {pm}: {err}")))
+        };
+        let (t0, c0) = (Mono::now(), read()?);
+        thread::sleep(Duration::from_secs(u64::from(seconds)));
+        let (t1, c1) = (Mono::now(), read()?);
+        Ok((t0, c0, t1, c1))
+    })?;
+    let polled = measured
+        .cpu
+        .ok_or_else(|| MeasureError("no CPU poll".to_owned()))?;
+    let reaped = polled
+        .records
+        .iter()
+        .filter(|r| r.exited.is_some_and(|at| t0 < at && at <= t1))
+        .count();
+    let ticks = c1.saturating_sub(c0);
+    let (polled_s, reference_s, error_s) =
+        cpu::calibration_error_s(polled.reaped_ns(t0, t1), ticks, procfs::ticks_per_second())
+            .ok_or_else(|| MeasureError("clock ticks per second: 0".to_owned()))?;
+    Ok(Calibration {
+        reaped,
+        ticks,
+        polled_s,
+        reference_s,
+        error_s,
+        polled,
     })
 }
 
@@ -262,6 +373,26 @@ mod tests {
         };
         measured.apply(&mut short, Some(&fewer));
         assert_eq!(short.xids, None);
+    }
+
+    #[test]
+    fn longest_without_active_query() {
+        // Samples that saw no active pg_argus query: nothing lasted a
+        // sample period, 0 s. No sample: no figure.
+        let sampled = |samples| Measured {
+            longest: Some(longest::Sampled {
+                longest: None,
+                samples,
+                overruns: 0,
+            }),
+            ..Measured::default()
+        };
+        let mut figures = Figures::default();
+        sampled(600).apply(&mut figures, None);
+        assert_eq!(figures.longest_query_s, Some(0.0));
+        let mut figures = Figures::default();
+        sampled(0).apply(&mut figures, None);
+        assert_eq!(figures.longest_query_s, None);
     }
 
     #[test]

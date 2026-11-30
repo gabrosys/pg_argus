@@ -22,14 +22,16 @@ pub const LAST_DURATION: &str = "argus_self_query_last_duration_seconds";
 pub const SKIPS: &str = "argus_self_query_skips_total";
 /// The counter of runs by outcome.
 pub const RUNS: &str = "argus_self_query_runs_total";
+/// The prefix of the self-metrics, whose sums the observer keeps.
+const COUNTER_PREFIX: &str = "argus_self_";
 
 /// A counter series: its name and point attributes, sorted.
 type Key = (String, Vec<(String, String)>);
 
 /// The state of the stress observer.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct SelfMetrics {
-    /// The last value of each counter series of [`SKIPS`] and [`RUNS`].
+    /// The last value of each counter series of the self-metrics.
     last: HashMap<Key, f64>,
     /// `last` when the window started.
     baseline: HashMap<Key, f64>,
@@ -114,7 +116,9 @@ impl SelfMetrics {
                         let Some(value) = number(point) else { continue };
                         if metric.name == LAST_DURATION {
                             self.durations.push(value);
-                        } else if metric.name == SKIPS || metric.name == RUNS {
+                        } else if metric.name.starts_with(COUNTER_PREFIX)
+                            && matches!(metric.data, Some(Data::Sum(_)))
+                        {
                             let key = (metric.name.clone(), string_pairs(&point.attributes));
                             self.last.insert(key, value);
                         }
@@ -127,6 +131,22 @@ impl SelfMetrics {
             entry.0 = entry.0.min(started);
             entry.1 = entry.1.max(arrived);
         }
+    }
+
+    /// The rise since the window started of each series of the counter
+    /// `name`, by its attributes, sorted.
+    pub fn rises(&self, name: &str) -> Vec<(Vec<(String, String)>, f64)> {
+        let mut rises: Vec<(Vec<(String, String)>, f64)> = self
+            .last
+            .iter()
+            .filter(|((metric, _), _)| metric == name)
+            .map(|(key, value)| {
+                let base = self.baseline.get(key).copied().unwrap_or(0.0);
+                (key.1.clone(), (value - base).max(0.0))
+            })
+            .collect();
+        rises.sort_by(|a, b| a.0.cmp(&b.0));
+        rises
     }
 
     /// The rise since the window started of the series of `name` whose
@@ -289,5 +309,47 @@ mod tests {
         state.reset();
         state.observe(&request(vec![skips(2, "a", 1.0)]), t0, t0);
         assert_eq!(state.figures().skips, 1);
+    }
+
+    #[test]
+    fn every_self_counter_rises() {
+        let t0 = Instant::now();
+        let dropped = |time: u64, value: f64| {
+            sum(
+                "argus_self_export_dropped_points_total",
+                vec![point(time, value, vec![])],
+            )
+        };
+        let exports = |time: u64, outcome: &str, value: f64| {
+            sum(
+                "argus_self_exports_total",
+                vec![point(time, value, vec![kv("outcome", outcome)])],
+            )
+        };
+        let mut state = SelfMetrics::default();
+        state.observe(
+            &request(vec![dropped(1, 2.0), exports(1, "accepted", 1.0)]),
+            t0,
+            t0,
+        );
+        state.reset();
+        state.observe(
+            &request(vec![
+                dropped(2, 5.0),
+                exports(2, "accepted", 3.0),
+                exports(2, "failed", 1.0),
+            ]),
+            t0,
+            t0,
+        );
+        assert_eq!(
+            state.rises("argus_self_export_dropped_points_total"),
+            [(vec![], 3.0)]
+        );
+        let outcome = |o: &str| vec![("outcome".to_owned(), o.to_owned())];
+        assert_eq!(
+            state.rises("argus_self_exports_total"),
+            [(outcome("accepted"), 2.0), (outcome("failed"), 1.0)]
+        );
     }
 }

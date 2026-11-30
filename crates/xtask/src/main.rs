@@ -51,6 +51,10 @@ enum Command {
             conflicts_with_all = ["setup_only", "load_only"]
         )]
         check: Vec<Check>,
+        /// Run only the pairs at saturation, without the pairs at the rate
+        /// limit, on a machine that cannot sustain the tier's rate.
+        #[arg(long, conflicts_with_all = ["setup_only", "load_only", "check"])]
+        saturation_only: bool,
     },
 }
 
@@ -63,6 +67,7 @@ fn main() -> ExitCode {
         setup_only,
         load_only,
         check,
+        saturation_only,
     } = Cli::parse().command;
     let options = Options {
         tier,
@@ -72,6 +77,7 @@ fn main() -> ExitCode {
         setup_only,
         load_only,
         checks: check,
+        saturation_only,
     };
     match stress::run(&options) {
         Ok(()) => ExitCode::SUCCESS,

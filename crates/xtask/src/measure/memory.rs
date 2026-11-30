@@ -1,5 +1,9 @@
-//! Private memory of the pg_argus processes (design sections 13.3 and S5),
-//! sampled every second; the peak of each process.
+//! Private memory of the pg_argus processes (design sections 13.3 and S5):
+//! the peak of each process, sampled every 10 ms for each collector while it
+//! runs and every second for the launcher, the exporters and any other
+//! child. The processes are those that the CPU poller ([`super::cpu`])
+//! finds among the children of the postmaster and publishes in a [`Live`]
+//! list, so there is no second scan of the children.
 //!
 //! Private memory is S5's: the private pages (`Private_Clean` and
 //! `Private_Dirty`) of the anonymous private mappings, those with no path or a
@@ -12,13 +16,76 @@
 use std::collections::HashMap;
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::procfs::{self, Kind, Selector};
+use super::procfs::{Kind, Selector};
 
-/// How often the processes are sampled.
+/// How often the launcher, the exporters and any other child are sampled.
 pub const PERIOD: Duration = Duration::from_secs(1);
+
+/// How often each collector is sampled while it runs: a tier XS collector
+/// lives 15 to 80 ms (design section 13.3).
+pub const COLLECTOR_PERIOD: Duration = Duration::from_millis(10);
+
+/// The sampling period of a process of `kind`.
+pub fn period(kind: Kind) -> Duration {
+    match kind {
+        Kind::Collector => COLLECTOR_PERIOD,
+        _ => PERIOD,
+    }
+}
+
+/// A child of the postmaster that the CPU poller follows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Process {
+    /// Its PID.
+    pub pid: u32,
+    /// Its start time, in clock ticks: with the PID, its identity.
+    pub start_ticks: u64,
+    /// Its kind.
+    pub kind: Kind,
+}
+
+/// When each process is next due for a sample, by the period of its kind,
+/// from the time it is first seen.
+#[derive(Clone, Debug, Default)]
+pub struct Schedule {
+    next: HashMap<(u32, u64), Duration>,
+}
+
+impl Schedule {
+    /// The processes of `live` due at `now`, a time since the sampler
+    /// started; forgets the processes no longer live.
+    pub fn due(&mut self, live: &[Process], now: Duration) -> Vec<Process> {
+        self.next
+            .retain(|key, _| live.iter().any(|p| (p.pid, p.start_ticks) == *key));
+        let mut due = Vec::new();
+        for process in live {
+            let next = self
+                .next
+                .entry((process.pid, process.start_ticks))
+                .or_insert(now);
+            if *next > now {
+                continue;
+            }
+            due.push(*process);
+            let period = period(process.kind);
+            let after = next.saturating_add(period);
+            *next = if after > now {
+                after
+            } else {
+                now.saturating_add(period)
+            };
+        }
+        due
+    }
+}
+
+/// The children that the CPU poller follows and that have not exited,
+/// published after each poll that changed them.
+pub type Live = Arc<Mutex<Vec<Process>>>;
 
 /// S5's private memory of one `/proc/<pid>/smaps`, in bytes.
 pub fn private_anonymous_bytes(smaps: &str) -> Option<u64> {
@@ -88,45 +155,40 @@ impl Peaks {
     }
 }
 
-/// Samples the children of postmaster `pm` that `selector` follows every
-/// [`PERIOD`] until `stop` is set; a sample is taken at once.
-pub fn sample(pm: u32, selector: Selector, stop: &AtomicBool) -> Result<Peaks, String> {
-    let pm_title = procfs::read_title(pm).map_err(|err| format!("postmaster {pm}: {err}"))?;
-    let children = procfs::open_children(pm).map_err(|err| format!("postmaster {pm}: {err}"))?;
-    let mut buf = Vec::new();
+/// Samples the processes of `live` that `selector` follows, each by the
+/// period of its kind, until `stop` is set.
+pub fn sample(live: &Live, selector: Selector, stop: &AtomicBool) -> Result<Peaks, String> {
+    let started = Instant::now();
+    let mut schedule = Schedule::default();
     let mut peaks: HashMap<(u32, u64), Peak> = HashMap::new();
-    let mut next = Instant::now();
-    while let Ok(text) = procfs::read_from_start(&children, &mut buf) {
-        for pid in procfs::parse_children(text).unwrap_or_default() {
-            let Ok(title) = procfs::read_title(pid) else {
-                continue;
-            };
-            if title == pm_title {
-                continue;
-            }
-            let kind = Kind::of(&title);
-            if !selector.follows(kind) {
-                continue;
-            }
-            let Ok(stat) = procfs::read_stat(pid) else {
-                continue;
-            };
+    let mut next = started;
+    loop {
+        let processes: Vec<Process> = live
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|process| selector.follows(process.kind))
+            .copied()
+            .collect();
+        for process in schedule.due(&processes, started.elapsed()) {
+            let pid = process.pid;
+            // A process that exited since the poll has no file left.
             let Some(bytes) = fs::read_to_string(format!("/proc/{pid}/smaps"))
                 .ok()
                 .and_then(|text| private_anonymous_bytes(&text))
             else {
                 continue;
             };
-            let peak = peaks.entry((pid, stat.starttime)).or_insert(Peak {
+            let peak = peaks.entry((pid, process.start_ticks)).or_insert(Peak {
                 pid,
-                kind,
+                kind: process.kind,
                 bytes: 0,
                 samples: 0,
             });
             peak.bytes = peak.bytes.max(bytes);
             peak.samples = peak.samples.saturating_add(1);
         }
-        next = next.checked_add(PERIOD).unwrap_or(next);
+        next = next.checked_add(COLLECTOR_PERIOD).unwrap_or(next);
         if wait_until(next, stop) {
             break;
         }
@@ -193,6 +255,64 @@ Private_Dirty:        40 kB
             Some((4 + 2000 + 65_540 + 40) * 1024)
         );
         assert_eq!(private_anonymous_bytes(""), Some(0));
+    }
+
+    #[test]
+    fn schedule_by_kind() {
+        let ms = Duration::from_millis;
+        let process = |pid, kind| Process {
+            pid,
+            start_ticks: 100,
+            kind,
+        };
+        let launcher = process(1, Kind::Launcher);
+        let exporter = process(2, Kind::Exporter);
+        let first = process(10, Kind::Collector);
+        let second = process(11, Kind::Collector);
+        let mut schedule = Schedule::default();
+        // Each process is due when first seen.
+        assert_eq!(
+            schedule.due(&[launcher, exporter, first], ms(0)),
+            [launcher, exporter, first]
+        );
+        assert_eq!(schedule.due(&[launcher, exporter, first], ms(5)), []);
+        // A collector every 10 ms, a new one at once.
+        assert_eq!(schedule.due(&[launcher, exporter, first], ms(10)), [first]);
+        assert_eq!(
+            schedule.due(&[launcher, exporter, first, second], ms(20)),
+            [first, second]
+        );
+        // The first collector exits and is forgotten; the same PID started
+        // again is a new process, due at once.
+        assert_eq!(
+            schedule.due(&[launcher, exporter, second], ms(30)),
+            [second]
+        );
+        let again = Process {
+            start_ticks: 200,
+            ..first
+        };
+        assert_eq!(
+            schedule.due(&[launcher, exporter, second, again], ms(35)),
+            [again]
+        );
+        // A sample that comes late does not bunch the next ones.
+        assert_eq!(
+            schedule.due(&[launcher, exporter, second, again], ms(75)),
+            [second, again]
+        );
+        assert_eq!(
+            schedule.due(&[launcher, exporter, second, again], ms(80)),
+            []
+        );
+        // The launcher and the exporters every second.
+        assert_eq!(
+            schedule.due(&[launcher, exporter, second, again], ms(1000)),
+            [launcher, exporter, second, again]
+        );
+        assert_eq!(period(Kind::Collector), ms(10));
+        assert_eq!(period(Kind::Launcher), ms(1000));
+        assert_eq!(period(Kind::Exporter), ms(1000));
     }
 
     #[test]

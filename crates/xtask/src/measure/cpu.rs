@@ -17,12 +17,14 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::path::PathBuf;
+use std::sync::PoisonError;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use argus_core::clock::Mono;
 
+use super::memory;
 use super::procfs::{self, Kind, Selector};
 
 /// The polling period: within the 1 to 2 ms of section 13.3, with room for
@@ -189,6 +191,9 @@ pub struct Options {
     pub base: Option<PathBuf>,
     /// Also scan all of `/proc` at every poll for the collectors.
     pub full_scan: bool,
+    /// Where to publish the followed children that have not exited, for
+    /// the memory sampler.
+    pub live: Option<memory::Live>,
 }
 
 enum State {
@@ -219,6 +224,7 @@ pub fn poll(options: &Options, stop: &AtomicBool) -> Result<Polled, String> {
     let started = Mono::now();
     let mut ended = started;
     let mut next = Instant::now();
+    let mut changed = false;
     loop {
         let last = stop.load(Ordering::SeqCst);
         let now = Mono::now();
@@ -265,6 +271,7 @@ pub fn poll(options: &Options, stop: &AtomicBool) -> Result<Polled, String> {
                 });
                 let file = File::open(format!("/proc/{pid}/schedstat")).ok();
                 slot.state = State::Followed(records.len().saturating_sub(1), file);
+                changed = true;
             }
             let State::Followed(index, Some(file)) = &slot.state else {
                 continue;
@@ -297,9 +304,23 @@ pub fn poll(options: &Options, stop: &AtomicBool) -> Result<Polled, String> {
                 && let Some(record) = records.get_mut(index)
             {
                 record.exited.get_or_insert(now);
+                changed = true;
             }
             false
         });
+        if changed && let Some(live) = &options.live {
+            let followed = records
+                .iter()
+                .filter(|record| record.exited.is_none())
+                .map(|record| memory::Process {
+                    pid: record.pid,
+                    start_ticks: record.start_ticks,
+                    kind: record.kind,
+                })
+                .collect();
+            *live.lock().unwrap_or_else(PoisonError::into_inner) = followed;
+            changed = false;
+        }
         if let Some(scanned) = &mut scanned {
             scan(pm, &pm_title, scanned);
         }

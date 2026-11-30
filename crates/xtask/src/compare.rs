@@ -4,17 +4,23 @@
 //! # Order
 //!
 //! The server without pg_argus runs first against itself: two windows of the
-//! pair length, the A/A run, whose difference is the noise. Then come the
-//! tier's pairs in alternating order: without then with, with then without,
-//! and so on.
+//! pair length, the A/A run, whose difference is the noise. Then comes the
+//! calibration: an idle window of the pair length with pg_argus, which gives
+//! the error of the CPU figures (section 13.3). Then come the tier's pairs
+//! in alternating order: without then with, with then without, and so on.
+//! A tier that also runs at saturation runs its pairs at the rate limit
+//! first, then as many pairs without a rate limit, alternating again from
+//! without then with. A run at saturation only, for a machine that cannot
+//! sustain the rate, has only the pairs at saturation, and its A/A and
+//! calibration warm-ups run at saturation too.
 //!
-//! Each start of the server is followed by the tier's warm-up: the load of
-//! the tier for `warm_up_s`, not measured. Windows of the same arm that
-//! follow each other run on the same start, without another warm-up. So
-//! every measured window comes after a warm-up of its own server, as the
-//! arms switch only by a restart, and a tier XS run starts the server three
-//! times: A/A and the first window without, both windows with, the last
-//! window without.
+//! The server starts again where the arm changes, and each start is followed
+//! by the tier's warm-up: its load for `warm_up_s`, not measured. A change of
+//! load without a restart gets a warm-up too. Windows of the same arm and
+//! load that follow each other run on the same start, without another
+//! warm-up. So every measured window comes after a warm-up of its own server
+//! and load, and a tier XS run starts the server five times: A/A, then
+//! calibration, then each arm of the pairs where it changes.
 //!
 //! # Noise
 //!
@@ -28,7 +34,9 @@
 //! # Verdicts
 //!
 //! A difference between the arms is the mean over the pairs of the relative
-//! difference of each pair, in percent. A difference within the noise
+//! difference of each pair, in percent: TPS lost over the pairs at
+//! saturation, the p99 increase over the pairs at the rate limit; without
+//! such pairs the figure is not measured. A difference within the noise
 //! counts as no difference: it is taken as 0. Every other figure is the
 //! worst over the windows with pg_argus: the highest one, or the total for
 //! skipped ticks and transaction IDs. A figure that one of those windows did
@@ -36,7 +44,7 @@
 
 use otlp_receiver::Stats;
 
-use crate::report::{Arm, Figures, Noise, Outcome, Pair, Target, Verdict};
+use crate::report::{Arm, Figures, Load, Noise, Outcome, Pair, Target, Verdict};
 use crate::tier::{Tier, TierName};
 
 /// The TPS noise above which a run is noisy, in percent.
@@ -56,6 +64,9 @@ pub enum Window {
     AaFirst,
     /// The second window of the A/A run.
     AaSecond,
+    /// The idle window with pg_argus that gives the error of the CPU
+    /// figures.
+    Calibration,
     /// A window of pair `index`, from 0.
     Pair(u32),
 }
@@ -67,36 +78,56 @@ pub struct Step {
     pub window: Window,
     /// The arm that runs.
     pub arm: Arm,
-    /// The warm-up after a start of the server in `arm` before the window;
-    /// none when the window follows one of the same arm.
+    /// The load of the window and its warm-up: at the rate limit or at
+    /// saturation. The calibration window itself is idle.
+    pub load: Load,
+    /// Whether the server starts in `arm` before the window.
+    pub start: bool,
+    /// The warm-up before the window, after a start or a change of load.
     pub warm_up_s: Option<u32>,
     /// The length of the window.
     pub seconds: u32,
 }
 
-/// The windows of a comparison of `tier`, in run order.
-pub fn order(tier: &Tier) -> Vec<Step> {
-    let pairs = (0..tier.pairs).flat_map(|index| {
-        let arms = if index % 2 == 0 {
-            [Arm::Without, Arm::With]
-        } else {
-            [Arm::With, Arm::Without]
-        };
-        arms.map(|arm| (Window::Pair(index), arm))
-    });
-    let windows = [
-        (Window::AaFirst, Arm::Without),
-        (Window::AaSecond, Arm::Without),
-    ]
-    .into_iter()
-    .chain(pairs);
+/// The windows of a comparison of `tier`, in run order; at saturation only
+/// when `saturation_only`.
+pub fn order(tier: &Tier, saturation_only: bool) -> Vec<Step> {
+    let loads: &[Load] = if saturation_only {
+        &[Load::Saturation]
+    } else if tier.saturation {
+        &[Load::Rate, Load::Saturation]
+    } else {
+        &[Load::Rate]
+    };
+    let first = loads.first().copied().unwrap_or(Load::Rate);
+    let mut windows = vec![
+        (Window::AaFirst, Arm::Without, first),
+        (Window::AaSecond, Arm::Without, first),
+        (Window::Calibration, Arm::With, first),
+    ];
+    let mut index = 0_u32;
+    for load in loads {
+        for nth in 0..tier.pairs {
+            let arms = if nth % 2 == 0 {
+                [Arm::Without, Arm::With]
+            } else {
+                [Arm::With, Arm::Without]
+            };
+            windows.extend(arms.map(|arm| (Window::Pair(index), arm, *load)));
+            index = index.saturating_add(1);
+        }
+    }
     let mut steps: Vec<Step> = Vec::new();
-    for (window, arm) in windows {
-        let starts = steps.last().is_none_or(|last| last.arm != arm);
+    for (window, arm, load) in windows {
+        let previous = steps.last();
+        let start = previous.is_none_or(|last| last.arm != arm);
+        let warm = start || previous.is_some_and(|last| last.load != load);
         steps.push(Step {
             window,
             arm,
-            warm_up_s: starts.then_some(tier.warm_up_s),
+            load,
+            start,
+            warm_up_s: warm.then_some(tier.warm_up_s),
             seconds: tier.pair_length_s,
         });
     }
@@ -230,8 +261,6 @@ pub struct Inputs<'a> {
     pub pairs: &'a [Pair],
     /// The noise of the A/A run.
     pub noise: &'a Noise,
-    /// Whether the pairs ran at saturation rather than at the rate limit.
-    pub saturated: bool,
     /// The receiver's counts over the windows with pg_argus.
     pub delivery: Stats,
     /// `pg_argus.query_timeout`, in seconds.
@@ -239,10 +268,12 @@ pub struct Inputs<'a> {
 }
 
 impl Inputs<'_> {
-    /// The mean over the pairs of `difference(without, with)`, beyond
-    /// `noise`; none without a pair or when a pair lacks the figure.
+    /// The mean over the pairs at `load` of `difference(without, with)`,
+    /// beyond `noise`; none without such a pair or when one lacks the
+    /// figure.
     fn difference(
         &self,
+        load: Load,
         figure: fn(&Figures) -> Option<f64>,
         difference: fn(f64, f64) -> Option<f64>,
         noise: f64,
@@ -250,6 +281,7 @@ impl Inputs<'_> {
         let each: Option<Vec<f64>> = self
             .pairs
             .iter()
+            .filter(|pair| pair.load == load)
             .map(|pair| difference(figure(&pair.without)?, figure(&pair.with)?))
             .collect();
         let each = each.filter(|each| !each.is_empty())?;
@@ -350,13 +382,13 @@ pub fn verdicts(inputs: &Inputs<'_>) -> Vec<Verdict> {
         };
     };
     let noise = inputs.noise;
-    let tps_lost = inputs
-        .saturated
-        .then(|| inputs.difference(|f| f.tps, tps_lost, noise.tps_percent))
-        .flatten();
-    let p99 = (!inputs.saturated)
-        .then(|| inputs.difference(|f| f.p99_latency_s, p99_increase, noise.p99_latency_percent))
-        .flatten();
+    let tps_lost = inputs.difference(Load::Saturation, |f| f.tps, tps_lost, noise.tps_percent);
+    let p99 = inputs.difference(
+        Load::Rate,
+        |f| f.p99_latency_s,
+        p99_increase,
+        noise.p99_latency_percent,
+    );
     vec![
         verdict(
             Target::TpsLostAtSaturation,
@@ -433,55 +465,100 @@ mod tests {
         Tier::load(&tier::path(&crate::workspace_root().unwrap(), name)).unwrap()
     }
 
-    fn step(window: Window, arm: Arm, warm_up_s: Option<u32>, seconds: u32) -> Step {
+    fn step(
+        window: Window,
+        arm: Arm,
+        load: Load,
+        start: bool,
+        warm_up_s: Option<u32>,
+        seconds: u32,
+    ) -> Step {
         Step {
             window,
             arm,
+            load,
+            start,
             warm_up_s,
             seconds,
+        }
+    }
+
+    /// The steps follow the rules of the module documentation: a start where
+    /// the arm changes, a warm-up after each start and where the load
+    /// changes, every window of the pair length, pairs alternating within
+    /// each load.
+    fn check_rules(steps: &[Step], tier: &Tier) {
+        for (at, current) in steps.iter().enumerate() {
+            let previous = at.checked_sub(1).map(|p| steps[p]);
+            let starts = previous.is_none_or(|p| p.arm != current.arm);
+            let warms = starts || previous.is_some_and(|p| p.load != current.load);
+            assert_eq!(current.start, starts, "window {at}");
+            assert_eq!(
+                current.warm_up_s,
+                warms.then_some(tier.warm_up_s),
+                "window {at}"
+            );
+            assert_eq!(current.seconds, tier.pair_length_s, "window {at}");
         }
     }
 
     #[test]
     fn order() {
         use Arm::{With, Without};
-        use Window::{AaFirst, AaSecond, Pair};
+        use Load::{Rate, Saturation};
+        use Window::{AaFirst, AaSecond, Calibration, Pair};
         let xs = load(TierName::Xs);
+        let steps = super::order(&xs, false);
         assert_eq!(
-            super::order(&xs),
+            steps,
             [
-                step(AaFirst, Without, Some(30), 60),
-                step(AaSecond, Without, None, 60),
-                step(Pair(0), Without, None, 60),
-                step(Pair(0), With, Some(30), 60),
-                step(Pair(1), With, None, 60),
-                step(Pair(1), Without, Some(30), 60),
+                step(AaFirst, Without, Rate, true, Some(30), 60),
+                step(AaSecond, Without, Rate, false, None, 60),
+                step(Calibration, With, Rate, true, Some(30), 60),
+                step(Pair(0), Without, Rate, true, Some(30), 60),
+                step(Pair(0), With, Rate, true, Some(30), 60),
+                step(Pair(1), With, Rate, false, None, 60),
+                step(Pair(1), Without, Rate, true, Some(30), 60),
             ]
         );
+        check_rules(&steps, &xs);
+
+        // Tier S: A/A, calibration, 5 pairs at the rate limit, then 5 at
+        // saturation.
         let s = load(TierName::S);
-        let steps = super::order(&s);
-        assert_eq!(steps.len(), 2 + 2 * 5);
-        assert_eq!(steps[0], step(AaFirst, Without, Some(60), 300));
-        assert_eq!(steps[1], step(AaSecond, Without, None, 300));
-        for index in 0..5_u32 {
-            let (first, second) = if index % 2 == 0 {
+        let steps = super::order(&s, false);
+        assert_eq!(steps.len(), 2 + 1 + 2 * 5 + 2 * 5);
+        assert_eq!(steps[0], step(AaFirst, Without, Rate, true, Some(60), 300));
+        assert_eq!(steps[1], step(AaSecond, Without, Rate, false, None, 300));
+        assert_eq!(steps[2].window, Calibration);
+        assert_eq!(steps[2].arm, With);
+        for index in 0..10_u32 {
+            let (first, second) = if index % 5 % 2 == 0 {
                 (Without, With)
             } else {
                 (With, Without)
             };
-            let at = 2 + 2 * usize::try_from(index).unwrap();
-            assert_eq!(steps[at].window, Pair(index));
-            assert_eq!(steps[at].arm, first);
-            assert_eq!(steps[at + 1].window, Pair(index));
-            assert_eq!(steps[at + 1].arm, second);
+            let load = if index < 5 { Rate } else { Saturation };
+            let at = 3 + 2 * usize::try_from(index).unwrap();
+            for (offset, arm) in [(0, first), (1, second)] {
+                let current = steps[at + offset];
+                assert_eq!(
+                    (current.window, current.arm, current.load),
+                    (Pair(index), arm, load),
+                    "window {}",
+                    at + offset
+                );
+            }
         }
-        // A warm-up exactly where the arm changes, and every window of the
-        // pair length.
-        for (at, current) in steps.iter().enumerate() {
-            let starts = at == 0 || steps[at - 1].arm != current.arm;
-            assert_eq!(current.warm_up_s, starts.then_some(60), "window {at}");
-            assert_eq!(current.seconds, 300);
-        }
+        check_rules(&steps, &s);
+
+        // Saturation only: A/A and calibration at saturation too, and 5 pairs.
+        let steps = super::order(&s, true);
+        assert_eq!(steps.len(), 2 + 1 + 2 * 5);
+        assert!(steps.iter().all(|step| step.load == Saturation));
+        assert_eq!(steps[2].window, Calibration);
+        assert_eq!(steps.last().map(|step| step.window), Some(Pair(4)));
+        check_rules(&steps, &s);
     }
 
     fn figures(tps: f64, p99_latency_s: f64) -> Figures {
@@ -582,8 +659,16 @@ mod tests {
     fn pair(first: Arm, without: Figures, with: Figures) -> Pair {
         Pair {
             first,
+            load: Load::Rate,
             without,
             with,
+        }
+    }
+
+    fn saturated(first: Arm, without: Figures, with: Figures) -> Pair {
+        Pair {
+            load: Load::Saturation,
+            ..pair(first, without, with)
         }
     }
 
@@ -623,7 +708,6 @@ mod tests {
             tier,
             pairs,
             noise,
-            saturated: false,
             delivery: delivered(),
             query_timeout_s: DEFAULT_QUERY_TIMEOUT_S,
         }
@@ -674,27 +758,47 @@ mod tests {
         assert_eq!(passed.measured, Some(0.0));
 
         // TPS 3 % lower at saturation: a fail beyond a noise of 1 %, no
-        // difference within a noise of 3 %.
-        let pairs = [pair(
-            Arm::Without,
-            figures(1000.0, 0.010),
-            Figures {
-                tps: Some(970.0),
-                ..good()
-            },
-        )];
-        let lost = |noise: &Noise| {
-            let inputs = Inputs {
-                saturated: true,
-                ..inputs(TierName::S, &pairs, noise)
-            };
-            find(&super::verdicts(&inputs), Target::TpsLostAtSaturation).clone()
+        // difference within a noise of 3 %. The pairs at the rate limit do
+        // not count for it, nor the pairs at saturation for the p99.
+        let slower = Figures {
+            tps: Some(970.0),
+            p99_latency_s: Some(0.020),
+            ..good()
         };
-        let failed = lost(&noise_of(1.0, 0.0));
+        let pairs = [
+            pair(Arm::Without, figures(1000.0, 0.010), good()),
+            saturated(Arm::Without, figures(1000.0, 0.010), slower.clone()),
+            pair(
+                Arm::With,
+                figures(1000.0, 0.010),
+                Figures {
+                    tps: Some(900.0),
+                    ..good()
+                },
+            ),
+        ];
+        let at = |noise: &Noise, target: Target| {
+            find(
+                &super::verdicts(&inputs(TierName::S, &pairs, noise)),
+                target,
+            )
+            .clone()
+        };
+        let failed = at(&noise_of(1.0, 0.0), Target::TpsLostAtSaturation);
         assert_eq!(failed.result, Outcome::Fail);
         assert!((failed.measured.unwrap() - 3.0).abs() < 1e-9);
-        let passed = lost(&noise_of(3.0, 0.0));
+        let passed = at(&noise_of(3.0, 0.0), Target::TpsLostAtSaturation);
         assert_eq!((passed.result, passed.measured), (Outcome::Pass, Some(0.0)));
+        let p99 = at(&noise_of(1.0, 0.0), Target::P99LatencyIncrease);
+        assert_eq!((p99.result, p99.measured), (Outcome::Pass, Some(0.0)));
+
+        // Saturation only: no p99 at the rate limit.
+        let pairs = [saturated(Arm::Without, figures(1000.0, 0.010), slower)];
+        let verdicts = super::verdicts(&inputs(TierName::S, &pairs, &noise_of(1.0, 0.0)));
+        let p99 = find(&verdicts, Target::P99LatencyIncrease);
+        assert_eq!((p99.result, p99.measured), (Outcome::NotMeasured, None));
+        let lost = find(&verdicts, Target::TpsLostAtSaturation);
+        assert_eq!(lost.result, Outcome::Fail);
     }
 
     #[test]
@@ -714,7 +818,7 @@ mod tests {
         assert_eq!(targets, expected);
         let mib = |n: f64| n * f64::from(1 << 20);
         for (target, limit, result) in [
-            // At the rate limit, the saturation figure is not measured.
+            // Without pairs at saturation, its figure is not measured.
             (Target::TpsLostAtSaturation, 2.0, Outcome::NotMeasured),
             (Target::P99LatencyIncrease, 2.0, Outcome::Pass),
             (Target::CpuAll, 0.02, Outcome::Pass),

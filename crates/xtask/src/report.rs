@@ -63,11 +63,23 @@ pub enum Arm {
     With,
 }
 
+/// The application load of a window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Load {
+    /// At the tier's rate limit.
+    Rate,
+    /// Without a rate limit.
+    Saturation,
+}
+
 /// One pair of runs.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Pair {
     /// The arm that ran first.
     pub first: Arm,
+    /// The load of both runs.
+    pub load: Load,
     /// The figures without pg_argus.
     pub without: Figures,
     /// The figures with pg_argus.
@@ -306,6 +318,7 @@ mod tests {
             seed: 42,
             pairs: vec![Pair {
                 first: Arm::Without,
+                load: Load::Rate,
                 without: figures.clone(),
                 with: Figures {
                     skipped_ticks: Some(0),
@@ -372,8 +385,9 @@ mod tests {
         assert_eq!(keys(&json["noise"]), ["p99_latency_percent", "tps_percent"]);
 
         let pair = &json["pairs"][0];
-        assert_eq!(keys(pair), ["first", "with", "without"]);
+        assert_eq!(keys(pair), ["first", "load", "with", "without"]);
         assert_eq!(pair["first"], "without");
+        assert_eq!(pair["load"], "rate");
         let figures = [
             "collector_memory_bytes",
             "collector_run_p99_s",

@@ -116,6 +116,37 @@ fn write_file(path: &Path, text: &str, mode: u32) -> Result<(), EnvError> {
         .map_err(|err| EnvError::Io(path.to_owned(), err))
 }
 
+/// Reads `read` every `poll` until an export newer than the first read has
+/// arrived and no request came for `settle`, so that every request of that
+/// export is in; gives up after `bound`. Whether the export arrived.
+pub fn wait_for_export(
+    mut read: impl FnMut() -> Stats,
+    bound: Duration,
+    settle: Duration,
+    poll: Duration,
+) -> bool {
+    let started = Instant::now();
+    let first = read();
+    let mut last = first;
+    let mut quiet_since: Option<Instant> = None;
+    while started.elapsed() < bound {
+        thread::sleep(poll);
+        let now = read();
+        if now.exports > first.exports {
+            match quiet_since {
+                Some(since) if now.requests == last.requests => {
+                    if since.elapsed() >= settle {
+                        return true;
+                    }
+                }
+                _ => quiet_since = Some(Instant::now()),
+            }
+        }
+        last = now;
+    }
+    last.exports > first.exports
+}
+
 /// What the receiver got while the harness waited.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Exports {
@@ -334,6 +365,14 @@ impl Environment {
         (state.figures(), ok_runs)
     }
 
+    /// A copy of the self-metrics state of the window so far.
+    pub fn self_metrics_state(&self) -> SelfMetrics {
+        self.self_metrics
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     /// Stops the server.
     pub fn stop(&mut self) -> Result<(), EnvError> {
         self.server.stop().map_err(EnvError::Server)?;
@@ -403,6 +442,17 @@ impl Environment {
             .collect()
     }
 
+    /// Waits for the next export to arrive whole, at most 2 export
+    /// intervals; whether it came.
+    pub fn wait_for_next_export(&self) -> bool {
+        wait_for_export(
+            || self.receiver.stats(),
+            self.export_interval().saturating_mul(2),
+            Duration::from_millis(500),
+            Duration::from_millis(100),
+        )
+    }
+
     /// Waits `window` from `started`, the start of the arm, and returns what
     /// the receiver got.
     pub fn wait_for_exports(&self, started: Instant, window: Duration) -> Exports {
@@ -423,5 +473,54 @@ impl Environment {
             window,
             stats,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(
+        clippy::arithmetic_side_effects,
+        reason = "the counts of a test are small"
+    )]
+
+    use super::*;
+
+    fn stats(exports: u64, requests: u64) -> Stats {
+        Stats {
+            exports,
+            requests,
+            ..Stats::default()
+        }
+    }
+
+    #[test]
+    fn waits_for_next_export() {
+        let ms = Duration::from_millis;
+        // Export 4 comes at the 5th read, its requests until the 8th.
+        let mut reads = 0_u64;
+        let mut last = Stats::default();
+        let arrived = wait_for_export(
+            || {
+                reads += 1;
+                last = match reads {
+                    1..=4 => stats(3, 10),
+                    5..=7 => stats(4, 10 + reads),
+                    _ => stats(4, 17),
+                };
+                last
+            },
+            ms(2000),
+            ms(20),
+            ms(1),
+        );
+        assert!(arrived);
+        assert_eq!(last, stats(4, 17));
+        assert!(reads > 8, "{reads} reads");
+
+        // No export: gives up after the bound.
+        let started = Instant::now();
+        let arrived = wait_for_export(|| stats(3, 10), ms(50), ms(5), ms(1));
+        assert!(!arrived);
+        assert!(started.elapsed() >= ms(50));
     }
 }

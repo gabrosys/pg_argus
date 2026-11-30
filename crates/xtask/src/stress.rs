@@ -11,10 +11,11 @@ use time::OffsetDateTime;
 use crate::compare::{self, Step, Window};
 use crate::env::{EnvError, Environment};
 use crate::load::{self, LoadError, LoadResult};
-use crate::measure::procfs::{self, Selector};
+use crate::measure::procfs;
+use crate::measure::procfs::Selector;
 use crate::measure::{self, MeasureError, Probes, checks::Check, cpu, ticks};
 use crate::report::{
-    Arm, Fault, Figures, Machine, Noise, Outcome, Pair, Report, ReportError, Verdict,
+    Arm, Fault, Figures, Load, Machine, Noise, Outcome, Pair, Report, ReportError, Verdict,
 };
 use crate::tier::{self, Tier, TierError, TierName};
 
@@ -70,6 +71,9 @@ pub struct Options {
     pub load_only: Option<Arm>,
     /// Build the environment, run these checks of the measurements, and stop.
     pub checks: Vec<Check>,
+    /// Run only the pairs at saturation, on a machine that cannot sustain
+    /// the tier's rate (design section 13.3).
+    pub saturation_only: bool,
 }
 
 /// A run that cannot go on.
@@ -91,6 +95,8 @@ pub enum StressError {
     Report(ReportError),
     /// Verdicts or faults failed; the report is written.
     Failed(Vec<String>),
+    /// The options do not fit the tier.
+    Options(String),
 }
 
 impl fmt::Display for StressError {
@@ -104,6 +110,7 @@ impl fmt::Display for StressError {
             Self::NotBuilt(what) => write!(f, "{what} is not built yet"),
             Self::Report(err) => write!(f, "report: {err}"),
             Self::Failed(what) => write!(f, "failed: {}", what.join(", ")),
+            Self::Options(why) => f.write_str(why),
         }
     }
 }
@@ -116,7 +123,7 @@ impl std::error::Error for StressError {
             Self::Load(err) => Some(err),
             Self::Measure(err) => Some(err),
             Self::Report(err) => Some(err),
-            Self::Root | Self::NotBuilt(_) | Self::Failed(_) => None,
+            Self::Root | Self::NotBuilt(_) | Self::Failed(_) | Self::Options(_) => None,
         }
     }
 }
@@ -131,6 +138,12 @@ pub fn run(options: &Options) -> Result<(), StressError> {
         "tier {}: {} databases x {} tables, {} pairs of {} s after {} s of warm-up",
         options.tier, tier.databases, tier.tables, tier.pairs, tier.pair_length_s, tier.warm_up_s
     );
+    if options.saturation_only && !tier.saturation {
+        return Err(StressError::Options(format!(
+            "--saturation-only: tier {} has no run at saturation",
+            options.tier
+        )));
+    }
     let full = !options.setup_only && options.load_only.is_none() && options.checks.is_empty();
     // Checked before the environment is built, so that a fault that cannot
     // run stops the run at once.
@@ -191,9 +204,16 @@ fn full_run(
 ) -> Result<(), StressError> {
     let at = OffsetDateTime::now_utc();
     let runs = options.data_dir.join("stress");
-    let (windows, noise, noisy) = compare::repeat(options.tier, |attempt| {
-        let windows = comparison(&mut env, tier, seed, &runs.join(format!("run-{attempt}")))?;
-        let noise = aa_noise(&windows)?;
+    let steps = compare::order(tier, options.saturation_only);
+    let ((windows, cpu_error_s), noise, noisy) = compare::repeat(options.tier, |attempt| {
+        let windows = comparison(
+            &mut env,
+            tier,
+            &steps,
+            seed,
+            &runs.join(format!("run-{attempt}")),
+        )?;
+        let noise = aa_noise(&windows.0)?;
         println!(
             "attempt {attempt}: noise {:.3} % TPS, {:.3} % p99 latency, {}",
             noise.tps_percent,
@@ -206,6 +226,7 @@ fn full_run(
         );
         Ok::<_, StressError>((windows, noise))
     })?;
+    println!("cpu calibration error: {cpu_error_s:.4} s");
     // Over every window with pg_argus of the run, warm-ups included.
     let delivery = env.receiver().stats();
     let postgresql_version = env
@@ -216,12 +237,14 @@ fn full_run(
     let fault_results = inject(&mut env, tier, faults)?;
     env.stop().map_err(StressError::Env)?;
 
-    let pairs = pairs(&windows);
+    let mut pairs = pairs(&windows);
+    for pair in &mut pairs {
+        pair.with.cpu_error_s = Some(cpu_error_s);
+    }
     let verdicts = compare::verdicts(&compare::Inputs {
         tier: options.tier,
         pairs: &pairs,
         noise: &noise,
-        saturated: false,
         delivery,
         query_timeout_s: compare::DEFAULT_QUERY_TIMEOUT_S,
     });
@@ -301,40 +324,63 @@ fn outcome_name(outcome: Outcome) -> &'static str {
     }
 }
 
-/// The windows of one attempt of the comparison of `tier`, in the order of
-/// `compare::order`, with their files under `dir`.
+/// The windows of one attempt of the comparison of `tier`, `steps` in
+/// order, with their files under `dir`, and the error of the CPU figures
+/// from the calibration window.
 fn comparison(
     env: &mut Environment,
     tier: &Tier,
+    steps: &[Step],
     seed: u64,
     dir: &Path,
-) -> Result<Vec<(Step, Figures)>, StressError> {
+) -> Result<(Vec<(Step, Figures)>, f64), StressError> {
     let mut windows = Vec::new();
-    for (index, step) in compare::order(tier).into_iter().enumerate() {
+    let mut cpu_error_s = None;
+    for (index, step) in steps.iter().copied().enumerate() {
         let label = match step.window {
             Window::AaFirst => "aa-1".to_owned(),
             Window::AaSecond => "aa-2".to_owned(),
+            Window::Calibration => "calibration".to_owned(),
             Window::Pair(pair) => format!("pair-{pair}-{}", arm_name(step.arm)),
         };
-        if let Some(warm_up) = step.warm_up_s {
+        if step.start {
             if env.arm().is_some() {
                 env.stop().map_err(StressError::Env)?;
             }
             env.start(step.arm).map_err(StressError::Env)?;
-            println!("start {} pg_argus, warm-up {warm_up} s", arm_name(step.arm));
-            if warm_up > 0 {
-                load_phase(
-                    env,
-                    tier,
-                    seed,
-                    &dir.join(format!("{index}-warm-up")),
-                    warm_up,
-                )?;
-            }
+            println!("start {} pg_argus", arm_name(step.arm));
         }
-        let figures = window(env, tier, seed, &dir.join(format!("{index}-{label}")), step)?;
+        if let Some(warm_up) = step.warm_up_s.filter(|s| *s > 0) {
+            println!("warm-up {warm_up} s {}", load_name(step.load));
+            load_phase(
+                env,
+                tier,
+                seed,
+                &dir.join(format!("{index}-warm-up")),
+                warm_up,
+                rate(tier, step.load),
+            )?;
+        }
+        let run_dir = dir.join(format!("{index}-{label}"));
+        if step.window == Window::Calibration {
+            let calibration = measure::calibrate(env.server(), step.seconds, &run_dir)
+                .map_err(StressError::Measure)?;
+            println!(
+                "calibration: idle {} s, {} pg_argus processes reaped: schedstat {:.4} s, postmaster cutime+cstime {} ticks = {:.4} s, error {:.4} s",
+                step.seconds,
+                calibration.reaped,
+                calibration.polled_s,
+                calibration.ticks,
+                calibration.reference_s,
+                calibration.error_s
+            );
+            cpu_error_s = Some(calibration.error_s);
+            continue;
+        }
+        let figures = window(env, tier, seed, &run_dir, step)?;
         println!(
-            "{label}: {} s, {} TPS, p99 latency {}, {} failed; pg_argus CPU {}, launcher {} B, collector {} B, run p99 {}, start delay p99 {}, skipped ticks {}, snapshot send {}, longest query {}, XIDs {}",
+            "{label} {}: {} s, {} TPS, p99 latency {}, {} failed; pg_argus CPU {}, launcher {} B, collector {} B, run p99 {}, start delay p99 {}, skipped ticks {}, snapshot send {}, longest query {}, XIDs {}",
+            load_name(step.load),
             step.seconds,
             show(figures.tps),
             show(figures.p99_latency_s),
@@ -351,7 +397,27 @@ fn comparison(
         );
         windows.push((step, figures));
     }
-    Ok(windows)
+    let cpu_error_s = cpu_error_s.ok_or_else(|| {
+        StressError::Measure(MeasureError(
+            "the comparison has no calibration window".to_owned(),
+        ))
+    })?;
+    Ok((windows, cpu_error_s))
+}
+
+/// The `-R` of `load` for `tier`: its rate, or none at saturation.
+fn rate(tier: &Tier, load: Load) -> Option<u32> {
+    match load {
+        Load::Rate => Some(tier.rate_tps),
+        Load::Saturation => None,
+    }
+}
+
+fn load_name(load: Load) -> &'static str {
+    match load {
+        Load::Rate => "at the rate limit",
+        Load::Saturation => "at saturation",
+    }
 }
 
 fn show<T: fmt::Display>(value: Option<T>) -> String {
@@ -376,19 +442,11 @@ fn window(
     dir: &Path,
     step: Step,
 ) -> Result<Figures, StressError> {
-    let measure_err = |err: String| StressError::Measure(MeasureError(err));
     let server = env.server();
-    let data = server.data_dir();
-    let base = std::fs::canonicalize(data)
-        .map_err(|err| measure_err(format!("{}: {err}", data.display())))?
-        .join("base");
     let probes = Probes {
-        cpu: Some(cpu::Options {
-            pm: server.pid().map_err(measure_err)?,
-            selector: Selector::PgArgus,
-            base: Some(base),
-            full_scan: false,
-        }),
+        cpu: Some(
+            measure::cpu_options(server, Selector::PgArgus, false).map_err(StressError::Measure)?,
+        ),
         memory: Some(Selector::PgArgus),
         longest: true,
         xids: true,
@@ -398,8 +456,15 @@ fn window(
         env.reset_self_metrics();
     }
     let (load, measured) = measure::during(server, dir, &probes, || {
-        load_phase(env, tier, seed, &dir.join("load"), step.seconds)
-            .map_err(|err| MeasureError(err.to_string()))
+        load_phase(
+            env,
+            tier,
+            seed,
+            &dir.join("load"),
+            step.seconds,
+            rate(tier, step.load),
+        )
+        .map_err(|err| MeasureError(err.to_string()))
     })
     .map_err(StressError::Measure)?;
     let mut figures = Figures {
@@ -410,6 +475,12 @@ fn window(
     };
     measured.apply(&mut figures, Some(&load));
     if with {
+        // The runs of the window's last interval come with the next export.
+        if !env.wait_for_next_export() {
+            println!(
+                "no export within 2 export intervals after the window: its self-metrics miss the last runs"
+            );
+        }
         let (own, _) = env.self_metrics("");
         figures.collector_run_p99_s = own.run_p99_s;
         figures.skipped_ticks = (own.exports > 0).then_some(own.skips);
@@ -481,6 +552,7 @@ fn pairs(windows: &[(Step, Figures)]) -> Vec<Pair> {
                 };
                 pairs.push(Pair {
                     first,
+                    load: step.load,
                     without: without.clone(),
                     with: with.clone(),
                 });
@@ -550,14 +622,16 @@ fn commit(root: &Path) -> String {
         .unwrap_or_else(|| "unknown".to_owned())
 }
 
-/// Runs the load of `tier` at its rate for `seconds` in the arm that `env`
-/// runs, seeded from `seed`, with its logs in `run_dir`, which is created.
+/// Runs the load of `tier` at `rate_tps`, or at saturation when none, for
+/// `seconds` in the arm that `env` runs, seeded from `seed`, with its logs
+/// in `run_dir`, which is created.
 pub fn load_phase(
     env: &Environment,
     tier: &Tier,
     seed: u64,
     run_dir: &Path,
     seconds: u32,
+    rate_tps: Option<u32>,
 ) -> Result<LoadResult, StressError> {
     let hot_count = usize::try_from(tier.hot_databases).unwrap_or(usize::MAX);
     let hot = env.databases().get(..hot_count).ok_or_else(|| {
@@ -567,13 +641,7 @@ pub fn load_phase(
             env.databases().len()
         )))
     })?;
-    let processes = load::split(
-        hot,
-        tier.clients,
-        tier.reconnecting_share,
-        Some(tier.rate_tps),
-        seed,
-    );
+    let processes = load::split(hot, tier.clients, tier.reconnecting_share, rate_tps, seed);
     std::fs::create_dir_all(run_dir)
         .map_err(|err| StressError::Load(LoadError::Io(run_dir.to_owned(), err)))?;
     for process in &processes {
@@ -605,7 +673,14 @@ fn load_only(
     }
     let arm_name = arm_name(arm);
     let run_dir = data_dir.join("stress").join(format!("load-{arm_name}"));
-    let result = load_phase(&env, tier, seed, &run_dir, tier.pair_length_s)?;
+    let result = load_phase(
+        &env,
+        tier,
+        seed,
+        &run_dir,
+        tier.pair_length_s,
+        Some(tier.rate_tps),
+    )?;
     env.stop().map_err(StressError::Env)?;
     let floor = load::RATE_TOLERANCE * f64::from(tier.rate_tps);
     println!(
