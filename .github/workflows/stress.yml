@@ -348,8 +348,7 @@ jobs:
           path: ${{ runner.temp }}/stress-artifact
           retention-days: 14
           if-no-files-found: warn
-      # The verdict lines of the harness, the seed, and the wall time. The 15
-      # minutes of the pull-request suite are reported here, not enforced.
+      # The verdict lines of the harness, the seed, and the wall time.
       - name: Write the summary
         if: always()
         env:

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum TierName {
-    /// A development machine and the pull-request suite.
+    /// A development machine and the XS suite.
     Xs,
     /// Default queries over 10 databases.
     S,

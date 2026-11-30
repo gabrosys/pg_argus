@@ -31,7 +31,7 @@ enum Command {
         /// Seed of pgbench and of the faults drawn; random and printed when absent.
         #[arg(long)]
         seed: Option<u64>,
-        /// Faults to inject: none, pr (those marked for pull requests), all, or NAME,...
+        /// Faults to inject: none, pr (two drawn among those marked for the XS suite), all, or NAME,...
         #[arg(long, default_value = "none")]
         faults: FaultSelection,
         /// Build the environment, check that pg_argus exports, report and stop the server.

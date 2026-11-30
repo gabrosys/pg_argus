@@ -1,4 +1,4 @@
-# Tier XS (design section 13.3): a development machine and the pull-request suite.
+# Tier XS (design section 13.3): a development machine and the XS suite.
 databases = 2
 tables = 10
 queries = "cnpg_default"

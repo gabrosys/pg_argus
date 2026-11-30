@@ -1,4 +1,4 @@
-//! The faults of design section 13.5 marked for pull requests whose phase
+//! The faults of design section 13.5 marked for the XS suite whose phase
 //! is built (phase 2), one module per row, and the checks that every fault
 //! shares.
 //!
@@ -11,7 +11,7 @@
 //! application load for the length of a fault window with the run's seed.
 //! Each fault is then injected for [`INJECT`] under the same load and seed
 //! and followed by [`RECOVER`] of recovery under the load, as the
-//! pull-request suite asks.
+//! XS suite asks.
 //!
 //! # Checks
 //!
@@ -70,13 +70,13 @@ use otlp_receiver::Series;
 
 use crate::load::{LoadResult, RATE_TOLERANCE};
 
-/// How long a fault is injected in the pull-request suite (section 13.5).
+/// How long a fault is injected in the XS suite (section 13.5).
 pub const INJECT: Duration = Duration::from_secs(60);
 
-/// How long the recovery after a fault lasts in the pull-request suite.
+/// How long the recovery after a fault lasts in the XS suite.
 pub const RECOVER: Duration = Duration::from_secs(120);
 
-/// The faults that the pull-request draw picks.
+/// The faults that the XS draw picks.
 pub const DRAWN: usize = 2;
 
 /// `pg_argus.plan_interval` by default (design section 5).
@@ -180,9 +180,9 @@ impl Name {
         }
     }
 
-    /// Whether section 13.5 marks the fault for pull requests. Every fault
+    /// Whether section 13.5 marks the fault for the XS suite. Every fault
     /// here is of phase 2 and marked.
-    pub fn pull_request(self) -> bool {
+    pub fn xs_suite(self) -> bool {
         true
     }
 
@@ -244,10 +244,10 @@ fn injectable(in_container: bool) -> impl Iterator<Item = Name> {
         .filter(move |name| in_container || !name.needs_container())
 }
 
-/// The [`DRAWN`] faults of the pull-request suite, from `seed`.
+/// The [`DRAWN`] faults of the XS suite, from `seed`.
 pub fn draw(seed: u64, in_container: bool) -> Vec<Name> {
     let mut pool: Vec<Name> = injectable(in_container)
-        .filter(|name| name.pull_request())
+        .filter(|name| name.xs_suite())
         .collect();
     fastrand::Rng::with_seed(seed).shuffle(&mut pool);
     pool.truncate(DRAWN);
