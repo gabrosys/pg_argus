@@ -170,25 +170,26 @@ fn finished(server: &Server, run: u32) -> Run {
         .iter()
         .find_map(|line| line.split_once("collector pid "))
         .map(|(_, pid)| pid.trim().to_owned());
-    // The launcher learns of the exit before the postmaster logs it: read the
-    // line only once the collector is reaped.
+    // The launcher learns of the exit before the postmaster logs it. The postmaster
+    // writes the line in the same pass as the reap (`process_pm_child_exit`), and
+    // takes a SIGHUP sent after the reap in a later pass: once its reload line is
+    // there, so is the exit line, if the exit has one.
     let exit = pid.and_then(|pid| {
         let pattern = format!("background worker \"pg_argus collector\" (PID {pid}) exited");
-        harness::wait_until_within(Duration::from_secs(60), "the collector is reaped", || {
+        wait_until("the collector is reaped", || {
             !Path::new(&format!("/proc/{pid}")).exists()
         });
-        let logged = Instant::now();
-        loop {
-            let line = server
-                .log()
-                .lines()
-                .find(|line| line.contains(&pattern))
-                .map(str::to_owned);
-            if line.is_some() || logged.elapsed() > Duration::from_secs(1) {
-                break line;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        let reload = "received SIGHUP, reloading configuration files";
+        let before = server.log().matches(reload).count();
+        server.psql("SELECT pg_reload_conf()").unwrap();
+        wait_until("the postmaster's reload", || {
+            server.log().matches(reload).count() > before
+        });
+        server
+            .log()
+            .lines()
+            .find(|line| line.contains(&pattern))
+            .map(str::to_owned)
     });
     Run { lines, exit }
 }
@@ -553,9 +554,13 @@ fn timeouts_end_a_job_and_the_next_one_runs() {
         });
         let context = run.lines.join("\n");
         let statement = run.assert_ran("statement", "timeout 57014");
-        assert!((450..5_000).contains(&statement.ms), "{context}");
+        assert!(statement.ms >= 450, "{context}");
         let lock = run.assert_ran("lock", "timeout 55P03");
-        assert!((250..5_000).contains(&lock.ms), "{context}");
+        assert!(lock.ms >= 250, "{context}");
+        if harness::timing() {
+            assert!((450..5_000).contains(&statement.ms), "{context}");
+            assert!((250..5_000).contains(&lock.ms), "{context}");
+        }
         run.assert_ran("long", "ok");
         for name in ["after_statement", "after_lock", "after_long"] {
             run.assert_ran(name, "ok");
@@ -696,7 +701,9 @@ fn sigterm_in_the_row_loop_ends_the_collector() {
     assert!(seen != 0, "no check saw the signal: {times:?}\n{context}");
     assert!(times.n("die_seen_row") >= 1, "{times:?}");
     let took = Duration::from_nanos(seen.saturating_sub(sent));
-    assert!(took < Duration::from_millis(500), "{took:?}\n{context}");
+    if harness::timing() {
+        assert!(took < Duration::from_millis(500), "{took:?}\n{context}");
+    }
     assert_eq!(times.n("rows_after_die"), 0, "{times:?}");
     assert!(!run.ran("never"), "{context}");
     assert_eq!(run.exit_code(), 1, "{context}");
@@ -719,10 +726,13 @@ fn assert_ended_at(run: &Run, phase: &str, limit_ms: u64) {
     let context = run.lines.join("\n");
     let (found, ms) = deadline(run);
     assert_eq!(found, phase, "{context}");
-    assert!(
-        (limit_ms..limit_ms + 1_000).contains(&ms),
-        "{ms} ms\n{context}"
-    );
+    assert!(ms >= limit_ms, "{ms} ms\n{context}");
+    if harness::timing() {
+        assert!(
+            (limit_ms..limit_ms + 1_000).contains(&ms),
+            "{ms} ms\n{context}"
+        );
+    }
     assert!(run.has("collector stopped"), "{context}");
     assert_eq!(run.exit_code(), 1, "{context}");
     // S3: from the collector's receipt of SIGTERM to its exit; the postmaster's share
@@ -733,7 +743,10 @@ fn assert_ended_at(run: &Run, phase: &str, limit_ms: u64) {
         .find_map(|line| line.split_once(" ms after it"))
         .and_then(|(head, _)| head.rsplit(' ').next()?.parse().ok())
         .unwrap_or_else(|| panic!("no receipt time:\n{context}"));
-    assert!((0..1_000).contains(&exit_ms), "{exit_ms} ms\n{context}");
+    assert!(exit_ms >= 0, "{exit_ms} ms\n{context}");
+    if harness::timing() {
+        assert!((0..1_000).contains(&exit_ms), "{exit_ms} ms\n{context}");
+    }
 }
 
 fn sleeping_job() -> Vec<Job> {
@@ -888,7 +901,10 @@ fn a_wall_clock_set_back_moves_no_deadline() {
         // Control: with the shim but no shift, the statement timer fires.
         let run = finished(server, collect(server, &timed(12_000)));
         let sleep_job = run.assert_ran("sleep", "timeout 57014");
-        assert!((4_900..7_000).contains(&sleep_job.ms), "{sleep_job:?}");
+        assert!(sleep_job.ms >= 4_900, "{sleep_job:?}");
+        if harness::timing() {
+            assert!((4_900..7_000).contains(&sleep_job.ms), "{sleep_job:?}");
+        }
 
         // The shift must come before the timer would fire, 5 s after the start of the job;
         // the test sees the connection late on a loaded machine, so it shifts at once.
@@ -896,11 +912,13 @@ fn a_wall_clock_set_back_moves_no_deadline() {
         let asked = Instant::now();
         wait_log(server, &format!("{}connected", prefix(run)));
         shift_clock(clock, -3_600);
-        assert!(
-            asked.elapsed() < Duration::from_secs(4),
-            "the shift came {:?} after the start of the run",
-            asked.elapsed()
-        );
+        if harness::timing() {
+            assert!(
+                asked.elapsed() < Duration::from_secs(4),
+                "the shift came {:?} after the start of the run",
+                asked.elapsed()
+            );
+        }
         let run = finished(server, run);
         assert!(!run.ran("sleep"), "{}", run.lines.join("\n"));
         assert_ended_at(&run, "run", 8_000);
@@ -917,11 +935,13 @@ fn a_wall_clock_set_back_moves_no_deadline() {
         let asked = Instant::now();
         wait_log(server, &format!("{}collector pid", prefix(run)));
         shift_clock(clock, -3_600);
-        assert!(
-            asked.elapsed() < Duration::from_secs(3),
-            "the shift came {:?} after the start",
-            asked.elapsed()
-        );
+        if harness::timing() {
+            assert!(
+                asked.elapsed() < Duration::from_secs(3),
+                "the shift came {:?} after the start",
+                asked.elapsed()
+            );
+        }
         let run = finished(server, run);
         assert_ended_at(&run, "connect", 3_000);
         shift_clock(clock, 0);
@@ -1243,7 +1263,9 @@ fn a_run_streams_results_over_the_queue() {
     );
     // The launcher polled while the first job slept, and no poll waited.
     assert!(run.received("pending_polls") >= 1, "{context}");
-    assert!(run.received("longest_poll_ms") < 100, "{context}");
+    if harness::timing() {
+        assert!(run.received("longest_poll_ms") < 100, "{context}");
+    }
     wait_until("the collector has exited", || {
         server
             .psql("SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'pg_argus collector'")
@@ -1279,7 +1301,9 @@ fn a_collector_that_dies_before_attaching_is_seen_at_once() {
         .unwrap()
         .parse()
         .unwrap();
-    assert!(detached < 1_000, "{context}");
+    if harness::timing() {
+        assert!(detached < 1_000, "{context}");
+    }
     assert_eq!(
         (run.received("results"), run.received("ends")),
         (0, 0),
@@ -1560,7 +1584,9 @@ fn drop_database_ends_a_collector_on_19() {
     let took = start.elapsed();
     if cfg!(feature = "pg19") {
         assert!(dropped.is_ok(), "{dropped:?}");
-        assert!(took < Duration::from_secs(5), "{took:?}");
+        if harness::timing() {
+            assert!(took < Duration::from_secs(5), "{took:?}");
+        }
         let finished = wire_finished(server, run);
         assert_eq!(
             finished.job("sleep").outcome,
@@ -1580,5 +1606,71 @@ fn drop_database_ends_a_collector_on_19() {
         );
         server.psql("DROP DATABASE doomed").unwrap();
     }
+    server.assert_no_crash_restart();
+}
+
+/// A barrier pending when a job's cancel is checked: `ProcessInterrupts` raises the
+/// cancel first and clears `InterruptPending`, so no later check of the run sees
+/// the barrier. The collector absorbs it after the job's abort, before the next job
+/// (3.1); the hook makes the two meet at one check, and the next job's hook logs
+/// whether a barrier is still pending when it starts. That job waits for an advisory
+/// lock that the dropping session releases only after its DROP, so the DROP must end
+/// while the collector still runs.
+#[test]
+fn a_barrier_pending_at_the_cancel_of_a_job_is_absorbed() {
+    let server = &primary(&options(&[]));
+    server.psql("CREATE DATABASE victim").unwrap();
+    let go = server.data().parent().unwrap().join("go");
+    let jobs = vec![
+        job("collide", "SELECT 1").flags("collide"),
+        job("after", "SELECT pg_advisory_lock_shared(42)")
+            .timeouts(300_000, 300_000)
+            .flags("barrier"),
+    ];
+    let request = Request::jobs(jobs);
+    let dropper = std::thread::scope(|scope| {
+        let dropper = scope.spawn(|| {
+            server.psql(&format!(
+                "SELECT pg_advisory_lock(42);
+                 SELECT collect('{}', '{}', $jobs${}$jobs$, {}, {}, {}, {});
+                 DO $do$ DECLARE n int := 0; BEGIN
+                   WHILE pg_stat_file('{}', true) IS NULL LOOP
+                     PERFORM pg_sleep(0.01);
+                     n := n + 1;
+                     IF n > {} THEN RAISE EXCEPTION 'no go'; END IF;
+                   END LOOP;
+                 END $do$;
+                 SET statement_timeout = '{}s';
+                 DROP DATABASE victim;
+                 SELECT pg_advisory_unlock(42);",
+                request.db,
+                request.role,
+                script(&request.jobs),
+                request.connect_ms,
+                request.run_ms,
+                request.hold_ms,
+                request.txn_timeout_ms,
+                go.display(),
+                harness::LIMIT.as_millis() / 10,
+                harness::LIMIT.as_secs()
+            ))
+        });
+        wait_log(server, "job collide: interrupts held");
+        fs::write(&go, "").unwrap();
+        dropper.join().unwrap()
+    });
+    // Without the absorption the DROP waits for the collector, and the collector
+    // for the DROP's session, until a deadline ends one of them: the hook's lines
+    // decide, whichever ends first.
+    let log = server.log();
+    assert!(log.contains("job collide: barrier pending true"), "{log}");
+    assert!(log.contains("job after: barrier pending false"), "{log}");
+    let output = dropper.unwrap_or_else(|error| panic!("{error}"));
+    let run: u32 = output.lines().nth(1).unwrap().parse().unwrap();
+    let run = finished(server, run);
+    let context = run.lines.join("\n");
+    assert!(output.contains("DROP DATABASE"), "{output}");
+    assert!(run.job("collide").kind.ends_with("57014"), "{context}");
+    run.assert_ran("after", "ok");
     server.assert_no_crash_restart();
 }

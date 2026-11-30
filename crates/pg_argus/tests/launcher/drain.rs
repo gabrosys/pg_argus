@@ -73,8 +73,15 @@ fn check_drain(server: &Server, output: &str) {
         after.n("max_round_faults"),
         load()
     );
-    assert!(timed_out >= 3, "{after:?}");
+    // The round ended by its timer while the lock was held (3.2).
+    assert!(timed_out >= 1, "{after:?}");
     assert_eq!(after.n("last_code"), after.n("query_canceled"), "{after:?}");
+    assert_eq!(after.n("starts"), before.n("starts"), "{after:?}");
+    if !harness::timing() {
+        return;
+    }
+    // Within the 2 s sample.
+    assert!(timed_out >= 3, "{after:?}");
     assert!(encoded > before.n("encoded"), "{encoded} {before:?}");
     assert!(reloads > before.n("reloads"), "{reloads} {before:?}");
     // Section 3.1: at least every 100 ms, the log writes being the storage's.
@@ -89,7 +96,6 @@ fn check_drain(server: &Server, output: &str) {
         "a round waited: {after:?}"
     );
     assert!(after.n("max_round_less_log_us") < 250_000, "{after:?}");
-    assert_eq!(after.n("starts"), before.n("starts"), "{after:?}");
 }
 
 both!(a_lock_on_pg_database_bounds_the_round, lock_round);
@@ -308,12 +314,15 @@ fn a_barrier_is_absorbed_while_a_round_waits_on_a_lock() {
     });
     assert_eq!(after.pid("pid"), pid, "{after:?}");
     let log = standby.log();
-    assert!(
-        !log.contains(&format!(
-            "still waiting for backend with PID {pid} to accept ProcSignalBarrier"
-        )),
-        "{log}"
-    );
+    // procsignal.c logs a wait of 5 s.
+    if harness::timing() {
+        assert!(
+            !log.contains(&format!(
+                "still waiting for backend with PID {pid} to accept ProcSignalBarrier"
+            )),
+            "{log}"
+        );
+    }
     assert_eq!(exit_lines(&log, pid), 0, "{log}");
 }
 

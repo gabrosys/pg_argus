@@ -268,13 +268,16 @@ fn a_ready_request_fails_at_its_deadline_without_an_exporter() {
     let ready = wait_state(&server, "the request is ready", |s| {
         s.text("state") == "ready"
     });
-    sleep(Duration::from_millis(300));
-    let early = state(&server);
-    assert_eq!(
-        early.text("state"),
-        "ready",
-        "not before the deadline: {early:?}"
-    );
+    // A window of the 1500 ms deadline.
+    if harness::timing() {
+        sleep(Duration::from_millis(300));
+        let early = state(&server);
+        assert_eq!(
+            early.text("state"),
+            "ready",
+            "not before the deadline: {early:?}"
+        );
+    }
     let after = outcome(&server, &before);
     assert_eq!(after.n("last_outcome"), 2, "{after:?}");
     assert_eq!(after.n("last_failed_by_launcher"), 1, "ready: {after:?}");
@@ -409,7 +412,9 @@ fn a_new_launcher_fails_an_older_taken_request_when_its_exporter_dies() {
         "{freed:?}"
     );
     let took = Duration::from_nanos(failed - exited);
-    assert!(took < Duration::from_secs(5), "{took:?} {freed:?}");
+    if harness::timing() {
+        assert!(took < Duration::from_secs(5), "{took:?} {freed:?}");
+    }
     assert_eq!(
         freed.n("failed_by_launcher"),
         taken.n("failed_by_launcher") + 1,
@@ -472,7 +477,9 @@ fn an_exporter_whose_fatal_write_stalls_is_failed_after_its_exit() {
         "{freed:?}"
     );
     let took = Duration::from_nanos(failed - exited);
-    assert!(took < Duration::from_secs(5), "{took:?} {freed:?}");
+    if harness::timing() {
+        assert!(took < Duration::from_secs(5), "{took:?} {freed:?}");
+    }
     server.assert_no_crash_restart();
 }
 

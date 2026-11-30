@@ -118,6 +118,9 @@ pub(crate) fn run_job(job: &JobSpec<'_>, sink: &mut dyn RowSink) -> JobResult {
     // SAFETY: `context` is the caller's context, which outlives the job: a
     // job's own contexts are those of its transaction.
     unsafe { pg_sys::MemoryContextSwitchTo(context) };
+    // A cancel or timeout that ended the job may have left a barrier that no
+    // later check of the run would see.
+    crate::signals::absorb_barrier();
     release_advisory_locks();
     // SAFETY: outside a transaction; a null command is allowed for the idle
     // state.

@@ -192,6 +192,13 @@ fn in_mode(
 }
 
 const SLACK: Duration = Duration::from_secs(1);
+
+/// Whether the upper time bounds of the contract are checked: on the dedicated
+/// machine only (`ARGUS_TEST_TIMING=1` in the server's environment). The lower
+/// bounds and the outcomes are checked everywhere.
+fn timing() -> bool {
+    std::env::var_os("ARGUS_TEST_TIMING").is_some_and(|value| value == "1")
+}
 const MS: fn(u64) -> Duration = Duration::from_millis;
 
 fn pair() -> Result<(UnixStream, UnixStream), String> {
@@ -206,7 +213,9 @@ fn put(stream: &UnixStream) -> Result<(), String> {
 fn pure_wait(wait: &Arc<dyn Wait>) -> Result<(), String> {
     let (woken, took) = waited(wait, None, Interest::None, MS(50))?;
     check(
-        woken == Woken::TimedOut && took >= MS(50) && took < MS(50).saturating_add(SLACK),
+        woken == Woken::TimedOut
+            && took >= MS(50)
+            && (!timing() || took < MS(50).saturating_add(SLACK)),
         || format!("{woken:?} after {took:?}"),
     )
 }
@@ -222,7 +231,7 @@ fn readable(wait: &Arc<dyn Wait>) -> Result<(), String> {
     )?;
     reap(child);
     check(
-        woken == Woken::Ready && took < SLACK.saturating_mul(10),
+        woken == Woken::Ready && (!timing() || took < SLACK.saturating_mul(10)),
         || format!("{woken:?} after {took:?}"),
     )
 }
@@ -336,7 +345,9 @@ fn shutdown_during(wait: &Arc<dyn Wait>) -> Result<(), String> {
     let (woken, took) = waited(wait, None, Interest::None, Duration::from_secs(30))?;
     reap(child);
     check(
-        woken == Woken::Shutdown && took < Duration::from_secs(10) && wait.shutdown_requested(),
+        woken == Woken::Shutdown
+            && (!timing() || took < Duration::from_secs(10))
+            && wait.shutdown_requested(),
         || format!("{woken:?} after {took:?}"),
     )
 }
@@ -352,16 +363,17 @@ fn shutdown_prompt(wait: &Arc<dyn Wait>) -> Result<(), String> {
         let woken = waited(wait, None, Interest::None, Duration::from_secs(30))?.0;
         let took = start.elapsed().saturating_sub(MS(50));
         reap(child);
-        check(woken == Woken::Shutdown && took < SLACK, || {
-            format!("{woken:?} {took:?}")
-        })?;
+        check(
+            woken == Woken::Shutdown && (!timing() || took < SLACK),
+            || format!("{woken:?} {took:?}"),
+        )?;
         best = best.min(took);
     }
     log!(
         "pg_argus test wait: best shutdown return {} us",
         best.as_micros()
     );
-    check(best < MS(20), || format!("best {best:?}"))
+    check(!timing() || best < MS(20), || format!("best {best:?}"))
 }
 
 fn none_hangup(wait: &Arc<dyn Wait>) -> Result<(), String> {

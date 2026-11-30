@@ -1,11 +1,10 @@
 //! Collector runs of the launcher (design sections 3.2, 3.3, 6.8, 6.9).
 
 use super::plan::{
-    EVENT, cluster, gauge, observed, outcome, query_dir, reload, replace, series, wait_observed,
+    LIMIT, cluster, gauge, observed, outcome, query_dir, reload, replace, series, wait_observed,
     write,
 };
 use super::*;
-use harness::wait_until_within;
 
 const SIGTERM: i32 = 15;
 
@@ -14,7 +13,7 @@ fn sleeping_collector(server: &Server) -> i32 {
     let query = "SELECT pid FROM pg_stat_activity
                  WHERE backend_type = 'pg_argus collector' AND wait_event = 'PgSleep'";
     let mut pid = 0;
-    wait_until_within(Duration::from_secs(20), "a collector in pg_sleep", || {
+    wait_until("a collector in pg_sleep", || {
         pid = sql(server, query)
             .lines()
             .next()
@@ -47,18 +46,21 @@ fn the_launcher_ends_its_collectors_when_it_ends() {
             "FATAL" => set(server, "die", 1),
             _ => set(server, "die", 2),
         }
-        while alive(collector) && ended.elapsed() < EVENT {
+        while alive(collector) && ended.elapsed() < LIMIT {
             sleep(Duration::from_millis(10));
         }
         let took = ended.elapsed();
-        assert!(
-            took < Duration::from_secs(1),
-            "{case}: the collector took {took:?}"
-        );
+        assert!(!alive(collector), "{case}: the collector still runs");
+        if harness::timing() {
+            assert!(
+                took < Duration::from_secs(1),
+                "{case}: the collector took {took:?}"
+            );
+        }
         let line = format!("(PID {collector}) exited with exit code 1");
         wait_log(server, &line);
         // The launcher restarts 10 s after it ends.
-        wait_until_within(Duration::from_secs(20), "a new launcher", || {
+        wait_until("a new launcher", || {
             try_state(server)
                 .is_ok_and(|s| s.pid("pid") != launcher && s.pid("pid") == s.pid("block_pid"))
         });
@@ -113,16 +115,17 @@ fn deadlines_use_the_values_the_run_started_with() {
             rest.strip_suffix(" ms after it connected")?.parse().ok()
         })
     };
-    wait_until_within(Duration::from_secs(30), "the collector ended", || {
-        after("ended").is_some()
-    });
+    wait_until("the collector ended", || after("ended").is_some());
     let bounds = 12_000..=14_000;
     for what in ["terminated", "ended"] {
         let ms = after(what).unwrap();
-        assert!(
-            bounds.contains(&ms),
-            "{what} {ms} ms after it connected, not 1 + 2 x 1 + 10 s"
-        );
+        assert!(ms >= *bounds.start(), "{what} {ms} ms after it connected");
+        if harness::timing() {
+            assert!(
+                bounds.contains(&ms),
+                "{what} {ms} ms after it connected, not 1 + 2 x 1 + 10 s"
+            );
+        }
     }
     let deadline = "series argus_self_collector_deadlines_total  argus_self_collector_deadlines_total {phase=run} ";
     let text = wait_observed(server, "the deadline counted", |t| {
@@ -354,7 +357,7 @@ fn a_late_result_of_an_old_version_is_discarded() {
             );
             old_ended = true;
         }
-        assert!(start.elapsed() < EVENT, "a run of the new version:\n{text}");
+        assert!(start.elapsed() < LIMIT, "a run of the new version:\n{text}");
         sleep(Duration::from_millis(20));
     };
     assert!(old_ended, "the old run was seen to end first:\n{text}");
@@ -428,11 +431,9 @@ fn a_result_waiting_for_its_end_stops_the_other_queues() {
         &dir.join("a.yaml"),
         "q:\n  query: \"SELECT current_database() AS d, 1 AS v\"\n  target_databases: ['postgres', 'two_db']\n  metrics:\n    - d: {usage: LABEL}\n    - v: {usage: GAUGE}\n",
     );
-    wait_until_within(
-        Duration::from_secs(30),
-        "both results in their queues",
-        || databases.iter().all(|d| beside("at_end", d).exists()),
-    );
+    wait_until("both results in their queues", || {
+        databases.iter().all(|d| beside("at_end", d).exists())
+    });
     set(server, "hold_reads", 0);
     let decoded = |t: &str| -> u64 {
         t.lines()

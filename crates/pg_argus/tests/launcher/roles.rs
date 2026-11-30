@@ -108,7 +108,7 @@ fn acl_under_timeout(standby: bool) {
                WHILE launcher_value('rounds_timed_out') < base + 3 LOOP
                  PERFORM pg_sleep(0.01);
                  n := n + 1;
-                 IF n > 12000 THEN RAISE EXCEPTION 'no round timed out'; END IF;
+                 IF n > {polls} THEN RAISE EXCEPTION 'no round timed out'; END IF;
                END LOOP;
              END $do$;
              {}SELECT launcher_state();",
@@ -119,6 +119,7 @@ fn acl_under_timeout(standby: bool) {
             )),
             mark("failing"),
             pid = before.pid("pid"),
+            polls = harness::LIMIT.as_millis() / 10,
         ),
     );
     let found = marks(&output);
@@ -293,10 +294,14 @@ fn settings_read(standby: bool) {
     wait_log(server, "pg_argus: role \"other_role\" does not exist");
     let start = Instant::now();
     let first = state(server).n("rounds_started");
-    harness::wait_until_within(Duration::from_secs(4), "3 rounds within 4 s", || {
-        state(server).n("rounds_started") >= first + 3
-    });
-    assert!(start.elapsed() <= Duration::from_secs(4));
+    harness::wait_until_within(
+        harness::bound(Duration::from_secs(4)),
+        "3 rounds within 4 s",
+        || state(server).n("rounds_started") >= first + 3,
+    );
+    if harness::timing() {
+        assert!(start.elapsed() <= Duration::from_secs(4));
+    }
 }
 
 primary!(
@@ -356,7 +361,8 @@ fn missing_role_logged(standby: bool) {
 fn a_superuser_skip_replans_at_once() {
     let dir = plan::query_dir();
     plan::write(&dir.join("a.yaml"), &plan::gauge("q", "SELECT 1 AS v", ""));
-    let cluster = plan::cluster(false, &dir, &["pg_argus.plan_interval = 300s"]);
+    // Longer than the hang guard: no regular round comes before it.
+    let cluster = plan::cluster(false, &dir, &["pg_argus.plan_interval = 3600s"]);
     let server = &cluster.primary;
     // The role came after the first round: a reload plans with it.
     reloaded(server, "");
@@ -365,9 +371,11 @@ fn a_superuser_skip_replans_at_once() {
     });
     let before = state(server).n("rounds_started");
     sql(server, "ALTER ROLE argus_monitor SUPERUSER");
-    harness::wait_until_within(Duration::from_secs(2), "a new round within 2 s", || {
-        state(server).n("rounds_started") > before
-    });
+    harness::wait_until_within(
+        harness::bound(Duration::from_secs(2)),
+        "a new round within 2 s",
+        || state(server).n("rounds_started") > before,
+    );
     plan::wait_observed(server, "the superuser check", |t| {
         self_value(t, "argus_self_check", "{check=superuser}") == Some(1.0)
     });

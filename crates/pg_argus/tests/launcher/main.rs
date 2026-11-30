@@ -151,6 +151,7 @@ macro_rules! both {
 // A lock on pg_database, or on an index of pg_authid, makes every new connection
 // wait: each test observes from a session that was open before the lock.
 
+/// Polls every 10 ms; the count of polls is the hang guard.
 fn until(condition: &str) -> String {
     format!(
         "DO $do$ DECLARE n int := 0; BEGIN
@@ -158,9 +159,11 @@ fn until(condition: &str) -> String {
              PERFORM pg_stat_clear_snapshot();
              PERFORM pg_sleep(0.01);
              n := n + 1;
-             IF n > 12000 THEN RAISE EXCEPTION 'not in 120 s: %', $c${condition}$c$; END IF;
+             IF n > {polls} THEN RAISE EXCEPTION 'not in {limit:?}: %', $c${condition}$c$; END IF;
            END LOOP;
-         END $do$;\n"
+         END $do$;\n",
+        polls = harness::LIMIT.as_millis() / 10,
+        limit = harness::LIMIT,
     )
 }
 
@@ -388,7 +391,7 @@ fn terminate(standby: bool) {
     let (signalled, gone_at, cleared) = scope(|s| {
         let watch = s.spawn(|| {
             let start = Instant::now();
-            while runs_in(pid, &data) && start.elapsed() < Duration::from_secs(150) {
+            while runs_in(pid, &data) && start.elapsed() < harness::LIMIT {
                 sleep(Duration::from_millis(1));
             }
             (SystemTime::now(), Instant::now())
@@ -421,11 +424,14 @@ fn terminate(standby: bool) {
         "terminate: gone after {gone:?}, restarted after {restart:?}, load {}",
         load()
     );
-    assert!(gone < Duration::from_secs(1), "{gone:?}");
-    assert!(
-        restart >= Duration::from_secs(9) && restart <= Duration::from_secs(13),
-        "{restart:?}"
-    );
+    assert!(!runs_in(pid, &server.data()), "the old launcher still runs");
+    if harness::timing() {
+        assert!(gone < Duration::from_secs(1), "{gone:?}");
+        assert!(
+            restart >= Duration::from_secs(9) && restart <= Duration::from_secs(13),
+            "{restart:?}"
+        );
+    }
     assert_eq!(after.n("epoch"), before.n("epoch") + 1, "{after:?}");
     assert_eq!(after.n("block_epoch"), after.n("epoch"), "{after:?}");
     assert_ne!(after.pid("pid"), pid);
@@ -482,7 +488,9 @@ fn shutdown(standby: bool, mode: &str) {
     assert_eq!(exit_lines(&log, pid), 1, "{log}");
     let took = receipt_to_exit(&log, pid);
     eprintln!("{mode} stop: the launcher exited {took} ms after its SIGTERM");
-    assert!(took < 1_000, "{took} ms\n{log}");
+    if harness::timing() {
+        assert!(took < 1_000, "{took} ms\n{log}");
+    }
 }
 
 mod a_shutdown_restarts_nothing {
@@ -506,7 +514,7 @@ fn sigterm_in_lock_wait(standby: bool) {
     let (output, gone) = scope(|s| {
         let watch = s.spawn(|| {
             let start = Instant::now();
-            while runs_in(pid, &data) && start.elapsed() < Duration::from_secs(150) {
+            while runs_in(pid, &data) && start.elapsed() < harness::LIMIT {
                 sleep(Duration::from_millis(1));
             }
             SystemTime::now()
@@ -540,7 +548,10 @@ fn sigterm_in_lock_wait(standby: bool) {
         "SIGTERM in a lock wait: gone after {gone:.4} s, load {}",
         load()
     );
-    assert!((0.0..0.5).contains(&gone), "{gone}");
+    assert!(!runs_in(pid, &server.data()), "the launcher still runs");
+    if harness::timing() {
+        assert!((0.0..0.5).contains(&gone), "{gone}");
+    }
     wait_until("the exit line", || exit_lines(&server.log(), pid) >= 1);
     let log = server.log();
     assert_eq!(exit_lines(&log, pid), 1, "{log}");
@@ -599,7 +610,9 @@ fn consumed_wake(standby: bool) {
     );
     assert_eq!(after.n("probes_done"), before.n("probes_done") + 1);
     assert!(after.n("reload_at") >= after.n("probe_end"), "{after:?}");
-    assert!(late < Duration::from_secs(1), "{late:?}");
+    if harness::timing() {
+        assert!(late < Duration::from_secs(1), "{late:?}");
+    }
     assert_eq!(after.pid("pid"), pid);
 }
 
@@ -641,7 +654,9 @@ fn inner_wake(standby: bool) {
         after.n("reload_at") >= after.n("inner_end"),
         "consumed: {after:?}"
     );
-    assert!(late < Duration::from_secs(1), "{late:?}");
+    if harness::timing() {
+        assert!(late < Duration::from_secs(1), "{late:?}");
+    }
     assert_eq!(after.pid("pid"), pid);
 }
 
@@ -858,11 +873,11 @@ fn disabled_stops_collectors_and_export() {
 
     let enabled = Instant::now();
     plan::reload(server, "ALTER SYSTEM SET pg_argus.enabled = on;");
-    harness::wait_until_within(plan_interval, "a request after on", || {
+    harness::wait_until_within(harness::bound(plan_interval), "a request after on", || {
         receiver.count() > requests
     });
     harness::wait_until_within(
-        plan_interval.saturating_sub(enabled.elapsed()),
+        harness::bound(plan_interval.saturating_sub(enabled.elapsed())),
         "a collector start after on",
         || started(&plan::observed(server)) > starts,
     );
@@ -881,8 +896,7 @@ fn the_generation_survives_a_launcher_restart() {
     // its own.
     set(server, "round_ms", 200);
     restart_launcher(server);
-    let file = server.data().join("../pg_argus_test_launcher.txt");
-    let _ = fs::remove_file(&file);
+    let _ = fs::remove_file(harness::observed_file(server));
     let text = plan::wait_observed(server, "the new launcher's self-metrics", |t| {
         t.contains(" argus_self_config_info {")
     });

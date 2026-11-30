@@ -45,7 +45,7 @@ while [ -n "$gate" ] && [ ! -e "$gate" ] && [ "$tries" -lt $((wait * 100)) ]; do
     tries=$((tries + 1))
     sleep 0.01
 done
-"$bin/pg_ctl" -D "$data" -l "$base/log" -t 120 -w start </dev/null >"$base/start" 2>&1
+"$bin/pg_ctl" -D "$data" -l "$base/log" -t "$wait" -w start </dev/null >"$base/start" 2>&1
 echo "$?"
 while read -r _; do :; done
 

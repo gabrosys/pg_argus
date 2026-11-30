@@ -230,7 +230,15 @@ impl Server {
         self.segments();
         let start = Instant::now();
         run(command(self.bin.join("pg_ctl"))
-            .args(["-m", mode, "-t", "120", "-w", "stop", "-D"])
+            .args([
+                "-m",
+                mode,
+                "-t",
+                &LIMIT.as_secs().to_string(),
+                "-w",
+                "stop",
+                "-D",
+            ])
             .arg(self.data()));
         let elapsed = start.elapsed();
         self.state = Phase::Stopped;
@@ -473,8 +481,21 @@ pub fn crash_lines(log: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Only a failure takes it, so it leaves room for a slow disk.
-pub const LIMIT: Duration = Duration::from_secs(120);
+/// The one hang guard of the tests: only an event that never comes takes it, so it
+/// leaves room for a slow disk and a loaded runner. No test asserts a time with it.
+pub const LIMIT: Duration = Duration::from_secs(600);
+
+/// Whether the wall-clock bounds of the tests are checked: on the dedicated machine
+/// (`ARGUS_TEST_TIMING=1`) only. A shared runner checks the structure alone.
+pub fn timing() -> bool {
+    std::env::var_os("ARGUS_TEST_TIMING").is_some_and(|value| value == "1")
+}
+
+/// `limit` for a wait whose deadline is a wall-clock bound under test, on the
+/// dedicated machine; elsewhere the hang guard.
+pub fn bound(limit: Duration) -> Duration {
+    if timing() { limit } else { LIMIT }
+}
 
 fn live() -> std::sync::MutexGuard<'static, BTreeSet<PathBuf>> {
     static LIVE: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
@@ -655,6 +676,41 @@ pub fn wait_log(server: &Server, text: &str) {
     });
 }
 
+/// The file that the launcher's test hook writes beside the data directory.
+pub fn observed_file(server: &Server) -> PathBuf {
+    server.data().join("../pg_argus_test_launcher.txt")
+}
+
+/// The text of the launcher's hook without its last line, `end`, or "" for a text
+/// read in part, which counts as not written yet. No other line is `end`.
+pub fn complete(text: &str) -> &str {
+    text.strip_suffix("end\n")
+        .filter(|rest| rest.ends_with('\n'))
+        .unwrap_or_default()
+}
+
+fn read_observed(server: &Server) -> String {
+    let text = fs::read_to_string(observed_file(server)).unwrap_or_default();
+    complete(&text).to_owned()
+}
+
+/// The launcher's last written state: plan, outcomes, snapshot and counters.
+pub fn observed(server: &Server) -> String {
+    wait_observed(server, "the launcher's state", |_| true)
+}
+
+/// A text that the launcher wrote in full and that meets `condition`.
+pub fn wait_observed(server: &Server, what: &str, condition: impl Fn(&str) -> bool) -> String {
+    poll(what, || {
+        let text = read_observed(server);
+        if !text.is_empty() && condition(&text) {
+            Ok(text)
+        } else {
+            Err(format!("observed:\n{text}"))
+        }
+    })
+}
+
 pub fn wait_for(what: &str, mut condition: impl FnMut() -> Result<bool, String>) {
     poll(what, || match condition() {
         Ok(true) => Ok(()),
@@ -783,6 +839,8 @@ fn spawn_supervisor(bin: &Path, base: &Path, opts: &Options, stdin: Stdio, stdou
     sh.args(["-c", include_str!("supervisor.sh"), "supervisor.sh"])
         .arg(bin)
         .arg(base)
+        // A budget, not a hang guard: a fast stop that a crash test holds up is
+        // followed by an immediate stop.
         .arg("30")
         .arg(LIMIT.as_secs().to_string())
         .arg(opts.start_gate.as_deref().unwrap_or(Path::new("")))

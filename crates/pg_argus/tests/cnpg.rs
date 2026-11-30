@@ -12,6 +12,8 @@
     reason = "a test reports a failure by panicking"
 )]
 
+#[path = "harness/mod.rs"]
+mod harness;
 #[path = "harness/kube.rs"]
 mod kube;
 #[path = "harness/receiver.rs"]
@@ -319,7 +321,9 @@ stringData: {headers: 'x-test=t2'}
 
     // The resource of the export.
     let before = first.count();
-    let arrived = wait_for(Duration::from_secs(3), || first.count() > before);
+    let arrived = wait_for(harness::bound(Duration::from_secs(3)), || {
+        first.count() > before
+    });
     check(
         "T2.1 a request within 3 export intervals",
         arrived.is_some(),

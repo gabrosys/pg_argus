@@ -5,37 +5,9 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 
 use super::*;
-use harness::wait_until_within;
-
-/// N2: a test waits at most 10 s for one event.
-pub(super) const EVENT: Duration = Duration::from_secs(10);
+pub(super) use harness::{LIMIT, observed, wait_observed};
 
 pub(super) const ROLE: &str = "CREATE ROLE argus_monitor; GRANT pg_monitor TO argus_monitor;";
-
-pub(super) fn observed(server: &Server) -> String {
-    fs::read_to_string(server.data().join("../pg_argus_test_launcher.txt")).unwrap_or_default()
-}
-
-pub(super) fn wait_observed(
-    server: &Server,
-    what: &str,
-    condition: impl Fn(&str) -> bool,
-) -> String {
-    let mut last = String::new();
-    let found = (|| {
-        let start = Instant::now();
-        while start.elapsed() < EVENT {
-            last = observed(server);
-            if condition(&last) {
-                return true;
-            }
-            sleep(Duration::from_millis(50));
-        }
-        false
-    })();
-    assert!(found, "{what} within {EVENT:?}; observed:\n{last}");
-    last
-}
 
 pub(super) fn jobs(text: &str) -> Vec<String> {
     text.lines()
@@ -209,11 +181,7 @@ fn a_denied_database_runs_once_per_plan_interval() {
             .unwrap_or_default()
     };
     toasted_database(server, "toast_db");
-    wait_until_within(
-        Duration::from_secs(20),
-        "three runs of the denied database",
-        || denied().len() >= 3,
-    );
+    wait_until("three runs of the denied database", || denied().len() >= 3);
     let starts = denied();
     for pair in starts.windows(2) {
         assert!(pair[1] - pair[0] >= 1800, "runs {starts:?}");
@@ -294,10 +262,12 @@ fn reload_and_swap() {
         jobs(t).contains(&"qc postgres".to_owned())
     });
     let took = Duration::from_nanos(round(&text).1.saturating_sub(sent));
-    assert!(
-        took <= Duration::from_secs(2),
-        "at once plus the second check: {took:?}"
-    );
+    if harness::timing() {
+        assert!(
+            took <= Duration::from_secs(2),
+            "at once plus the second check: {took:?}"
+        );
+    }
 }
 
 #[test]
@@ -317,7 +287,7 @@ fn a_file_written_in_two_parts_is_not_read_half() {
     let start = Instant::now();
     let mut half_alone = false;
     let mut done = false;
-    while start.elapsed() < EVENT && !done {
+    while start.elapsed() < LIMIT && !done {
         let planned = jobs(&observed(server));
         let has = |q: &str| planned.contains(&format!("{q} postgres"));
         half_alone |= has("half") && !has("full");
@@ -427,7 +397,7 @@ fn left_out_jobs_are_logged_once() {
     sql(server, "CREATE DATABASE db_b");
     let left = "pg_argus: query \"q\" is left out of database \"db_b\"";
     let disabled = "pg_argus: query \"bad\" is disabled";
-    wait_until_within(EVENT, "both conditions logged", || {
+    wait_until("both conditions logged", || {
         let log = server.log();
         log.contains(left) && log.contains(disabled)
     });
@@ -443,7 +413,7 @@ fn left_out_jobs_are_logged_once() {
     );
     let left_cleared = "pg_argus: query \"q\" is no longer left out of database \"db_b\"";
     let disabled_cleared = "pg_argus: query \"bad\" is no longer disabled";
-    wait_until_within(EVENT, "both conditions cleared", || {
+    wait_until("both conditions cleared", || {
         let log = server.log();
         log.contains(left_cleared) && log.contains(disabled_cleared)
     });

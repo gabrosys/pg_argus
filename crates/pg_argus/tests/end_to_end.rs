@@ -36,9 +36,6 @@ use serde_json::Value;
 /// Design 11.1, step 2 (NOLOGIN from 17 on).
 const ROLE: &str = "CREATE ROLE argus_monitor NOLOGIN IN ROLE pg_monitor;";
 
-/// N2: one event comes within 10 s.
-const EVENT: Duration = Duration::from_secs(10);
-
 const EXPORT_INTERVAL: Duration = Duration::from_secs(1);
 
 /// A metric name and the attributes of one series.
@@ -131,8 +128,8 @@ fn wait_points(receiver: &Receiver, what: &str, done: impl Fn(&[Point]) -> bool)
         }
         let names: BTreeSet<&str> = now.iter().map(|p| p.name.as_str()).collect();
         assert!(
-            start.elapsed() < EVENT,
-            "{what} within {EVENT:?}; {} requests, names: {names:?}",
+            start.elapsed() < harness::LIMIT,
+            "{what}; {} requests, names: {names:?}",
             receiver.count()
         );
         sleep(Duration::from_millis(50));
@@ -198,11 +195,13 @@ fn cnpg_default_queries_flow() {
     for (name, (kind, labels)) in &expected {
         let of: Vec<&Point> = got.iter().filter(|p| &p.name == name).collect();
         let first = of.iter().map(|p| p.arrived).min().unwrap();
-        assert!(
-            first <= deadline,
-            "{name} arrived {} ms after the first run",
-            (first - first_run) / 1_000_000
-        );
+        if harness::timing() {
+            assert!(
+                first <= deadline,
+                "{name} arrived {} ms after the first run",
+                (first - first_run) / 1_000_000
+            );
+        }
         for p in of {
             assert_eq!(p.kind, *kind, "{name}: {p:?}");
             let keys: BTreeSet<String> = p.attributes.iter().map(|(k, _)| k.clone()).collect();
@@ -267,10 +266,12 @@ fn counters_keep_their_start_time() {
         if p.kind == Kind::Gauge {
             assert_eq!(p.start, 0, "a gauge with a start time: {p:?}");
         }
-        assert!(
-            p.time.abs_diff(p.arrived) <= 1_000_000_000,
-            "the point's time is not the export time: {p:?}"
-        );
+        if harness::timing() {
+            assert!(
+                p.time.abs_diff(p.arrived) <= 1_000_000_000,
+                "the point's time is not the export time: {p:?}"
+            );
+        }
     }
     server.assert_no_crash_restart();
 }

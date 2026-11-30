@@ -11,6 +11,8 @@
     reason = "a test reports a failure by panicking"
 )]
 
+mod common;
+
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
@@ -96,7 +98,7 @@ fn query_file_checks() {
     mknodat(CWD, &fifo, FileType::Fifo, Mode::from_raw_mode(0o644), 0).unwrap();
     let asked = Instant::now();
     assert!(matches!(refused(&fifo, me()), ReadError::NotRegular));
-    assert!(asked.elapsed() < Duration::from_secs(1));
+    assert!(asked.elapsed() < common::within(Duration::from_secs(1)));
 
     let sub = dir.join("sub.yaml");
     fs::create_dir(&sub).unwrap();

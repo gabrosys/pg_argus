@@ -244,9 +244,24 @@ static FAIL_AT_COMMIT: AtomicBool = AtomicBool::new(false);
 
 static SLOW_START: AtomicBool = AtomicBool::new(false);
 
+static COLLIDE: AtomicBool = AtomicBool::new(false);
+
+static BARRIER: AtomicBool = AtomicBool::new(false);
+
 /// For `slow_start`: no interrupt check until the transaction timer has fired,
 /// so that it fires before the job resets it, every time.
 pub(crate) fn after_start() {
+    if BARRIER.swap(false, Relaxed) {
+        let name = SLOW_START_JOB.with_borrow(Clone::clone);
+        log!(
+            "pg_argus test: run {} job {name}: barrier pending {}",
+            RUN.get(),
+            crate::signals::barrier_pending()
+        );
+    }
+    if COLLIDE.swap(false, Relaxed) {
+        collide();
+    }
     if !SLOW_START.swap(false, Relaxed) {
         return;
     }
@@ -265,6 +280,18 @@ pub(crate) fn after_start() {
         "pg_argus test: run {} job {name}: the transaction timer fired",
         RUN.get()
     );
+}
+
+/// For `collide`: the job's statement cancel and a barrier pending at one
+/// interrupt check (`super::meet_barrier`); the check raises the cancel.
+fn collide() {
+    let run = RUN.get();
+    let name = SLOW_START_JOB.with_borrow(Clone::clone);
+    super::meet_barrier(
+        || log!("pg_argus test: run {run} job {name}: interrupts held"),
+        |met| log!("pg_argus test: run {run} job {name}: barrier pending {met}"),
+    );
+    pgrx::check_for_interrupts();
 }
 
 thread_local! {
@@ -555,6 +582,8 @@ impl TestSink {
         let number = |flag: &str| job.flag(flag).and_then(|value| value.parse::<u64>().ok());
         FAIL_AT_COMMIT.store(job.flag("fail6").is_some(), Relaxed);
         SLOW_START.store(job.flag("slow_start").is_some(), Relaxed);
+        COLLIDE.store(job.flag("collide").is_some(), Relaxed);
+        BARRIER.store(job.flag("barrier").is_some(), Relaxed);
         RUN.set(run);
         SINK_ROWS.store(0, Relaxed);
         SLOW_START_JOB.with_borrow_mut(|name| *name = job.name.to_string_lossy().into_owned());

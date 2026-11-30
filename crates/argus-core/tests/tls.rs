@@ -1473,7 +1473,7 @@ fn child_env_case() {
         "reader" => {
             let asked = Instant::now();
             let c = TlsConnector::new(&plain).unwrap();
-            assert!(asked.elapsed() < Duration::from_secs(1));
+            assert!(asked.elapsed() < within(Duration::from_secs(1)));
             assert_eq!(c.root_count(), 1);
             let mut errors = HashMap::new();
             for e in c.root_errors() {

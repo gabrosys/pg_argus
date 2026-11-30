@@ -296,38 +296,16 @@ pub(crate) fn in_round() {
     }
 }
 
-fn barrier_pending() -> bool {
-    // SAFETY: a sig_atomic_t that the SIGUSR1 handler writes; a plain load.
-    unsafe { (&raw const pg_sys::ProcSignalBarrierPending).read_volatile() != 0 }
-}
-
-/// The round timer's cancel and a barrier pending at one interrupt check: with
-/// interrupts held until a barrier is pending, the hook then sets the flags that the
-/// timer's handler sets, and `ProcessInterrupts` raises the cancel before it reaches
-/// the barrier (postgres.c:3414 and 3532 on 18.7), leaving `InterruptPending` clear.
+/// The round timer's cancel and a barrier pending at one interrupt check
+/// (`super::meet_barrier`), as the timer's handler would set the flags.
 fn collide() {
     let c = control();
-    // SAFETY: HOLD_INTERRUPTS, on the launcher's only thread.
-    unsafe {
-        let holdoff = &raw mut pg_sys::InterruptHoldoffCount;
-        holdoff.write_volatile(holdoff.read_volatile().saturating_add(1));
-    }
-    c.colliding.store(true, SeqCst);
-    let start = Mono::now();
-    while !barrier_pending() && Mono::now().saturating_since(start) < Duration::from_secs(120) {
-        latch_wait(Some(Duration::from_millis(5)), pg_sys::PG_WAIT_EXTENSION);
-    }
-    c.collided_with_barrier.store(barrier_pending(), SeqCst);
+    super::meet_barrier(
+        || c.colliding.store(true, SeqCst),
+        |met| c.collided_with_barrier.store(met, SeqCst),
+    );
     c.collisions.fetch_add(1, SeqCst);
     c.colliding.store(false, SeqCst);
-    // SAFETY: RESUME_INTERRUPTS of the count raised above; the two flags are the
-    // sig_atomic_t that `round_timed_out` writes.
-    unsafe {
-        let holdoff = &raw mut pg_sys::InterruptHoldoffCount;
-        holdoff.write_volatile(holdoff.read_volatile().saturating_sub(1));
-        (&raw mut pg_sys::QueryCancelPending).write_volatile(1);
-        (&raw mut pg_sys::InterruptPending).write_volatile(1);
-    }
     pgrx::check_for_interrupts();
 }
 
@@ -692,6 +670,8 @@ pub(crate) fn observe(launcher: &Launcher) {
     );
     let _ = writeln!(text, "held most={}", HELD.with(|h| h.get().1));
     let _ = writeln!(text, "decoded {}", DECODED.with(std::cell::Cell::get));
+    // A reader that does not find this last line read the file in part.
+    let _ = writeln!(text, "end");
     let changed = OBSERVED.with(|o| {
         let mut o = o.borrow_mut();
         let changed = *o != text;

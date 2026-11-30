@@ -43,6 +43,39 @@ pub(crate) fn allocation_fails() -> bool {
     pid != 0 && pid == unsafe { pg_sys::MyProcPid }
 }
 
+/// A cancel and a barrier pending at one interrupt check: with interrupts held
+/// until a barrier is pending, this sets the flags of a cancel, and the caller's
+/// check makes `ProcessInterrupts` raise the cancel before it reaches the barrier
+/// (postgres.c:3414 and 3532 on 18.7, 3489 and 3607 on 19.0), leaving
+/// `InterruptPending` clear. `holding` runs once interrupts are held, `met` with
+/// whether the barrier came within 120 s, both before the flags are set.
+pub(crate) fn meet_barrier(holding: impl FnOnce(), met: impl FnOnce(bool)) {
+    // SAFETY: HOLD_INTERRUPTS, on the process's only thread.
+    unsafe {
+        let holdoff = &raw mut pg_sys::InterruptHoldoffCount;
+        holdoff.write_volatile(holdoff.read_volatile().saturating_add(1));
+    }
+    holding();
+    let start = std::time::Instant::now();
+    while !crate::signals::barrier_pending()
+        && start.elapsed() < std::time::Duration::from_secs(120)
+    {
+        crate::wait::latch_wait(
+            Some(std::time::Duration::from_millis(5)),
+            pg_sys::PG_WAIT_EXTENSION,
+        );
+    }
+    met(crate::signals::barrier_pending());
+    // SAFETY: RESUME_INTERRUPTS of the count raised above; the two flags are the
+    // sig_atomic_t that `StatementCancelHandler` writes.
+    unsafe {
+        let holdoff = &raw mut pg_sys::InterruptHoldoffCount;
+        holdoff.write_volatile(holdoff.read_volatile().saturating_sub(1));
+        (&raw mut pg_sys::QueryCancelPending).write_volatile(1);
+        (&raw mut pg_sys::InterruptPending).write_volatile(1);
+    }
+}
+
 fn in_postmaster() -> bool {
     // SAFETY: both are written at process start, by its single thread.
     unsafe { pg_sys::IsPostmasterEnvironment && !pg_sys::IsUnderPostmaster }

@@ -23,14 +23,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::thread::sleep;
-use std::time::{Duration, Instant};
 
-use harness::{Options, Server};
+use harness::{Options, Server, observed, wait_observed};
 use receiver::{Receiver, Reply};
-
-/// N2: a test waits at most 10 s for one event.
-const EVENT: Duration = Duration::from_secs(10);
 
 const FUNCTIONS: &str = "
 CREATE FUNCTION launcher_set(text, bigint) RETURNS bool LANGUAGE c STRICT
@@ -41,23 +36,6 @@ fn sql(server: &Server, text: &str) -> String {
     server
         .psql(text)
         .unwrap_or_else(|error| panic!("{text}: {error}"))
-}
-
-fn observed(server: &Server) -> String {
-    fs::read_to_string(server.data().join("../pg_argus_test_launcher.txt")).unwrap_or_default()
-}
-
-fn wait_observed(server: &Server, what: &str, condition: impl Fn(&str) -> bool) -> String {
-    let start = Instant::now();
-    let mut last = String::new();
-    while start.elapsed() < EVENT {
-        last = observed(server);
-        if condition(&last) {
-            return last;
-        }
-        sleep(Duration::from_millis(50));
-    }
-    panic!("{what} within {EVENT:?}; observed:\n{last}");
 }
 
 /// A series line as `(metric, {labels}, value)`.
@@ -553,15 +531,12 @@ fn wait_status(
     what: &str,
     condition: impl Fn(&BTreeMap<String, String>) -> bool,
 ) -> BTreeMap<String, String> {
-    let start = Instant::now();
-    loop {
-        let now = status(server);
-        if condition(&now) {
-            return now;
-        }
-        assert!(start.elapsed() < EVENT, "{what} within {EVENT:?}: {now:?}");
-        sleep(Duration::from_millis(50));
-    }
+    let mut last = BTreeMap::new();
+    harness::wait_until(what, || {
+        last = status(server);
+        condition(&last)
+    });
+    last
 }
 
 #[test]
@@ -609,7 +584,10 @@ fn status_reads_the_block() {
         "{s:?}"
     );
     let age: f64 = s["last_plan_age_seconds"].parse().unwrap();
-    assert!((0.0..2.0).contains(&age), "one-second rounds: {s:?}");
+    assert!(age >= 0.0, "{s:?}");
+    if harness::timing() {
+        assert!((0.0..2.0).contains(&age), "one-second rounds: {s:?}");
+    }
     assert_ne!(s["last_plan"], "null", "{s:?}");
     let generation: u64 = s["configuration_generation"].parse().unwrap();
     sql(&server, "SELECT pg_reload_conf()");

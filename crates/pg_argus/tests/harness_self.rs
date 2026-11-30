@@ -75,13 +75,29 @@ fn a_normal_exit_is_no_crash() {
     }
 }
 
+/// The launcher's hook ends its file with `end`: a text read in part is not used.
+#[test]
+fn a_launcher_state_without_its_end_line_is_not_used() {
+    let full = "job q postgres\nround 1 ended=2\nend\n";
+    assert_eq!(harness::complete(full), "job q postgres\nround 1 ended=2\n");
+    for part in [
+        "",
+        "job q postgres\n",
+        "job q postgres\nround 1 ended=2\nen",
+        "job q postgres\nround 1 ended=2\nend",
+        "outcome q postgres weekend\n",
+    ] {
+        assert_eq!(harness::complete(part), "", "{part:?}");
+    }
+}
+
 #[test]
 fn a_clean_server_has_no_crash() {
     let mut server = Server::start(&Options::default());
     assert_eq!(server.psql("SELECT 1").as_deref(), Ok("1"));
     server.assert_no_crash_restart();
     let elapsed = server.stop("fast");
-    assert!(elapsed > Duration::ZERO && elapsed < Duration::from_secs(60));
+    assert!(elapsed > Duration::ZERO && elapsed < harness::LIMIT);
     assert!(!server.postmaster_alive());
     assert!(server.log().contains("received fast shutdown request"));
     server.assert_no_crash_restart();
@@ -930,9 +946,7 @@ fn a_request_without_content_length_is_recorded() {
         .trim_start_matches("http://")
         .trim_end_matches("/v1/metrics");
     let mut stream = std::net::TcpStream::connect(address).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
+    stream.set_read_timeout(Some(harness::LIMIT)).unwrap();
     stream
         .write_all(b"POST /v1/logs HTTP/1.1\r\nUser-Agent: pg_argus/0\r\n\r\n")
         .unwrap();

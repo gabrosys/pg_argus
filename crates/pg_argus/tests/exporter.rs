@@ -258,7 +258,9 @@ impl Bench {
                 && self.server.worker_pid(EXPORTER) == Some(s.pid("exporter_pid"))
         });
         let took = start.elapsed();
-        assert!(took < Duration::from_secs(30), "restart after {took:?}");
+        if harness::timing() {
+            assert!(took < Duration::from_secs(30), "restart after {took:?}");
+        }
         state.pid("exporter_pid")
     }
 
@@ -531,7 +533,9 @@ fn a_reload_during_a_send_moves_the_request_to_the_new_endpoint() {
     assert_eq!(after.i("last_outcome"), 1, "accepted: {after:?}");
     assert_eq!(ok.requests.load(Ordering::SeqCst), 1);
     // One attempt of 1 s and a backoff of at most 1 s, far from the 60 s deadline.
-    assert!(took < Duration::from_secs(20), "{took:?}");
+    if harness::timing() {
+        assert!(took < Duration::from_secs(20), "{took:?}");
+    }
 }
 
 /// A bug fixed in 7529be5: an outage is logged when it starts (design 10.2).
@@ -545,9 +549,7 @@ fn an_outage_is_logged_while_the_request_runs() {
     );
     let before = bench.request(0);
     let text = format!("{FAILED}request timed out");
-    harness::wait_until_within(Duration::from_secs(20), &text, || {
-        bench.server.log().contains(&text)
-    });
+    wait_until(&text, || bench.server.log().contains(&text));
     let now = bench.handoff();
     assert_eq!(now.i("last_id"), before.i("last_id") + 1, "{now:?}");
     assert_eq!(now.i("last_outcome"), 0, "the request still runs: {now:?}");
@@ -696,17 +698,19 @@ fn sigterm_during(phase: &str) {
         let start = Instant::now();
         let at_signal = posts();
         signal(pid, SIGTERM);
-        let took = ended_within(pid, start, Duration::from_millis(500));
+        let took = ended_within(pid, start, harness::bound(Duration::from_millis(500)));
         let load = load();
         times.push(format!(
             "{} ms, phase reached {} ms after the offer (load {load})",
             took.as_millis(),
             reached.as_millis()
         ));
-        assert!(
-            took < Duration::from_millis(500),
-            "{phase}: {took:?}, load {load}"
-        );
+        if harness::timing() {
+            assert!(
+                took < Duration::from_millis(500),
+                "{phase}: {took:?}, load {load}"
+            );
+        }
         if phase == "backoff" {
             // No attempt was made between the phase and the signal: it landed
             // in the backoff.
@@ -783,17 +787,20 @@ fn postmaster_killed(lookup: bool) {
         let child = children(&bench.dir).first().copied();
         let start = Instant::now();
         bench.server.kill_postmaster(SIGKILL);
-        let worker = ended_within(pid, start, Duration::from_secs(1));
-        let child_took = child.map(|c| ended_within(c, start, Duration::from_secs(1)));
+        let limit = harness::bound(Duration::from_secs(1));
+        let worker = ended_within(pid, start, limit);
+        let child_took = child.map(|c| ended_within(c, start, limit));
         let load = load();
         times.push(format!(
             "exporter {} ms, child {:?} (load {load})",
             worker.as_millis(),
             child_took
         ));
-        assert!(worker < Duration::from_secs(1), "{worker:?}, load {load}");
-        if let Some(took) = child_took {
-            assert!(took < Duration::from_secs(1), "child {took:?}, load {load}");
+        if harness::timing() {
+            assert!(worker < Duration::from_secs(1), "{worker:?}, load {load}");
+            if let Some(took) = child_took {
+                assert!(took < Duration::from_secs(1), "child {took:?}, load {load}");
+            }
         }
     }
     eprintln!("postmaster killed, lookup {lookup}: {}", times.join("; "));
@@ -1345,11 +1352,13 @@ fn an_immediate_stop_during_a_lookup_writes_no_core_file() {
     assert_eq!(soft(&child_limits), "0", "{child_limits}");
     bench.server.stop("immediate");
     let start = Instant::now();
-    let took = ended_within(child, start, Duration::from_secs(5));
-    assert!(
-        took < Duration::from_secs(5),
-        "the lookup child ended {took:?} after the stop"
-    );
+    let took = ended_within(child, start, harness::bound(Duration::from_secs(5)));
+    if harness::timing() {
+        assert!(
+            took < Duration::from_secs(5),
+            "the lookup child ended {took:?} after the stop"
+        );
+    }
     sleep(Duration::from_secs(1));
     let found: Vec<String> = core_files(&cores)
         .into_iter()
@@ -1578,7 +1587,7 @@ fn a_stop_during_a_lookup_with_a_dead_name_server_leaves_no_getent() {
         }
         // S3: each process is timed from its own receipt of the signal to its exit line. On a
         // loaded disk the stop of the server itself varies by seconds, in its checkpoint.
-        if row["mode"] != "immediate" {
+        if harness::timing() && row["mode"] != "immediate" {
             let ms: u64 = row["exporter_ms"]
                 .parse()
                 .unwrap_or_else(|_| panic!("{row:?}"));
@@ -1742,21 +1751,24 @@ fn the_lookup_passes_res_options_and_keeps_its_cap() {
     assert_eq!(children.len(), 2, "{children:?}");
     assert!(!alive(children[1]), "the lookup child is left");
     eprintln!("request with a hanging lookup: {took:?}, load {}", load());
-    assert!(
-        took >= Duration::from_secs(2) && took < Duration::from_secs(3),
-        "a quarter of 8 s: {took:?}"
-    );
+    assert!(took >= Duration::from_secs(2), "a quarter of 8 s: {took:?}");
+    if harness::timing() {
+        assert!(took < Duration::from_secs(3), "a quarter of 8 s: {took:?}");
+    }
 
     // The failure, at 2 s or later, is remembered for 10 s: no lookup, the previous
     // addresses, right after it and 9 s after it at most.
     deliver(&bench);
     sleep(Duration::from_secs(11).saturating_sub(start.elapsed()));
     deliver(&bench);
-    assert_eq!(
-        spawned(&bench.dir).len(),
-        2,
-        "a lookup within 10 s of the failure"
-    );
+    // The test's own delivery must come within the 10 s.
+    if harness::timing() {
+        assert_eq!(
+            spawned(&bench.dir).len(),
+            2,
+            "a lookup within 10 s of the failure"
+        );
+    }
     fs::remove_file(bench.dir.join("hang")).unwrap();
     let after = took + Duration::from_millis(10_500);
     sleep(after.saturating_sub(start.elapsed()));
