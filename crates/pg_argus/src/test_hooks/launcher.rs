@@ -78,6 +78,16 @@ pub(crate) struct Control {
     dsm_burst: AtomicU64,
     dsm_bursts: AtomicU64,
     dsm_growth: AtomicU64,
+    queue_at_check: AtomicU64,
+    busy_ms: AtomicU64,
+    busy_done: AtomicU64,
+    max_gap_queue_us: AtomicU64,
+    round_queue: AtomicU64,
+    max_round_queue_us: AtomicU64,
+    collide: AtomicBool,
+    colliding: AtomicBool,
+    collisions: AtomicU64,
+    collided_with_barrier: AtomicBool,
 }
 
 // SAFETY: atomics only, which work across processes that map the same memory.
@@ -242,6 +252,16 @@ fn major_faults() -> u64 {
         .unwrap_or(0)
 }
 
+/// The time that a process spent runnable but not running, in microseconds: the
+/// second field of `schedstat` (Documentation/scheduler/sched-stats.rst). The
+/// scheduler's delay is no work of the launcher, so the gaps and rounds leave it out.
+fn run_queue_us(pid: &str) -> u64 {
+    std::fs::read_to_string(format!("/proc/{pid}/schedstat"))
+        .ok()
+        .and_then(|stat| stat.split_whitespace().nth(1)?.parse::<u64>().ok())
+        .map_or(0, |ns| ns / 1000)
+}
+
 pub(crate) fn acl_called() {
     control().acl_calls.fetch_add(1, SeqCst);
 }
@@ -251,6 +271,7 @@ pub(crate) fn in_round() {
     c.round_start.store(Mono::now().as_nanos(), SeqCst);
     c.log_in_round.store(0, SeqCst);
     c.round_faults.store(major_faults(), SeqCst);
+    c.round_queue.store(run_queue_us("self"), SeqCst);
     c.rounds_started.fetch_add(1, SeqCst);
     if c.term_on_abort.swap(false, SeqCst) {
         super::abort::arm();
@@ -264,12 +285,50 @@ pub(crate) fn in_round() {
             "pg_argus test launcher: round fails as asked"
         );
     }
+    if c.collide.swap(false, SeqCst) {
+        collide();
+    }
     if c.cold.load(SeqCst) {
         // Only the catalog caches of pg_authid: the role lookup goes to the
         // index, and the relation caches stay as in production.
         // SAFETY: in the round's transaction, as a cache invalidation is.
         unsafe { pg_sys::CatalogCacheFlushCatalog(pg_sys::AuthIdRelationId) };
     }
+}
+
+fn barrier_pending() -> bool {
+    // SAFETY: a sig_atomic_t that the SIGUSR1 handler writes; a plain load.
+    unsafe { (&raw const pg_sys::ProcSignalBarrierPending).read_volatile() != 0 }
+}
+
+/// The round timer's cancel and a barrier pending at one interrupt check: with
+/// interrupts held until a barrier is pending, the hook then sets the flags that the
+/// timer's handler sets, and `ProcessInterrupts` raises the cancel before it reaches
+/// the barrier (postgres.c:3414 and 3532 on 18.7), leaving `InterruptPending` clear.
+fn collide() {
+    let c = control();
+    // SAFETY: HOLD_INTERRUPTS, on the launcher's only thread.
+    unsafe {
+        let holdoff = &raw mut pg_sys::InterruptHoldoffCount;
+        holdoff.write_volatile(holdoff.read_volatile().saturating_add(1));
+    }
+    c.colliding.store(true, SeqCst);
+    let start = Mono::now();
+    while !barrier_pending() && Mono::now().saturating_since(start) < Duration::from_secs(120) {
+        latch_wait(Some(Duration::from_millis(5)), pg_sys::PG_WAIT_EXTENSION);
+    }
+    c.collided_with_barrier.store(barrier_pending(), SeqCst);
+    c.collisions.fetch_add(1, SeqCst);
+    c.colliding.store(false, SeqCst);
+    // SAFETY: RESUME_INTERRUPTS of the count raised above; the two flags are the
+    // sig_atomic_t that `round_timed_out` writes.
+    unsafe {
+        let holdoff = &raw mut pg_sys::InterruptHoldoffCount;
+        holdoff.write_volatile(holdoff.read_volatile().saturating_sub(1));
+        (&raw mut pg_sys::QueryCancelPending).write_volatile(1);
+        (&raw mut pg_sys::InterruptPending).write_volatile(1);
+    }
+    pgrx::check_for_interrupts();
 }
 
 /// Holds the scan's snapshot and buffer pin while it checks interrupts, so that a
@@ -291,16 +350,19 @@ pub(crate) fn in_scan() {
 pub(crate) fn round_ended(launcher: &Launcher, result: &Result<Catalogs, Failure>) {
     let c = control();
     // The round's time less its log writes, which a stalled disk holds and
-    // no timer bounds (3.1); its condition line is written in the round.
+    // no timer bounds (3.1), and less its run-queue wait; its condition line
+    // is written in the round.
     let took = Mono::now()
         .as_nanos()
         .saturating_sub(c.round_start.load(SeqCst))
         / 1000;
     c.round_end.store(Mono::now().as_nanos(), SeqCst);
     let log = c.log_in_round.load(SeqCst);
-    let less = took.saturating_sub(log);
+    let queue = run_queue_us("self").saturating_sub(c.round_queue.load(SeqCst));
+    let less = took.saturating_sub(log).saturating_sub(queue);
     if c.max_round_less_log_us.fetch_max(less, SeqCst) < less {
         c.max_round_log_us.store(log, SeqCst);
+        c.max_round_queue_us.store(queue, SeqCst);
         c.max_round_faults.store(
             major_faults().saturating_sub(c.round_faults.load(SeqCst)),
             SeqCst,
@@ -340,16 +402,21 @@ pub(crate) fn round_ended(launcher: &Launcher, result: &Result<Catalogs, Failure
 }
 
 /// An interrupt check of the launcher: the gap since the one before, less its log
-/// writes, which a stalled disk holds and no timer bounds (3.1).
+/// writes, which a stalled disk holds and no timer bounds (3.1), and less its
+/// run-queue wait.
 pub(crate) fn checked() {
     let c = control();
     let now = Mono::now().as_nanos();
     let reset = c.gap_reset.load(SeqCst);
     let last = c.last_check.swap(now, SeqCst);
     let logged = c.log_since_check.swap(0, SeqCst);
+    let queue = run_queue_us("self");
+    let queued = queue.saturating_sub(c.queue_at_check.swap(queue, SeqCst));
     if c.gap_reset_seen.swap(reset, SeqCst) != reset {
         c.max_gap_us.store(0, SeqCst);
         c.max_gap_less_log_us.store(0, SeqCst);
+        c.max_gap_queue_us.store(0, SeqCst);
+        c.max_round_queue_us.store(0, SeqCst);
         c.max_round_less_log_us.store(0, SeqCst);
         c.max_round_log_us.store(0, SeqCst);
         c.max_round_faults.store(0, SeqCst);
@@ -357,7 +424,8 @@ pub(crate) fn checked() {
         let gap = now.saturating_sub(last) / 1000;
         c.max_gap_us.fetch_max(gap, SeqCst);
         c.max_gap_less_log_us
-            .fetch_max(gap.saturating_sub(logged), SeqCst);
+            .fetch_max(gap.saturating_sub(logged).saturating_sub(queued), SeqCst);
+        c.max_gap_queue_us.fetch_max(queued, SeqCst);
     }
 }
 
@@ -371,6 +439,7 @@ pub(crate) fn wait_ends() {
     let c = control();
     c.last_check.store(Mono::now().as_nanos(), SeqCst);
     c.log_since_check.store(0, SeqCst);
+    c.queue_at_check.store(run_queue_us("self"), SeqCst);
     c.waiting.store(false, SeqCst);
 }
 
@@ -378,7 +447,8 @@ pub(crate) fn request_encoded() {
     control().encoded.fetch_add(1, SeqCst);
 }
 
-/// The gap open now, with and without its log writes.
+/// The gap open now, with and without its log writes and run-queue wait; read by
+/// another process, so from the launcher's `schedstat`.
 fn open_gap(c: &Control) -> (u64, u64) {
     if c.waiting.load(SeqCst) {
         return (0, 0);
@@ -387,13 +457,24 @@ fn open_gap(c: &Control) -> (u64, u64) {
         .as_nanos()
         .saturating_sub(c.last_check.load(SeqCst))
         / 1000;
-    (open, open.saturating_sub(c.log_since_check.load(SeqCst)))
+    let queued =
+        run_queue_us(&c.pid.load(SeqCst).to_string()).saturating_sub(c.queue_at_check.load(SeqCst));
+    (
+        open,
+        open.saturating_sub(c.log_since_check.load(SeqCst))
+            .saturating_sub(queued),
+    )
 }
 
 pub(crate) fn on_wake() {
     let c = control();
     if !checks_interrupts() {
         return;
+    }
+    let busy = c.busy_ms.swap(0, SeqCst);
+    if busy != 0 {
+        spin(Duration::from_millis(busy));
+        c.busy_done.fetch_add(1, SeqCst);
     }
     let inner = c.inner_ms.swap(0, SeqCst);
     if inner != 0 {
@@ -432,6 +513,28 @@ pub(crate) fn on_wake() {
         }
         4 => rust_panic(),
         _ => {}
+    }
+}
+
+fn thread_cpu() -> Duration {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: a valid clock and a timespec that the call fills.
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut now) };
+    Duration::new(
+        u64::try_from(now.tv_sec).unwrap_or(0),
+        u32::try_from(now.tv_nsec).unwrap_or(0),
+    )
+}
+
+/// Work between two interrupt checks: `length` of the launcher's own CPU time,
+/// however long the scheduler makes it wait.
+fn spin(length: Duration) {
+    let end = thread_cpu().saturating_add(length);
+    while thread_cpu() < end {
+        std::hint::spin_loop();
     }
 }
 
@@ -599,13 +702,17 @@ pub(crate) fn observe(launcher: &Launcher) {
     });
     // Beside the data directory, not in it: on ntfs3 a rename in a directory can make a
     // concurrent readdir return an entry twice, and a base backup then fails on `base`.
+    // A write that the storage holds, as a log write (3.1), and the hook's own,
+    // which no production launcher makes: its time is no gap.
     if changed {
+        let start = Mono::now();
         let _ = std::fs::write("../pg_argus_test_launcher.tmp", &text).and_then(|()| {
             std::fs::rename(
                 "../pg_argus_test_launcher.tmp",
                 "../pg_argus_test_launcher.txt",
             )
         });
+        logged(Mono::now().saturating_since(start));
     }
 }
 
@@ -656,6 +763,8 @@ fn pg_argus_test_launcher_set(name: &str, value: i64) -> bool {
         "round_ms" => c.round_ms.store(value, SeqCst),
         "tick_ms" => c.tick_ms.store(value, SeqCst),
         "cold" => c.cold.store(value != 0, SeqCst),
+        "collide" => c.collide.store(value != 0, SeqCst),
+        "busy_ms" => c.busy_ms.store(value, SeqCst),
         "fail_rounds" => c.fail_rounds.store(value, SeqCst),
         "term_on_abort" => c.term_on_abort.store(value != 0, SeqCst),
         "scan_ms" => c.scan_ms.store(value, SeqCst),
@@ -681,7 +790,7 @@ fn pg_argus_test_launcher_set(name: &str, value: i64) -> bool {
     true
 }
 
-fn values() -> [(&'static str, u64); 48] {
+fn values() -> [(&'static str, u64); 56] {
     let block = shmem::snapshot(shmem::Exporter::Metrics);
     let (block_pid, block_epoch) = (block.launcher_pid, block.epoch);
     let c = control();
@@ -746,6 +855,17 @@ fn values() -> [(&'static str, u64); 48] {
         ),
         ("dsm_bursts", c.dsm_bursts.load(SeqCst)),
         ("dsm_growth", c.dsm_growth.load(SeqCst)),
+        ("max_gap_queue_us", c.max_gap_queue_us.load(SeqCst)),
+        ("busy_done", c.busy_done.load(SeqCst)),
+        ("gap_resets", c.gap_reset.load(SeqCst)),
+        ("gap_resets_seen", c.gap_reset_seen.load(SeqCst)),
+        ("max_round_queue_us", c.max_round_queue_us.load(SeqCst)),
+        ("colliding", c.colliding.load(SeqCst).into()),
+        ("collisions", c.collisions.load(SeqCst)),
+        (
+            "collided_with_barrier",
+            c.collided_with_barrier.load(SeqCst).into(),
+        ),
         ("now", Mono::now().as_nanos()),
     ]
 }

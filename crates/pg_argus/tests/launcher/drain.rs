@@ -33,7 +33,8 @@ fn window() -> String {
 }
 
 /// A log write can wait for the storage, which no timeout bounds (3.1): its time is
-/// taken out of the gaps. The rounds after the lock are not lock waits.
+/// taken out of the gaps, and so is the run-queue wait, which is the scheduler's and
+/// no work of the launcher. The rounds after the lock are not lock waits.
 fn check_drain(server: &Server, output: &str) {
     let found = marks(output);
     let before = parse_state(&found["before"]);
@@ -56,15 +57,19 @@ fn check_drain(server: &Server, output: &str) {
     });
     let timed_out = after.n("rounds_timed_out") - before.n("rounds_timed_out");
     eprintln!(
-        "drain gap {gap} us under the lock, {gap_less_log} us without log writes \
+        "drain gap {gap} us under the lock, {gap_less_log} us without log writes and \
+         run-queue wait \
          (open {open}, {open_less_log}), {timed_out} rounds timed out, waits {:?}; \
-         up to the first round after it: gap {} us ({} us without log writes), longest round \
-         less its log writes {} us ({} us of log writes, {} major faults), load {}",
+         up to the first round after it: gap {} us ({} us without log writes and run-queue \
+         wait, at most {} us of which), longest round less its log writes {} us ({} us of \
+         log writes, {} us of run-queue wait, {} major faults), load {}",
         found["waits"],
         after.n("max_gap_us"),
         after.n("max_gap_less_log_us"),
+        after.n("max_gap_queue_us"),
         after.n("max_round_less_log_us"),
         after.n("max_round_log_us"),
+        after.n("max_round_queue_us"),
         after.n("max_round_faults"),
         load()
     );
@@ -360,4 +365,61 @@ fn long_vacuum_round(standby: bool) {
         output.clone()
     });
     check_drain(server, &output);
+}
+
+fn reset_gaps(server: &Server) {
+    set(server, "gap_reset", 1);
+    wait_state(server, "the reset is seen", |s| {
+        s.n("gap_resets_seen") == s.n("gap_resets")
+    });
+}
+
+fn first_cpu(pid: i32) -> String {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let list = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
+        .unwrap()
+        .trim();
+    list.split([',', '-']).next().unwrap().to_owned()
+}
+
+fn shell(command: &str) {
+    let status = std::process::Command::new("sh")
+        .args(["-c", command])
+        .status()
+        .unwrap();
+    assert!(status.success(), "{command}");
+}
+
+/// The gaps of the drain tests count the launcher's work and leave out its run-queue
+/// wait: 400 ms of CPU between two checks shows in full, and 20 ms of CPU behind a
+/// competitor that holds the launcher's only CPU stays 20 ms, whatever its wall time.
+#[test]
+fn a_gap_counts_work_and_not_the_run_queue() {
+    let cluster = Cluster::new(false, &[]);
+    let server = &cluster.primary;
+    let pid = running(server).pid("pid");
+    reset_gaps(server);
+    set(server, "busy_ms", 400);
+    let busy = wait_state(server, "the busy wake", |s| s.n("busy_done") == 1);
+    assert!(busy.n("max_gap_less_log_us") >= 400_000, "{busy:?}");
+
+    let cpu = first_cpu(pid);
+    let mut competitor = std::process::Command::new("taskset")
+        .args(["-c", &cpu, "sh", "-c", "while :; do :; done"])
+        .spawn()
+        .unwrap();
+    shell(&format!(
+        "taskset -p -c {cpu} {pid} && renice -n 19 -p {pid}"
+    ));
+    reset_gaps(server);
+    set(server, "busy_ms", 20);
+    let queued = wait_state(server, "the queued wake", |s| s.n("busy_done") == 2);
+    competitor.kill().unwrap();
+    competitor.wait().unwrap();
+    eprintln!("busy: {busy:?}\nqueued: {queued:?}");
+    assert!(queued.n("max_gap_us") > 100_000, "{queued:?}");
+    assert!(queued.n("max_gap_queue_us") > 0, "{queued:?}");
+    assert!(queued.n("max_gap_less_log_us") <= 100_000, "{queued:?}");
 }

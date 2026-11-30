@@ -282,3 +282,36 @@ fn a_promotion_with_a_logical_slot() {
         Ok(try_sql(&control, "SELECT pg_is_in_recovery()")? == "f")
     });
 }
+
+/// A barrier that is pending when a round's cancel is checked: `ProcessInterrupts`
+/// raises the cancel first and clears `InterruptPending`, and no later
+/// `CHECK_FOR_INTERRUPTS` runs it again. The launcher absorbs the barrier anyway
+/// (section 3.1); the hook makes the two meet at one check.
+#[test]
+fn a_barrier_pending_at_the_cancel_of_a_round_is_absorbed() {
+    let cluster = Cluster::new(false, &[]);
+    let primary = &cluster.primary;
+    let pid = running(primary).pid("pid");
+    sql(primary, "CREATE DATABASE victim");
+    set(primary, "round_ms", 20);
+    set(primary, "collide", 1);
+    wait_state(primary, "a round holds interrupts", |s| {
+        s.n("colliding") == 1
+    });
+    // A barrier that is never absorbed would end here, as an error.
+    sql(
+        primary,
+        "SET statement_timeout = '120s';\nDROP DATABASE victim;",
+    );
+    let after = state(primary);
+    assert_eq!(
+        (after.n("collisions"), after.n("collided_with_barrier")),
+        (1, 1),
+        "{after:?}"
+    );
+    assert_eq!(after.n("last_code"), after.n("query_canceled"), "{after:?}");
+    assert_eq!(after.pid("pid"), pid, "{after:?}");
+    let log = primary.log();
+    assert!(!log.contains(&still_waiting(pid)), "{log}");
+    assert_eq!(exit_lines(&log, pid), 0, "{log}");
+}
