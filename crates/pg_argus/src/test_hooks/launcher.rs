@@ -36,6 +36,7 @@ pub(crate) struct Control {
     keep_timeouts: AtomicBool,
     hold_start: AtomicBool,
     hold_rounds: AtomicBool,
+    hold_exports: AtomicBool,
     pass_rounds: AtomicU64,
     rounds_held: AtomicU64,
     starts: AtomicU32,
@@ -140,6 +141,12 @@ pub(crate) fn rounds_run() -> bool {
         return false;
     }
     checks_interrupts()
+}
+
+/// A metric export that is due while `hold_exports` is set does not start: its
+/// tick passes, so the first export after the release has its whole deadline.
+pub(crate) fn exports_start() -> bool {
+    !control().hold_exports.load(SeqCst)
 }
 
 pub(crate) fn pending() -> bool {
@@ -821,6 +828,7 @@ fn pg_argus_test_launcher_set(name: &str, value: i64) -> bool {
         "keep_timeouts" => c.keep_timeouts.store(value != 0, SeqCst),
         "hold_start" => c.hold_start.store(value != 0, SeqCst),
         "hold_rounds" => c.hold_rounds.store(value != 0, SeqCst),
+        "hold_exports" => c.hold_exports.store(value != 0, SeqCst),
         "pass_rounds" => c.pass_rounds.store(value, SeqCst),
         "inner" => {
             if value == 0 {

@@ -53,6 +53,10 @@ pub(crate) mod launcher {
         false
     }
     #[inline]
+    pub(crate) fn exports_start() -> bool {
+        true
+    }
+    #[inline]
     pub(crate) fn plan_interval() -> Option<Duration> {
         None
     }

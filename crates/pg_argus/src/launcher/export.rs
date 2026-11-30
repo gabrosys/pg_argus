@@ -134,7 +134,7 @@ impl ExportState {
             self.next_tick = tick.saturating_add(self.interval);
             if self.in_flight.is_some() || self.current.is_some() {
                 self.counts.skipped = self.counts.skipped.saturating_add(1);
-            } else if self.enabled {
+            } else if self.enabled && crate::hooks::launcher::exports_start() {
                 self.current = Some(Current {
                     tick,
                     deadline: tick.saturating_add(deadline_after(self.interval)),

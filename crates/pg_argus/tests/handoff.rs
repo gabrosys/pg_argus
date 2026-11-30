@@ -493,6 +493,8 @@ CREATE FUNCTION exporter_set(text, bigint) RETURNS bool LANGUAGE c STRICT
     AS 'pg_argus', 'pg_argus_test_exporter_set_wrapper';
 CREATE FUNCTION exporter_state() RETURNS text LANGUAGE c STRICT
     AS 'pg_argus', 'pg_argus_test_exporter_state_wrapper';
+CREATE FUNCTION launcher_set(text, bigint) RETURNS bool LANGUAGE c STRICT
+    AS 'pg_argus', 'pg_argus_test_launcher_set_wrapper';
 ";
 
 /// The highest `argus_self_exports_total{outcome}` that reached the receiver.
@@ -508,9 +510,9 @@ fn exports(receiver: &Receiver, outcome: &str) -> f64 {
 
 /// Design 3.4 with the extension's launcher and metrics exporter: an exporter that
 /// dies while it holds the request of an export, by SIGTERM and by FATAL, fails
-/// that request only, and the next export goes through the new exporter. The
-/// next export's deadline, 57 s after the tick of the request, leaves the new
-/// exporter, started 10 s after the death, far more time than it takes.
+/// that request only, and the next export goes through the new exporter. No
+/// export starts from before the death until the new exporter has published
+/// itself, so no other request waits in the slot with no exporter to end it.
 #[test]
 fn exporter_death_against_the_real_launcher() {
     let receiver = Receiver::start(|_, _| Reply::Status(200));
@@ -539,6 +541,10 @@ fn exporter_death_against_the_real_launcher() {
         sql_true(&server, &format!("SELECT fault('{stage}:pause', 0)"));
         harness::wait_state(&case, exporter_state, |s| s.n("paused_at") == paused_at);
         let sent = receiver.count();
+        // The paused request keeps any export from starting until the launcher
+        // reads its outcome, after the death: from here to the release, no
+        // export starts.
+        sql_true(&server, "SELECT launcher_set('hold_exports', 1)");
         if kind == "sigterm" {
             kill(pid, SIGTERM);
         } else {
@@ -556,6 +562,7 @@ fn exporter_death_against_the_real_launcher() {
                 && server.worker_pid(METRICS_EXPORTER) == Some(s.pid("exporter_pid"))
         });
         pid = new.pid("exporter_pid");
+        sql_true(&server, "SELECT launcher_set('hold_exports', 0)");
         let after = harness::wait_state(&case, exporter_state, |s| s.n("accepted") > accepted);
         let errors = (round + 1) as f64;
         wait_until(&format!("{case}: the error is exported"), || {
