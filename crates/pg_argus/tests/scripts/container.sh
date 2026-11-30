@@ -12,14 +12,24 @@ step=${1:?} bin=${2:?} dir=${3:?}
 data=$dir/data
 export RES_OPTIONS="timeout:30 attempts:3"
 
-# Runs CONDITION every 10 ms until it holds, up to 20 s.
+# Runs CONDITION every 10 ms until it holds, up to TRIES times: by default
+# 60000, the tests' hang guard of 600 s, which only a failure reaches.
 wait_for() {
     i=0
     while ! eval "$1"; do
         i=$((i + 1))
-        [ "$i" -lt 2000 ] || return 1
+        [ "$i" -lt "${2:-60000}" ] || return 1
         sleep 0.01
     done
+}
+
+parent_of() {
+    awk '/^PPid:/ { print $2 }' "/proc/$1/status"
+}
+
+# The server that is the container's command accepts connections.
+server_ready() {
+    wait_for "'$bin/pg_isready' -q -h /tmp"
 }
 
 # The name server: bound once /proc/net/udp lists 127.0.0.1:53.
@@ -64,10 +74,12 @@ getent_runs() {
 # LAST LAUNCHER", the exporter's receipt of SIGTERM to its exit (S3), the
 # postmaster's request to that receipt, the request to the exit of the last
 # pg_argus process, and the launcher's receipt to its exit. A field is "-"
-# when a line is missing.
+# when a line is missing. The times are of the day: a stop across midnight
+# adds a day to a span that would be negative.
 stop_times() {
     awk '
         function ms(t) { split(t, a, ":"); return ((a[1] * 60 + a[2]) * 60 + a[3]) * 1000 }
+        function span(from, to) { return sprintf("%d", to >= from ? to - from : to - from + 86400000) }
         /received (fast|smart) shutdown request/ { start = ms($2) }
         /pg_argus test: exporter SIGTERM at / { term = ms($NF) }
         /pg_argus test: launcher SIGTERM at / { lterm = ms($NF) }
@@ -75,10 +87,10 @@ stop_times() {
         /"pg_argus metrics exporter" \(PID [0-9]+\) exited with exit code 1/ { exit_ = ms($2) }
         /"pg_argus (metrics exporter|launcher)" \(PID [0-9]+\) exited/ { last = ms($2) }
         END {
-            e = (term != "" && exit_ != "") ? sprintf("%d", exit_ - term) : "-"
-            p = (start != "" && term != "") ? sprintf("%d", term - start) : "-"
-            l = (start != "" && last != "") ? sprintf("%d", last - start) : "-"
-            k = (lterm != "" && lexit != "") ? sprintf("%d", lexit - lterm) : "-"
+            e = (term != "" && exit_ != "") ? span(term, exit_) : "-"
+            p = (start != "" && term != "") ? span(start, term) : "-"
+            l = (start != "" && last != "") ? span(start, last) : "-"
+            k = (lterm != "" && lexit != "") ? span(lterm, lexit) : "-"
             printf "%s %s %s %s", e, p, l, k
         }
     ' "$1"
@@ -127,8 +139,9 @@ stops)
             "$bin/pg_ctl" -D "$data" -m "$mode" -w stop >/dev/null
             t1=$(now)
             # An immediate stop leaves the killed getent to be reaped by PID 1. A getent
-            # that is left runs for its 90 s of retries (RES_OPTIONS), past this wait.
-            wait_for "! pgrep -x getent >/dev/null" || true
+            # that is left runs for its 90 s of retries (RES_OPTIONS), past this wait
+            # of 20 s.
+            wait_for "! pgrep -x getent >/dev/null" 2000 || true
             left=$(pgrep -cx getent || true)
             exits=$(grep -c 'pg_argus metrics exporter" (PID [0-9]*) exited with exit code 1' "$log" || true)
             # shellcheck disable=SC2046 # four numbers, split on purpose
@@ -142,10 +155,11 @@ pid1-lookup)
     # the official image without an init process.
     sink
     log=$dir/log.server
+    server_ready
     functions
     psql "SELECT request('', 5000)" >/dev/null
     # The request ends at its deadline, and its failure is logged then.
-    sleep 7
+    wait_for "grep -q 'the postmaster is PID 1' '$log'"
     echo "RESULT pid1 postmaster=$(head -n 1 "$data/postmaster.pid") getent_runs=$(pgrep -cx getent || true) refused=$(grep -c 'the postmaster is PID 1' "$log" || true)"
     ;;
 orphan)
@@ -153,6 +167,7 @@ orphan)
     # an orphaned getent goes to docker-init.
     sink
     log=$dir/log.server
+    server_ready
     postmaster=$(head -n 1 "$data/postmaster.pid")
     functions
     psql "SELECT request('', 0)" >/dev/null
@@ -161,8 +176,8 @@ orphan)
     exporter=$(awk '/^PPid:/ { print $2 }' "/proc/$child/status")
     before=$(grep -c 'untracked child' "$log" || true)
     kill -9 "$exporter"
-    sleep 1
-    adopted=$(awk '/^PPid:/ { print $2 }' "/proc/$child/status")
+    wait_for "[ \"\$(parent_of $child)\" != $exporter ]"
+    adopted=$(parent_of "$child")
     kill -9 "$child"
     sleep 1.5
     after=$(grep -c 'untracked child' "$log" || true)

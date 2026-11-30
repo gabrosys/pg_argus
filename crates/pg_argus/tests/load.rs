@@ -14,12 +14,24 @@
 mod harness;
 
 use std::fs;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use harness::{Options, SIGHUP, Server, append, exports_hooks, library, package, wait_until};
 
-fn set_and_reload(server: &mut Server, line: &str) {
-    append(&server.data().join("postgresql.conf"), &format!("{line}\n"));
+/// Appends `text` and signals the postmaster, without waiting for the reload.
+fn signal_reload(server: &mut Server, text: &str) {
+    append(&server.data().join("postgresql.conf"), &format!("{text}\n"));
     server.kill_postmaster(SIGHUP);
+}
+
+/// Returns once the postmaster has read `line`: a marker setting written with it
+/// shows in a new session after that reload only, so a later write cannot reach
+/// the same reload.
+fn set_and_reload(server: &mut Server, line: &str) {
+    static MARKS: AtomicU32 = AtomicU32::new(0);
+    let mark = MARKS.fetch_add(1, Ordering::Relaxed).to_string();
+    signal_reload(server, &format!("{line}\nload_test.reload_mark = {mark}"));
+    wait_setting(server, "load_test.reload_mark", &mark);
 }
 
 fn wait_setting(server: &Server, name: &str, value: &str) {
@@ -191,7 +203,7 @@ mod hooks {
         // ends the postmaster.
         set_and_reload(&mut server, "pg_argus.enabled = on");
         server.expect_crash();
-        set_and_reload(&mut server, "pg_argus.test_alloc_in_hook = on");
+        signal_reload(&mut server, "pg_argus.test_alloc_in_hook = on");
         wait_until("the postmaster ends", || !server.postmaster_alive());
         let fatal = format!(
             "postmaster [{}] FATAL:  pg_argus: out of memory",

@@ -29,7 +29,7 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
@@ -228,12 +228,6 @@ impl Bench {
         self.wait_state("the exporter reloads", |s| s.i("reloads") > reloads);
     }
 
-    fn reload_unchanged(&self) {
-        let reloads = self.state().i("reloads");
-        self.server.psql("SELECT pg_reload_conf()").unwrap();
-        self.wait_state("the exporter reloads", |s| s.i("reloads") > reloads);
-    }
-
     fn fault(&self, fault: &str, skip: i32) {
         self.sql_true(&format!("SELECT fault('{fault}', {skip})"));
     }
@@ -311,13 +305,17 @@ enum Mode {
     ReadAndHang,
     Hold,
     Garbage,
-    Delayed(u64, u16),
+    /// This status once the test opens the endpoint's gate.
+    Gated(u16),
+    /// 503 with `Retry-After` of this many seconds.
+    RetryAfter(u64),
 }
 
 struct Endpoint {
     port: u16,
     accepted: Arc<AtomicU64>,
     requests: Arc<AtomicU64>,
+    gate: Arc<AtomicBool>,
 }
 
 impl Endpoint {
@@ -326,20 +324,31 @@ impl Endpoint {
         let port = listener.local_addr().unwrap().port();
         let accepted = Arc::new(AtomicU64::new(0));
         let requests = Arc::new(AtomicU64::new(0));
-        let (a, r) = (Arc::clone(&accepted), Arc::clone(&requests));
+        let gate = Arc::new(AtomicBool::new(false));
+        let (a, r, g) = (
+            Arc::clone(&accepted),
+            Arc::clone(&requests),
+            Arc::clone(&gate),
+        );
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { continue };
                 a.fetch_add(1, Ordering::SeqCst);
-                let r = Arc::clone(&r);
-                thread::spawn(move || serve(stream, mode, &r));
+                let (r, g) = (Arc::clone(&r), Arc::clone(&g));
+                thread::spawn(move || serve(stream, mode, &r, &g));
             }
         });
         Endpoint {
             port,
             accepted,
             requests,
+            gate,
         }
+    }
+
+    /// A `Gated` endpoint answers from now on.
+    fn open(&self) {
+        self.gate.store(true, Ordering::SeqCst);
     }
 
     fn url(&self, host: &str, scheme: &str) -> String {
@@ -383,27 +392,35 @@ fn hold(stream: TcpStream) {
 fn answer(
     stream: &mut TcpStream,
     requests: &AtomicU64,
-    delay: Duration,
+    before: impl Fn(),
     status: impl Fn(usize, u64) -> u16,
+    headers: &str,
 ) {
     while let Some(length) = read_request(stream) {
         let number = requests.fetch_add(1, Ordering::SeqCst) + 1;
-        sleep(delay);
+        before();
         let code = status(length, number);
-        let reply = format!("HTTP/1.1 {code} X\r\nContent-Length: 0\r\n\r\n");
+        let reply = format!("HTTP/1.1 {code} X\r\n{headers}Content-Length: 0\r\n\r\n");
         if stream.write_all(reply.as_bytes()).is_err() {
             return;
         }
     }
 }
 
-fn serve(mut stream: TcpStream, mode: Mode, requests: &AtomicU64) {
+fn serve(mut stream: TcpStream, mode: Mode, requests: &AtomicU64, gate: &AtomicBool) {
     match mode {
-        Mode::Answer(status) => answer(&mut stream, requests, Duration::ZERO, |_, _| status),
-        Mode::Delayed(ms, status) => {
-            answer(&mut stream, requests, Duration::from_millis(ms), |_, _| {
-                status
-            });
+        Mode::Answer(status) => answer(&mut stream, requests, || (), |_, _| status, ""),
+        Mode::Gated(status) => {
+            let wait = || {
+                while !gate.load(Ordering::SeqCst) {
+                    sleep(Duration::from_millis(5));
+                }
+            };
+            answer(&mut stream, requests, wait, |_, _| status, "");
+        }
+        Mode::RetryAfter(seconds) => {
+            let header = format!("Retry-After: {seconds}\r\n");
+            answer(&mut stream, requests, || (), |_, _| 503, &header);
         }
         Mode::ReadAndHang => {
             if read_request(&mut stream).is_some() {
@@ -556,22 +573,53 @@ fn an_outage_is_logged_while_the_request_runs() {
     assert_eq!(bench.server.log().matches(FAILED).count(), 1);
 }
 
+/// A deadline that only a hang reaches.
+fn far_deadline() -> u64 {
+    u64::try_from(harness::LIMIT.as_millis()).unwrap()
+}
+
+/// A reload while the exporter waits for the answer of `gated`, which has its
+/// request: `line`, if any, is written, the SIGHUP sent, and the endpoint answers
+/// only once the exporter has woken with the reload pending. Returns once the
+/// exporter has applied it.
+fn reload_during_the_post(bench: &Bench, gated: &Endpoint, line: Option<&str>) {
+    wait_until("the endpoint has the request", || {
+        gated.requests.load(Ordering::SeqCst) > 0
+    });
+    let before = bench.state();
+    if let Some(line) = line {
+        harness::append(
+            &bench.server.data().join("postgresql.conf"),
+            &format!("{line}\n"),
+        );
+    }
+    bench.server.psql("SELECT pg_reload_conf()").unwrap();
+    bench.wait_state("the reload reaches the wait of the post", |s| {
+        s.i("reload_wakes") > before.i("reload_wakes")
+    });
+    gated.open();
+    bench.wait_state("the exporter reloads", |s| {
+        s.i("reloads") > before.i("reloads")
+    });
+}
+
 /// A bug fixed in 6e40e02: a reload taken during the last post applies when that post
 /// ends the request, whatever the answer.
 fn reload_during_the_last_post(status: u16) {
-    let old = Endpoint::start(Mode::Delayed(2_000, status));
+    let old = Endpoint::start(Mode::Gated(status));
     let new = Endpoint::start(Mode::Answer(200));
     let bench = Bench::start(
         &format!("last-post-{status}"),
         &old.url("127.0.0.1", "http"),
         &[],
     );
-    let before = bench.request(30_000);
-    wait_until("the old endpoint has the request", || {
-        old.accepted.load(Ordering::SeqCst) > 0
-    });
+    let before = bench.request(far_deadline());
     let url = new.url("127.0.0.1", "http");
-    bench.reload(&format!("pg_argus.test_exporter_url = '{url}'"));
+    reload_during_the_post(
+        &bench,
+        &old,
+        Some(&format!("pg_argus.test_exporter_url = '{url}'")),
+    );
     let after = bench.outcome(&before);
     let expected = if status == 200 { 1 } else { 3 };
     assert_eq!(after.i("last_outcome"), expected, "{after:?}");
@@ -596,14 +644,11 @@ fn a_reload_during_a_last_post_that_is_dropped_is_applied() {
 /// changes no setting.
 #[test]
 fn a_point_refused_alone_is_kept_when_a_reload_is_pending() {
-    let refusing = Endpoint::start(Mode::Delayed(2_000, 413));
+    let refusing = Endpoint::start(Mode::Gated(413));
     let bench = Bench::start("kept", &refusing.url("127.0.0.1", "http"), &[]);
     bench.set("points", 1);
-    let before = bench.request(30_000);
-    wait_until("the endpoint has the request", || {
-        refusing.accepted.load(Ordering::SeqCst) > 0
-    });
-    bench.reload_unchanged();
+    let before = bench.request(far_deadline());
+    reload_during_the_post(&bench, &refusing, None);
     let after = bench.outcome(&before);
     assert_eq!(after.i("last_outcome"), 3, "{after:?}");
     assert_eq!(
@@ -638,8 +683,10 @@ fn sigterm_during(phase: &str) {
             let e = Endpoint::start(Mode::ReadAndHang);
             (e.url("127.0.0.1", "http"), Some(e))
         }
+        // The wait between two attempts, held long by `Retry-After` so that the
+        // signal lands in it whenever the test sends it.
         "backoff" => {
-            let e = Endpoint::start(Mode::Answer(503));
+            let e = Endpoint::start(Mode::RetryAfter(3_600));
             (e.url("127.0.0.1", "http"), Some(e))
         }
         _ => unreachable!(),
@@ -689,12 +736,7 @@ fn sigterm_during(phase: &str) {
         let reached = offered.elapsed();
         let posts = || endpoint.as_ref().map(|e| e.requests.load(Ordering::SeqCst));
         let at_phase = posts();
-        if phase == "backoff" {
-            // The first backoff is 0.5 s to 1 s.
-            sleep(Duration::from_millis(100));
-        } else {
-            sleep(Duration::from_millis(50));
-        }
+        sleep(Duration::from_millis(50));
         let start = Instant::now();
         let at_signal = posts();
         signal(pid, SIGTERM);
@@ -886,7 +928,6 @@ fn an_exporter_that_dies_with_a_request_loses_that_request_only() {
         assert_eq!(after.i("last_outcome"), 1, "accepted: {after:?}");
     };
     deliver(&bench);
-    let baseline = bench.server.segments();
     let cases = [
         ("sigterm", 0, "take"),
         ("sigterm", 1, "attach"),
@@ -902,7 +943,15 @@ fn an_exporter_that_dies_with_a_request_loses_that_request_only() {
         bench.wait_state("the exporter pauses", |s| {
             s.i("paused_at") == index as i64 + 1
         });
-        assert_eq!(bench.server.segments(), baseline + 1, "{kind} at {stage}");
+        // The request's own segment: another can come and stay, for the statistics.
+        let segment = PathBuf::from(format!(
+            "/dev/shm/PostgreSQL.{}",
+            bench.handoff().i("last_handle")
+        ));
+        assert!(segment.exists(), "{kind} at {stage}");
+        // The next exporter waits at its start until the outcome is read: only the
+        // launcher can fail the request then.
+        bench.set("hold_start", 1);
         if kind == "sigterm" {
             kill(pid, SIGTERM);
         } else {
@@ -911,10 +960,9 @@ fn an_exporter_that_dies_with_a_request_loses_that_request_only() {
         }
         let after = bench.outcome(&before);
         check_death(&before_handoff, &after, kind, stage);
+        bench.set("hold_start", 0);
         wait_until("the exit is logged", || bench.exits() == exits + 1);
-        wait_until("the segment is gone", || {
-            bench.server.segments() == baseline
-        });
+        wait_until("the segment is gone", || !segment.exists());
         pid = bench.restarted(pid);
         assert_eq!(
             bench.handoff().i("failed_by_new_exporter"),
@@ -1227,7 +1275,8 @@ fn no_process_of_the_server_starts_a_thread() {
         s.i("exporter_pid") != 0 && s.i("launcher_pid") != 0
     });
     let exporter = i32::try_from(bench.handoff().i("exporter_pid")).unwrap();
-    let before = bench.request(1_500);
+    // The first attempt logs the failure; the deadline leaves it room under strace.
+    let before = bench.request(30_000);
     let after = bench.outcome(&before);
     assert_eq!(after.i("last_outcome"), 2, "{after:?}");
     wait_log(&bench.server, "TLS failure");
@@ -1497,8 +1546,8 @@ impl Container {
             "log_filename=log.server",
         ]);
         let args = self.args(&extra);
+        // The step waits for the server to accept connections.
         Container::docker(&args);
-        sleep(Duration::from_secs(3));
         let exec: Vec<String> = [
             "exec",
             &name,

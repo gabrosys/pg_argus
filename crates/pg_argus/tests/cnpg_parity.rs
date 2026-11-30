@@ -18,6 +18,8 @@
     reason = "a test reports a failure by panicking"
 )]
 
+#[path = "harness/mod.rs"]
+mod harness;
 #[path = "harness/kube.rs"]
 mod kube;
 #[path = "harness/parity.rs"]
@@ -42,8 +44,9 @@ use prost::Message as _;
 use receiver::{Receiver, Reply};
 
 const POD: &str = "pg-1";
-/// Runs and exports every second (N2): four seconds hold at least two exports.
-const WINDOW: Duration = Duration::from_secs(4);
+/// The exports after scrape A that a round takes: runs and exports come every
+/// second, so the last of three exports holds runs that started after A.
+const EXPORTS: usize = 3;
 
 /// One recorded round: the scrapes, the window and the requests that arrived in it.
 struct Round {
@@ -58,7 +61,7 @@ impl Round {
     fn failures(&self) -> Vec<String> {
         match from_points(&points(&self.requests), self.after, self.before) {
             Ok(argus) => compare(&from_scrape(&self.a), &argus, &from_scrape(&self.b)),
-            Err(refused) => vec![format!("T3.1 {refused}")],
+            Err(refused) => vec![refused],
         }
     }
 
@@ -223,14 +226,10 @@ impl Bench {
             receiver,
             record,
         };
-        bench.wait(
-            "pg_argus exports and CNPG answers",
-            Duration::from_secs(120),
-            |a, p| {
-                a.keys().any(|k| k.0 == "cnpg_pg_settings_setting")
-                    && p.keys().any(|k| k.0 == "cnpg_pg_settings_setting")
-            },
-        );
+        bench.wait("pg_argus exports and CNPG answers", |a, p| {
+            a.keys().any(|k| k.0 == "cnpg_pg_settings_setting")
+                && p.keys().any(|k| k.0 == "cnpg_pg_settings_setting")
+        });
         bench
     }
 
@@ -247,18 +246,26 @@ impl Bench {
         String::from_utf8(out.stdout).unwrap()
     }
 
-    /// CNPG's series now and pg_argus's of the last two seconds.
+    /// CNPG's series now and pg_argus's of the last export that has ended: a
+    /// request of a later export has arrived.
     fn now(&self) -> (Series, Series) {
-        let since = nanos(SystemTime::now() - Duration::from_secs(2));
+        let received = self.receiver.received();
+        let ticks = export_ticks(&received);
+        let last = ticks
+            .len()
+            .checked_sub(2)
+            .map_or(&[][..], |n| &ticks[n..=n]);
+        let requests = requests_of(&received, last);
         (
             from_scrape(&self.scrape()),
-            from_points(&points(&self.receiver.received()), since, u64::MAX)
+            from_points(&points(&requests), 0, u64::MAX)
                 .unwrap_or_else(|refused| panic!("{refused}")),
         )
     }
 
-    fn wait(&self, what: &str, limit: Duration, done: impl Fn(&Series, &Series) -> bool) {
+    fn wait(&self, what: &str, done: impl Fn(&Series, &Series) -> bool) {
         let start = Instant::now();
+        let limit = harness::LIMIT;
         loop {
             let (a, p) = self.now();
             if done(&a, &p) {
@@ -283,18 +290,27 @@ impl Bench {
         }
     }
 
+    /// Bounded by requests, not by time: the requests of the first `EXPORTS`
+    /// exports that ticked after scrape A, once a request of a later export shows
+    /// that the last of them has ended; exports come one after the other.
     fn round(&self, label: &str) -> Round {
         let a = self.scrape();
         let after = nanos(SystemTime::now());
-        sleep(WINDOW);
+        let mut requests = Vec::new();
+        harness::wait_until("the exports after scrape A", || {
+            let received = self.receiver.received();
+            let ticks: Vec<u64> = export_ticks(&received)
+                .into_iter()
+                .filter(|tick| *tick > after)
+                .collect();
+            if ticks.len() <= EXPORTS {
+                return false;
+            }
+            requests = requests_of(&received, &ticks[..EXPORTS]);
+            true
+        });
         let before = nanos(SystemTime::now());
         let b = self.scrape();
-        let requests = self
-            .receiver
-            .received()
-            .into_iter()
-            .filter(|r| (after..before).contains(&nanos(r.wall)))
-            .collect();
         let round = Round {
             a,
             b,
@@ -327,6 +343,33 @@ impl Bench {
     }
 }
 
+/// The export time of each export, in the order of arrival: every point of a
+/// request has its export's time.
+fn export_ticks(received: &[receiver::Received]) -> Vec<u64> {
+    let mut ticks: Vec<u64> = Vec::new();
+    for r in received {
+        if let Some(point) = points(std::slice::from_ref(r)).first()
+            && ticks.last() != Some(&point.time)
+        {
+            ticks.push(point.time);
+        }
+    }
+    ticks
+}
+
+/// The requests whose points have one of the export times `ticks`.
+fn requests_of(received: &[receiver::Received], ticks: &[u64]) -> Vec<receiver::Received> {
+    received
+        .iter()
+        .filter(|r| {
+            points(std::slice::from_ref(*r))
+                .first()
+                .is_some_and(|point| ticks.contains(&point.time))
+        })
+        .cloned()
+        .collect()
+}
+
 fn assert_none(failures: &[String]) {
     assert!(
         failures.is_empty(),
@@ -341,7 +384,7 @@ fn assert_none(failures: &[String]) {
 #[ignore = "needs kind and docker"]
 fn default_queries_have_the_same_series() {
     replay("default");
-    let bench = Bench::start(&format!("argus-t3-{MAJOR}"), "");
+    let bench = Bench::start(&format!("argus-parity-{MAJOR}"), "");
     let mut failures = Vec::new();
     // Twice: a second round sees counters that moved since the first.
     for _ in 0..2 {
@@ -360,7 +403,7 @@ GRANT SELECT ON some_table TO pg_monitor;";
 fn the_page_examples_have_the_same_series() {
     replay("page");
     let bench = Bench::start(
-        &format!("argus-t3-{MAJOR}"),
+        &format!("argus-parity-{MAJOR}"),
         &fixture_query("page/04/custom-queries"),
     );
     // page/05 reads some_table in the default database, 06 in albert, bb and
@@ -405,11 +448,9 @@ fn the_page_examples_have_the_same_series() {
     for (name, marker) in stages {
         bench.kind.apply(&custom_queries(&fixture_query(name)));
         // The kubelet refreshes the projected file in about 60 s.
-        bench.wait(
-            &format!("{name} in both"),
-            Duration::from_secs(180),
-            |a, p| a.contains_key(&marker) && p.contains_key(&marker),
-        );
+        bench.wait(&format!("{name} in both"), |a, p| {
+            a.contains_key(&marker) && p.contains_key(&marker)
+        });
         let label = format!("page{}", &name[5..7]);
         failures.extend(bench.check(&label));
     }

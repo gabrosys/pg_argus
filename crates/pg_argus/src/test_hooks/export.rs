@@ -256,7 +256,12 @@ pub extern "C-unwind" fn pg_argus_test_export_launcher_main(_arg: pg_sys::Datum)
     let self_metrics = CONTROL.get().self_metrics.load(SeqCst);
     let table = Table::new(&selfm::self_descs(), "");
     let endpoints = Endpoints::of(&exporter::resolve());
-    let mut state = ExportState::new(epoch, Mono::now());
+    // The first tick at once, not one interval after the start: a test can then
+    // give an export a deadline far longer than its work without waiting for it.
+    let interval = crate::guc::seconds(&crate::guc::EXPORT_INTERVAL).max(Duration::from_secs(1));
+    let now = Mono::now().as_nanos();
+    let back = u64::try_from(interval.as_nanos()).unwrap_or(u64::MAX);
+    let mut state = ExportState::new(epoch, Mono::from_nanos(now.saturating_sub(back)));
     loop {
         if self_metrics {
             publish(&mut snapshot, &table, &state, &endpoints);

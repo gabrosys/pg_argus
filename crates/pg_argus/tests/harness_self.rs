@@ -31,8 +31,8 @@ use std::thread;
 use std::time::Duration;
 
 use harness::{
-    MAJOR, Options, SIGKILL, Server, State, any_runs_in, check_library, crash_lines, kill, library,
-    wait_until,
+    MAJOR, Options, Release, SIGKILL, Server, State, any_runs_in, check_library, crash_lines, kill,
+    library, wait_until,
 };
 
 const SIGINT: i32 = 2;
@@ -156,15 +156,46 @@ fn a_postmaster_that_ends_by_itself_is_a_failure() {
     );
 }
 
+/// A parallel query, so with a segment, that runs until `release` exists.
+fn held_query(server: &Server, release: &Path) -> Result<String, String> {
+    server.psql(&format!(
+        "CREATE OR REPLACE FUNCTION held(path text) RETURNS bool LANGUAGE plpgsql PARALLEL SAFE
+             AS $$DECLARE n int := 0; BEGIN
+                 WHILE pg_stat_file(path, true) IS NULL LOOP
+                     PERFORM pg_sleep(0.01);
+                     n := n + 1;
+                     IF n > {} THEN RAISE EXCEPTION 'never released'; END IF;
+                 END LOOP;
+                 RETURN true;
+             END$$;
+         SET debug_parallel_query = on;
+         SELECT held('{}')::text IS NULL",
+        harness::LIMIT.as_millis() / 10,
+        release.display()
+    ))
+}
+
+const HELD: &str = "CREATE FUNCTION\nSET\nf";
+
 fn with_segment(server: &Server, other: &Server) {
-    let (before, beside) = (server.segments(), other.segments());
+    let before = server.segments();
+    let named = server.known_segments();
+    let release = Release::new();
+    let path = release.path().to_owned();
     thread::scope(|scope| {
-        let query = scope.spawn(|| {
-            server.psql("SET debug_parallel_query = on; SELECT pg_sleep(3)::text IS NULL")
-        });
+        let query = scope.spawn(|| held_query(server, &path));
         wait_until("a segment", || server.segments() > before);
-        assert_eq!(other.segments(), beside);
-        assert_eq!(query.join().unwrap().as_deref(), Ok("SET\nf"));
+        let new: Vec<PathBuf> = server
+            .known_segments()
+            .into_iter()
+            .filter(|path| !named.contains(path))
+            .collect();
+        assert!(!new.is_empty());
+        other.segments();
+        let theirs = other.known_segments();
+        assert!(new.iter().all(|path| !theirs.contains(path)), "{new:?}");
+        drop(release);
+        assert_eq!(query.join().unwrap().as_deref(), Ok(HELD));
     });
     wait_until("the segment is gone", || server.segments() == before);
 }
@@ -246,10 +277,11 @@ fn a_segment_that_stays_is_counted() {
     let server = Server::start(&Options::default());
     let before = server.segments();
     let mut left = PathBuf::new();
+    let mut kept = PathBuf::new();
+    let release = Release::new();
+    let path = release.path().to_owned();
     thread::scope(|scope| {
-        let query = scope.spawn(|| {
-            server.psql("SET debug_parallel_query = on; SELECT pg_sleep(3)::text IS NULL")
-        });
+        let query = scope.spawn(|| held_query(&server, &path));
         let named = server.known_segments();
         wait_until("a segment", || server.segments() > before);
         left = server
@@ -257,18 +289,54 @@ fn a_segment_that_stays_is_counted() {
             .into_iter()
             .find(|path| !named.contains(path) && path.exists())
             .expect("a new segment");
-        assert_eq!(query.join().unwrap().as_deref(), Ok("SET\nf"));
+        // A second name keeps the file once the server removes the first.
+        kept = PathBuf::from(format!("{}.kept", left.display()));
+        fs::hard_link(&left, &kept).unwrap();
+        drop(release);
+        assert_eq!(query.join().unwrap().as_deref(), Ok(HELD));
     });
+    // What a process that does not remove its segment leaves: the same file under
+    // its name.
+    let leftovers = Leftovers {
+        files: vec![left.clone(), kept.clone()],
+        shmid: None,
+    };
     wait_until("the segment is gone", || server.segments() == before);
-    // What a process that does not remove its segment leaves.
+    fs::rename(&kept, &left).unwrap();
+    assert_eq!(server.segments(), before + 1);
+    drop(leftovers);
+    assert_eq!(server.segments(), before);
+}
+
+/// Another cluster can take a freed name for a segment of its own, which is not
+/// counted here.
+#[test]
+fn a_name_taken_again_by_another_file_is_not_counted() {
+    let server = Server::start(&Options::default());
+    let before = server.segments();
+    let mut left = PathBuf::new();
+    let release = Release::new();
+    let path = release.path().to_owned();
+    thread::scope(|scope| {
+        let query = scope.spawn(|| held_query(&server, &path));
+        let named = server.known_segments();
+        wait_until("a segment", || server.segments() > before);
+        left = server
+            .known_segments()
+            .into_iter()
+            .find(|path| !named.contains(path) && path.exists())
+            .expect("a new segment");
+        drop(release);
+        assert_eq!(query.join().unwrap().as_deref(), Ok(HELD));
+    });
     let leftovers = Leftovers {
         files: vec![left.clone()],
         shmid: None,
     };
-    fs::write(&left, "left").unwrap();
-    assert_eq!(server.segments(), before + 1);
-    drop(leftovers);
+    wait_until("the segment is gone", || server.segments() == before);
+    fs::write(&left, "another cluster's").unwrap();
     assert_eq!(server.segments(), before);
+    drop(leftovers);
 }
 
 fn sysv_segment_exists(shmid: &str) -> bool {
@@ -914,10 +982,14 @@ fn a_held_standby_stream_is_not_cut() {
         } else {
             assert_eq!(now, receiver, "the same walreceiver streams");
         }
-        assert_eq!(
-            standby.log().matches(cut).count(),
-            usize::from(timeout.is_some())
-        );
+        // The control's next walreceiver keeps the short timeout, which a loaded
+        // machine can meet again.
+        let cuts = standby.log().matches(cut).count();
+        if timeout.is_some() {
+            assert!(cuts >= 1, "the control is cut");
+        } else {
+            assert_eq!(cuts, 0, "not cut");
+        }
     }
 }
 

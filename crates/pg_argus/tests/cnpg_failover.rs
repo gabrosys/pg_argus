@@ -183,7 +183,7 @@ fn promote_request(kind: &Kind, pod: &str) -> Option<SystemTime> {
 #[ignore = "needs kind and docker"]
 fn primary_only_queries_follow_the_failover() {
     let image = extension_image();
-    let kind = Kind::create(&format!("argus-t4-{MAJOR}"));
+    let kind = Kind::create(&format!("argus-failover-{MAJOR}"));
     kind.load(&[OPERAND, &image]);
     let receiver = Receiver::start_on(kind.gateway(), |_, _| Reply::Status(200));
     kind.apply(CONFIG);
@@ -229,7 +229,7 @@ fn primary_only_queries_follow_the_failover() {
     };
 
     // Before: every instance exports, only the primary the primary-only metric.
-    let all_export = wait_until(Duration::from_secs(60), || {
+    let all_export = wait_until(harness::LIMIT, || {
         let seen = exports(&receiver);
         instances
             .iter()
@@ -237,12 +237,17 @@ fn primary_only_queries_follow_the_failover() {
     });
     assert!(
         all_export,
-        "not every instance exported {EVERYWHERE} within 60 s: {:?}",
+        "not every instance exported {EVERYWHERE}: {:?}",
         exports(&receiver)
             .iter()
             .map(|e| &e.pod)
             .collect::<std::collections::BTreeSet<_>>()
     );
+    wait_until(harness::LIMIT, || {
+        exports(&receiver)
+            .iter()
+            .any(|e| e.primary_only && e.pod == old)
+    });
     sleep(3 * PROMOTION_BOUND);
     let before = exports(&receiver);
     let wrong: Vec<&Export> = before
@@ -250,12 +255,12 @@ fn primary_only_queries_follow_the_failover() {
         .filter(|e| e.primary_only && e.pod != old)
         .collect();
     check(
-        "T4.1 before: primary-only metric from a standby",
+        "before: primary-only metric from a standby",
         wrong.is_empty(),
         format!("{wrong:?}"),
     );
     check(
-        "T4.1 before: primary-only metric from the primary",
+        "before: primary-only metric from the primary",
         before.iter().any(|e| e.primary_only && e.pod == old),
         format!("none from {old}"),
     );
@@ -293,14 +298,14 @@ fn primary_only_queries_follow_the_failover() {
             eprintln!("{new} exported {PRIMARY_ONLY} {after:?} after the report");
             if harness::timing() {
                 check(
-                    "T4.1 the new primary exports the primary-only metric in time",
+                    "the new primary exports the primary-only metric in time",
                     after <= PROMOTION_BOUND + ARRIVAL,
                     format!("{after:?} after currentPrimary changed"),
                 );
             }
         }
         None => check(
-            "T4.1 the new primary exports the primary-only metric",
+            "the new primary exports the primary-only metric",
             false,
             format!("nothing from {new} within {:?}", harness::LIMIT),
         ),
@@ -309,7 +314,7 @@ fn primary_only_queries_follow_the_failover() {
     // While a standby, the new primary exports no primary-only metric; checked once it
     // exported as a primary.
     let mut promote = None;
-    wait_until(Duration::from_secs(30), || {
+    wait_until(harness::LIMIT, || {
         promote = promote_request(&kind, &new);
         promote.is_some()
     });
@@ -320,13 +325,13 @@ fn primary_only_queries_follow_the_failover() {
                 .filter(|e| e.pod == new && e.primary_only && e.wall < promoted)
                 .collect();
             check(
-                "T4.1 before promotion: primary-only metric from the new primary",
+                "before promotion: primary-only metric from the new primary",
                 early.is_empty(),
                 format!("{early:?}"),
             );
         }
         None => check(
-            "T4.1 the new primary's promote request",
+            "the new primary's promote request",
             false,
             format!("no \"received promote request\" in the log of {new}"),
         ),
@@ -343,7 +348,7 @@ fn primary_only_queries_follow_the_failover() {
         let pods = kind.try_kubectl(&["get", "pods", "-o", "wide"]);
         let status = kind.try_kubectl(&["get", "cluster", CLUSTER, "-o", "yaml"]);
         check(
-            "T4.2 pg_rewind log entry in the old primary within 180 s",
+            "pg_rewind log entry in the old primary",
             false,
             format!(
                 "none in {old}; pods:\n{}\ncluster:\n{}\nlog of {old}:\n{old_log}",
@@ -364,7 +369,7 @@ fn primary_only_queries_follow_the_failover() {
         follow.wait().unwrap();
     }
     check(
-        "T4.2 the log stream of the old primary ended with its container",
+        "the log stream of the old primary ended with its container",
         ended,
         format!("kubectl logs --follow {old} still running"),
     );
@@ -373,16 +378,16 @@ fn primary_only_queries_follow_the_failover() {
         streamed.join().unwrap().unwrap(),
     ));
     let replica = kind.psql(&old, "app", "SELECT pg_is_in_recovery()");
-    check("T4.2 the old primary is a replica", replica == "t", replica);
-    let back = wait_until(Duration::from_secs(60), || {
+    check("the old primary is a replica", replica == "t", replica);
+    let back = wait_until(harness::LIMIT, || {
         exports(&receiver)
             .iter()
             .any(|e| e.pod == old && e.uid != old_uid && e.everywhere)
     });
     check(
-        "T4.2 the old primary exports again",
+        "the old primary exports again",
         back,
-        format!("nothing from {old} with a new pod UID within 60 s"),
+        format!("nothing from {old} with a new pod UID"),
     );
     sleep(3 * PROMOTION_BOUND);
 
@@ -393,7 +398,7 @@ fn primary_only_queries_follow_the_failover() {
         .filter(|e| e.at >= deleted && e.primary_only && e.pod != new && e.uid != old_uid)
         .collect();
     check(
-        "T4.1 after: primary-only metric from a standby",
+        "after: primary-only metric from a standby",
         wrong.is_empty(),
         format!("{wrong:?}"),
     );
@@ -412,7 +417,7 @@ fn primary_only_queries_follow_the_failover() {
             String::from_utf8_lossy(&launcher.stderr)
         );
         check(
-            &format!("T4.2 argus.status() launcher PID on {pod}"),
+            &format!("argus.status() launcher PID on {pod}"),
             seen.trim() == "t",
             seen,
         );
@@ -420,7 +425,7 @@ fn primary_only_queries_follow_the_failover() {
     for (what, log) in &logs {
         let lines = argus_crash_lines(log);
         check(
-            &format!("T4.2 crash-restart line caused by pg_argus in {what}"),
+            &format!("crash-restart line caused by pg_argus in {what}"),
             lines.is_empty(),
             lines.join("\n"),
         );

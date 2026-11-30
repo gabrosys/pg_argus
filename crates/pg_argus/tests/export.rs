@@ -46,6 +46,14 @@ CREATE FUNCTION export_refuse_series(bigint) RETURNS bool LANGUAGE c STRICT
 
 const EXPORTED: &str = "otel.sdk.exporter.metric_data_point.exported";
 
+/// An export interval whose deadline, 108 s after the tick, leaves the requests of
+/// an export far more time than they take: the outcomes then do not depend on how
+/// fast a loaded machine runs. The test launcher's first tick comes at once.
+const LONG: &str = "pg_argus.export_interval = '120s'";
+
+/// Longer than the deadline: an attempt ends at the deadline, and is not retried.
+const LONG_ATTEMPT: &str = "pg_argus.otlp_timeout = '200s'";
+
 /// A server whose exporter sends to `receiver`, and a test launcher that
 /// exports `series` gauges.
 fn start(receiver: &Receiver, series: u64, conf: &[&str], before: &str) -> Server {
@@ -130,7 +138,8 @@ fn every_request_of_an_export_has_the_tick_deadline() {
         &receiver,
         50,
         &[
-            "pg_argus.export_interval = '2s'",
+            LONG,
+            LONG_ATTEMPT,
             "pg_argus.otlp_max_points_per_request = 10",
         ],
         "",
@@ -147,7 +156,7 @@ fn every_request_of_an_export_has_the_tick_deadline() {
     for id in 1..=5 {
         assert_eq!(
             s.n(&format!("offset_{id}")),
-            1_800_000_000,
+            108_000_000_000,
             "request {id}: deadline minus tick; {s:?}"
         );
     }
@@ -175,7 +184,8 @@ fn the_slot_carries_the_point_count() {
         &receiver,
         7,
         &[
-            "pg_argus.export_interval = '1s'",
+            LONG,
+            LONG_ATTEMPT,
             "pg_argus.otlp_max_points_per_request = 7",
         ],
         "SELECT export_self_metrics(true)",
@@ -208,8 +218,7 @@ fn a_busy_slot_skips_the_tick() {
         &["pg_argus.export_interval = '1s'"],
         "SELECT fault('send:pause', 0) AND export_self_metrics(true)",
     );
-    sleep(Duration::from_secs(3));
-    let s = state(&server).unwrap();
+    let s = wait_state(&server, "a tick is skipped", |s| s.n("skipped") >= 1);
     assert_eq!(s.n("offset_2"), 0, "a second request was offered: {s:?}");
     assert_eq!(receiver.count(), 0, "the paused exporter sent: {s:?}");
     // The skips reach the receiver once the exporter goes on.
@@ -242,9 +251,9 @@ fn a_cut_export_resumes_after_the_last_sent_series() {
         &receiver,
         50,
         &[
-            "pg_argus.export_interval = '2s'",
+            LONG,
+            LONG_ATTEMPT,
             "pg_argus.otlp_max_points_per_request = 10",
-            "pg_argus.otlp_timeout = '10s'",
         ],
         "",
     );
@@ -276,7 +285,8 @@ fn a_failed_offer_resumes_at_the_unsent_request() {
         &receiver,
         50,
         &[
-            "pg_argus.export_interval = '2s'",
+            LONG,
+            LONG_ATTEMPT,
             "pg_argus.otlp_max_points_per_request = 10",
         ],
         "SELECT export_refuse_offer(2)",
@@ -308,7 +318,8 @@ fn refused_first_offer_moves_on() {
         &receiver,
         50,
         &[
-            "pg_argus.export_interval = '2s'",
+            LONG,
+            LONG_ATTEMPT,
             "pg_argus.otlp_max_points_per_request = 10",
         ],
         "SELECT export_refuse_series(0)",
@@ -343,7 +354,7 @@ fn otlp_max_request_bytes_and_timeout_reach_the_exporter() {
         &receiver,
         300,
         &[
-            "pg_argus.export_interval = '5s'",
+            LONG,
             "pg_argus.otlp_max_request_bytes = '4kB'",
             "pg_argus.otlp_timeout = '500ms'",
         ],

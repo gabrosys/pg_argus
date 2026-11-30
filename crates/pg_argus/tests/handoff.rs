@@ -100,13 +100,13 @@ fn start_launcher(server: &Server, restart: i32) {
 }
 
 fn start_exporter(server: &Server) -> State {
+    start_exporter_with(server, EXPORTER_RESTART)
+}
+
+/// With `restart` 0 the exporter is not started again after it ends.
+fn start_exporter_with(server: &Server, restart: i32) -> State {
     let before = state(server).n("exporter_starts");
-    start(
-        server,
-        "pg_argus_test_exporter_main",
-        EXPORTER,
-        EXPORTER_RESTART,
-    );
+    start(server, "pg_argus_test_exporter_main", EXPORTER, restart);
     wait_state(server, "the exporter runs", |s| {
         s.n("exporter_starts") == before + 1 && s.n("exporter_pid") != 0
     })
@@ -365,7 +365,8 @@ fn an_error_with_the_lock_held_leaves_it_free() {
 fn a_new_launcher_fails_an_older_taken_request_when_its_exporter_dies() {
     let server = server();
     start_launcher(&server, 1);
-    start_exporter(&server);
+    // Not started again: only the launcher can fail the request.
+    start_exporter_with(&server, 0);
     deliver(&server);
     request(&server, "take:pause", 0);
     let taken = wait_state(&server, "the exporter pauses", |s| s.n("paused_at") == 1);
@@ -375,8 +376,7 @@ fn a_new_launcher_fails_an_older_taken_request_when_its_exporter_dies() {
     });
     assert_eq!(new.text("state"), "taken", "{new:?}");
     assert!(new.n("slot_epoch") < new.n("epoch"), "{new:?}");
-    // Restarted only after 10 s, so the counters show the launcher failed it. The hooks'
-    // own times: the reads of the test can stall on a loaded disk.
+    // The hooks' own times: the reads of the test can stall on a loaded disk.
     let exporter = taken.pid("exporter_pid");
     let killed = monotonic_ns();
     kill(exporter, SIGTERM);
@@ -439,7 +439,8 @@ fn a_new_launcher_fails_an_older_taken_request_when_its_exporter_dies() {
 fn an_exporter_whose_fatal_write_stalls_is_failed_after_its_exit() {
     let server = server();
     start_launcher(&server, 1);
-    start_exporter(&server);
+    // Not started again: only the launcher can fail the request.
+    start_exporter_with(&server, 0);
     deliver(&server);
     request(&server, "take:pause", 0);
     let taken = wait_state(&server, "the exporter pauses", |s| s.n("paused_at") == 1);
@@ -508,14 +509,15 @@ fn exports(receiver: &Receiver, outcome: &str) -> f64 {
 /// Design 3.4 with the extension's launcher and metrics exporter: an exporter that
 /// dies while it holds the request of an export, by SIGTERM and by FATAL, fails
 /// that request only, and the next export goes through the new exporter. The
-/// interval is longer than the restart of an exporter.
+/// next export's deadline, 57 s after the tick of the request, leaves the new
+/// exporter, started 10 s after the death, far more time than it takes.
 #[test]
 fn exporter_death_against_the_real_launcher() {
     let receiver = Receiver::start(|_, _| Reply::Status(200));
     let server = Server::start(&Options::conf(&[
         "pg_argus.test_exporter = on",
         &format!("pg_argus.otlp_metrics_endpoint = '{}'", receiver.url()),
-        "pg_argus.export_interval = '15s'",
+        "pg_argus.export_interval = '30s'",
     ]));
     server
         .psql(&format!("{}{EXPORTER_FUNCTIONS}", harness::HANDOFF_SQL))
