@@ -1,8 +1,7 @@
 name: stress
 
 # The stress harness of design section 13.3, `cargo xtask stress`, in the dev
-# container. A pull request runs tier XS with two faults drawn from the seed
-# (section 13.5) on 18 and 19. A manual run takes the tier, the majors, the
+# container. It runs only by hand: the run takes the tier, the majors, the
 # faults, the seed and the mode.
 #
 # Shared runners give functional checks only (section 13.5): the comparison
@@ -10,7 +9,6 @@ name: stress
 # baseline is taken from a run of this workflow. Paired comparisons that count
 # run on the dedicated machine.
 on:
-  pull_request:
   # Temporary: runs before the workflow is on the default branch; remove before merging.
   push:
     branches: [gr/stress-harness]
@@ -43,12 +41,11 @@ on:
 
 permissions: {}
 
-# A pull-request run cancels its predecessor on the same ref; a manual run
-# gets a group of its own. The literal prefix keeps the groups apart from
-# those of ci.yml.
+# Each run gets a group of its own. The literal prefix keeps the groups apart
+# from those of ci.yml.
 concurrency:
-  group: stress-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: stress-${{ github.run_id }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -59,8 +56,8 @@ env:
   DEV_IMAGE: pg-argus-dev:ci
 
 jobs:
-  # The run settings, checked once: fixed on a pull request, the inputs of a
-  # manual run. The stress entries and their timeout follow them.
+  # The inputs of the run, checked once. The stress entries and their timeout
+  # follow them.
   settings:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -73,12 +70,12 @@ jobs:
       seed: ${{ steps.check.outputs.seed }}
       mode: ${{ steps.check.outputs.mode }}
     env:
-      TIER: ${{ github.event_name == 'pull_request' && 'xs' || inputs.tier }}
-      MAJOR: ${{ github.event_name == 'pull_request' && 'both' || inputs.major }}
-      FAULTS: ${{ github.event_name == 'pull_request' && 'pr' || inputs.faults }}
-      # Empty on a pull request: the harness draws the seed and prints it.
+      TIER: ${{ inputs.tier }}
+      MAJOR: ${{ inputs.major }}
+      FAULTS: ${{ inputs.faults }}
+      # Empty: the harness draws the seed and prints it.
       SEED: ${{ inputs.seed }}
-      MODE: ${{ github.event_name == 'pull_request' && 'full' || inputs.mode }}
+      MODE: ${{ inputs.mode }}
       EVENT: ${{ github.event_name }}
     steps:
       # Temporary: runs before the workflow is on the default branch; remove before merging.
@@ -200,10 +197,8 @@ jobs:
     name: stress (${{ matrix.major }})
     needs: [settings, image]
     runs-on: ubuntu-24.04
-    # A pull request: a guard against a hang, twice the 15 min that section
-    # 13.5 gives the suite. Tier XS by hand: one hour. Tiers S and M: under
-    # GitHub's 6 h limit of a job.
-    timeout-minutes: ${{ github.event_name == 'pull_request' && 30 || (needs.settings.outputs.tier == 'xs' && 60 || 350) }}
+    # Tier XS: one hour. Tiers S and M: under GitHub's 6 h limit of a job.
+    timeout-minutes: ${{ needs.settings.outputs.tier == 'xs' && 60 || 350 }}
     permissions:
       contents: read
     strategy:
@@ -218,7 +213,6 @@ jobs:
       FAULTS: ${{ needs.settings.outputs.faults }}
       SEED: ${{ needs.settings.outputs.seed }}
       MODE: ${{ needs.settings.outputs.mode }}
-      EVENT: ${{ github.event_name }}
     steps:
       # DATA_DIR is the server's data directory, on a local disk of the
       # runner; OUT_DIR holds the harness output.
@@ -376,13 +370,6 @@ jobs:
             echo
             if [[ -n $HARNESS_S ]]; then
               echo "Wall time: $(minutes "$HARNESS_S") for the harness, with the package build; $(minutes "$JOB_S") from the start of the job."
-              if [[ $EVENT == pull_request ]]; then
-                if ((JOB_S <= 900)); then
-                  echo "Within the 15 min of the pull-request suite."
-                else
-                  echo "Over the 15 min of the pull-request suite (reported, not enforced)."
-                fi
-              fi
             else
               echo "Wall time: none, the run did not end (cancelled or timed out)."
             fi
