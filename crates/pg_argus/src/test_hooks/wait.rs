@@ -289,19 +289,42 @@ fn pipe_hangup(wait: &Arc<dyn Wait>) -> Result<(), String> {
     })
 }
 
+/// Waits of `timeout`, each of which must time out no earlier, until `seen` holds
+/// after one: the shell that signals can start late on a loaded machine. Once it
+/// has ended its signals have arrived, so the wait after that decides.
+fn waits_until(
+    wait: &Arc<dyn Wait>,
+    mut child: Child,
+    timeout: Duration,
+    mut seen: impl FnMut() -> bool,
+) -> Result<(), String> {
+    let start = Instant::now();
+    loop {
+        let ended = child.try_wait().map_err(|e| e.to_string())?.is_some();
+        let (woken, took) = waited(wait, None, Interest::None, timeout)?;
+        check(
+            woken == Woken::TimedOut && took >= timeout && !wait.shutdown_requested(),
+            || format!("{woken:?} after {took:?}"),
+        )?;
+        if seen() {
+            reap(child);
+            return Ok(());
+        }
+        if ended || start.elapsed() > Duration::from_secs(600) {
+            reap(child);
+            return Err(format!("not seen after the shell's signals, ended {ended}"));
+        }
+    }
+}
+
 fn spurious(wait: &Arc<dyn Wait>) -> Result<(), String> {
     let child = shell(
         "for i in 1 2 3 4 5 6 7 8 9 10; do sleep 0.005; kill -HUP $P; done",
         Stdio::null(),
     )?;
+    // Only a wait resets the latch: a reset is a wake that a wait went on after.
     let (_, resets) = counts();
-    let (woken, took) = waited(wait, None, Interest::None, MS(100))?;
-    let woke = counts().1.saturating_sub(resets);
-    reap(child);
-    check(
-        woken == Woken::TimedOut && took >= MS(100) && woke >= 1 && !wait.shutdown_requested(),
-        || format!("{woken:?} after {took:?}, {woke} resets"),
-    )
+    waits_until(wait, child, MS(100), || counts().1 > resets)
 }
 
 fn storm(wait: &Arc<dyn Wait>) -> Result<(), String> {
@@ -500,12 +523,8 @@ fn one_microsecond(wait: &Arc<dyn Wait>) -> Result<(), String> {
 
 fn reload_pending(wait: &Arc<dyn Wait>) -> Result<(), String> {
     let child = shell("sleep 0.03; kill -HUP $P", Stdio::null())?;
-    let (woken, took) = waited(wait, None, Interest::None, MS(150))?;
-    reap(child);
     // SAFETY: a flag of this process that its SIGHUP handler sets.
-    let pending = unsafe { (&raw const pg_sys::ConfigReloadPending).read_volatile() != 0 };
-    check(
-        woken == Woken::TimedOut && took >= MS(150) && pending,
-        || format!("{woken:?} after {took:?}, reload pending {pending}"),
-    )
+    waits_until(wait, child, MS(150), || unsafe {
+        (&raw const pg_sys::ConfigReloadPending).read_volatile() != 0
+    })
 }

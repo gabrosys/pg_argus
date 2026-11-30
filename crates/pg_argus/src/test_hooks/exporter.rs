@@ -97,6 +97,10 @@ pub(crate) struct Control {
     accepted: AtomicU64,
     stray_fd: AtomicI32,
     reloads: AtomicU64,
+    /// Wakes of a wait with a reload pending: the SIGHUP has reached the exporter.
+    reload_wakes: AtomicU64,
+    /// A starting exporter waits while it is set, before it publishes itself.
+    hold_start: AtomicBool,
 }
 
 // SAFETY: atomics only, which work across processes that map the same memory.
@@ -209,8 +213,14 @@ unsafe extern "C-unwind" fn timed_shutdown_request(
 }
 
 /// Records the time first, so that a test can tell the time of the postmaster's
-/// signal from the exporter's exit.
+/// signal from the exporter's exit. Called first at the start of an exporter,
+/// before it publishes itself and fails the request that its predecessor took: a
+/// test that sets `hold_start` keeps it there until the test has read who failed
+/// that request. Signals are still blocked; the wait ends with the postmaster.
 pub(crate) fn sigterm_handler() -> pg_sys::pqsigfunc {
+    while control().hold_start.load(SeqCst) {
+        crate::wait::latch_wait(Some(Duration::from_millis(10)), pg_sys::PG_WAIT_EXTENSION);
+    }
     Some(timed_shutdown_request)
 }
 
@@ -299,6 +309,11 @@ pub(crate) fn wait_counts() -> (u64, u64) {
 
 pub(crate) fn latch_reset() {
     WAIT_RESETS.fetch_add(1, SeqCst);
+    // SAFETY: a sig_atomic_t of this process that its SIGHUP handler sets; a
+    // plain load.
+    if unsafe { (&raw const pg_sys::ConfigReloadPending).read_volatile() != 0 } {
+        control().reload_wakes.fetch_add(1, SeqCst);
+    }
 }
 
 pub(crate) fn reloaded() {
@@ -432,6 +447,7 @@ fn pg_argus_test_exporter_set(name: &str, value: i64) -> bool {
             .body_bytes
             .store(u64::try_from(value).unwrap_or(0), SeqCst),
         "points" => c.points.store(u64::try_from(value).unwrap_or(0), SeqCst),
+        "hold_start" => c.hold_start.store(value != 0, SeqCst),
         _ => return false,
     }
     crate::shmem::wake_exporter(crate::shmem::Exporter::Metrics);
@@ -441,8 +457,9 @@ fn pg_argus_test_exporter_set(name: &str, value: i64) -> bool {
 #[pg_extern(sql = false)]
 fn pg_argus_test_exporter_state() -> String {
     let c = control();
-    let values: [(&str, i64); 9] = [
+    let values: [(&str, i64); 10] = [
         ("reloads", i(c.reloads.load(SeqCst))),
+        ("reload_wakes", i(c.reload_wakes.load(SeqCst))),
         (
             "undelivered",
             i(crate::shmem::Counters::get(

@@ -216,10 +216,10 @@ pub fn compare(a: &Series, argus: &Series, b: &Series) -> Vec<String> {
     let (ka, kp, kb) = (keys(&a), keys(&argus), keys(&b));
     for (what, x, y) in [("A", &ka, &kp), ("B", &kb, &kp)] {
         for k in x.difference(y) {
-            failures.push(format!("T3.1 in {what}, not in pg_argus: {k:?}"));
+            failures.push(format!("in {what}, not in pg_argus: {k:?}"));
         }
         for k in y.difference(x) {
-            failures.push(format!("T3.1 in pg_argus, not in {what}: {k:?}"));
+            failures.push(format!("in pg_argus, not in {what}: {k:?}"));
         }
     }
     for (k, p) in &argus {
@@ -228,7 +228,7 @@ pub fn compare(a: &Series, argus: &Series, b: &Series) -> Vec<String> {
         };
         if sa.kind != p.kind || sb.kind != p.kind || p.kind == Instrument::Other {
             failures.push(format!(
-                "T3.1 type of {k:?}: A {:?}, pg_argus {:?}, B {:?}",
+                "type of {k:?}: A {:?}, pg_argus {:?}, B {:?}",
                 sa.kind, p.kind, sb.kind
             ));
             continue;
@@ -246,12 +246,12 @@ pub fn compare(a: &Series, argus: &Series, b: &Series) -> Vec<String> {
             }
             Some(Tier::Present) => true,
             None => {
-                failures.push(format!("T3.2 no tier for {k:?}"));
+                failures.push(format!("no tier for {k:?}"));
                 continue;
             }
         };
         if !ok {
-            failures.push(format!("T3.2 {tier:?} {k:?}: A {va}, pg_argus {v}, B {vb}"));
+            failures.push(format!("{tier:?} {k:?}: A {va}, pg_argus {v}, B {vb}"));
         }
     }
     failures

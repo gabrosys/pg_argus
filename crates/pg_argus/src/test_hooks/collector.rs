@@ -29,6 +29,9 @@ struct Request {
     run_ms: u32,
     hold_ms: u32,
     txn_timeout_ms: u32,
+    /// Seconds that the collector moves the wall clock by at the start of its
+    /// hold, 0 for none.
+    hold_shift: i64,
     script_len: u32,
     script: [u8; SCRIPT_BYTES],
     connected: u64,
@@ -44,6 +47,7 @@ impl Request {
         run_ms: 0,
         hold_ms: 0,
         txn_timeout_ms: 0,
+        hold_shift: 0,
         script_len: 0,
         script: [0; SCRIPT_BYTES],
         connected: 0,
@@ -157,6 +161,12 @@ struct Times {
     rows_after_die: AtomicU64,
     /// When the real collector ended itself before attaching its queue.
     exit_at: AtomicU64,
+    /// When the test launcher saw the collector start, 0 before.
+    started_at: AtomicU64,
+    /// When the collector moved the wall clock, 0 before.
+    shifted_at: AtomicU64,
+    /// The bits of the `i64` seconds of the next request's `hold_shift`.
+    hold_shift: AtomicU64,
 }
 
 // SAFETY: atomics only, which work across processes that map the same memory.
@@ -270,7 +280,9 @@ pub(crate) fn after_start() {
     // a volatile read sees its last store.
     let fired = || unsafe { (&raw const pg_sys::TransactionTimeoutPending).read_volatile() != 0 };
     while !fired() {
-        if start.elapsed() > Duration::from_secs(10) {
+        // A hang guard, as long as that of the tests: a loaded machine can hold
+        // the timer's signal for seconds.
+        if start.elapsed() > Duration::from_secs(600) {
             error!("pg_argus test: the transaction timer did not fire");
         }
         std::hint::spin_loop();
@@ -342,6 +354,7 @@ fn pg_argus_test_collect(
     request.run_ms = millis(run_ms);
     request.hold_ms = millis(hold_ms);
     request.txn_timeout_ms = millis(txn_timeout_ms);
+    request.hold_shift = TIMES.get().hold_shift.swap(0, Relaxed).cast_signed();
     let Some(target) = request.script.get_mut(..script.len()) else {
         error!("script longer than {SCRIPT_BYTES} bytes");
     };
@@ -354,6 +367,8 @@ fn pg_argus_test_collect(
         &times.die_seen_at,
         &times.die_seen_row,
         &times.rows_after_die,
+        &times.started_at,
+        &times.shifted_at,
     ] {
         cell.store(0, Relaxed);
     }
@@ -421,6 +436,12 @@ pub extern "C-unwind" fn pg_argus_test_collector_launcher_main(_arg: pg_sys::Dat
         let now = Mono::now();
         if status == pg_sys::BgwHandleStatus::BGWH_STARTED && started.is_none() {
             started = Some(now);
+            TIMES.get().started_at.store(now.as_nanos(), Relaxed);
+            if request.hold_shift != 0 {
+                // The start is taken: a deadline of the wall clock would move
+                // with the shift, one of `Mono` does not.
+                wait_for_times("the clock shift", |times| &times.shifted_at);
+            }
         }
         if status == pg_sys::BgwHandleStatus::BGWH_STOPPED
             || status == pg_sys::BgwHandleStatus::BGWH_POSTMASTER_DIED
@@ -729,8 +750,64 @@ unsafe extern "C-unwind" fn fail_at_commit(event: pg_sys::XactEvent::Type, _arg:
     }
 }
 
+/// Writes `seconds` to the clock file of `tests/clockshim.c`, in place: a
+/// truncated file would make the shim's mapping fault.
+fn shift_clock(seconds: i64) {
+    use std::os::unix::fs::FileExt as _;
+    let Some(path) = std::env::var_os("PG_ARGUS_TEST_CLOCK_FILE") else {
+        error!("pg_argus test: no clock file");
+    };
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .and_then(|file| file.write_all_at(&seconds.to_ne_bytes(), 0));
+    if let Err(failure) = written {
+        error!("pg_argus test: the clock file: {failure}");
+    }
+}
+
+/// Sets the wall clock of the server `seconds` away from the system's, at once:
+/// a query of a job that calls it moves the clock after the job's timers are set.
+#[pg_extern(sql = false)]
+fn pg_argus_test_shift_clock(seconds: i64) -> bool {
+    shift_clock(seconds);
+    true
+}
+
+/// Sets the wall clock `seconds` away when the collector of the next request
+/// starts its hold, after the test launcher has taken the start and before it
+/// looks at its deadlines again.
+#[pg_extern(sql = false)]
+fn pg_argus_test_shift_clock_at_hold(seconds: i64) -> bool {
+    TIMES
+        .get()
+        .hold_shift
+        .store(seconds.cast_unsigned(), Relaxed);
+    true
+}
+
+/// Waits until the time that `cell` gives is set; a hang guard as long as that
+/// of the tests ends a wait for an event that never comes.
+fn wait_for_times(what: &str, cell: impl Fn(&Times) -> &AtomicU64) {
+    let start = Instant::now();
+    while cell(TIMES.get()).load(Relaxed) == 0 {
+        if start.elapsed() > Duration::from_secs(600) {
+            error!("pg_argus test: no {what}");
+        }
+        latch_wait(Some(Duration::from_millis(10)), pg_sys::PG_WAIT_EXTENSION);
+        pgrx::check_for_interrupts();
+    }
+}
+
 /// As a collector that hangs before it is connected.
-fn hold(ms: u32) {
+fn hold(request: &Request) {
+    if request.hold_ms > 0 && request.hold_shift != 0 {
+        wait_for_times("start seen by the launcher", |times| &times.started_at);
+        shift_clock(request.hold_shift);
+        TIMES.get().shifted_at.store(monotonic_ns(), Relaxed);
+        log!("pg_argus test: run {} clock shifted", request.run);
+    }
+    let ms = request.hold_ms;
     let start = Instant::now();
     while start.elapsed() < duration_ms(ms) {
         latch_wait(Some(Duration::from_millis(100)), pg_sys::PG_WAIT_EXTENSION);
@@ -748,7 +825,7 @@ pub extern "C-unwind" fn pg_argus_test_collector_main(_arg: pg_sys::Datum) {
     log!("pg_argus test: run {run} collector pid {}", unsafe {
         pg_sys::MyProcPid
     });
-    hold(request.hold_ms);
+    hold(&request);
     collector::connect(&name(&request.database), &name(&request.role));
     locked::connected(Mono::now().as_nanos());
     // SAFETY: BackendPidGetProc returns null or the PGPROC of a live

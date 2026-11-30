@@ -26,7 +26,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use harness::{Options, Server, kill, runs_in, wait_log, wait_until};
+use harness::{Options, Release, Server, kill, runs_in, wait_log, wait_until};
 
 const SIGTERM: i32 = 15;
 
@@ -495,17 +495,19 @@ fn jobs_read_and_refuse_on_a_primary_and_a_standby() {
     run.assert_ran("xid", "error 25006");
 }
 
+/// The lock is held until the release is dropped.
 fn hold_table_lock<'s>(
     scope: &'s std::thread::Scope<'s, '_>,
     primary: &'s Server,
     seen_on: &Server,
-    seconds: u32,
-) {
+) -> Release {
+    let release = Release::new();
+    let wait = release.wait_sql();
     scope.spawn(move || {
         primary
             .psql(&format!(
                 "SET transaction_timeout = 0; BEGIN; LOCK TABLE public.t IN ACCESS EXCLUSIVE MODE;
-                 SELECT pg_sleep({seconds}); COMMIT;"
+                 {wait} COMMIT;"
             ))
             .unwrap();
     });
@@ -523,6 +525,7 @@ fn hold_table_lock<'s>(
     // switch does.
     primary.psql("SELECT pg_switch_wal()").unwrap();
     wait_until("the lock is seen", || held(seen_on));
+    release
 }
 
 /// Design 6.8.
@@ -531,7 +534,7 @@ fn timeouts_end_a_job_and_the_next_one_runs() {
     let (primary, standby) = servers(&options(&["transaction_timeout = '1s'"]));
     for server in [&primary, &standby] {
         let run = std::thread::scope(|scope| {
-            hold_table_lock(scope, &primary, server, 8);
+            let release = hold_table_lock(scope, &primary, server);
             let jobs = vec![
                 job("statement", "SELECT pg_sleep(30)").timeouts(500, 1_000),
                 job("after_statement", "SELECT 'next'"),
@@ -550,7 +553,9 @@ fn timeouts_end_a_job_and_the_next_one_runs() {
                 .settings(),
                 job("never", "SELECT 'never'"),
             ];
-            finished(server, collect(server, &Request::jobs(jobs)))
+            let run = finished(server, collect(server, &Request::jobs(jobs)));
+            drop(release);
+            run
         });
         let context = run.lines.join("\n");
         let statement = run.assert_ran("statement", "timeout 57014");
@@ -761,9 +766,14 @@ fn the_deadlines_end_the_collector() {
     // A standby replays no lock on a database object (lock.c logs relation locks only),
     // so it waits before the connection there.
     let run = std::thread::scope(|scope| {
-        scope.spawn(|| {
-            primary
-                .psql("BEGIN; ALTER DATABASE hang RENAME TO hang2; SELECT pg_sleep(6); ROLLBACK;")
+        let release = Release::new();
+        let wait = release.wait_sql();
+        let holder = &primary;
+        scope.spawn(move || {
+            holder
+                .psql(&format!(
+                    "BEGIN; ALTER DATABASE hang RENAME TO hang2; {wait} ROLLBACK;"
+                ))
                 .unwrap();
         });
         wait_until("the database is locked", || {
@@ -781,34 +791,20 @@ fn the_deadlines_end_the_collector() {
             connect_ms: 1_500,
             ..Request::jobs(vec![job("never", "SELECT 'never'")])
         };
-        finished(&primary, collect(&primary, &request))
+        let run = finished(&primary, collect(&primary, &request));
+        drop(release);
+        run
     });
     assert_ended_at(&run, "connect", 1_500);
     assert!(!run.ran("never"));
     // Control: without the lock the same request connects, so the end above came from
-    // the lock. A first connection on a loaded machine can pass 1.5 s: up to three tries.
+    // the lock. A deadline far away leaves room for a slow first connection.
     let request = Request {
         db: "hang",
-        connect_ms: 1_500,
+        connect_ms: 60_000,
         ..Request::jobs(vec![job("after", "SELECT current_database()")])
     };
-    let mut connected = None;
-    for attempt in 1..=3 {
-        let run = finished(&primary, collect(&primary, &request));
-        let ran = run.ran("after");
-        eprintln!(
-            "connect control, try {attempt}: ran {ran}, load {}",
-            fs::read_to_string("/proc/loadavg")
-                .unwrap_or_default()
-                .trim()
-        );
-        if ran {
-            connected = Some(run);
-            break;
-        }
-        assert_ended_at(&run, "connect", 1_500);
-    }
-    let run = connected.expect("the control connects within 1.5 s in one of three tries");
+    let run = finished(&primary, collect(&primary, &request));
     assert_eq!(run.assert_ran("after", "ok").values, "hang");
 
     for server in [&primary, &standby] {
@@ -883,6 +879,14 @@ fn a_wall_clock_set_back_moves_no_deadline() {
     };
     let primary = Server::start(&with_clock(&primary_clock));
     primary.psql(SETUP).unwrap();
+    primary
+        .psql(
+            "CREATE FUNCTION public.shift_clock(bigint) RETURNS bool LANGUAGE c STRICT
+                 AS 'pg_argus', 'pg_argus_test_shift_clock_wrapper';
+             CREATE FUNCTION shift_clock_at_hold(bigint) RETURNS bool LANGUAGE c STRICT
+                 AS 'pg_argus', 'pg_argus_test_shift_clock_at_hold_wrapper';",
+        )
+        .unwrap();
     let standby = primary.standby(&with_clock(&standby_clock));
     wait_until("the standby has the role", || {
         standby
@@ -892,57 +896,37 @@ fn a_wall_clock_set_back_moves_no_deadline() {
     });
 
     for (server, clock) in [(&primary, &primary_clock), (&standby, &standby_clock)] {
-        let timed = |run_ms| Request {
+        let timed = |run_ms, query: &str| Request {
             run_ms,
-            ..Request::jobs(vec![
-                job("sleep", "SELECT pg_sleep(60)").timeouts(5_000, 1_000),
-            ])
+            ..Request::jobs(vec![job("sleep", query).timeouts(5_000, 1_000)])
         };
         // Control: with the shim but no shift, the statement timer fires.
-        let run = finished(server, collect(server, &timed(12_000)));
+        let request = timed(12_000, "SELECT pg_sleep(60) FROM public.shift_clock(0)");
+        let run = finished(server, collect(server, &request));
         let sleep_job = run.assert_ran("sleep", "timeout 57014");
         assert!(sleep_job.ms >= 4_900, "{sleep_job:?}");
         if harness::timing() {
             assert!((4_900..7_000).contains(&sleep_job.ms), "{sleep_job:?}");
         }
 
-        // The shift must come before the timer would fire, 5 s after the start of the job;
-        // the test sees the connection late on a loaded machine, so it shifts at once.
-        let run = collect(server, &timed(8_000));
-        let asked = Instant::now();
-        wait_log(server, &format!("{}connected", prefix(run)));
-        shift_clock(clock, -3_600);
-        if harness::timing() {
-            assert!(
-                asked.elapsed() < Duration::from_secs(4),
-                "the shift came {:?} after the start of the run",
-                asked.elapsed()
-            );
-        }
-        let run = finished(server, run);
+        // The job's query sets the clock back after the statement timer is set, so
+        // that the timer, which PostgreSQL takes from the wall clock, does not fire.
+        let request = timed(8_000, "SELECT pg_sleep(60) FROM public.shift_clock(-3600)");
+        let run = finished(server, collect(server, &request));
         assert!(!run.ran("sleep"), "{}", run.lines.join("\n"));
         assert_ended_at(&run, "run", 8_000);
         shift_clock(clock, 0);
 
-        // During the held connection: a deadline taken from the wall clock would then be an
-        // hour away.
+        // During the held connection, after the launcher took the start: a deadline
+        // taken from the wall clock would then be an hour away.
         let held = Request {
             connect_ms: 3_000,
             hold_ms: 60_000,
             ..Request::jobs(vec![job("never", "SELECT 'never'")])
         };
-        let run = collect(server, &held);
-        let asked = Instant::now();
-        wait_log(server, &format!("{}collector pid", prefix(run)));
-        shift_clock(clock, -3_600);
-        if harness::timing() {
-            assert!(
-                asked.elapsed() < Duration::from_secs(3),
-                "the shift came {:?} after the start",
-                asked.elapsed()
-            );
-        }
-        let run = finished(server, run);
+        server.psql("SELECT shift_clock_at_hold(-3600)").unwrap();
+        let run = finished(server, collect(server, &held));
+        assert!(run.has("clock shifted"), "{}", run.lines.join("\n"));
         assert_ended_at(&run, "connect", 3_000);
         shift_clock(clock, 0);
         server.assert_no_crash_restart();
@@ -1051,24 +1035,13 @@ fn a_transaction_timeout_of_one_millisecond_ends_no_job() {
 #[test]
 fn a_server_transaction_timeout_ends_a_connection_waiting_for_its_database() {
     let server = &primary(&options(&["transaction_timeout = '1s'"]));
-    let release = server.data().parent().unwrap().join("release");
     let run = std::thread::scope(|scope| {
-        let holder = scope.spawn(|| {
+        let release = Release::new();
+        let wait = release.wait_sql();
+        let holder = scope.spawn(move || {
             // Bounded, so that a missing FATAL fails the test at its wait.
             server.psql(&format!(
-                "BEGIN; ALTER DATABASE hang RENAME TO hang2;
-                 DO $do$ DECLARE stop timestamptz := clock_timestamp() + interval '{} s';
-                 BEGIN
-                   WHILE pg_stat_file('{}', true) IS NULL LOOP
-                     IF clock_timestamp() > stop THEN
-                       RAISE EXCEPTION 'the release file was never written';
-                     END IF;
-                     PERFORM pg_sleep(0.01);
-                   END LOOP;
-                 END $do$;
-                 ROLLBACK;",
-                2 * harness::LIMIT.as_secs(),
-                release.display()
+                "BEGIN; ALTER DATABASE hang RENAME TO hang2; {wait} ROLLBACK;"
             ))
         });
         wait_until("the database is locked", || {
@@ -1099,7 +1072,7 @@ fn a_server_transaction_timeout_ends_a_connection_waiting_for_its_database() {
             server,
             &format!("[{pid}] FATAL:  terminating connection due to transaction timeout"),
         );
-        fs::write(&release, "").unwrap();
+        drop(release);
         holder.join().unwrap().unwrap();
         finished(server, number)
     });

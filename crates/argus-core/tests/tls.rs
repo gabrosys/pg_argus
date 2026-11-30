@@ -609,11 +609,13 @@ fn second_request_of(
     let ca = root("ca");
     let srv = leaf(&ca, &["localhost"]);
     let cfg = server_config(&srv, versions, None);
+    let (written, first_written) = mpsc::channel();
     let (addr, h) = serve_conns(2, move |i, stream| {
         let mut s = handshake(stream, &cfg).unwrap();
         read_request(&mut s).unwrap();
         if i == 0 {
             first(&mut s);
+            written.send(()).unwrap();
         } else {
             respond(&mut s, b"second").unwrap();
         }
@@ -621,8 +623,11 @@ fn second_request_of(
     });
     let c = client_of(addr, &settings(&ca, &dir), config).unwrap();
     assert_eq!(c.get("localhost").unwrap(), "first");
-    // The server's thread of the first connection may still be writing.
-    thread::sleep(Duration::from_millis(100));
+    // The server's thread of the first connection may still be writing: the
+    // second request comes once all of it is written.
+    first_written
+        .recv_timeout(scaled(Duration::from_secs(60)))
+        .unwrap();
     assert_eq!(c.get("localhost").unwrap(), "second");
     drop(c);
     h.join().unwrap();

@@ -14,7 +14,7 @@
     reason = "each test binary uses some of these helpers, and a test reports a failure by panicking"
 )]
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write as _};
@@ -86,7 +86,8 @@ pub struct Server {
     port: u16,
     postmaster: i32,
     state: Phase,
-    known: Mutex<BTreeSet<u32>>,
+    /// Each segment name seen, with the file it named then: `None` if it was gone.
+    known: Mutex<BTreeMap<u32, Option<(u64, u64)>>>,
     supervisor: Child,
     /// What the checks found when `expect_crash` was first called, all that `Drop` reports.
     crash_expected: Mutex<Option<Option<String>>>,
@@ -372,37 +373,44 @@ impl Server {
     }
 
     /// A name stays in the control segment after the segment is freed, so a file that was
-    /// not removed still counts.
+    /// not removed still counts. Names are random and another cluster can take a freed
+    /// one: a file counts only while it is the file of the name when it was first seen.
     pub fn segments(&self) -> usize {
         let mut known = self.known.lock().expect("no panic with the lock");
         // Read again: a crash restart makes a new one.
         if self.postmaster_alive() {
             let maps = fs::read_to_string(format!("/proc/{}/maps", self.postmaster));
-            known.extend(
-                maps.unwrap_or_default()
-                    .lines()
-                    .filter_map(|line| line.split_once("/dev/shm/PostgreSQL."))
-                    .filter_map(|(_, rest)| rest.split(' ').next()?.parse::<u32>().ok()),
-            );
+            for handle in maps
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| line.split_once("/dev/shm/PostgreSQL."))
+                .filter_map(|(_, rest)| rest.split(' ').next()?.parse::<u32>().ok())
+            {
+                known.entry(handle).or_insert_with(|| segment_file(handle));
+            }
         }
         let controlled: Vec<u32> = known
-            .iter()
+            .keys()
             .flat_map(|handle| controlled_segments(*handle).unwrap_or_default())
             .collect();
-        known.extend(controlled);
+        for handle in controlled {
+            known.entry(handle).or_insert_with(|| segment_file(handle));
+        }
         known
             .iter()
-            .filter(|handle| segment_path(**handle).exists())
+            .filter(|(handle, file)| file.is_some() && segment_file(**handle) == **file)
             .count()
     }
 
+    /// The files of `segments`, the control segments first.
     pub fn known_segments(&self) -> Vec<PathBuf> {
         let mut known: Vec<u32> = self
             .known
             .lock()
             .expect("no panic with the lock")
             .iter()
-            .copied()
+            .filter(|(_, file)| file.is_some())
+            .map(|(handle, _)| *handle)
             .collect();
         known.sort_by_key(|handle| controlled_segments(*handle).is_none());
         known.into_iter().map(segment_path).collect()
@@ -709,6 +717,44 @@ pub fn wait_observed(server: &Server, what: &str, condition: impl Fn(&str) -> bo
             Err(format!("observed:\n{text}"))
         }
     })
+}
+
+/// A file that a session waits for with `until_released`; dropping this writes it,
+/// also when the test fails, so that the session ends.
+pub struct Release(PathBuf);
+
+impl Release {
+    pub fn new() -> Release {
+        Release(new_directory().join("release"))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
+    /// A `DO` block that waits until the file exists. It fails after twice the hang
+    /// guard, so that a session of a test that never writes it still ends.
+    pub fn wait_sql(&self) -> String {
+        format!(
+            "DO $do$ DECLARE stop timestamptz := clock_timestamp() + interval '{} s';
+             BEGIN
+               WHILE pg_stat_file('{}', true) IS NULL LOOP
+                 IF clock_timestamp() > stop THEN
+                   RAISE EXCEPTION 'the release file was never written';
+                 END IF;
+                 PERFORM pg_sleep(0.01);
+               END LOOP;
+             END $do$;",
+            2 * LIMIT.as_secs(),
+            self.0.display()
+        )
+    }
+}
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        let _ = fs::write(&self.0, "");
+    }
 }
 
 pub fn wait_for(what: &str, mut condition: impl FnMut() -> Result<bool, String>) {
@@ -1058,6 +1104,14 @@ pub fn preload(name: &str) -> PathBuf {
 
 fn segment_path(handle: u32) -> PathBuf {
     PathBuf::from(format!("/dev/shm/PostgreSQL.{handle}"))
+}
+
+/// Device and inode of the segment's file, if it exists.
+fn segment_file(handle: u32) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    fs::metadata(segment_path(handle))
+        .ok()
+        .map(|data| (data.dev(), data.ino()))
 }
 
 /// Layout: `dsm_control_header` of dsm.c, the same in 18 and 19, on 64-bit.

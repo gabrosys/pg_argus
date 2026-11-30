@@ -154,20 +154,29 @@ fn sql_builtins() {
     ] {
         fs::write(status.join(name), b"").unwrap();
     }
+    let segments = || {
+        fs::read_dir(&wal)
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.len() == 24 && n.bytes().all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'F')))
+            .count()
+    };
+    // A segment can be added or recycled between a run and the read of the
+    // directory here: the count of a run that matches a read is the one checked.
     let text = wait_observed(&server, "every SQL built-in", |t| {
         let lo = values(t, "cnpg_collector_lo_pages");
+        let wal = values(t, "cnpg_collector_pg_wal");
         lo.contains_key("{datname=postgres}")
             && lo.contains_key("{datname=b1}")
-            && values(t, "cnpg_collector_pg_wal").len() == 6
+            && wal.len() == 6
+            && wal.get("{value=count}") == Some(&segments().to_string())
             && values(t, "cnpg_collector_pg_wal_archive_status").len() == 2
             && !values(t, "cnpg_collector_wal_records").is_empty()
             && !values(t, "cnpg_collector_sync_replicas").is_empty()
     });
-    let segments = fs::read_dir(&wal)
-        .unwrap()
-        .filter_map(|e| e.unwrap().file_name().into_string().ok())
-        .filter(|n| n.len() == 24 && n.bytes().all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'F')))
-        .count();
+    let segments: usize = values(&text, "cnpg_collector_pg_wal")["{value=count}"]
+        .parse()
+        .unwrap();
     let lo: BTreeSet<String> = values(&text, "cnpg_collector_lo_pages")
         .into_keys()
         .collect();
@@ -276,8 +285,11 @@ fn launcher_builtins() {
     };
     let first = total(&text);
     wait_observed(&server, "collections_total grows", |t| total(t) > first);
-    sql(&server, "SELECT launcher_set('fail_rounds', 1)");
+    // Every round fails until the test has seen 0: one failed round would show 0
+    // for one round only, which a slow reader can miss.
+    sql(&server, "SELECT launcher_set('fail_rounds', 1000000000)");
     wait_observed(&server, "collector_up 0", |t| up(t).as_deref() == Some("0"));
+    sql(&server, "SELECT launcher_set('fail_rounds', 0)");
     wait_observed(&server, "collector_up 1 again", |t| {
         up(t).as_deref() == Some("1")
     });

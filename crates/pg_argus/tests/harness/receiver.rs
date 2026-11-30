@@ -129,7 +129,8 @@ struct Shared {
     received: Mutex<Vec<Received>>,
     /// Path and `User-Agent` of the requests to `/v1/logs` and `/v1/traces`.
     others: Mutex<Vec<(String, String)>>,
-    count: AtomicU64,
+    /// The number of the last request that arrived; it can be ahead of `received`.
+    numbered: AtomicU64,
     in_flight: AtomicU64,
     max_in_flight: AtomicU64,
     /// The uncompressed size of each body, in the order of `received`.
@@ -164,7 +165,7 @@ impl Receiver {
             answer: Box::new(answer),
             received: Mutex::new(Vec::new()),
             others: Mutex::new(Vec::new()),
-            count: AtomicU64::new(0),
+            numbered: AtomicU64::new(0),
             in_flight: AtomicU64::new(0),
             max_in_flight: AtomicU64::new(0),
             sizes: Mutex::new(Vec::new()),
@@ -199,8 +200,9 @@ impl Receiver {
         self.shared.others.lock().unwrap().clone()
     }
 
+    /// The requests in `received`: one that counts is also there to read.
     pub fn count(&self) -> u64 {
-        self.shared.count.load(SeqCst)
+        u64::try_from(self.shared.received.lock().unwrap().len()).unwrap()
     }
 
     /// The uncompressed size of the body of each request in `received`.
@@ -295,7 +297,7 @@ fn serve(stream: TcpStream, shared: &Shared) {
         let wall = SystemTime::now();
         let in_flight = shared.in_flight.fetch_add(1, SeqCst) + 1;
         shared.max_in_flight.fetch_max(in_flight, SeqCst);
-        let number = shared.count.fetch_add(1, SeqCst) + 1;
+        let number = shared.numbered.fetch_add(1, SeqCst) + 1;
         let raw = if gzip {
             let mut out = Vec::new();
             GzDecoder::new(body.as_slice())

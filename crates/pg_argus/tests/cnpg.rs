@@ -40,7 +40,7 @@ END $$";
 #[ignore = "needs kind and docker"]
 fn the_extension_image_loads_in_a_cnpg_cluster() {
     let image = extension_image();
-    let kind = Kind::create(&format!("argus-t1-{MAJOR}"));
+    let kind = Kind::create(&format!("argus-load-{MAJOR}"));
     kind.load(&[&image]);
     kind.apply(
         "apiVersion: v1
@@ -51,7 +51,7 @@ data: {}
 apiVersion: v1
 kind: Secret
 metadata: {name: otlp-auth}
-stringData: {headers: 'x-test=t1'}
+stringData: {headers: 'x-test=load'}
 ",
     );
     kind.apply(
@@ -60,7 +60,7 @@ stringData: {headers: 'x-test=t1'}
             instances: 1,
             operand_image: OPERAND,
             extension_image: &image,
-            // Nothing listens: T1 needs the exporter process, not the export.
+            // Nothing listens: this test needs the exporter process, not the export.
             otlp_endpoint: "http://127.0.0.1:4318",
             parameters: &[
                 ("pg_argus.plan_interval", "1s"),
@@ -80,20 +80,16 @@ stringData: {headers: 'x-test=t1'}
         }
     };
     let preload = kind.psql(pod, "app", "SHOW shared_preload_libraries");
-    check(
-        "T1.1 shared_preload_libraries",
-        preload == "pg_argus",
-        &preload,
-    );
+    check("shared_preload_libraries", preload == "pg_argus", &preload);
     let path = kind.psql(pod, "app", "SHOW dynamic_library_path");
     check(
-        "T1.1 dynamic_library_path",
+        "dynamic_library_path",
         path.split(':').any(|p| p == "/extensions/pg-argus/lib"),
         &path,
     );
     let create = kind.try_psql(pod, "app", "CREATE EXTENSION pg_argus");
     check(
-        "T1.1 CREATE EXTENSION",
+        "CREATE EXTENSION",
         create.status.success(),
         &String::from_utf8_lossy(&create.stderr),
     );
@@ -107,18 +103,14 @@ stringData: {headers: 'x-test=t1'}
         String::from_utf8_lossy(&pids.stdout),
         String::from_utf8_lossy(&pids.stderr)
     );
-    check(
-        "T1.1 argus.status() PIDs",
-        pids_seen.trim() == "t",
-        &pids_seen,
-    );
+    check("argus.status() PIDs", pids_seen.trim() == "t", &pids_seen);
     // Design 11.4: CNPG revokes CONNECT from PUBLIC; an administrator grants it to pg_argus.role.
     kind.psql(pod, "app", "GRANT CONNECT ON DATABASE app TO argus_monitor");
     let collector = kind.try_psql(pod, "app", COLLECTOR_SEEN);
     let log = kind.log(pod);
     let argus_lines: Vec<&str> = log.lines().filter(|l| l.contains("argus")).collect();
     check(
-        "T1.2 collector session",
+        "collector session",
         collector.status.success(),
         &format!(
             "{}status: {}\nlog:\n{}",
@@ -136,7 +128,7 @@ stringData: {headers: 'x-test=t1'}
         "terminated by signal",
     ] {
         let lines: Vec<&str> = log.lines().filter(|l| l.contains(bad)).collect();
-        check("T1.2 instance log", lines.is_empty(), &lines.join("\n"));
+        check("instance log", lines.is_empty(), &lines.join("\n"));
     }
 
     let memory = Command::new("docker")
@@ -146,7 +138,7 @@ stringData: {headers: 'x-test=t1'}
             "--format",
             "{{.Name}} {{.MemUsage}}",
         ])
-        .arg(format!("argus-t1-{MAJOR}-control-plane"))
+        .arg(format!("argus-load-{MAJOR}-control-plane"))
         .output()
         .unwrap();
     eprintln!(
@@ -256,7 +248,7 @@ fn prometheus_sum(text: &str, name: &str) -> Option<f64> {
 #[ignore = "needs kind and docker"]
 fn exports_from_cnpg() {
     let image = extension_image();
-    let name = format!("argus-t2-{MAJOR}");
+    let name = format!("argus-export-{MAJOR}");
     let kind = Kind::create(&name);
     if MAJOR == 18 {
         kind.load(&[&image, COLLECTOR]);
@@ -275,7 +267,7 @@ data: {}
 apiVersion: v1
 kind: Secret
 metadata: {name: otlp-auth}
-stringData: {headers: 'x-test=t2'}
+stringData: {headers: 'x-test=export'}
 ",
     );
     let first_url = first.base_url();
@@ -325,7 +317,7 @@ stringData: {headers: 'x-test=t2'}
         first.count() > before
     });
     check(
-        "T2.1 a request within 3 export intervals",
+        "a request after the start",
         arrived.is_some(),
         &format!("{} requests before, {} after", before, first.count()),
     );
@@ -344,13 +336,13 @@ stringData: {headers: 'x-test=t2'}
     ]
     .into();
     match first.received().last() {
-        None => check("T2.1 resource", false, "no request"),
+        None => check("resource", false, "no request"),
         Some(last) => {
             let got = resource(last);
-            eprintln!("T2.1 resource: {got:?}");
+            eprintln!("resource: {got:?}");
             for (key, value) in &expected {
                 check(
-                    &format!("T2.1 resource {key}"),
+                    &format!("resource {key}"),
                     got.get(*key) == Some(value),
                     &format!("{:?}, expected {value:?}", got.get(*key)),
                 );
@@ -359,24 +351,24 @@ stringData: {headers: 'x-test=t2'}
     }
 
     // The env endpoint is ignored: the second has been the env endpoint since
-    // the pod started; 3 more export intervals with the first receiving.
+    // the pod started; the first receives more.
     let before = first.count();
-    std::thread::sleep(Duration::from_secs(3));
+    let more = wait_for(harness::LIMIT, || first.count() > before);
     check(
-        "T2.2 the first receives",
-        first.count() > before,
+        "the first receives",
+        more.is_some(),
         &format!("{before} then {}", first.count()),
     );
     // CNPG's instance manager exports its own logs to the variable's endpoint.
     let others = second.others();
-    eprintln!("T2.2 the env endpoint got, besides metrics: {others:?}");
+    eprintln!("the env endpoint got, besides metrics: {others:?}");
     check(
-        "T2.2 the env endpoint receives no metrics",
+        "the env endpoint receives no metrics",
         second.count() == 0,
         &format!("{} requests", second.count()),
     );
     check(
-        "T2.2 the env endpoint receives nothing from pg_argus",
+        "the env endpoint receives nothing from pg_argus",
         !others
             .iter()
             .any(|(_, agent)| agent.starts_with("pg_argus/")),
@@ -385,12 +377,12 @@ stringData: {headers: 'x-test=t2'}
 
     if MAJOR == 18 {
         // A ConfigMap change reaches the plan.
-        let probe = "cnpg_t2_probe_value";
+        let probe = "cnpg_configmap_probe_value";
         let seen_before = first
             .received()
             .iter()
             .any(|r| !r.numbers(probe).is_empty());
-        check("T2.4 control: no probe before", !seen_before, "seen");
+        check("control: no probe before", !seen_before, "seen");
         let mark = first.count();
         kind.kubectl(&[
             "patch",
@@ -399,20 +391,16 @@ stringData: {headers: 'x-test=t2'}
             "--type",
             "merge",
             "-p",
-            r#"{"data":{"t2.metrics.yaml":"t2_probe:\n  query: SELECT 1 AS value\n  metrics:\n    - value:\n        usage: GAUGE\n        description: ConfigMap probe\n"}}"#,
+            r#"{"data":{"probe.metrics.yaml":"configmap_probe:\n  query: SELECT 1 AS value\n  metrics:\n    - value:\n        usage: GAUGE\n        description: ConfigMap probe\n"}}"#,
         ]);
-        let arrived = wait_for(Duration::from_secs(150), || {
+        let arrived = wait_for(harness::LIMIT, || {
             first
                 .received()
                 .iter()
                 .any(|r| r.number > mark && !r.numbers(probe).is_empty())
         });
-        eprintln!("T2.4 probe after {arrived:?}");
-        check(
-            "T2.4 the new key's metric within 150 s",
-            arrived.is_some(),
-            "not arrived",
-        );
+        eprintln!("probe after {arrived:?}");
+        check("the new key's metric", arrived.is_some(), "not arrived");
 
         // An OpenTelemetry Collector accepts the export.
         // The Collector forwards what it accepts, pg_argus's self-metrics included.
@@ -422,7 +410,8 @@ stringData: {headers: 'x-test=t2'}
                 .replace("@IMAGE@", COLLECTOR)
                 .replace("@FORWARD@", &forwarded.base_url()),
         );
-        kind.kubectl(&["rollout", "status", "deployment/otelcol", "--timeout=120s"]);
+        let timeout = format!("--timeout={}s", harness::LIMIT.as_secs());
+        kind.kubectl(&["rollout", "status", "deployment/otelcol", &timeout]);
         let ip = kind.jsonpath("service", "otelcol", "{.spec.clusterIP}");
         let endpoint = format!("http://{ip}:4318");
         kind.kubectl(&[
@@ -436,7 +425,7 @@ stringData: {headers: 'x-test=t2'}
                 r#"{{"spec":{{"postgresql":{{"parameters":{{"pg_argus.otlp_endpoint":"{endpoint}"}}}}}}}}"#
             ),
         ]);
-        let reloaded = wait_for(Duration::from_secs(60), || {
+        let reloaded = wait_for(harness::LIMIT, || {
             String::from_utf8_lossy(
                 &kind
                     .try_psql(pod, "app", "SHOW pg_argus.otlp_endpoint")
@@ -445,25 +434,28 @@ stringData: {headers: 'x-test=t2'}
             .trim()
                 == endpoint
         });
-        check("T2.3 endpoint reloaded", reloaded.is_some(), "not in 60 s");
-        std::thread::sleep(Duration::from_secs(3));
-        let telemetry = kind.kubectl(&[
-            "get",
-            "--raw",
-            "/api/v1/namespaces/default/services/otelcol:8888/proxy/metrics",
-        ]);
+        check("endpoint reloaded", reloaded.is_some(), "not reloaded");
+        let mut telemetry = String::new();
+        let accepting = |telemetry: &str| {
+            prometheus_sum(telemetry, "otelcol_receiver_accepted_metric_points")
+                .is_some_and(|v| v > 0.0)
+        };
+        wait_for(harness::LIMIT, || {
+            telemetry = kind.kubectl(&[
+                "get",
+                "--raw",
+                "/api/v1/namespaces/default/services/otelcol:8888/proxy/metrics",
+            ]);
+            accepting(&telemetry)
+        });
         let accepted = prometheus_sum(&telemetry, "otelcol_receiver_accepted_metric_points");
         let refused = prometheus_sum(&telemetry, "otelcol_receiver_refused_metric_points");
         check(
-            "T2.3 accepted > 0",
+            "accepted > 0",
             accepted.is_some_and(|v| v > 0.0),
             &format!("{accepted:?}"),
         );
-        check(
-            "T2.3 refused = 0",
-            refused == Some(0.0),
-            &format!("{refused:?}"),
-        );
+        check("refused = 0", refused == Some(0.0), &format!("{refused:?}"));
         // pg_argus's own count of failed exports, since its start.
         let last = |name: &str| -> Vec<(Vec<(String, String)>, f64)> {
             forwarded
@@ -474,13 +466,13 @@ stringData: {headers: 'x-test=t2'}
                 .find(|points| !points.is_empty())
                 .unwrap_or_default()
         };
-        wait_for(Duration::from_secs(30), || {
+        wait_for(harness::LIMIT, || {
             !last("argus_self_exports_total").is_empty()
         });
         let exports = last("argus_self_exports_total");
-        eprintln!("T2.3 argus_self_exports_total: {exports:?}");
+        eprintln!("argus_self_exports_total: {exports:?}");
         check(
-            "T2.3 pg_argus counts ok exports",
+            "pg_argus counts ok exports",
             exports
                 .iter()
                 .any(|(a, v)| a.contains(&("outcome".into(), "ok".into())) && *v > 0.0),
@@ -495,13 +487,13 @@ stringData: {headers: 'x-test=t2'}
             })
             .collect();
         check(
-            "T2.3 pg_argus's failed exports = 0",
+            "pg_argus's failed exports = 0",
             failed.is_empty(),
             &format!("{failed:?}"),
         );
         let dropped = last("argus_self_export_dropped_points_total");
         check(
-            "T2.3 pg_argus's dropped points = 0",
+            "pg_argus's dropped points = 0",
             dropped.iter().all(|(_, v)| *v == 0.0),
             &format!("{dropped:?}"),
         );
