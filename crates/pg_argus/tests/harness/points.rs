@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use opentelemetry_proto::tonic::metrics::v1::metric::Data;
 use opentelemetry_proto::tonic::metrics::v1::number_data_point::Value as Number;
 
-use crate::receiver::Received;
+use otlp_receiver::Received;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {

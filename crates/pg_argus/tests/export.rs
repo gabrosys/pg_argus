@@ -16,14 +16,12 @@
 )]
 
 mod harness;
-#[path = "harness/receiver.rs"]
-mod receiver;
 
 use std::thread::sleep;
 use std::time::Duration;
 
 use harness::{Options, Server, State};
-use receiver::{Received, Receiver, Reply};
+use otlp_receiver::{Received, Recording as Receiver, Reply};
 
 const LAUNCHER: &str = "pg_argus test export launcher";
 
@@ -133,7 +131,7 @@ fn exported(r: &Received) -> (Option<f64>, Option<f64>) {
 
 #[test]
 fn every_request_of_an_export_has_the_tick_deadline() {
-    let receiver = Receiver::start(|_, _| Reply::Status(200));
+    let receiver = Receiver::start(|_, _| Reply::Status(200)).unwrap();
     let server = start(
         &receiver,
         50,
@@ -149,7 +147,7 @@ fn every_request_of_an_export_has_the_tick_deadline() {
     let first: Vec<_> = received
         .iter()
         .take(5)
-        .map(receiver::Received::points)
+        .map(otlp_receiver::Received::points)
         .collect();
     assert_eq!(first, [10; 5], "the requests of the first export");
     assert_eq!(s.n("partial") + s.n("error"), 0, "{s:?}");
@@ -179,7 +177,8 @@ fn the_slot_carries_the_point_count() {
         } else {
             Reply::Status(200)
         }
-    });
+    })
+    .unwrap();
     let server = start(
         &receiver,
         7,
@@ -210,7 +209,7 @@ fn the_slot_carries_the_point_count() {
 
 #[test]
 fn a_busy_slot_skips_the_tick() {
-    let receiver = Receiver::start(|_, _| Reply::Status(200));
+    let receiver = Receiver::start(|_, _| Reply::Status(200)).unwrap();
     // The exporter holds the request it took, as a hung exporter would.
     let server = start(
         &receiver,
@@ -246,7 +245,8 @@ fn a_cut_export_resumes_after_the_last_sent_series() {
         } else {
             Reply::Hang
         }
-    });
+    })
+    .unwrap();
     let server = start(
         &receiver,
         50,
@@ -279,7 +279,7 @@ fn a_cut_export_resumes_after_the_last_sent_series() {
 
 #[test]
 fn a_failed_offer_resumes_at_the_unsent_request() {
-    let receiver = Receiver::start(|_, _| Reply::Status(200));
+    let receiver = Receiver::start(|_, _| Reply::Status(200)).unwrap();
     // Five requests of 10 points per export; the second one is never handed over.
     let server = start(
         &receiver,
@@ -311,7 +311,7 @@ fn a_failed_offer_resumes_at_the_unsent_request() {
 /// the next export starts after it, and the other series reach the endpoint.
 #[test]
 fn refused_first_offer_moves_on() {
-    let receiver = Receiver::start(|_, _| Reply::Status(200));
+    let receiver = Receiver::start(|_, _| Reply::Status(200)).unwrap();
     // Five requests of 10 points per export; the first one is refused at
     // every offer.
     let server = start(
@@ -349,7 +349,8 @@ fn otlp_max_request_bytes_and_timeout_reach_the_exporter() {
         } else {
             Reply::Status(200)
         }
-    });
+    })
+    .unwrap();
     let server = start(
         &receiver,
         300,
@@ -396,7 +397,8 @@ fn retry_rules_in_a_worker() {
         } else {
             Reply::Status(503)
         }
-    });
+    })
+    .unwrap();
     let server = start(
         &receiver,
         5,
@@ -443,7 +445,7 @@ fn retry_rules_in_a_worker() {
 /// `argus_self_export_dropped_points_total`: every point not exported.
 #[test]
 fn a_bad_headers_file_counts_as_undelivered() {
-    let receiver = Receiver::start(|_, _| Reply::Status(200));
+    let receiver = Receiver::start(|_, _| Reply::Status(200)).unwrap();
     let server = start(&receiver, 5, &["pg_argus.export_interval = '1s'"], "");
     let file = server.data().join("no-such-headers");
     server

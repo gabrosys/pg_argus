@@ -1,0 +1,351 @@
+name: stress
+
+# The stress harness of design section 13.3, `cargo xtask stress`, in the dev
+# container. It runs only by hand: the run takes the tier, the majors, the
+# faults, the seed and the mode.
+#
+# Shared runners give functional checks only (section 13.5): the comparison
+# figures and the verdicts that rest on them are indicative here, and no
+# baseline is taken from a run of this workflow. Paired comparisons that count
+# run on the dedicated machine.
+on:
+  workflow_dispatch:
+    inputs:
+      tier:
+        description: Tier, from tools/stress/tiers
+        type: choice
+        options: [xs, s, m]
+        default: xs
+      major:
+        description: PostgreSQL major
+        type: choice
+        options: ["18", "19", both]
+        default: both
+      faults:
+        description: none, pr (two drawn from the seed), all, or NAME,NAME
+        type: string
+        default: pr
+      seed:
+        description: Seed; empty for a random one, which the run prints
+        type: string
+        default: ""
+      mode:
+        description: full (comparison, then the faults), fault-only or saturation-only
+        type: choice
+        options: [full, fault-only, saturation-only]
+        default: full
+
+permissions: {}
+
+# Each run gets a group of its own. The literal prefix keeps the groups apart
+# from those of ci.yml.
+concurrency:
+  group: stress-${{ github.run_id }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # The dev container: the Rust toolchain, cargo-pgrx, strace, sudo for the
+  # user dev, and PostgreSQL 18 and 19 built with assertions under
+  # /home/dev/.local/postgres/<major>.
+  DEV_IMAGE: pg-argus-dev:ci
+
+jobs:
+  # The inputs of the run, checked once. The stress entries and their timeout
+  # follow them.
+  settings:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      tier: ${{ steps.check.outputs.tier }}
+      major: ${{ steps.check.outputs.major }}
+      faults: ${{ steps.check.outputs.faults }}
+      seed: ${{ steps.check.outputs.seed }}
+      mode: ${{ steps.check.outputs.mode }}
+    env:
+      TIER: ${{ inputs.tier }}
+      MAJOR: ${{ inputs.major }}
+      FAULTS: ${{ inputs.faults }}
+      # Empty: the harness draws the seed and prints it.
+      SEED: ${{ inputs.seed }}
+      MODE: ${{ inputs.mode }}
+    steps:
+      - name: Check the inputs
+        id: check
+        run: |
+          set -euo pipefail
+          if [[ ! $TIER =~ ^(xs|s|m)$ ]]; then
+            echo "::error::tier: xs, s or m"
+            exit 1
+          fi
+          if [[ ! $MAJOR =~ ^(18|19|both)$ ]]; then
+            echo "::error::major: 18, 19 or both"
+            exit 1
+          fi
+          if [[ -n $SEED && ! $SEED =~ ^[0-9]{1,20}$ ]]; then
+            echo "::error::seed: an unsigned integer, or empty for a random one"
+            exit 1
+          fi
+          if [[ ! $FAULTS =~ ^[a-z0-9_]+(,[a-z0-9_]+)*$ ]]; then
+            echo "::error::faults: none, pr, all, or fault names separated by commas"
+            exit 1
+          fi
+          if [[ ! $MODE =~ ^(full|fault-only|saturation-only)$ ]]; then
+            echo "::error::mode: full, fault-only or saturation-only"
+            exit 1
+          fi
+          {
+            echo "tier=$TIER"
+            echo "major=$MAJOR"
+            echo "faults=$FAULTS"
+            echo "seed=$SEED"
+            echo "mode=$MODE"
+          } >> "$GITHUB_OUTPUT"
+
+  # Builds the dev image once per change of its files and keeps it in the
+  # cache, so that the entries of the stress job only load it.
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      key: ${{ steps.key.outputs.key }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The Dockerfile pins every version that the image holds, so its
+      # directory is what the key hashes.
+      - name: Name the image cache
+        id: key
+        env:
+          FILES_HASH: ${{ hashFiles('tools/dev/**', 'rust-toolchain.toml') }}
+        run: |
+          set -euo pipefail
+          if [[ ! -f tools/dev/Dockerfile ]]; then
+            echo "::error::tools/dev/Dockerfile is missing: the dev image cannot be built"
+            exit 1
+          fi
+          echo "key=dev-image-${RUNNER_OS}-${RUNNER_ARCH}-${FILES_HASH}" >> "$GITHUB_OUTPUT"
+      - name: Look up the image
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/dev-image.tar.zst
+          key: ${{ steps.key.outputs.key }}
+          lookup-only: true
+      - name: Build the image
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          docker build --tag "$DEV_IMAGE" tools/dev
+          docker save "$DEV_IMAGE" | zstd --threads=0 --quiet -o "$RUNNER_TEMP/dev-image.tar.zst"
+      # Saved here rather than at the end of the job, so that the stress
+      # entries find it.
+      - name: Save the image
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/dev-image.tar.zst
+          key: ${{ steps.key.outputs.key }}
+
+  # The harness runs in the dev container as the local runs do: Docker
+  # creates /.dockerenv, so the name server faults are in the draw and the
+  # harness may replace the container's resolv.conf through `sudo -n`; strace
+  # traces the server it starts, its own child, under Docker's default
+  # seccomp profile.
+  stress:
+    name: stress (${{ matrix.major }})
+    needs: [settings, image]
+    runs-on: ubuntu-24.04
+    # Tier XS: one hour. Tiers S and M: under GitHub's 6 h limit of a job.
+    timeout-minutes: ${{ needs.settings.outputs.tier == 'xs' && 60 || 350 }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        major: >-
+          ${{ fromJSON(needs.settings.outputs.major == 'both'
+          && '["18", "19"]' || format('["{0}"]', needs.settings.outputs.major)) }}
+    env:
+      MAJOR: ${{ matrix.major }}
+      TIER: ${{ needs.settings.outputs.tier }}
+      FAULTS: ${{ needs.settings.outputs.faults }}
+      SEED: ${{ needs.settings.outputs.seed }}
+      MODE: ${{ needs.settings.outputs.mode }}
+    steps:
+      # DATA_DIR is the server's data directory, on a local disk of the
+      # runner; OUT_DIR holds the harness output.
+      - name: Start the clock
+        run: |
+          {
+            echo "JOB_START=$(date +%s)"
+            echo "DATA_DIR=$RUNNER_TEMP/stress-data"
+            echo "OUT_DIR=$RUNNER_TEMP/stress-out"
+            echo "REGISTRY_DIR=$RUNNER_TEMP/cargo-registry"
+          } >> "$GITHUB_ENV"
+      # Two checkouts side by side: pg_argus, and CNPG for the default queries.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: pg_argus
+      # The harness reads the ConfigMap at this commit with `git show`, so the
+      # checkout must hold the commit itself.
+      - name: Read the CNPG commit
+        id: cnpg
+        run: |
+          set -euo pipefail
+          commit=$(sed -n 's/^CNPG_COMMIT=//p' pg_argus/tools/cnpg-fixtures/commits.env)
+          if [[ ! $commit =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::tools/cnpg-fixtures/commits.env: no full CNPG_COMMIT"
+            exit 1
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: cloudnative-pg/cloudnative-pg
+          ref: ${{ steps.cnpg.outputs.commit }}
+          persist-credentials: false
+          path: cnpg
+      - name: Restore the image
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/dev-image.tar.zst
+          key: ${{ needs.image.outputs.key }}
+          fail-on-cache-miss: true
+      - name: Load the image
+        run: |
+          set -euo pipefail
+          zstd --decompress --stdout --quiet "$RUNNER_TEMP/dev-image.tar.zst" | docker load
+          rm "$RUNNER_TEMP/dev-image.tar.zst"
+      - name: Cache the cargo registry
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/cargo-registry/index
+            ${{ runner.temp }}/cargo-registry/cache
+          key: cargo-registry-stress-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pg_argus/Cargo.lock') }}
+          restore-keys: cargo-registry-stress-${{ runner.os }}-${{ runner.arch }}-
+      # The user dev of the image writes the target directory, the data
+      # directory and the registry: they are given to its uid for the run,
+      # and back to the runner's user afterwards.
+      - name: Hand the directories to the container user
+        run: |
+          set -euo pipefail
+          mkdir -p "$DATA_DIR" "$OUT_DIR" "$REGISTRY_DIR"
+          uid=$(docker run --rm --entrypoint id "$DEV_IMAGE" -u)
+          sudo chown -R "$uid" "$GITHUB_WORKSPACE/pg_argus" "$DATA_DIR" "$REGISTRY_DIR"
+      # The same command as on a development machine. The harness builds the
+      # release package with `cargo pgrx package` into PG_ARGUS_PACKAGE.
+      - name: Run the harness
+        id: run
+        run: |
+          set -uo pipefail
+          pg_config=/home/dev/.local/postgres/$MAJOR/bin/pg_config
+          args=(--tier "$TIER" --data-dir /data --faults "$FAULTS")
+          [[ -z $SEED ]] || args+=(--seed "$SEED")
+          case $MODE in
+            full) ;;
+            fault-only) args+=(--fault-only) ;;
+            saturation-only) args+=(--saturation-only) ;;
+            *) echo "::error::mode: $MODE"; exit 1 ;;
+          esac
+          start=$(date +%s)
+          docker run --name "stress-$MAJOR" --rm --init --shm-size 1g --ulimit core=0 \
+            -v "$GITHUB_WORKSPACE/pg_argus:/src" -w /src \
+            -v "$GITHUB_WORKSPACE/cnpg:/cnpg:ro" -e CNPG_REPO=/cnpg \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/cnpg \
+            -v "$REGISTRY_DIR:/home/dev/.cargo/registry" -v "$DATA_DIR:/data" \
+            -e CARGO_TERM_COLOR -e CARGO_INCREMENTAL \
+            -e CARGO_TARGET_DIR="/src/target/pg$MAJOR" \
+            -e PG_ARGUS_PG_CONFIG="$pg_config" -e PGRX_PG_CONFIG_PATH="$pg_config" \
+            -e PG_ARGUS_PACKAGE="/src/target/pg$MAJOR/package" \
+            "$DEV_IMAGE" cargo xtask stress "${args[@]}" 2>&1 | tee "$OUT_DIR/stress.log"
+          status=${PIPESTATUS[0]}
+          end=$(date +%s)
+          {
+            echo "status=$status"
+            echo "harness_s=$((end - start))"
+            echo "job_s=$((end - JOB_START))"
+          } >> "$GITHUB_OUTPUT"
+          exit "$status"
+      # After a cancellation or a timeout the container may outlive the
+      # docker client. SIGTERM, passed on by --init, ends the harness by its
+      # own path, which stops the load and the server and puts back
+      # resolv.conf; it gets two minutes for that.
+      - name: Stop the container
+        if: always()
+        run: docker stop --time 120 "stress-$MAJOR" >/dev/null 2>&1 || true
+      - name: Hand the directories back to the runner
+        if: always()
+        run: |
+          for dir in "$GITHUB_WORKSPACE/pg_argus" "$DATA_DIR" "$REGISTRY_DIR"; do
+            [[ ! -e $dir ]] || sudo chown -R "$(id -u):$(id -g)" "$dir"
+          done
+      # The reports, the harness output, and the logs of the run: server
+      # log, strace files, pgbench output, configuration. The per-transaction
+      # logs of pgbench are left out for their size.
+      - name: Collect the reports and logs
+        if: always()
+        run: |
+          set -euo pipefail
+          artifact=$RUNNER_TEMP/stress-artifact
+          mkdir -p "$artifact/reports" "$artifact/data"
+          find "$GITHUB_WORKSPACE/pg_argus/target/stress" -maxdepth 1 -name '*.json' \
+            -exec cp --target-directory "$artifact/reports" {} + 2>/dev/null || true
+          cp "$OUT_DIR/stress.log" "$artifact/" 2>/dev/null || true
+          cp "$DATA_DIR/postgresql.conf" "$artifact/data/" 2>/dev/null || true
+          if [[ -d $DATA_DIR/stress ]]; then
+            (cd "$DATA_DIR" && find stress -type f \
+              \( -name '*.log' -o -name '*.txt' -o -name '*.yaml' -o -name '*.json' \) -print0 |
+              xargs -0 --no-run-if-empty cp --parents --target-directory "$artifact/data")
+          fi
+      - name: Upload the reports and logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stress-pg${{ matrix.major }}-attempt${{ github.run_attempt }}
+          path: ${{ runner.temp }}/stress-artifact
+          retention-days: 14
+          if-no-files-found: warn
+      # The verdict lines of the harness, the seed, and the wall time.
+      - name: Write the summary
+        if: always()
+        env:
+          STATUS: ${{ steps.run.outputs.status }}
+          HARNESS_S: ${{ steps.run.outputs.harness_s }}
+          JOB_S: ${{ steps.run.outputs.job_s }}
+        run: |
+          set -uo pipefail
+          log=$OUT_DIR/stress.log
+          minutes() { printf '%d min %02d s' $(($1 / 60)) $(($1 % 60)); }
+          seed=$(sed -n 's/^seed \([0-9][0-9]*\)$/\1/p' "$log" 2>/dev/null | head -n 1)
+          flag=""
+          [[ $MODE == full ]] || flag=" --$MODE"
+          {
+            echo "### Stress on PostgreSQL $MAJOR"
+            echo
+            echo "Tier \`$TIER\`, faults \`$FAULTS\`, mode \`$MODE\`, seed \`${seed:-not printed}\`, exit status \`${STATUS:-none}\`."
+            echo
+            if [[ -n $HARNESS_S ]]; then
+              echo "Wall time: $(minutes "$HARNESS_S") for the harness, with the package build; $(minutes "$JOB_S") from the start of the job."
+            else
+              echo "Wall time: none, the run did not end (cancelled or timed out)."
+            fi
+            echo
+            echo "Comparison figures from shared runners are indicative only."
+            if [[ -n $seed ]]; then
+              echo
+              echo "Repeat: \`cargo xtask stress --tier $TIER --data-dir <empty dir> --faults $FAULTS --seed $seed$flag\`"
+            fi
+            echo
+            echo '```'
+            grep -E '^(seed |tier |faults drawn |fault |attempt |cpu calibration |series: |delivery: |verdict |noisy: |report: |xtask stress: )' "$log" 2>/dev/null ||
+              echo "no verdict line in the output"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

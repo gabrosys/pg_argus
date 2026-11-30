@@ -2,7 +2,7 @@
 resolver = "3"
 members = ["crates/*"]
 # pg_argus needs the headers of a server and a pgNN feature to build.
-default-members = ["crates/argus-core"]
+default-members = ["crates/argus-core", "crates/otlp-receiver"]
 exclude = ["fuzz"]
 
 [workspace.package]

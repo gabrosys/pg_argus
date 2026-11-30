@@ -18,8 +18,6 @@ mod parity;
 mod points;
 #[path = "harness/prom.rs"]
 mod prom;
-#[path = "harness/receiver.rs"]
-mod receiver;
 
 use std::fs;
 use std::io::{self, BufRead, BufReader};
@@ -1012,7 +1010,8 @@ fn port_of(server: &Server) -> String {
 #[test]
 fn a_request_without_content_length_is_recorded() {
     use std::io::{Read as _, Write as _};
-    let receiver = receiver::Receiver::start(|_, _| receiver::Reply::Status(200));
+    let receiver =
+        otlp_receiver::Recording::start(|_, _| otlp_receiver::Reply::Status(200)).unwrap();
     let url = receiver.url();
     let address = url
         .trim_start_matches("http://")

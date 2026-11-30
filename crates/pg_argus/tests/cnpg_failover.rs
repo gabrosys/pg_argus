@@ -16,8 +16,6 @@
 mod harness;
 #[path = "harness/kube.rs"]
 mod kube;
-#[path = "harness/receiver.rs"]
-mod receiver;
 
 use std::io::Read as _;
 use std::thread::sleep;
@@ -25,7 +23,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kube::{ClusterSpec, Kind, MAJOR, OPERAND, extension_image};
 use opentelemetry_proto::tonic::common::v1::any_value::Value;
-use receiver::{Receiver, Reply};
+use otlp_receiver::{Recording as Receiver, Reply};
 
 const CLUSTER: &str = "pg";
 const PRIMARY_ONLY: &str = "cnpg_failover_primary_value";
@@ -185,7 +183,7 @@ fn primary_only_queries_follow_the_failover() {
     let image = extension_image();
     let kind = Kind::create(&format!("argus-failover-{MAJOR}"));
     kind.load(&[OPERAND, &image]);
-    let receiver = Receiver::start_on(kind.gateway(), |_, _| Reply::Status(200));
+    let receiver = Receiver::start_on(kind.gateway(), |_, _| Reply::Status(200)).unwrap();
     kind.apply(CONFIG);
     let cluster = ClusterSpec {
         name: CLUSTER,

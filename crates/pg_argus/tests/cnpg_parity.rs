@@ -28,8 +28,6 @@ mod parity;
 mod points;
 #[path = "harness/prom.rs"]
 mod prom;
-#[path = "harness/receiver.rs"]
-mod receiver;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -38,10 +36,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use kube::{ClusterSpec, Kind, MAJOR, OPERAND, extension_image};
+use otlp_receiver::{Recording as Receiver, Reply};
 use parity::{Key, Series, compare, excluded, from_points, from_scrape, key, reset};
 use points::{nanos, points};
 use prost::Message as _;
-use receiver::{Receiver, Reply};
 
 const POD: &str = "pg-1";
 /// The exports after scrape A that a round takes: runs and exports come every
@@ -54,7 +52,7 @@ struct Round {
     b: String,
     after: u64,
     before: u64,
-    requests: Vec<receiver::Received>,
+    requests: Vec<otlp_receiver::Received>,
 }
 
 impl Round {
@@ -96,7 +94,7 @@ impl Round {
                 continue;
             };
             let (number, wall) = stem.split_once('-').unwrap();
-            requests.push(receiver::Received {
+            requests.push(otlp_receiver::Received {
                 number: number.parse().unwrap(),
                 at: Instant::now(),
                 wall: UNIX_EPOCH + Duration::from_nanos(wall.parse().unwrap()),
@@ -184,7 +182,7 @@ impl Bench {
     fn start(name: &str, custom: &str) -> Bench {
         let image = extension_image();
         let kind = Kind::create(name);
-        let receiver = Receiver::start_on(kind.gateway(), |_, _| Reply::Status(200));
+        let receiver = Receiver::start_on(kind.gateway(), |_, _| Reply::Status(200)).unwrap();
         kind.load(&[&image]);
         kind.apply(&custom_queries(custom));
         kind.apply(
@@ -345,7 +343,7 @@ impl Bench {
 
 /// The export time of each export, in the order of arrival: every point of a
 /// request has its export's time.
-fn export_ticks(received: &[receiver::Received]) -> Vec<u64> {
+fn export_ticks(received: &[otlp_receiver::Received]) -> Vec<u64> {
     let mut ticks: Vec<u64> = Vec::new();
     for r in received {
         if let Some(point) = points(std::slice::from_ref(r)).first()
@@ -358,7 +356,10 @@ fn export_ticks(received: &[receiver::Received]) -> Vec<u64> {
 }
 
 /// The requests whose points have one of the export times `ticks`.
-fn requests_of(received: &[receiver::Received], ticks: &[u64]) -> Vec<receiver::Received> {
+fn requests_of(
+    received: &[otlp_receiver::Received],
+    ticks: &[u64],
+) -> Vec<otlp_receiver::Received> {
     received
         .iter()
         .filter(|r| {

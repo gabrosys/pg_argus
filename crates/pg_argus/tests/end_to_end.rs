@@ -17,8 +17,6 @@
 mod harness;
 #[path = "harness/points.rs"]
 mod points;
-#[path = "harness/receiver.rs"]
-mod receiver;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -29,8 +27,8 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use harness::{Options, Server, wait_until};
+use otlp_receiver::{Recording as Receiver, Reply};
 use points::{Kind, Point, points};
-use receiver::{Receiver, Reply};
 use serde_json::Value;
 
 /// Design 11.1, step 2 (NOLOGIN from 17 on).
@@ -151,7 +149,7 @@ fn clones(text: &str) -> Vec<(i32, String)> {
 #[test]
 fn cnpg_default_queries_flow() {
     let expected = expected();
-    let receiver = Receiver::start(|_, _| Reply::Status(200));
+    let receiver = Receiver::start(|_, _| Reply::Status(200)).unwrap();
     let file = query_file(&default_queries());
     let mut server = Server::start(&options(&receiver, &file, "cnpg", &[]));
     server.psql(ROLE).unwrap();
@@ -225,7 +223,7 @@ fn cnpg_default_queries_flow() {
 /// Design 6.4 and 9.5.
 #[test]
 fn counters_keep_their_start_time() {
-    let receiver = Receiver::start(|_, _| Reply::Status(200));
+    let receiver = Receiver::start(|_, _| Reply::Status(200)).unwrap();
     let file = query_file(&default_queries());
     let server = Server::start(&options(&receiver, &file, "cnpg", &[]));
     server.psql(ROLE).unwrap();
@@ -306,7 +304,7 @@ const SERIES: usize = 50_000;
 #[cfg(not(debug_assertions))]
 #[test]
 fn launcher_memory_at_50000_series() {
-    let receiver = Receiver::start(|_, _| Reply::Status(200));
+    let receiver = Receiver::start(|_, _| Reply::Status(200)).unwrap();
     let file = query_file(
         format!(
             "many:\n  query: \"SELECT 's' || i AS l, i AS v FROM generate_series(1, {SERIES}) AS i\"\n  metrics:\n    - l: {{usage: LABEL}}\n    - v: {{usage: GAUGE}}\n"

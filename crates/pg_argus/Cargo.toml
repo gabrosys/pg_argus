@@ -44,9 +44,9 @@ prost = { version = "=0.14.6", default-features = false, features = ["std"], opt
 # The end-to-end test reads the CNPG fixtures: JSON, the queries in base64.
 base64 = { version = "=0.23.1", default-features = false, features = ["alloc"] }
 serde_json = "=1.0.154"
-# The receiver of the tests decodes requests, gzip or not.
-flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
 opentelemetry-proto = { version = "=0.33.1", default-features = false, features = ["gen-tonic-messages", "metrics"] }
+# The receiver of the tests.
+otlp-receiver = { path = "../otlp-receiver" }
 prost = { version = "=0.14.6", default-features = false, features = ["std"] }
 
 [lints]

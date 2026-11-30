@@ -1,0 +1,30 @@
+# Tier XS (design section 13.3): a development machine and the XS suite.
+databases = 2
+tables = 10
+queries = "cnpg_default"
+interval_s = 30
+series = 500
+rate_tps = 100
+saturation = false
+clients = 20
+hot_databases = 2
+reconnecting_share = { numerator = 1, denominator = 4 }
+pairs = 2
+pair_length_s = 60
+warm_up_s = 30
+
+# pg_argus settings raised for the tier; an absent one keeps its default.
+[limits]
+
+[switches]
+hostile = false
+collector = false
+churn = false
+interval_search = false
+# The event and server log loads run from phases 3 and 4; phase 2 runs metric work only.
+events = false
+server_logs = false
+
+[extra_load]
+event_rows_per_s = 10
+server_log_records_per_s = 10

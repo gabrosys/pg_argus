@@ -19,15 +19,13 @@
 )]
 
 mod harness;
-#[path = "harness/receiver.rs"]
-mod receiver;
 
 use std::path::Path;
 use std::thread::sleep;
 use std::time::Duration;
 
 use harness::{Options, Server, State, kill, start_worker, wait_until};
-use receiver::{Receiver, Reply};
+use otlp_receiver::{Recording as Receiver, Reply};
 
 const TEST_LAUNCHER: &str = "pg_argus test launcher";
 const EXPORTER: &str = "pg_argus test exporter";
@@ -515,7 +513,7 @@ fn exports(receiver: &Receiver, outcome: &str) -> f64 {
 /// itself, so no other request waits in the slot with no exporter to end it.
 #[test]
 fn exporter_death_against_the_real_launcher() {
-    let receiver = Receiver::start(|_, _| Reply::Status(200));
+    let receiver = Receiver::start(|_, _| Reply::Status(200)).unwrap();
     let server = Server::start(&Options::conf(&[
         "pg_argus.test_exporter = on",
         &format!("pg_argus.otlp_metrics_endpoint = '{}'", receiver.url()),

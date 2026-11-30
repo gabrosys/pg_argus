@@ -16,15 +16,13 @@
 mod harness;
 #[path = "harness/kube.rs"]
 mod kube;
-#[path = "harness/receiver.rs"]
-mod receiver;
 
 use std::collections::BTreeMap;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use kube::{ClusterSpec, Kind, MAJOR, OPERAND, extension_image};
-use receiver::{Receiver, Reply};
+use otlp_receiver::{Recording as Receiver, Reply};
 
 const COLLECTOR_SEEN: &str = "DO $$ BEGIN
   FOR i IN 1..600 LOOP
@@ -151,7 +149,7 @@ stringData: {headers: 'x-test=load'}
 const COLLECTOR: &str = "otel/opentelemetry-collector:0.165.0";
 
 /// The string resource attributes of every resource of the request.
-fn resource(received: &receiver::Received) -> BTreeMap<String, String> {
+fn resource(received: &otlp_receiver::Received) -> BTreeMap<String, String> {
     use opentelemetry_proto::tonic::common::v1::any_value::Value;
     received
         .request
@@ -256,8 +254,8 @@ fn exports_from_cnpg() {
         kind.load(&[&image]);
     }
     let gateway = kind.gateway();
-    let first = Receiver::start_on(gateway, |_, _| Reply::Status(200));
-    let second = Receiver::start_on(gateway, |_, _| Reply::Status(200));
+    let first = Receiver::start_on(gateway, |_, _| Reply::Status(200)).unwrap();
+    let second = Receiver::start_on(gateway, |_, _| Reply::Status(200)).unwrap();
     kind.apply(
         "apiVersion: v1
 kind: ConfigMap
@@ -404,7 +402,7 @@ stringData: {headers: 'x-test=export'}
 
         // An OpenTelemetry Collector accepts the export.
         // The Collector forwards what it accepts, pg_argus's self-metrics included.
-        let forwarded = Receiver::start_on(gateway, |_, _| Reply::Status(200));
+        let forwarded = Receiver::start_on(gateway, |_, _| Reply::Status(200)).unwrap();
         kind.apply(
             &COLLECTOR_YAML
                 .replace("@IMAGE@", COLLECTOR)

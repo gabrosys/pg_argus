@@ -303,7 +303,7 @@ pub fn next_tick(database: &str, interval: Duration, after: Mono) -> Mono {
 }
 
 /// Jobs due within this of each other share a run.
-const SHARE: Duration = Duration::from_secs(1);
+pub const SHARE: Duration = Duration::from_secs(1);
 
 /// Why a job did not run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

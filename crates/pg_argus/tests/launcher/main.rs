@@ -16,8 +16,6 @@
 
 #[path = "../harness/mod.rs"]
 mod harness;
-#[path = "../harness/receiver.rs"]
-mod receiver;
 
 use std::collections::HashMap;
 use std::fs;
@@ -26,7 +24,7 @@ use std::thread::{scope, sleep};
 use std::time::{Duration, Instant, SystemTime};
 
 use harness::{Options, Server, State, kill, runs_in, wait_log, wait_until};
-use receiver::{Receiver, Reply};
+use otlp_receiver::{Recording as Receiver, Reply};
 
 const NAME: &str = harness::LAUNCHER;
 const SIGHUP: i32 = 1;
@@ -861,7 +859,7 @@ fn reloaded(server: &Server, settings: &str) {
 /// Design 4.1.
 #[test]
 fn disabled_stops_collectors_and_export() {
-    let receiver = Receiver::start(|_, _| Reply::Status(200));
+    let receiver = Receiver::start(|_, _| Reply::Status(200)).unwrap();
     let dir = plan::query_dir();
     plan::write(&dir.join("a.yaml"), &plan::gauge("q", "SELECT 1 AS v", ""));
     let endpoint = format!("pg_argus.otlp_metrics_endpoint = '{}'", receiver.url());
