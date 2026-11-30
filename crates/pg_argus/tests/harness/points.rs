@@ -30,6 +30,8 @@ pub struct Point {
     pub value: f64,
     /// Nanoseconds since the epoch at which the request arrived.
     pub arrived: u64,
+    /// The number of the request, from 1, in the order of arrival.
+    pub request: u64,
 }
 
 pub fn nanos(at: SystemTime) -> u64 {
@@ -82,6 +84,7 @@ pub fn points(received: &[Received]) -> Vec<Point> {
                     time: p.time_unix_nano,
                     value,
                     arrived: nanos(request.wall),
+                    request: request.number,
                 });
             }
         }

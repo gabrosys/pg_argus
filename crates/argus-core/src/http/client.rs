@@ -19,7 +19,7 @@ use ureq::{Agent, Body, Error, Timeout};
 use super::endpoint::{Endpoint, Headers, Signal};
 use super::lookup::{AddressCache, LookupError, SharedCache};
 use super::socket::{CutShort, InterruptMode, SocketConnector, is_interrupted};
-use super::tls::{TlsConnector, TlsError, TlsSettings, tls_error};
+use super::tls::{RootError, TlsConnector, TlsError, TlsSettings, tls_error};
 use super::wait::{Interrupt, Wait};
 
 /// The most bytes of a response body that are read (section 9.1).
@@ -234,6 +234,7 @@ pub struct Client {
     cut_short: CutShort,
     wait: Arc<dyn Wait>,
     cache: Arc<AddressCache>,
+    root_errors: Vec<RootError>,
 }
 
 impl fmt::Debug for Client {
@@ -276,11 +277,15 @@ impl Client {
             .max_response_header_size(MAX_RESPONSE_HEADER)
             .build();
         let resolver = SharedCache::new(cache.clone());
-        let agent = if options.endpoint.is_plaintext() {
-            Agent::with_parts(config, sock, resolver)
+        let (agent, root_errors) = if options.endpoint.is_plaintext() {
+            (Agent::with_parts(config, sock, resolver), Vec::new())
         } else {
             let tls = TlsConnector::new(&options.tls).map_err(ClientError::Tls)?;
-            Agent::with_parts(config, sock.chain(tls), resolver)
+            let root_errors = tls.root_errors().to_vec();
+            (
+                Agent::with_parts(config, sock.chain(tls), resolver),
+                root_errors,
+            )
         };
         Ok(Self {
             agent,
@@ -291,7 +296,15 @@ impl Client {
             cut_short,
             wait,
             cache,
+            root_errors,
         })
+    }
+
+    /// What failed while the system roots of an `https` client were read, one
+    /// warning each (design section 9.4).
+    #[must_use]
+    pub fn root_errors(&self) -> &[RootError] {
+        &self.root_errors
     }
 
     /// Encodes `body` for [`post`](Self::post), once: the compression the

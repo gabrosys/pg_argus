@@ -160,8 +160,10 @@ pub extern "C-unwind" fn pg_argus_collector_main(argument: pg_sys::Datum) {
                 }
             },
         };
-        let sent =
-            send(queue, &Message::Result(result)) && send(queue, &Message::End { job: index });
+        let sent = send(queue, &Message::Result(result)) && {
+            crate::hooks::collector::before_end(&run.database);
+            send(queue, &Message::End { job: index })
+        };
         if !sent {
             // The launcher detached: no one reads the rest.
             return;

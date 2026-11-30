@@ -12,8 +12,12 @@ use argus_core::result::{Limits, RunBuilder};
 use argus_core::selfmetrics::{self as selfm, Table};
 use argus_core::snapshot::{EntryKey, QueryDef, Snapshot};
 use argus_core::value::Value;
+use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
+use opentelemetry_proto::tonic::common::v1::any_value;
+use opentelemetry_proto::tonic::metrics::v1::metric;
 use pgrx::prelude::*;
 use pgrx::{PGRXSharedMemory, PgAtomic, pg_shmem_init};
+use prost::Message as _;
 
 use crate::launcher::export::ExportState;
 use crate::selfmetrics::{self, Endpoints, Inputs};
@@ -33,6 +37,11 @@ pub(crate) struct Control {
     error: AtomicU64,
     skipped: AtomicU64,
     dropped: AtomicU64,
+    /// The ID of the request whose offer is refused once; 0 for none.
+    refuse_offer: AtomicU64,
+    /// One more than the gauge whose requests are refused at every offer; 0
+    /// for none.
+    refuse_series: AtomicU64,
     /// Deadline minus tick of each request, in nanoseconds.
     offsets: [AtomicU64; RECORDED],
 }
@@ -54,6 +63,63 @@ fn pg_argus_test_export_series(series: i64) -> bool {
         .series
         .store(u64::try_from(series).unwrap_or(0), SeqCst);
     true
+}
+
+/// Refuses the offer of request `id` of the test launcher, once.
+#[pg_extern(sql = false)]
+fn pg_argus_test_export_refuse_offer(id: i64) -> bool {
+    CONTROL
+        .get()
+        .refuse_offer
+        .store(u64::try_from(id).unwrap_or(0), SeqCst);
+    true
+}
+
+/// Refuses the offer of every request that holds the gauge `series`, the
+/// one with the label value `series` in six digits; a negative value refuses
+/// none.
+#[pg_extern(sql = false)]
+fn pg_argus_test_export_refuse_series(series: i64) -> bool {
+    let stored = u64::try_from(series).map_or(0, |n| n.saturating_add(1));
+    CONTROL.get().refuse_series.store(stored, SeqCst);
+    true
+}
+
+pub(crate) fn offer_refused(id: u64, body: &[u8]) -> bool {
+    let c = CONTROL.get();
+    let once = id != 0
+        && c.refuse_offer
+            .compare_exchange(id, 0, SeqCst, SeqCst)
+            .is_ok();
+    once || match c.refuse_series.load(SeqCst) {
+        0 => false,
+        n => holds(body, &format!("{:06}", n.saturating_sub(1))),
+    }
+}
+
+/// Whether the request holds a point whose label `l` is `value`.
+fn holds(body: &[u8], value: &str) -> bool {
+    let Ok(request) = ExportMetricsServiceRequest::decode(body) else {
+        return false;
+    };
+    request
+        .resource_metrics
+        .iter()
+        .flat_map(|r| &r.scope_metrics)
+        .flat_map(|s| &s.metrics)
+        .filter_map(|m| match &m.data {
+            Some(metric::Data::Gauge(gauge)) => Some(&gauge.data_points),
+            _ => None,
+        })
+        .flatten()
+        .flat_map(|p| &p.attributes)
+        .any(|a| {
+            a.key == "l"
+                && matches!(
+                    a.value.as_ref().and_then(|v| v.value.as_ref()),
+                    Some(any_value::Value::StringValue(s)) if s == value
+                )
+        })
 }
 
 /// Adds the launcher's export self-metrics to the snapshot.

@@ -27,6 +27,8 @@ pub enum Reply {
     Hang,
     /// This status after a wait.
     Delay(Duration, u16),
+    /// This status with `Retry-After` of this many seconds.
+    RetryAfter(u16, u64),
 }
 
 /// A request that arrived.
@@ -125,11 +127,15 @@ type Answer = dyn Fn(u64, &ExportMetricsServiceRequest) -> Reply + Send + Sync;
 struct Shared {
     answer: Box<Answer>,
     received: Mutex<Vec<Received>>,
-    /// Path and `User-Agent` of the requests to any path but `/v1/metrics`.
+    /// Path and `User-Agent` of the requests to `/v1/logs` and `/v1/traces`.
     others: Mutex<Vec<(String, String)>>,
     count: AtomicU64,
     in_flight: AtomicU64,
     max_in_flight: AtomicU64,
+    /// The uncompressed size of each body, in the order of `received`.
+    sizes: Mutex<Vec<usize>>,
+    /// For each `Reply::Hang`: from the request line to the client's close.
+    hung: Mutex<Vec<Duration>>,
 }
 
 pub struct Receiver {
@@ -161,6 +167,8 @@ impl Receiver {
             count: AtomicU64::new(0),
             in_flight: AtomicU64::new(0),
             max_in_flight: AtomicU64::new(0),
+            sizes: Mutex::new(Vec::new()),
+            hung: Mutex::new(Vec::new()),
         });
         let accepting = Arc::clone(&shared);
         thread::spawn(move || {
@@ -173,17 +181,19 @@ impl Receiver {
     }
 
     pub fn url(&self) -> String {
-        format!(
-            "http://{}/v1/metrics",
-            std::net::SocketAddr::new(self.ip, self.port)
-        )
+        format!("{}/v1/metrics", self.base_url())
+    }
+
+    /// The URL without a path, for `pg_argus.otlp_endpoint`.
+    pub fn base_url(&self) -> String {
+        format!("http://{}", std::net::SocketAddr::new(self.ip, self.port))
     }
 
     pub fn received(&self) -> Vec<Received> {
         self.shared.received.lock().unwrap().clone()
     }
 
-    /// Path and `User-Agent` of each request that was not for `/v1/metrics`:
+    /// Path and `User-Agent` of each request to `/v1/logs` or `/v1/traces`:
     /// answered 200, not decoded, not counted.
     pub fn others(&self) -> Vec<(String, String)> {
         self.shared.others.lock().unwrap().clone()
@@ -193,6 +203,17 @@ impl Receiver {
         self.shared.count.load(SeqCst)
     }
 
+    /// The uncompressed size of the body of each request in `received`.
+    pub fn sizes(&self) -> Vec<usize> {
+        self.shared.sizes.lock().unwrap().clone()
+    }
+
+    /// How long each request that was not answered stayed open, from its
+    /// request line to the client's close.
+    pub fn hung(&self) -> Vec<Duration> {
+        self.shared.hung.lock().unwrap().clone()
+    }
+
     /// The most requests that were waiting for an answer at the same time.
     pub fn max_in_flight(&self) -> u64 {
         self.shared.max_in_flight.load(SeqCst)
@@ -200,6 +221,8 @@ impl Receiver {
 }
 
 struct Request {
+    /// When its request line arrived.
+    started: Instant,
     path: String,
     user_agent: String,
     body: Vec<u8>,
@@ -215,6 +238,7 @@ fn read_request(reader: &mut BufReader<TcpStream>) -> Option<Request> {
     if reader.read_line(&mut line).ok()? == 0 {
         return None;
     }
+    let started = Instant::now();
     let path = line.split(' ').nth(1).unwrap_or("").to_owned();
     loop {
         line.clear();
@@ -235,9 +259,12 @@ fn read_request(reader: &mut BufReader<TcpStream>) -> Option<Request> {
             value.clone_into(&mut user_agent);
         }
     }
-    let mut body = vec![0_u8; length.expect("the request has a Content-Length")];
+    // Without `Content-Length` (or with a chunked body, not decoded here) the
+    // request is recorded with an empty body.
+    let mut body = vec![0_u8; length.unwrap_or(0)];
     reader.read_exact(&mut body).ok()?;
     Some(Request {
+        started,
         path,
         user_agent,
         body,
@@ -249,6 +276,7 @@ fn serve(stream: TcpStream, shared: &Shared) {
     let mut writer = stream.try_clone().unwrap();
     let mut reader = BufReader::new(stream);
     while let Some(Request {
+        started,
         path,
         user_agent,
         body,
@@ -279,15 +307,23 @@ fn serve(stream: TcpStream, shared: &Shared) {
         };
         let request = ExportMetricsServiceRequest::decode(raw.as_slice()).unwrap();
         let reply = (shared.answer)(number, &request);
-        shared.received.lock().unwrap().push(Received {
+        let mut received = shared.received.lock().unwrap();
+        shared.sizes.lock().unwrap().push(raw.len());
+        received.push(Received {
             number,
             at: Instant::now(),
             wall,
             gzip,
             request,
         });
+        drop(received);
+        let mut retry_after = String::new();
         let (status, body) = match reply {
             Reply::Status(status) => (status, Vec::new()),
+            Reply::RetryAfter(status, seconds) => {
+                retry_after = format!("Retry-After: {seconds}\r\n");
+                (status, Vec::new())
+            }
             Reply::Delay(wait, status) => {
                 thread::sleep(wait);
                 (status, Vec::new())
@@ -306,12 +342,13 @@ fn serve(stream: TcpStream, shared: &Shared) {
                 // In flight until the client gives up and closes.
                 let mut sink = [0_u8; 1024];
                 while matches!(reader.read(&mut sink), Ok(n) if n > 0) {}
+                shared.hung.lock().unwrap().push(started.elapsed());
                 shared.in_flight.fetch_sub(1, SeqCst);
                 return;
             }
         };
         let head = format!(
-            "HTTP/1.1 {status} X\r\nContent-Type: application/x-protobuf\r\nContent-Length: {}\r\n\r\n",
+            "HTTP/1.1 {status} X\r\nContent-Type: application/x-protobuf\r\n{retry_after}Content-Length: {}\r\n\r\n",
             body.len()
         );
         shared.in_flight.fetch_sub(1, SeqCst);

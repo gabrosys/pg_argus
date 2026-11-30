@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::{env, fmt, fs};
 
-use rustls::pki_types::pem::{self, PemObject};
+use rustls::pki_types::pem::{self, PemObject, SectionKind};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, SupportedProtocolVersion};
 use ureq::unversioned::transport::time::{Duration as UDuration, Instant as UInstant};
@@ -129,8 +129,43 @@ impl std::error::Error for TlsError {
     }
 }
 
-/// What kind of failure a system root store had, as far as the connector
-/// keeps it (see [`TlsConnector::root_errors`]).
+/// A failure while the system roots were read, kept for a warning (see
+/// [`TlsConnector::root_errors`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootError {
+    /// The file or directory, when the failure has one.
+    pub path: Option<PathBuf>,
+    /// What failed.
+    pub kind: RootErrorKind,
+}
+
+impl RootError {
+    fn at(path: &Path, kind: RootErrorKind) -> Self {
+        Self {
+            path: Some(path.to_path_buf()),
+            kind,
+        }
+    }
+}
+
+impl fmt::Display for RootError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("cannot use system root certificates")?;
+        if let Some(path) = &self.path {
+            write!(f, " of \"{}\"", path.display())?;
+        }
+        match self.kind {
+            RootErrorKind::Io(kind) => write!(f, ": {}", io::Error::from(kind)),
+            RootErrorKind::Os => f.write_str(": the store of the operating system failed"),
+            RootErrorKind::Pem => f.write_str(": malformed PEM"),
+            RootErrorKind::NoPem => f.write_str(": no PEM section"),
+            RootErrorKind::NotRegular => f.write_str(": not a regular file"),
+            RootErrorKind::TooLarge => f.write_str(": file too large"),
+        }
+    }
+}
+
+/// What kind of failure a system root store had.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum RootErrorKind {
@@ -140,6 +175,8 @@ pub enum RootErrorKind {
     Os,
     /// A PEM file was malformed.
     Pem,
+    /// A file has no PEM section.
+    NoPem,
     /// A file named by `SSL_CERT_FILE` is not a regular file.
     NotRegular,
     /// A file is larger than [`crate::read::MAX_FILE_SIZE`].
@@ -152,7 +189,7 @@ pub struct TlsConnector {
     config: Arc<ClientConfig>,
     server_name: Option<ServerName<'static>>,
     roots: usize,
-    root_errors: Vec<RootErrorKind>,
+    root_errors: Vec<RootError>,
     roots_ignored: usize,
 }
 
@@ -224,10 +261,9 @@ impl TlsConnector {
         })
     }
 
-    /// What failed while the system roots were read, for a warning; kinds and
-    /// no paths.
+    /// What failed while the system roots were read, one warning each.
     #[must_use]
-    pub fn root_errors(&self) -> &[RootErrorKind] {
+    pub fn root_errors(&self) -> &[RootError] {
         &self.root_errors
     }
 
@@ -263,20 +299,39 @@ fn root_error(e: &ReadError) -> RootErrorKind {
     }
 }
 
-/// The certificates of a PEM file; a malformed section ends the file.
+/// The certificates of a PEM file; a malformed section ends the file, and a
+/// file without a PEM section is a warning too. Sections of other kinds add
+/// nothing.
 fn add_pem(
+    path: &Path,
     content: &[u8],
     certs: &mut Vec<CertificateDer<'static>>,
-    errors: &mut Vec<RootErrorKind>,
+    errors: &mut Vec<RootError>,
 ) {
-    for cert in CertificateDer::pem_slice_iter(content) {
-        match cert {
-            Ok(c) => certs.push(c),
+    let mut sections = 0_usize;
+    for section in <(SectionKind, Vec<u8>)>::pem_slice_iter(content) {
+        match section {
+            Ok((kind, der)) => {
+                sections = sections.saturating_add(1);
+                if kind == SectionKind::Certificate {
+                    certs.push(CertificateDer::from(der));
+                }
+            }
             Err(_) => {
-                errors.push(RootErrorKind::Pem);
-                break;
+                errors.push(RootError::at(path, RootErrorKind::Pem));
+                return;
             }
         }
+    }
+    // rustls-pki-types skips a section of a label it does not know, such as
+    // `TRUSTED CERTIFICATE`, without an error; a file that parsed has one when
+    // a line starts a section (lines end at `\n` or `\r`, as in its parser).
+    if sections == 0
+        && !content
+            .split(|b| *b == b'\n' || *b == b'\r')
+            .any(|line| line.starts_with(b"-----BEGIN "))
+    {
+        errors.push(RootError::at(path, RootErrorKind::NoPem));
     }
 }
 
@@ -284,7 +339,7 @@ fn add_pem(
 /// with the rules of `rustls-native-certs` 0.8.5 for directory entries,
 /// because it opens files without `O_NONBLOCK` and without a size limit
 /// (design section 9.4); those of `rustls-native-certs` when neither is set.
-fn system_roots() -> (Vec<CertificateDer<'static>>, Vec<RootErrorKind>) {
+fn system_roots() -> (Vec<CertificateDer<'static>>, Vec<RootError>) {
     let file = env::var_os("SSL_CERT_FILE").map(PathBuf::from);
     let dirs: Vec<PathBuf> = env::var_os("SSL_CERT_DIR")
         .map(|d| {
@@ -299,9 +354,17 @@ fn system_roots() -> (Vec<CertificateDer<'static>>, Vec<RootErrorKind>) {
             .errors
             .iter()
             .map(|e| match &e.kind {
-                rustls_native_certs::ErrorKind::Io { inner, .. } => RootErrorKind::Io(inner.kind()),
-                rustls_native_certs::ErrorKind::Os(_) => RootErrorKind::Os,
-                _ => RootErrorKind::Pem,
+                rustls_native_certs::ErrorKind::Io { inner, path } => {
+                    RootError::at(path, RootErrorKind::Io(inner.kind()))
+                }
+                rustls_native_certs::ErrorKind::Os(_) => RootError {
+                    path: None,
+                    kind: RootErrorKind::Os,
+                },
+                _ => RootError {
+                    path: None,
+                    kind: RootErrorKind::Pem,
+                },
             })
             .collect();
         return (system.certs, errors);
@@ -315,15 +378,15 @@ fn system_roots() -> (Vec<CertificateDer<'static>>, Vec<RootErrorKind>) {
             seen.insert((f.status().dev, f.status().ino));
             f.read()
         }) {
-            Ok(content) => add_pem(&content, &mut certs, &mut errors),
-            Err(e) => errors.push(root_error(&e)),
+            Ok(content) => add_pem(path, &content, &mut certs, &mut errors),
+            Err(e) => errors.push(RootError::at(path, root_error(&e))),
         }
     }
     for dir in &dirs {
         let entries = match fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(e) => {
-                errors.push(RootErrorKind::Io(e.kind()));
+                errors.push(RootError::at(dir, RootErrorKind::Io(e.kind())));
                 continue;
             }
         };
@@ -331,7 +394,7 @@ fn system_roots() -> (Vec<CertificateDer<'static>>, Vec<RootErrorKind>) {
             let path = match entry {
                 Ok(entry) => entry.path(),
                 Err(e) => {
-                    errors.push(RootErrorKind::Io(e.kind()));
+                    errors.push(RootError::at(dir, RootErrorKind::Io(e.kind())));
                     continue;
                 }
             };
@@ -340,7 +403,7 @@ fn system_roots() -> (Vec<CertificateDer<'static>>, Vec<RootErrorKind>) {
                 Ok(meta) => meta,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => {
-                    errors.push(RootErrorKind::Io(e.kind()));
+                    errors.push(RootError::at(&path, RootErrorKind::Io(e.kind())));
                     continue;
                 }
             };
@@ -348,8 +411,8 @@ fn system_roots() -> (Vec<CertificateDer<'static>>, Vec<RootErrorKind>) {
                 continue;
             }
             match read::read_file(&path) {
-                Ok(content) => add_pem(&content, &mut certs, &mut errors),
-                Err(e) => errors.push(root_error(&e)),
+                Ok(content) => add_pem(&path, &content, &mut certs, &mut errors),
+                Err(e) => errors.push(RootError::at(&path, root_error(&e))),
             }
         }
     }
@@ -378,7 +441,8 @@ fn read_identity(
         path: key.to_path_buf(),
         reason,
     };
-    let content = read::read_file(key).map_err(|e| key_err(e.to_string()))?;
+    // The file buffer is wiped when dropped; the decoded key is not.
+    let content = read::read_secret_file(key).map_err(|e| key_err(e.to_string()))?;
     let key = PrivateKeyDer::from_pem_slice(&content).map_err(|e| {
         key_err(match e {
             pem::Error::NoItemsFound => "no private key found".to_owned(),
@@ -909,6 +973,23 @@ mod tests {
         let n = name("[2001:db8::1]");
         assert_eq!(n.to_str(), "2001:db8::1");
         assert!(matches!(n, ServerName::IpAddress(_)));
+    }
+
+    #[test]
+    fn trusted_certificate_file_is_no_warning() {
+        let path = Path::new("/roots/trusted.pem");
+        let pem =
+            b"-----BEGIN TRUSTED CERTIFICATE-----\nMAA=\n-----END TRUSTED CERTIFICATE-----\r\n\
+                    -----BEGIN TRUSTED CERTIFICATE-----\nMAA=\n-----END TRUSTED CERTIFICATE-----\n";
+        let (mut certs, mut errors) = (Vec::new(), Vec::new());
+        add_pem(path, pem, &mut certs, &mut errors);
+        assert!(certs.is_empty());
+        assert!(errors.is_empty(), "{errors:?}");
+
+        add_pem(path, b"no section here\n", &mut certs, &mut errors);
+        assert!(certs.is_empty());
+        let kinds: Vec<RootErrorKind> = errors.iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, [RootErrorKind::NoPem]);
     }
 
     #[test]

@@ -297,7 +297,7 @@ CREATE FUNCTION public.become() RETURNS text LANGUAGE plpgsql
 CREATE DATABASE hang;
 CREATE FUNCTION collect(text, text, text, int, int, int, int) RETURNS int
     LANGUAGE c STRICT AS 'pg_argus', 'pg_argus_test_collect_wrapper';
-CREATE FUNCTION wire_run(text, text, text, bigint, bigint, bigint, int, bool) RETURNS int
+CREATE FUNCTION wire_run(text, text, text, bigint, bigint, bigint, int, int, text, bool) RETURNS int
     LANGUAGE c STRICT AS 'pg_argus', 'pg_argus_test_wire_wrapper';
 CREATE FUNCTION collector_times() RETURNS text
     LANGUAGE c STRICT AS 'pg_argus', 'pg_argus_test_collector_times_wrapper';
@@ -633,6 +633,38 @@ fn rows_are_converted_in_bounded_memory() {
     run.assert_ran("predicate_type", "error 42804");
     assert_eq!(run.assert_ran("predicate_bytea", "ok").values, "ran");
     run.assert_ran("last", "ok");
+    assert_eq!(run.exit_code(), 0, "{context}");
+    server.assert_no_crash_restart();
+}
+
+/// Design S3: a text value converted to UTF-8 has an interrupt check per
+/// 64 KiB piece of its conversion, on top of those of its raw size.
+#[test]
+fn conversion_checks_interrupts() {
+    let server = &primary(&options(&[]));
+    server
+        .psql("CREATE DATABASE latin ENCODING 'LATIN1' LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0;")
+        .unwrap();
+    // The same raw size: chr(233) is one byte in LATIN1, and only it converts.
+    let jobs = vec![
+        job("ascii", "SELECT repeat('x', 1048576)").flags("keep=0"),
+        job("latin", "SELECT repeat(chr(233), 1048576)").flags("keep=0"),
+    ];
+    let request = Request {
+        db: "latin",
+        ..Request::jobs(jobs)
+    };
+    let run = finished(server, collect(server, &request));
+    let context = run.lines.join("\n");
+    let ascii = run.assert_ran("ascii", "ok");
+    let latin = run.assert_ran("latin", "ok");
+    assert_eq!((ascii.rows, latin.rows), (1, 1), "{context}");
+    assert!(
+        latin.checks >= ascii.checks + 1_048_576 / 65_536,
+        "{} checks converted, {} not: {context}",
+        latin.checks,
+        ascii.checks
+    );
     assert_eq!(run.exit_code(), 0, "{context}");
     server.assert_no_crash_restart();
 }
@@ -1061,35 +1093,44 @@ fn a_server_transaction_timeout_ends_a_connection_waiting_for_its_database() {
 /// A run of the real collector over its segment and queue (design 3.3).
 struct Wire<'a> {
     db: &'a str,
+    role: &'a str,
     yaml: String,
     max_rows: i64,
     max_bytes: i64,
     max_label: i64,
     query_ms: i32,
+    run_budget_ms: i32,
+    application_name: &'a str,
     exit_before_attach: bool,
 }
 
 fn wire<'a>(db: &'a str, yaml: &str) -> Wire<'a> {
     Wire {
         db,
+        role: "argus",
         yaml: yaml.to_owned(),
         max_rows: 10_000,
         max_bytes: 16 << 20,
         max_label: 1024,
         query_ms: 10_000,
+        run_budget_ms: 60_000,
+        application_name: "pg_argus",
         exit_before_attach: false,
     }
 }
 
 fn wire_start(server: &Server, wire: &Wire<'_>) -> u32 {
     let run = server.psql(&format!(
-        "SELECT wire_run('{}', 'argus', $yaml${}$yaml$, {}, {}, {}, {}, {})",
+        "SELECT wire_run('{}', '{}', $yaml${}$yaml$, {}, {}, {}, {}, {}, '{}', {})",
         wire.db,
+        wire.role,
         wire.yaml,
         wire.max_rows,
         wire.max_bytes,
         wire.max_label,
         wire.query_ms,
+        wire.run_budget_ms,
+        wire.application_name,
         wire.exit_before_attach
     ));
     run.unwrap().parse().unwrap()
@@ -1249,6 +1290,98 @@ fn a_collector_that_dies_before_attaching_is_seen_at_once() {
     server.assert_no_crash_restart();
 }
 
+/// Design 3.3 step 5: the first job outlasts the budget, so no further job starts.
+#[test]
+fn jobs_past_the_run_budget_are_skipped() {
+    let server = &primary(&options(&[]));
+    let yaml = gauges(&[
+        ("a_first", "SELECT 'x' AS l, 1 AS v FROM pg_sleep(2)"),
+        ("b_second", "SELECT 'y' AS l, 2 AS v"),
+        ("c_third", "SELECT 'z' AS l, 3 AS v"),
+    ]);
+    let request = Wire {
+        run_budget_ms: 2_000,
+        ..wire("postgres", &yaml)
+    };
+    let run = wire_finished(server, wire_start(server, &request));
+    let context = run.context();
+    assert_eq!(
+        (run.received("results"), run.received("ends")),
+        (3, 3),
+        "{context}"
+    );
+    let first = run.job("a_first");
+    assert_eq!(
+        (first.outcome.as_str(), first.series),
+        ("ok", 1),
+        "{context}"
+    );
+    for name in ["b_second", "c_third"] {
+        let job = run.job(name);
+        assert_eq!(
+            (job.outcome.as_str(), job.series),
+            ("skipped run_budget", 0),
+            "{name}: {context}"
+        );
+    }
+    server.assert_no_crash_restart();
+}
+
+/// Design 3.3 step 4 and S7: the real collector of a superuser session role runs no job.
+#[test]
+fn the_collector_of_a_superuser_role_skips_every_job() {
+    let server = &primary(&options(&[]));
+    let yaml = gauges(&[
+        ("a", "SELECT 'x' AS l, 1 AS v"),
+        ("b", "SELECT 'y' AS l, 2 AS v"),
+    ]);
+    let request = Wire {
+        role: "postgres",
+        ..wire("postgres", &yaml)
+    };
+    let run = wire_finished(server, wire_start(server, &request));
+    let context = run.context();
+    assert_eq!(
+        (run.received("results"), run.received("ends")),
+        (2, 2),
+        "{context}"
+    );
+    for name in ["a", "b"] {
+        let job = run.job(name);
+        assert_eq!(
+            (job.outcome.as_str(), job.series),
+            ("skipped superuser", 0),
+            "{name}: {context}"
+        );
+    }
+    server.assert_no_crash_restart();
+}
+
+/// Design 3.3 step 3: `pg_stat_activity` shows the collector with its name.
+#[test]
+fn the_collector_session_has_the_application_name() {
+    let server = &primary(&options(&[]));
+    let yaml = gauges(&[(
+        "a",
+        "SELECT application_name AS l, 1 AS v FROM pg_stat_activity \
+         WHERE pid = pg_backend_pid() AND backend_type = 'pg_argus collector'",
+    )]);
+    let request = Wire {
+        application_name: "argus test name",
+        ..wire("postgres", &yaml)
+    };
+    let run = wire_finished(server, wire_start(server, &request));
+    let context = run.context();
+    let job = run.job("a");
+    assert_eq!((job.outcome.as_str(), job.series), ("ok", 1), "{context}");
+    let hex: String = "argus test name"
+        .bytes()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(job.labels, hex, "{context}");
+    server.assert_no_crash_restart();
+}
+
 /// Design 6.1: CNPG reads the predicate's rows to the end.
 #[test]
 fn a_predicate_failing_after_its_first_batch_is_an_error() {
@@ -1369,6 +1502,44 @@ fn text_is_converted_to_utf8() {
         "{}",
         run.context()
     );
+    server.assert_no_crash_restart();
+}
+
+/// Design 6.3: `MULE_INTERNAL` has no conversion to UTF-8, and the EUC_JP
+/// user-defined area no mapping to Unicode. 19 has no `MULE_INTERNAL`.
+#[test]
+fn an_unconvertible_label_drops_the_row() {
+    let server = &primary(&options(&[]));
+    let version: u32 = server
+        .psql("SHOW server_version_num")
+        .unwrap()
+        .parse()
+        .unwrap();
+    // 0x81 0xe9 is the LATIN1 e acute in MULE_INTERNAL.
+    let mut cases = vec![("eucjp", "EUC_JP", "f5a1")];
+    if version < 190_000 {
+        cases.push(("mule", "MULE_INTERNAL", "81e9"));
+    }
+    for (db, encoding, hex) in cases {
+        server
+            .psql(&format!(
+                "CREATE DATABASE {db} ENCODING '{encoding}' LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0;"
+            ))
+            .unwrap();
+        let sql = format!(
+            "SELECT convert_from(decode('{hex}', 'hex'), '{encoding}') AS l, 1 AS v UNION ALL SELECT 'a', 2"
+        );
+        let yaml = gauges(&[(db, sql.as_str())]);
+        let run = wire_finished(server, wire_start(server, &wire(db, &yaml)));
+        let context = run.context();
+        let job = run.job(db);
+        assert_eq!(job.outcome, "ok", "{context}");
+        assert_eq!(
+            (job.series, job.labels.as_str(), job.dropped.as_str()),
+            (1, "61", "1,0,0,0"),
+            "{context}"
+        );
+    }
     server.assert_no_crash_restart();
 }
 

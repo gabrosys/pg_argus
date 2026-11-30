@@ -4,6 +4,7 @@
     clippy::expect_used,
     clippy::panic,
     clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
     clippy::disallowed_methods,
     clippy::disallowed_macros,
     clippy::disallowed_types,
@@ -11,6 +12,14 @@
 )]
 
 mod harness;
+#[path = "harness/parity.rs"]
+mod parity;
+#[path = "harness/points.rs"]
+mod points;
+#[path = "harness/prom.rs"]
+mod prom;
+#[path = "harness/receiver.rs"]
+mod receiver;
 
 use std::fs;
 use std::io::{self, BufRead, BufReader};
@@ -910,4 +919,87 @@ fn streaming_sender(server: &Server) -> i32 {
 
 fn port_of(server: &Server) -> String {
     server.psql("SHOW port").unwrap()
+}
+
+#[test]
+fn a_request_without_content_length_is_recorded() {
+    use std::io::{Read as _, Write as _};
+    let receiver = receiver::Receiver::start(|_, _| receiver::Reply::Status(200));
+    let url = receiver.url();
+    let address = url
+        .trim_start_matches("http://")
+        .trim_end_matches("/v1/metrics");
+    let mut stream = std::net::TcpStream::connect(address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .write_all(b"POST /v1/logs HTTP/1.1\r\nUser-Agent: pg_argus/0\r\n\r\n")
+        .unwrap();
+    let mut answer = [0_u8; 12];
+    let read = stream.read(&mut answer).unwrap_or(0);
+    assert_eq!(
+        String::from_utf8_lossy(&answer[..read]),
+        "HTTP/1.1 200",
+        "the answer to a request without Content-Length"
+    );
+    assert_eq!(
+        receiver.others(),
+        [(String::from("/v1/logs"), String::from("pg_argus/0"))]
+    );
+}
+
+fn point(name: &str, kind: points::Kind, request: u64, time: u64) -> points::Point {
+    points::Point {
+        name: name.to_owned(),
+        kind,
+        attributes: vec![(String::from("a"), String::from("1"))],
+        start: 1,
+        time,
+        value: 1.0,
+        arrived: time,
+        request,
+    }
+}
+
+#[test]
+fn from_points_refuses_a_series_sent_twice_or_under_two_kinds() {
+    use points::Kind::{Counter, Gauge};
+    let control = [point("m", Gauge, 1, 10), point("m", Gauge, 2, 20)];
+    let series = parity::from_points(&control, 0, u64::MAX).unwrap();
+    assert_eq!(series.len(), 1, "{series:?}");
+    let twice = [point("m", Gauge, 1, 10), point("m", Gauge, 1, 10)];
+    let error = parity::from_points(&twice, 0, u64::MAX).unwrap_err();
+    assert!(error.contains("twice"), "{error}");
+    let kinds = [point("m", Gauge, 1, 10), point("m", Counter, 2, 20)];
+    let error = parity::from_points(&kinds, 0, u64::MAX).unwrap_err();
+    assert!(
+        error.contains("Gauge") && error.contains("Counter"),
+        "{error}"
+    );
+}
+
+#[test]
+fn plugin_series_are_excluded_from_parity() {
+    let plugin = parity::key(
+        "barman_cloud_cloudnative_pg_io_first_recoverability_point",
+        &[],
+    );
+    assert!(parity::excluded(&plugin));
+    assert!(!parity::excluded(&parity::key(
+        "cnpg_pg_database_size_bytes",
+        &[(String::from("datname"), String::from("app"))]
+    )));
+}
+
+#[test]
+fn a_sample_with_a_timestamp_parses() {
+    let scrape = prom::parse("# TYPE m gauge\nm{a=\"b\"} 1.5 1700000000000\nn 2\n").unwrap();
+    let values: Vec<(&str, f64)> = scrape
+        .samples
+        .iter()
+        .map(|s| (s.name.as_str(), s.value))
+        .collect();
+    assert_eq!(values, [("m", 1.5), ("n", 2.0)]);
+    assert!(prom::parse("m 1 x\n").is_err());
 }

@@ -13,6 +13,7 @@ use argus_core::handoff::Outcome;
 use argus_core::http::endpoint::Endpoint;
 use argus_core::http::retry::SendOutcome;
 use argus_core::http::tls::TlsSettings;
+use argus_core::result::SampleValue;
 use argus_core::settings::{HeaderSource, Source, Target};
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
 use opentelemetry_proto::tonic::metrics::v1::{
@@ -24,6 +25,7 @@ use pgrx::{PGRXSharedMemory, PgAtomic, pg_shmem_init};
 use prost::Message as _;
 
 use crate::exporter::{self, Settings};
+use crate::selfmetrics::{Endpoints, Inputs, self_points};
 
 static TEST_EXPORTER: GucSetting<bool> = GucSetting::<bool>::new(false);
 static URL: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
@@ -465,4 +467,36 @@ fn pg_argus_test_exporter_state() -> String {
 
 fn i(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+/// Observes `pairs` failed operations of the metrics exporter, each with its
+/// own status, then `successes` successful ones, then gives its duration
+/// series, one line each: the series, its count and its attribute values.
+#[pg_extern(sql = false)]
+fn pg_argus_test_exporter_durations(pairs: i32, successes: i32) -> String {
+    let [metrics, _] = &crate::shmem::COUNTERS.get().durations;
+    for n in 0..u16::try_from(pairs).unwrap_or(0) {
+        let key = crate::shmem::DurationKey {
+            status: n.saturating_add(100),
+            error: Some(1),
+        };
+        key.observe(metrics, Duration::from_millis(1));
+    }
+    let success = crate::shmem::DurationKey {
+        status: 200,
+        error: None,
+    };
+    for _ in 0..successes {
+        success.observe(metrics, Duration::from_millis(1));
+    }
+    let endpoints = Endpoints::of(&exporter::resolve());
+    let mut text = String::new();
+    for point in self_points(&Inputs::default(), &endpoints) {
+        if let SampleValue::Histogram(h) = &point.value
+            && point.id.starts_with("otel.sdk.exporter.operation.duration")
+        {
+            let _ = writeln!(text, "{} {} {}", point.id, h.count, point.values.join(","));
+        }
+    }
+    text
 }

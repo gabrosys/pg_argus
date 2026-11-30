@@ -1819,10 +1819,15 @@ fn kinds_and_duplicates_hold_for_self_metrics() {
     let mut o = One::new();
     o.apply(100, &[("x", 5.0), ("y", 5.0)]);
     let r = || self_result(&[(0, &["x"], 1.0)]);
+    // The launcher's series win over a query's, whatever the order of keys.
     o.s.hold_and_apply(key("z", ""), Arc::clone(&counters_def), 1, r());
-    assert_eq!(o.s.dropped_duplicates(&key("z", "")), 1);
+    assert_eq!(o.s.dropped_duplicates(&key("z", "")), 0);
+    assert_eq!(o.s.dropped_duplicates(&key("q", "a")), 1);
+    assert_eq!(view(&o.s), ["q/a cnpg_q_c l=y 5", "z/ cnpg_q_c l=x 1"]);
+    // Of the launcher's, the first kind wins.
     o.s.hold_and_apply(key("a", ""), gauges, 1, r());
     assert_eq!(o.s.dropped_duplicates(&key("q", "a")), 2);
+    assert_eq!(o.s.dropped_duplicates(&key("z", "")), 1);
     assert_eq!(view(&o.s), ["a/ cnpg_q_c l=x 1"]);
 }
 
@@ -1906,4 +1911,38 @@ fn self_metrics_of_another_shape_have_another_fingerprint() {
     }
     let again = self_def(&[(RUNS, Kind::Counter)], &["query"]);
     assert_eq!(base.fingerprint, again.fingerprint);
+}
+
+#[test]
+fn a_launcher_builtin_wins_over_a_query_series() {
+    let options = argus_core::definition::CompileOptions {
+        prefix: "argus".to_owned(),
+        exclude_metrics: Vec::new(),
+        max_labels: 32,
+    };
+    let file = argus_core::definition::parse_file(
+        b"a:\n  query: q\n  name: collector\n  metrics:\n  - up: {usage: GAUGE}\n",
+    )
+    .unwrap();
+    let (name, q) = file.queries.into_iter().next().unwrap();
+    let c = argus_core::definition::compile(&name, &q, &options).unwrap();
+    let query = key("a", "app");
+    let builtin = key("builtin:collector_up", "");
+    assert!(query < builtin, "the query entry sorts first");
+    let mut s = Snapshot::new(100);
+    s.hold_and_apply(
+        query.clone(),
+        def(&c),
+        1,
+        run(&c, &["up"], &[vec![Value::Float(7.0)]]),
+    );
+    s.hold_and_apply(
+        builtin.clone(),
+        self_def(&[("argus_collector_up", Kind::Gauge)], &[]),
+        1,
+        self_result(&[(0, &[], 1.0)]),
+    );
+    assert_eq!(view(&s), ["builtin:collector_up/ argus_collector_up  1"]);
+    assert_eq!(s.dropped_duplicates(&query), 1);
+    assert_eq!(s.dropped_duplicates(&builtin), 0);
 }

@@ -1,7 +1,8 @@
 //! Collector runs of the launcher (design sections 3.2, 3.3, 6.8, 6.9).
 
 use super::plan::{
-    EVENT, cluster, gauge, observed, outcome, query_dir, reload, series, wait_observed, write,
+    EVENT, cluster, gauge, observed, outcome, query_dir, reload, replace, series, wait_observed,
+    write,
 };
 use super::*;
 use harness::wait_until_within;
@@ -235,7 +236,8 @@ fn outcomes_reach_the_snapshot() {
             "no_slot" => hog(server, 1.8),
             "superuser" => {
                 // No round until the case ends: the collector, not planning,
-                // finds the superuser.
+                // finds the superuser. Its skip asks for a round at once,
+                // which `nocheck` holds back.
                 let before = state(server);
                 set(server, "round_ms", 60_000);
                 reload(server, "");
@@ -243,6 +245,7 @@ fn outcomes_reach_the_snapshot() {
                     s.n("reloads") > before.n("reloads")
                         && s.n("last_ok_round") > before.n("rounds_started")
                 });
+                set(server, "nocheck", 1);
                 sql(server, "ALTER ROLE argus_monitor SUPERUSER");
             }
             _ => mode(server, case, 7),
@@ -255,6 +258,7 @@ fn outcomes_reach_the_snapshot() {
             "no_slot" => hog(server, 0.0),
             "superuser" => {
                 sql(server, "ALTER ROLE argus_monitor NOSUPERUSER");
+                set(server, "nocheck", 0);
             }
             _ => mode(server, "ok", 7),
         }
@@ -278,4 +282,180 @@ fn outcomes_reach_the_snapshot() {
         assert_eq!(series(&text, "t6", "postgres"), held, "{case}: no change");
         mode(server, "ok", 7);
     }
+}
+
+/// The collectors that ended, from the hook's line of the launcher's counters.
+fn exits(text: &str) -> u64 {
+    text.lines()
+        .find_map(|l| {
+            l.strip_prefix("counters ")?
+                .split(' ')
+                .find_map(|f| f.strip_prefix("exits="))
+        })
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Design 6.5.
+#[test]
+fn a_late_result_of_an_old_version_is_discarded() {
+    let dir = query_dir();
+    let file = dir.join("a.yaml");
+    write(&file, &gauge("q", "SELECT 1 AS v FROM pg_sleep(2)", ""));
+    let cluster = cluster(false, &dir, &[]);
+    let server = &cluster.primary;
+    sleeping_collector(server);
+    // A reload starts the two checks of the file at once: the new version is
+    // planned about 1 s later, while the run sleeps.
+    // The new version sleeps too, so that the end of the old run is seen
+    // before the new one ends.
+    replace(&file, &gauge("q", "SELECT 2 AS v FROM pg_sleep(0.5)", ""));
+    reload(server, "");
+    let ok = |t: &str| {
+        self_value(
+            t,
+            "argus_self_query_runs_total",
+            "{query=q,database=postgres,outcome=ok}",
+        )
+    };
+    let success = |t: &str| {
+        self_value(
+            t,
+            "argus_self_query_last_success_timestamp_seconds",
+            "{query=q,database=postgres}",
+        )
+    };
+    let new_run = |t: &str| {
+        series(t, "q", "postgres")
+            .iter()
+            .any(|l| l.contains(" {} 2 "))
+    };
+    let loads = format!(
+        " argus_self_config_loads_total {{source={},outcome=ok}} 2 ",
+        file.display()
+    );
+    let start = Instant::now();
+    let mut old_ended = false;
+    let text = loop {
+        let text = observed(server);
+        if new_run(&text) {
+            break text;
+        }
+        assert_eq!(ok(&text), None, "before a run of the new version:\n{text}");
+        assert_eq!(
+            success(&text),
+            None,
+            "before a run of the new version:\n{text}"
+        );
+        if !old_ended && exits(&text) >= 1 {
+            assert!(
+                text.contains(&loads),
+                "the old run ended after the new version was planned:\n{text}"
+            );
+            old_ended = true;
+        }
+        assert!(start.elapsed() < EVENT, "a run of the new version:\n{text}");
+        sleep(Duration::from_millis(20));
+    };
+    assert!(old_ended, "the old run was seen to end first:\n{text}");
+    assert_eq!(ok(&text), Some(1.0), "{text}");
+    assert!(success(&text).is_some(), "{text}");
+}
+
+/// Design 6.9: one result in transit in the launcher's memory.
+#[test]
+fn the_launcher_holds_one_result_at_a_time() {
+    let dir = query_dir();
+    let queries: Vec<String> = (0..10).map(|i| format!("q{i}")).collect();
+    // The database as a label: the same series from two databases would be
+    // duplicates.
+    let file: String = queries
+        .iter()
+        .map(|q| {
+            format!(
+                "{q}:\n  query: \"SELECT current_database() AS d, 1 AS v FROM pg_sleep(0.05)\"\n  target_databases: ['postgres', 'two_db']\n  metrics:\n    - d: {{usage: LABEL}}\n    - v: {{usage: GAUGE}}\n"
+            )
+        })
+        .collect();
+    write(&dir.join("a.yaml"), &file);
+    let cluster = cluster(false, &dir, &["pg_argus.max_collectors = 2"]);
+    let server = &cluster.primary;
+    sql(server, "CREATE DATABASE two_db");
+    let all_reached = |t: &str| {
+        ["postgres", "two_db"].iter().all(|d| {
+            queries
+                .iter()
+                .all(|q| outcome(t, q, d) == Some("ok") && series(t, q, d).len() == 1)
+        })
+    };
+    let text = wait_observed(server, "every outcome in the snapshot", all_reached);
+    let most = |t: &str| -> u32 {
+        t.lines()
+            .find_map(|l| l.strip_prefix("held most="))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0)
+    };
+    assert_eq!(most(&text), 1, "{text}");
+    server.assert_no_crash_restart();
+}
+
+/// Design 6.9: while one collector's result waits for its end marker, no other
+/// queue is read, also when other queues hold results.
+#[test]
+fn a_result_waiting_for_its_end_stops_the_other_queues() {
+    let dir = query_dir();
+    let cluster = cluster(
+        false,
+        &dir,
+        &[
+            "pg_argus.max_collectors = 2",
+            "pg_argus.collector_run_budget = '60s'",
+        ],
+    );
+    let server = &cluster.primary;
+    sql(server, "CREATE DATABASE two_db");
+    let databases = ["postgres", "two_db"];
+    let beside = |what: &str, database: &str| {
+        server
+            .data()
+            .join(format!("../pg_argus_test_{what}_{database}"))
+    };
+    for database in databases {
+        fs::write(beside("hold_end", database), "").unwrap();
+    }
+    set(server, "hold_reads", 1);
+    write(
+        &dir.join("a.yaml"),
+        "q:\n  query: \"SELECT current_database() AS d, 1 AS v\"\n  target_databases: ['postgres', 'two_db']\n  metrics:\n    - d: {usage: LABEL}\n    - v: {usage: GAUGE}\n",
+    );
+    wait_until_within(
+        Duration::from_secs(30),
+        "both results in their queues",
+        || databases.iter().all(|d| beside("at_end", d).exists()),
+    );
+    set(server, "hold_reads", 0);
+    let decoded = |t: &str| -> u64 {
+        t.lines()
+            .find_map(|l| l.strip_prefix("decoded "))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0)
+    };
+    let most = |t: &str| -> u32 {
+        t.lines()
+            .find_map(|l| l.strip_prefix("held most="))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0)
+    };
+    // Both results wait in their queues: one read decodes both, or one.
+    let text = wait_observed(server, "a decoded result", |t| decoded(t) >= 1);
+    assert_eq!((decoded(&text), most(&text)), (1, 1), "{text}");
+    for database in databases {
+        fs::remove_file(beside("hold_end", database)).unwrap();
+    }
+    let text = wait_observed(server, "both outcomes", |t| {
+        databases.iter().all(|d| outcome(t, "q", d) == Some("ok"))
+    });
+    assert!(decoded(&text) >= 2, "{text}");
+    assert_eq!(most(&text), 1, "{text}");
+    server.assert_no_crash_restart();
 }

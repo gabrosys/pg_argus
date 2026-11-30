@@ -10,6 +10,7 @@ use pgrx::prelude::*;
 use pgrx::{PGRXSharedMemory, PgAtomic, pg_shmem_init};
 
 use crate::launcher::{Catalogs, Failure, Launcher};
+use crate::segment::Purpose;
 use crate::shmem;
 use crate::wait::latch_wait;
 
@@ -32,6 +33,8 @@ pub(crate) struct Control {
     skip_acl: AtomicBool,
     keep_timeouts: AtomicBool,
     hold_start: AtomicBool,
+    hold_rounds: AtomicBool,
+    rounds_held: AtomicU64,
     starts: AtomicU32,
     pid: AtomicI32,
     epoch: AtomicU64,
@@ -56,7 +59,7 @@ pub(crate) struct Control {
     inner_active: AtomicBool,
     inner_end: AtomicU64,
     max_gap_us: AtomicU64,
-    log_since_wake: AtomicU64,
+    log_since_check: AtomicU64,
     round_start: AtomicU64,
     round_end: AtomicU64,
     log_in_round: AtomicU64,
@@ -66,7 +69,15 @@ pub(crate) struct Control {
     max_round_faults: AtomicU64,
     max_gap_less_log_us: AtomicU64,
     gap_reset_seen: AtomicU64,
-    last_wake: AtomicU64,
+    last_check: AtomicU64,
+    waiting: AtomicBool,
+    encoded: AtomicU64,
+    fail_run_segments: AtomicU64,
+    fail_request_segments: AtomicU64,
+    hold_reads: AtomicBool,
+    dsm_burst: AtomicU64,
+    dsm_bursts: AtomicU64,
+    dsm_growth: AtomicU64,
 }
 
 // SAFETY: atomics only, which work across processes that map the same memory.
@@ -95,7 +106,14 @@ pub(crate) fn checks_interrupts() -> bool {
     !control().nocheck.load(SeqCst)
 }
 
+/// A round that is due while `hold_rounds` is set is skipped and counted, so that a
+/// test knows when no round runs and none can start.
 pub(crate) fn rounds_run() -> bool {
+    let c = control();
+    if c.hold_rounds.load(SeqCst) {
+        c.rounds_held.fetch_add(1, SeqCst);
+        return false;
+    }
     checks_interrupts()
 }
 
@@ -211,7 +229,7 @@ pub(crate) fn reloaded() {
 pub(crate) fn logged(took: Duration) {
     let us = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
     let c = control();
-    c.log_since_wake.fetch_add(us, SeqCst);
+    c.log_since_check.fetch_add(us, SeqCst);
     c.log_in_round.fetch_add(us, SeqCst);
 }
 
@@ -321,12 +339,14 @@ pub(crate) fn round_ended(launcher: &Launcher, result: &Result<Catalogs, Failure
     debug_assert!(result.is_err() || launcher.last().is_some());
 }
 
-pub(crate) fn on_wake() {
+/// An interrupt check of the launcher: the gap since the one before, less its log
+/// writes, which a stalled disk holds and no timer bounds (3.1).
+pub(crate) fn checked() {
     let c = control();
     let now = Mono::now().as_nanos();
     let reset = c.gap_reset.load(SeqCst);
-    let last = c.last_wake.swap(now, SeqCst);
-    let logged = c.log_since_wake.swap(0, SeqCst);
+    let last = c.last_check.swap(now, SeqCst);
+    let logged = c.log_since_check.swap(0, SeqCst);
     if c.gap_reset_seen.swap(reset, SeqCst) != reset {
         c.max_gap_us.store(0, SeqCst);
         c.max_gap_less_log_us.store(0, SeqCst);
@@ -339,6 +359,39 @@ pub(crate) fn on_wake() {
         c.max_gap_less_log_us
             .fetch_max(gap.saturating_sub(logged), SeqCst);
     }
+}
+
+/// A latch wait, or a round, whose lock wait checks interrupts at every latch wake
+/// under the round timer (3.2): its time is no gap. `round_ended` bounds the round.
+pub(crate) fn wait_begins() {
+    control().waiting.store(true, SeqCst);
+}
+
+pub(crate) fn wait_ends() {
+    let c = control();
+    c.last_check.store(Mono::now().as_nanos(), SeqCst);
+    c.log_since_check.store(0, SeqCst);
+    c.waiting.store(false, SeqCst);
+}
+
+pub(crate) fn request_encoded() {
+    control().encoded.fetch_add(1, SeqCst);
+}
+
+/// The gap open now, with and without its log writes.
+fn open_gap(c: &Control) -> (u64, u64) {
+    if c.waiting.load(SeqCst) {
+        return (0, 0);
+    }
+    let open = Mono::now()
+        .as_nanos()
+        .saturating_sub(c.last_check.load(SeqCst))
+        / 1000;
+    (open, open.saturating_sub(c.log_since_check.load(SeqCst)))
+}
+
+pub(crate) fn on_wake() {
+    let c = control();
     if !checks_interrupts() {
         return;
     }
@@ -346,14 +399,21 @@ pub(crate) fn on_wake() {
     if inner != 0 {
         inner_wait(Duration::from_millis(inner));
         c.inner_end.store(Mono::now().as_nanos(), SeqCst);
-        c.last_wake.store(Mono::now().as_nanos(), SeqCst);
+        // It checks interrupts at every wake.
+        c.last_check.store(Mono::now().as_nanos(), SeqCst);
     }
     if c.probes.load(SeqCst) > c.probes_done.load(SeqCst) {
         probe();
         c.probe_end.store(Mono::now().as_nanos(), SeqCst);
         c.probes_done.fetch_add(1, SeqCst);
         // The probe took time: no gap of its own.
-        c.last_wake.store(Mono::now().as_nanos(), SeqCst);
+        c.last_check.store(Mono::now().as_nanos(), SeqCst);
+    }
+    let burst = c.dsm_burst.swap(0, SeqCst);
+    if burst != 0 {
+        c.dsm_growth.store(failed_creates(burst), SeqCst);
+        c.dsm_bursts.fetch_add(1, SeqCst);
+        c.last_check.store(Mono::now().as_nanos(), SeqCst);
     }
     match c.die.swap(0, SeqCst) {
         1 => {
@@ -373,6 +433,58 @@ pub(crate) fn on_wake() {
         4 => rust_panic(),
         _ => {}
     }
+}
+
+/// Far more than any `/dev/shm` holds.
+const UNFIT: usize = 1 << 40;
+
+/// A size that does not fit, once per count set, so that `dsm_create` raises
+/// its own ERROR: ENOSPC from `posix_fallocate` (dsm_impl.c:309 on 18.7).
+pub(crate) fn dsm_size(purpose: Purpose, size: usize) -> usize {
+    let c = control();
+    let left = match purpose {
+        Purpose::Run => &c.fail_run_segments,
+        Purpose::Request => &c.fail_request_segments,
+    };
+    if left
+        .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+        .is_ok()
+    {
+        UNFIT
+    } else {
+        size
+    }
+}
+
+/// The bytes in use in TopMemoryContext itself, without its children.
+fn top_used() -> usize {
+    let mut counters = pg_sys::MemoryContextCounters::default();
+    // SAFETY: TopMemoryContext lives as long as the process; without a print
+    // function, `stats` only reads the context and adds to `counters`.
+    unsafe {
+        let top = pg_sys::TopMemoryContext;
+        if let Some(stats) = (*(*top).methods).stats {
+            stats(top, None, std::ptr::null_mut(), &mut counters, false);
+        }
+    }
+    counters.totalspace.saturating_sub(counters.freespace)
+}
+
+/// The growth of TopMemoryContext over `n` creates that fail, after one that
+/// is not counted.
+fn failed_creates(n: u64) -> u64 {
+    let fail = || {
+        if let Some(seg) = crate::segment::create(UNFIT, Purpose::Request) {
+            // SAFETY: the mapping that the call above made.
+            unsafe { pg_sys::dsm_detach(seg) };
+        }
+    };
+    fail();
+    let before = top_used();
+    for _ in 0..n {
+        fail();
+    }
+    u64::try_from(top_used().saturating_sub(before)).unwrap_or(u64::MAX)
 }
 
 pub(crate) fn run_started(database: &str) {
@@ -396,6 +508,34 @@ pub(crate) fn collector_ended(connected: Option<Mono>, terminated: bool, at: Mon
 
 thread_local! {
     static OBSERVED: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// The decoded results that the launcher holds now, and the most at once.
+    static HELD: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+    /// Every result decoded.
+    static DECODED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// A result decoded from a collector's queue.
+pub(crate) fn result_decoded() {
+    DECODED.with(|d| d.set(d.get().saturating_add(1)));
+    HELD.with(|h| {
+        let (now, most) = h.get();
+        let now = now.saturating_add(1);
+        h.set((now, most.max(now)));
+    });
+}
+
+/// While `hold_reads` is set, the launcher reads no queue, so that a test has
+/// messages wait in several queues at once.
+pub(crate) fn reads_queues() -> bool {
+    !control().hold_reads.load(SeqCst)
+}
+
+/// A decoded result applied to the snapshot or discarded.
+pub(crate) fn result_released() {
+    HELD.with(|h| {
+        let (now, most) = h.get();
+        h.set((now.saturating_sub(1), most));
+    });
 }
 
 /// The plan, the outcomes and the exported snapshot, as a file in the data
@@ -447,6 +587,8 @@ pub(crate) fn observe(launcher: &Launcher) {
         "counters started={} no_slot={} failed={} deadline_connect={} deadline_run={} exits={}",
         c.started, c.no_slot, c.failed, c.deadline_connect, c.deadline_run, c.exits
     );
+    let _ = writeln!(text, "held most={}", HELD.with(|h| h.get().1));
+    let _ = writeln!(text, "decoded {}", DECODED.with(std::cell::Cell::get));
     let changed = OBSERVED.with(|o| {
         let mut o = o.borrow_mut();
         let changed = *o != text;
@@ -520,11 +662,16 @@ fn pg_argus_test_launcher_set(name: &str, value: i64) -> bool {
         "skip_acl" => c.skip_acl.store(value != 0, SeqCst),
         "keep_timeouts" => c.keep_timeouts.store(value != 0, SeqCst),
         "hold_start" => c.hold_start.store(value != 0, SeqCst),
+        "hold_rounds" => c.hold_rounds.store(value != 0, SeqCst),
         "inner_ms" => c.inner_ms.store(value, SeqCst),
         "probe" => {
             c.probes.fetch_add(1, SeqCst);
         }
         "die" => c.die.store(u32::try_from(value).unwrap_or(0), SeqCst),
+        "fail_run_segment" => c.fail_run_segments.store(value, SeqCst),
+        "fail_request_segment" => c.fail_request_segments.store(value, SeqCst),
+        "hold_reads" => c.hold_reads.store(value != 0, SeqCst),
+        "dsm_burst" => c.dsm_burst.store(value, SeqCst),
         "gap_reset" => {
             c.gap_reset.fetch_add(1, SeqCst);
         }
@@ -534,10 +681,11 @@ fn pg_argus_test_launcher_set(name: &str, value: i64) -> bool {
     true
 }
 
-fn values() -> [(&'static str, u64); 42] {
+fn values() -> [(&'static str, u64); 48] {
     let block = shmem::snapshot(shmem::Exporter::Metrics);
     let (block_pid, block_epoch) = (block.launcher_pid, block.epoch);
     let c = control();
+    let open = open_gap(c);
     [
         ("block_pid", u64::try_from(block_pid).unwrap_or(0)),
         ("block_epoch", block_epoch),
@@ -546,6 +694,7 @@ fn values() -> [(&'static str, u64); 42] {
         ("epoch", c.epoch.load(SeqCst)),
         ("timeouts_zero", c.timeouts_zero.load(SeqCst).into()),
         ("rounds_started", c.rounds_started.load(SeqCst)),
+        ("rounds_held", c.rounds_held.load(SeqCst)),
         ("rounds_ok", c.rounds_ok.load(SeqCst)),
         ("rounds_failed", c.rounds_failed.load(SeqCst)),
         ("rounds_timed_out", c.rounds_timed_out.load(SeqCst)),
@@ -564,12 +713,13 @@ fn values() -> [(&'static str, u64); 42] {
         ("probes_done", c.probes_done.load(SeqCst)),
         ("probe_end", c.probe_end.load(SeqCst)),
         ("max_gap_us", c.max_gap_us.load(SeqCst)),
-        ("last_wake", c.last_wake.load(SeqCst)),
+        ("open_gap_us", open.0),
+        ("open_gap_less_log_us", open.1),
+        ("encoded", c.encoded.load(SeqCst)),
         ("max_gap_less_log_us", c.max_gap_less_log_us.load(SeqCst)),
         ("fail_rounds_left", c.fail_rounds.load(SeqCst)),
         ("scans_held", c.scans_held.load(SeqCst)),
         ("conflicts", c.conflicts.load(SeqCst)),
-        ("log_since_wake", c.log_since_wake.load(SeqCst)),
         (
             "max_round_less_log_us",
             c.max_round_less_log_us.load(SeqCst),
@@ -589,6 +739,13 @@ fn values() -> [(&'static str, u64); 42] {
         ),
         ("reload_at", c.reload_at.load(SeqCst)),
         ("acl_calls", c.acl_calls.load(SeqCst)),
+        ("fail_run_segments", c.fail_run_segments.load(SeqCst)),
+        (
+            "fail_request_segments",
+            c.fail_request_segments.load(SeqCst),
+        ),
+        ("dsm_bursts", c.dsm_bursts.load(SeqCst)),
+        ("dsm_growth", c.dsm_growth.load(SeqCst)),
         ("now", Mono::now().as_nanos()),
     ]
 }

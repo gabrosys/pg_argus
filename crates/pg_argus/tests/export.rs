@@ -38,6 +38,10 @@ CREATE FUNCTION export_self_metrics(bool) RETURNS bool LANGUAGE c STRICT
     AS 'pg_argus', 'pg_argus_test_export_self_metrics_wrapper';
 CREATE FUNCTION exporter_set(text, bigint) RETURNS bool LANGUAGE c STRICT
     AS 'pg_argus', 'pg_argus_test_exporter_set_wrapper';
+CREATE FUNCTION export_refuse_offer(bigint) RETURNS bool LANGUAGE c STRICT
+    AS 'pg_argus', 'pg_argus_test_export_refuse_offer_wrapper';
+CREATE FUNCTION export_refuse_series(bigint) RETURNS bool LANGUAGE c STRICT
+    AS 'pg_argus', 'pg_argus_test_export_refuse_series_wrapper';
 ";
 
 const EXPORTED: &str = "otel.sdk.exporter.metric_data_point.exported";
@@ -269,5 +273,259 @@ fn a_cut_export_resumes_after_the_last_sent_series() {
     // 30 left at each deadline, 10 given up with each hanging request.
     assert!(s.n("dropped") >= 60, "{s:?}");
     assert!(s.n("undelivered") >= 10, "{s:?}");
+    server.assert_no_crash_restart();
+}
+
+#[test]
+fn a_failed_offer_resumes_at_the_unsent_request() {
+    let receiver = Receiver::start(|_, _| Reply::Status(200));
+    // Five requests of 10 points per export; the second one is never handed over.
+    let server = start(
+        &receiver,
+        50,
+        &[
+            "pg_argus.export_interval = '2s'",
+            "pg_argus.otlp_max_points_per_request = 10",
+        ],
+        "SELECT export_refuse_offer(2)",
+    );
+    let s = wait_state(&server, "the cut export and the next one", |s| {
+        s.n("partial") >= 1 && s.n("ok") >= 1
+    });
+    assert_eq!((s.n("partial"), s.n("error")), (1, 0), "{s:?}");
+    let first = labels(&receiver, 0);
+    assert_eq!(first.len(), 10, "{first:?}");
+    assert_eq!(first.first().map(String::as_str), Some("000000"));
+    let next = labels(&receiver, 1);
+    assert_eq!(
+        next.first().map(String::as_str),
+        Some("000010"),
+        "the next export starts with the 11th point: {next:?}"
+    );
+    server.assert_no_crash_restart();
+}
+
+/// Design 9.3: the request that holds the first series is never handed over;
+/// the next export starts after it, and the other series reach the endpoint.
+#[test]
+fn refused_first_offer_moves_on() {
+    let receiver = Receiver::start(|_, _| Reply::Status(200));
+    // Five requests of 10 points per export; the first one is refused at
+    // every offer.
+    let server = start(
+        &receiver,
+        50,
+        &[
+            "pg_argus.export_interval = '2s'",
+            "pg_argus.otlp_max_points_per_request = 10",
+        ],
+        "SELECT export_refuse_series(0)",
+    );
+    wait_received(&receiver, "the four other requests", |r| r.len() >= 4);
+    let s = state(&server).unwrap();
+    assert!(s.n("skipped") >= 1, "the refused first request: {s:?}");
+    let first = labels(&receiver, 0);
+    assert_eq!(
+        first.first().map(String::as_str),
+        Some("000010"),
+        "the next export starts after the refused request: {first:?}"
+    );
+    let sent: Vec<String> = (0..4).flat_map(|i| labels(&receiver, i)).collect();
+    let expected: Vec<String> = (10..50).map(|i| format!("{i:06}")).collect();
+    assert_eq!(sent, expected, "{s:?}");
+    server.assert_no_crash_restart();
+}
+
+/// Design 4.6: the two settings reach the exporter. The first request hangs and
+/// the others are accepted.
+#[test]
+fn otlp_max_request_bytes_and_timeout_reach_the_exporter() {
+    let receiver = Receiver::start(|n, _| {
+        if n == 1 {
+            Reply::Hang
+        } else {
+            Reply::Status(200)
+        }
+    });
+    let server = start(
+        &receiver,
+        300,
+        &[
+            "pg_argus.export_interval = '5s'",
+            "pg_argus.otlp_max_request_bytes = '4kB'",
+            "pg_argus.otlp_timeout = '500ms'",
+        ],
+        "",
+    );
+    let s = wait_state(&server, "one export ended", |s| s.n("ok") >= 1);
+    let sizes = receiver.sizes();
+    assert!(
+        sizes.len() >= 3,
+        "the 300 series need several requests: {sizes:?}"
+    );
+    assert!(sizes.iter().all(|n| *n <= 4096), "{sizes:?}");
+    let points: usize = receiver.received()[1..].iter().map(Received::points).sum();
+    assert!(
+        points >= 300,
+        "every series after the hang: {points}; {s:?}"
+    );
+    let hung = receiver.hung();
+    eprintln!("sizes {sizes:?}, hung {hung:?}");
+    assert_eq!(hung.len(), 1, "{hung:?}");
+    assert!(
+        hung[0] >= Duration::from_millis(250) && hung[0] <= Duration::from_millis(1500),
+        "the hanging request ended after {:?}",
+        hung[0]
+    );
+    server.assert_no_crash_restart();
+}
+
+/// Design 9.3: a 429 with `Retry-After: 2`, then 503 until the deadline. The first
+/// wait is the `Retry-After`, longer than the first backoff; the backoff then grows
+/// from its second step, each wait from half to all of 1 s doubled per step.
+#[test]
+fn retry_rules_in_a_worker() {
+    let receiver = Receiver::start(|n, _| {
+        if n == 1 {
+            Reply::RetryAfter(429, 2)
+        } else {
+            Reply::Status(503)
+        }
+    });
+    let server = start(
+        &receiver,
+        5,
+        &[
+            "pg_argus.export_interval = '20s'",
+            "pg_argus.otlp_timeout = '5s'",
+        ],
+        "",
+    );
+    wait_state(&server, "the export ended", |s| s.n("error") >= 1);
+    let r = receiver.received();
+    let gaps: Vec<Duration> = r.windows(2).map(|w| w[1].at - w[0].at).collect();
+    eprintln!("waits {gaps:?}");
+    // Before the deadline at 18 s: 2 s, then from 1, 2 and 4 s up to 2, 4 and 8 s.
+    assert!(gaps.len() >= 4, "{gaps:?}");
+    let slack = Duration::from_secs(1);
+    let early = Duration::from_millis(20);
+    assert!(
+        gaps[0] + early >= Duration::from_secs(2) && gaps[0] <= Duration::from_secs(2) + slack,
+        "Retry-After: {gaps:?}"
+    );
+    for (step, gap) in gaps.iter().enumerate().skip(1).take(3) {
+        let base = Duration::from_secs(1 << step);
+        assert!(
+            *gap + early >= base / 2 && *gap <= base + slack,
+            "wait {step}: {gaps:?}"
+        );
+    }
+    server.assert_no_crash_restart();
+}
+
+/// Design 10.1 and 9.3: a request that an unreadable headers file fails is
+/// dropped with its points, in the counter that the launcher adds to
+/// `argus_self_export_dropped_points_total`: every point not exported.
+#[test]
+fn a_bad_headers_file_counts_as_undelivered() {
+    let receiver = Receiver::start(|_, _| Reply::Status(200));
+    let server = start(&receiver, 5, &["pg_argus.export_interval = '1s'"], "");
+    let file = server.data().join("no-such-headers");
+    server
+        .psql(&format!(
+            "ALTER SYSTEM SET pg_argus.otlp_headers_file = '{}'; SELECT pg_reload_conf();",
+            file.display()
+        ))
+        .unwrap();
+    let s = wait_state(&server, "requests failed by the headers file", |s| {
+        s.n("error") >= 2 && s.n("undelivered") >= 5 && s.n("undelivered") == s.n("not_exported")
+    });
+    assert_eq!(s.n("undelivered") % 5, 0, "{s:?}");
+    server.assert_no_crash_restart();
+}
+
+/// A root that rustls can parse; the connector does not check its dates.
+const ROOT_PEM: &str = "-----BEGIN CERTIFICATE-----
+MIIBkTCCATegAwIBAgIUKKJI0rubp+FhUEqAuwFP89mpqqkwCgYIKoZIzj0EAwIw
+HTEbMBkGA1UEAwwScGdfYXJndXMgdGVzdCByb290MCAXDTI2MTEyOTA0MzkxOFoY
+DzIxMjYxMTA1MDQzOTE4WjAdMRswGQYDVQQDDBJwZ19hcmd1cyB0ZXN0IHJvb3Qw
+WTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASI/EFC6DY3kTrlXDmMxqUbr/THWJhF
+cTlHdDvDrg6EiNYtlBRrKD1DarsvDQK4qIU0MVRz1p+GSwuBMjdYiZzWo1MwUTAd
+BgNVHQ4EFgQUCVHl7Y8znIX5wO+BlUwo1ofUX3swHwYDVR0jBBgwFoAUCVHl7Y8z
+nIX5wO+BlUwo1ofUX3swDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNIADBF
+AiEAktPCq6I8tHc8qzY4SjJypilRsGaT1yWhnr+uhofPwmQCIFUiJA3tHn7nLoLp
+ENc3y8Ob6CaSlqvMXtW1aiBQHiNB
+-----END CERTIFICATE-----
+";
+
+/// Design 9.4 and 10.2: a file of `SSL_CERT_DIR` with no PEM block is one
+/// warning naming it, at start and again at each reload; the other root is kept.
+#[test]
+fn a_root_file_without_pem_block_is_logged_at_start_and_reload() {
+    let certs = harness::new_directory().join("certs");
+    std::fs::create_dir(&certs).unwrap();
+    std::fs::write(certs.join("root.pem"), ROOT_PEM).unwrap();
+    let notes = certs.join("notes.txt");
+    std::fs::write(&notes, "not a certificate\n").unwrap();
+    let mut server = Server::start(&Options {
+        conf: vec![
+            "pg_argus.test_exporter = on".to_owned(),
+            "pg_argus.otlp_metrics_endpoint = 'https://127.0.0.1:9/v1/metrics'".to_owned(),
+        ],
+        env: vec![("SSL_CERT_DIR".to_owned(), certs.display().to_string())],
+        ..Options::default()
+    });
+    let name = format!("\"{}\"", notes.display());
+    let warnings = |server: &Server| {
+        server
+            .log()
+            .lines()
+            .filter(|l| l.contains("WARNING:") && l.contains("pg_argus: ") && l.contains(&name))
+            .count()
+    };
+    harness::wait_until("the warning at start", || warnings(&server) >= 1);
+    sleep(Duration::from_secs(1));
+    assert_eq!(warnings(&server), 1, "{}", server.log());
+    server.kill_postmaster(harness::SIGHUP);
+    harness::wait_until("the warning after the reload", || warnings(&server) >= 2);
+    sleep(Duration::from_secs(1));
+    assert_eq!(warnings(&server), 2, "{}", server.log());
+    let log = server.log();
+    assert!(!log.contains("could not set up the client"), "{log}");
+    server.assert_no_crash_restart();
+}
+
+/// Design 9.4: the root files are read again at each reload, also when no
+/// setting changed: a file that loses its PEM block is then a warning.
+#[test]
+fn the_root_files_are_read_again_at_a_reload() {
+    let certs = harness::new_directory().join("certs");
+    std::fs::create_dir(&certs).unwrap();
+    std::fs::write(certs.join("root.pem"), ROOT_PEM).unwrap();
+    let other = certs.join("other.pem");
+    std::fs::write(&other, ROOT_PEM).unwrap();
+    let mut server = Server::start(&Options {
+        conf: vec![
+            "pg_argus.test_exporter = on".to_owned(),
+            "pg_argus.otlp_metrics_endpoint = 'https://127.0.0.1:9/v1/metrics'".to_owned(),
+            "pg_argus.export_interval = '1s'".to_owned(),
+        ],
+        env: vec![("SSL_CERT_DIR".to_owned(), certs.display().to_string())],
+        ..Options::default()
+    });
+    let name = format!("\"{}\"", other.display());
+    let warnings = |server: &Server| {
+        server
+            .log()
+            .lines()
+            .filter(|l| l.contains("WARNING:") && l.contains("pg_argus: ") && l.contains(&name))
+            .count()
+    };
+    // A failed export: the exporter has built its client.
+    harness::wait_log(&server, "pg_argus: metric export failed");
+    assert_eq!(warnings(&server), 0, "{}", server.log());
+    std::fs::write(&other, "not a certificate\n").unwrap();
+    server.kill_postmaster(harness::SIGHUP);
+    harness::wait_until("the warning after the reload", || warnings(&server) >= 1);
     server.assert_no_crash_restart();
 }

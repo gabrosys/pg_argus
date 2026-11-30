@@ -9,7 +9,7 @@
 FROM debian:trixie-slim AS deb
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends \
-       ca-certificates curl gcc libc6-dev libclang-dev clang make pkg-config \
+       ca-certificates curl dpkg-dev gcc libc6-dev libclang-dev clang make pkg-config \
     && rm -rf /var/lib/apt/lists/*
 ENV RUSTUP_HOME=/usr/local/rustup PATH=/usr/local/cargo/bin:$PATH \
     RUSTUP_TOOLCHAIN=1.99.1

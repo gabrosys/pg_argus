@@ -55,6 +55,14 @@ const OTEL_STATUS: &[&str] = &[
     "server.port",
     "http.response.status_code",
 ];
+const OTEL_ERROR_STATUS: &[&str] = &[
+    "error.type",
+    "otel.component.type",
+    "otel.component.name",
+    "server.address",
+    "server.port",
+    "http.response.status_code",
+];
 
 /// The self-metrics of phase 2, by name, which is also their id.
 pub const SELF: &[(&str, Kind, &[&str], &str)] = &[
@@ -204,6 +212,12 @@ pub const SELF: &[(&str, Kind, &[&str], &str)] = &[
     ),
     d(
         "otel.sdk.exporter.operation.duration:error",
+        Kind::Histogram,
+        OTEL_ERROR_STATUS,
+        "Export duration",
+    ),
+    d(
+        "otel.sdk.exporter.operation.duration:error_no_status",
         Kind::Histogram,
         OTEL_ERROR,
         "Export duration",

@@ -316,6 +316,44 @@ fn launcher_builtins() {
     server.assert_no_crash_restart();
 }
 
+/// The started planning rounds as of `text`, from the hook's `round` line.
+fn rounds(text: &str) -> u64 {
+    text.lines()
+        .find_map(|l| l.strip_prefix("round "))
+        .and_then(|l| l.split(' ').next())
+        .unwrap_or_else(|| panic!("no round: {text}"))
+        .parse()
+        .unwrap()
+}
+
+/// Design 6.10: `collections_total` counts the planning rounds, failed ones too.
+#[test]
+fn collections_total_counts_every_round() {
+    let dir = query_dir();
+    let (server, _) = start(&dir, &[]);
+    let total = |t: &str| -> Option<u64> {
+        value(t, "argus_collector_collections_total", "{}").map(|v| v.parse().unwrap())
+    };
+    let before = wait_observed(&server, "collections_total", |t| total(t).is_some());
+    sql(&server, "SELECT launcher_set('fail_rounds', 2)");
+    let errors = |t: &str| {
+        value(
+            t,
+            "argus_collector_collection_errors_total",
+            "{collector=Collect.up}",
+        )
+    };
+    let after = wait_observed(&server, "two failed rounds and one more", |t| {
+        errors(t).as_deref() == Some("2") && rounds(t) >= rounds(&before) + 3
+    });
+    assert_eq!(
+        total(&after).unwrap() - total(&before).unwrap(),
+        rounds(&after) - rounds(&before),
+        "before:\n{before}\nafter:\n{after}"
+    );
+    server.assert_no_crash_restart();
+}
+
 /// The attribute names of each phase 2 row of design 10.1.
 const PHASE_2: &[(&str, &[&str])] = &[
     (
@@ -434,6 +472,62 @@ fn self_metrics_of_phase_2() {
             && value(t, "argus_self_exports_total", "{outcome=ok}").is_some_and(|v| v != "0")
     });
     assert!(receiver.count() >= 1, "{text}");
+    server.assert_no_crash_restart();
+}
+
+/// The label maps of the series of `metric`.
+fn label_maps(text: &str, metric: &str) -> Vec<BTreeMap<String, String>> {
+    values(text, metric)
+        .into_keys()
+        .map(|labels| {
+            labels
+                .trim_start_matches('{')
+                .trim_end_matches('}')
+                .split(',')
+                .filter_map(|kv| kv.split_once('='))
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect()
+        })
+        .collect()
+}
+
+/// Design 10.1: the duration histogram has one series per status code, and a
+/// failed one has the class of its status (section 9.3) as `error.type`.
+#[test]
+fn one_series_per_status_code() {
+    const DURATION: &str = "otel.sdk.exporter.operation.duration";
+    let receiver = Receiver::start(|n, _| {
+        if n == 1 {
+            Reply::Status(200)
+        } else {
+            Reply::Status(503)
+        }
+    });
+    let dir = query_dir();
+    write(&dir.join("a.yaml"), &gauge("q", "SELECT 1 AS v", ""));
+    let endpoint = format!("pg_argus.otlp_metrics_endpoint = '{}'", receiver.url());
+    let (server, _) = start(&dir, &[endpoint.as_str(), "pg_argus.test_exporter = on"]);
+    let of = |maps: &[BTreeMap<String, String>], code: &str| -> Vec<BTreeMap<String, String>> {
+        maps.iter()
+            .filter(|m| m.get("http.response.status_code").map(String::as_str) == Some(code))
+            .cloned()
+            .collect()
+    };
+    let text = wait_observed(&server, "a series for 200 and one for 503", |t| {
+        let maps = label_maps(t, DURATION);
+        !of(&maps, "200").is_empty() && !of(&maps, "503").is_empty()
+    });
+    let maps = label_maps(&text, DURATION);
+    let ok = of(&maps, "200");
+    let failed = of(&maps, "503");
+    assert_eq!((ok.len(), failed.len()), (1, 1), "{maps:?}");
+    assert_eq!(ok[0].get("error.type"), None, "{maps:?}");
+    assert_eq!(
+        failed[0].get("error.type").map(String::as_str),
+        Some("unavailable"),
+        "{maps:?}"
+    );
+    assert!(receiver.count() >= 2, "{text}");
     server.assert_no_crash_restart();
 }
 

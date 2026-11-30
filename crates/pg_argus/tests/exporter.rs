@@ -290,11 +290,13 @@ fn signal(pid: i32, signal: i32) {
     assert_eq!(unsafe { libc::kill(pid, signal) }, 0, "kill {pid}");
 }
 
+/// The time from `start` to the end of `pid`; fails once `limit` has passed.
 fn ended_within(pid: i32, start: Instant, limit: Duration) -> Duration {
     while alive(pid) {
         assert!(
-            start.elapsed() < limit.max(Duration::from_secs(30)),
-            "{pid} still runs"
+            start.elapsed() < limit,
+            "{pid} still runs {limit:?} after the start, load {}",
+            load()
         );
         sleep(Duration::from_millis(1));
     }
@@ -947,12 +949,18 @@ struct StrayRun {
 
 fn stray_bench(name: &str, extra: &[&str]) -> StrayRun {
     let dir = directory(name);
+    stray_bench_in(dir, extra, None)
+}
+
+/// With `gate`, the server starts only once that file exists.
+fn stray_bench_in(dir: PathBuf, extra: &[&str], gate: Option<PathBuf>) -> StrayRun {
     let file = dir.join("stray.txt");
     let mut lines = exporter_conf(&dir, "http://collector.test:4318/v1/metrics");
     lines.extend(extra.iter().map(|l| (*l).to_owned()));
     let opts = Options {
         conf: lines,
         stray: Some(file.clone()),
+        start_gate: gate,
         ..Options::default()
     };
     let bench = Bench::with(Server::start(&opts), dir);
@@ -1017,10 +1025,18 @@ fn control_without_close_on_exec_the_child_gets_the_stray_descriptor() {
 /// A server started while a stray test starts its own does not inherit its file.
 #[test]
 fn a_server_started_beside_a_stray_test_inherits_nothing() {
-    let stray = thread::spawn(|| stray_bench("beside", &[]));
-    // Its supervisor starts after its initdb, inside the start of the stray server.
+    let dir = directory("beside");
+    let (file, gate) = (dir.join("stray.txt"), dir.join("gate"));
+    let stray = {
+        let gate = gate.clone();
+        thread::spawn(move || stray_bench_in(dir, &[], Some(gate)))
+    };
+    // The file exists once the stray server's supervisor runs, and that server's start
+    // waits for the gate: the whole start of this server is inside it.
+    wait_until("the stray supervisor runs", || file.exists());
     let server = Server::start(&Options::default());
     let fds = descriptors(server.postmaster());
+    fs::write(&gate, "").unwrap();
     let run = stray.join().unwrap();
     assert!(
         run.exporter.iter().any(|(_, t)| *t == run.target),
@@ -1638,4 +1654,168 @@ fn under_docker_init_an_orphaned_lookup_goes_to_init() {
     assert_eq!(row["adopted_by"], "1", "{row:?}");
     assert_eq!(row["untracked"], "0", "{row:?}");
     assert_eq!(row["child_left"], "0", "{row:?}");
+}
+
+/// A `getent` that records its environment and answers 127.0.0.1, or hangs while
+/// the file `hang` exists.
+fn answer_script(dir: &Path) -> PathBuf {
+    let path = dir.join("getent");
+    let d = dir.display();
+    fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\n/usr/bin/tr '\\0' '\\n' < /proc/$$/environ > '{d}/env'\n\
+             echo $$ >> '{d}/spawned'\n\
+             if [ -e '{d}/hang' ]; then exec /bin/sleep 60; fi\n\
+             echo '127.0.0.1 STREAM collector.test'\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+fn spawned(dir: &Path) -> Vec<i32> {
+    fs::read_to_string(dir.join("spawned"))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| line.parse().unwrap())
+        .collect()
+}
+
+/// Design 9.1: the child gets `RES_OPTIONS` and `LOCALDOMAIN` and no other variable.
+/// With previous addresses a lookup that hangs ends at a quarter of the 8 s timeout,
+/// the previous addresses are used, and no lookup starts in the next 10 s.
+#[test]
+fn the_lookup_passes_res_options_and_keeps_its_cap() {
+    let endpoint = Endpoint::start(Mode::Answer(200));
+    let dir = directory("resolver");
+    let getent = answer_script(&dir);
+    let opts = Options {
+        conf: vec![
+            "pg_argus.test_exporter = on".to_owned(),
+            format!(
+                "pg_argus.test_exporter_url = '{}'",
+                endpoint.url("collector.test", "http")
+            ),
+            format!("pg_argus.test_exporter_getent = '{}'", getent.display()),
+            "pg_argus.test_exporter_timeout = 8000".to_owned(),
+        ],
+        env: vec![
+            ("RES_OPTIONS".to_owned(), "timeout:3 attempts:4".to_owned()),
+            ("LOCALDOMAIN".to_owned(), "example.test".to_owned()),
+            ("ARGUS_NOT_PASSED".to_owned(), "1".to_owned()),
+        ],
+        ..Options::default()
+    };
+    let bench = Bench::with(Server::start(&opts), dir);
+    let deliver = |bench: &Bench| {
+        let before = bench.request(30_000);
+        let after = bench.outcome(&before);
+        assert_eq!(after.i("last_outcome"), 1, "accepted: {after:?}");
+    };
+    deliver(&bench);
+    let found = Instant::now();
+    let mut env: Vec<String> = fs::read_to_string(bench.dir.join("env"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    env.sort();
+    assert_eq!(
+        env,
+        [
+            "LOCALDOMAIN=example.test",
+            "RES_OPTIONS=timeout:3 attempts:4"
+        ]
+    );
+    assert_eq!(spawned(&bench.dir).len(), 1);
+
+    // The addresses are cached for 60 s.
+    let left = Duration::from_secs(61).saturating_sub(found.elapsed());
+    sleep(left);
+    fs::write(bench.dir.join("hang"), "").unwrap();
+    let start = Instant::now();
+    deliver(&bench);
+    let took = start.elapsed();
+    let children = spawned(&bench.dir);
+    assert_eq!(children.len(), 2, "{children:?}");
+    assert!(!alive(children[1]), "the lookup child is left");
+    eprintln!("request with a hanging lookup: {took:?}, load {}", load());
+    assert!(
+        took >= Duration::from_secs(2) && took < Duration::from_secs(3),
+        "a quarter of 8 s: {took:?}"
+    );
+
+    // The failure, at 2 s or later, is remembered for 10 s: no lookup, the previous
+    // addresses, right after it and 9 s after it at most.
+    deliver(&bench);
+    sleep(Duration::from_secs(11).saturating_sub(start.elapsed()));
+    deliver(&bench);
+    assert_eq!(
+        spawned(&bench.dir).len(),
+        2,
+        "a lookup within 10 s of the failure"
+    );
+    fs::remove_file(bench.dir.join("hang")).unwrap();
+    let after = took + Duration::from_millis(10_500);
+    sleep(after.saturating_sub(start.elapsed()));
+    deliver(&bench);
+    assert_eq!(spawned(&bench.dir).len(), 3, "a lookup after 10 s");
+    assert_eq!(endpoint.requests.load(Ordering::SeqCst), 5);
+    bench.server.assert_no_crash_restart();
+}
+
+const EXPORT_LAUNCHER: &str = "pg_argus test export launcher";
+
+/// Design 10.1: a request whose sender cannot be set up, here for a CA file
+/// without PEM, is dropped with its points. The test export launcher sends one
+/// request of 5 gauges per export.
+#[test]
+fn setup_failure_drops_points() {
+    let ca = harness::new_directory().join("ca.txt");
+    fs::write(&ca, "not a certificate\n").unwrap();
+    let server = Server::start(&Options {
+        conf: vec![
+            "pg_argus.test_exporter = on".to_owned(),
+            "pg_argus.otlp_metrics_endpoint = 'https://127.0.0.1:9/v1/metrics'".to_owned(),
+            format!("pg_argus.otlp_ca_file = '{}'", ca.display()),
+            "pg_argus.export_interval = '5s'".to_owned(),
+        ],
+        ..Options::default()
+    });
+    let functions = "
+CREATE FUNCTION export_series(bigint) RETURNS bool LANGUAGE c STRICT
+    AS 'pg_argus', 'pg_argus_test_export_series_wrapper';
+CREATE FUNCTION export_state() RETURNS text LANGUAGE c STRICT
+    AS 'pg_argus', 'pg_argus_test_export_state_wrapper';
+SELECT export_series(5);
+";
+    server
+        .psql(&format!("{}{functions}", harness::HANDOFF_SQL))
+        .expect("create the functions");
+    harness::start_test_launcher(
+        &server,
+        EXPORT_LAUNCHER,
+        || Ok(harness::handoff_state(&server)?.pid("launcher_pid")),
+        || {
+            let started = server.psql(&format!(
+                "SELECT start_handoff('pg_argus_test_export_launcher_main', '{EXPORT_LAUNCHER}', 0)"
+            ));
+            assert_eq!(started.as_deref(), Ok("t"));
+        },
+    );
+    let s = harness::wait_state(
+        "one export failed",
+        || Ok(State::parse(&server.psql("SELECT export_state()")?)),
+        |s: &State| s.n("error") >= 1,
+    );
+    assert_eq!(
+        (s.n("error"), s.n("undelivered"), s.n("not_exported")),
+        (1, 5, 5),
+        "{s:?}"
+    );
+    let log = server.log();
+    assert!(log.contains("could not set up the client"), "{log}");
+    server.assert_no_crash_restart();
 }

@@ -12,6 +12,17 @@ step=${1:?} bin=${2:?} dir=${3:?}
 data=$dir/data
 export RES_OPTIONS="timeout:30 attempts:3"
 
+# Runs CONDITION every 10 ms until it holds, up to 20 s.
+wait_for() {
+    i=0
+    while ! eval "$1"; do
+        i=$((i + 1))
+        [ "$i" -lt 2000 ] || return 1
+        sleep 0.01
+    done
+}
+
+# The name server: bound once /proc/net/udp lists 127.0.0.1:53.
 sink() {
     /usr/bin/python3 -c '
 import socket
@@ -20,7 +31,7 @@ s.bind(("127.0.0.1", 53))
 while True:
     s.recv(512)
 ' &
-    sleep 0.3
+    wait_for "grep -q ' 0100007F:0035 ' /proc/net/udp"
 }
 
 psql() {
@@ -33,19 +44,19 @@ functions() {
           CREATE FUNCTION request(text, bigint) RETURNS bool LANGUAGE c STRICT
               AS 'pg_argus', 'pg_argus_test_handoff_request_wrapper';" >/dev/null 2>&1 || true
     psql "SELECT start_handoff('pg_argus_test_launcher_main', 'pg_argus test launcher', 0)" >/dev/null
-    sleep 0.5
+    wait_for "pgrep -f 'pg_argus test launcher' >/dev/null"
 }
 
-now() { date +%s%N; }
+# Milliseconds on CLOCK_BOOTTIME, which no clock step moves, at 10 ms
+# resolution: the wall clock of a virtual machine can step back mid-stop.
+now() {
+    read -r up _ </proc/uptime
+    echo "${up%.*}${up#*.}0"
+}
 
 # Waits up to 20 s for a process named getent.
 getent_runs() {
-    i=0
-    while ! pgrep -x getent >/dev/null; do
-        i=$((i + 1))
-        [ "$i" -lt 200 ] || return 1
-        sleep 0.1
-    done
+    wait_for "pgrep -x getent >/dev/null"
 }
 
 # The times of a stop, in ms, from the times of the log lines (%m) and the
@@ -98,26 +109,31 @@ stops)
         for run in 1 2 3; do
             log=$dir/log.$mode.$run
             # The same stop without pg_argus, for the time of the server.
+            # Each stop follows a checkpoint, so that the shutdown checkpoints of both
+            # write about as much.
             "$bin/pg_ctl" -D "$data" -l "$log.idle" -o "-c shared_preload_libraries=" -w start >/dev/null
-            sleep 0.5
+            psql "CHECKPOINT" >/dev/null
             t0=$(now)
             "$bin/pg_ctl" -D "$data" -m "$mode" -w stop >/dev/null
-            idle=$((($(now) - t0) / 1000000))
+            idle=$(($(now) - t0))
             "$bin/pg_ctl" -D "$data" -l "$log" -w start >/dev/null
             functions
             psql "SELECT request('', 0)" >/dev/null
             if getent_runs; then running=1; else running=0; fi
             child=$(pgrep -x getent | head -n 1)
             core=$(awk '/Max core/ { print $5 }' "/proc/$child/limits")
+            psql "CHECKPOINT" >/dev/null
             t0=$(now)
             "$bin/pg_ctl" -D "$data" -m "$mode" -w stop >/dev/null
             t1=$(now)
-            sleep 0.3
+            # An immediate stop leaves the killed getent to be reaped by PID 1. A getent
+            # that is left runs for its 90 s of retries (RES_OPTIONS), past this wait.
+            wait_for "! pgrep -x getent >/dev/null" || true
             left=$(pgrep -cx getent || true)
             exits=$(grep -c 'pg_argus metrics exporter" (PID [0-9]*) exited with exit code 1' "$log" || true)
             # shellcheck disable=SC2046 # four numbers, split on purpose
             set -- $(stop_times "$log")
-            echo "RESULT stop mode=$mode run=$run getent_ran=$running child_core=$core stop_ms=$(((t1 - t0) / 1000000)) idle_ms=$idle exporter_ms=${1:-} postmaster_ms=${2:-} last_exit_ms=${3:-} launcher_ms=${4:-} getent_left=$left exits=$exits load=$(cut -d' ' -f1 /proc/loadavg)"
+            echo "RESULT stop mode=$mode run=$run getent_ran=$running child_core=$core stop_ms=$((t1 - t0)) idle_ms=$idle exporter_ms=${1:-} postmaster_ms=${2:-} last_exit_ms=${3:-} launcher_ms=${4:-} getent_left=$left exits=$exits load=$(cut -d' ' -f1 /proc/loadavg)"
         done
     done
     ;;

@@ -72,11 +72,38 @@ pub(crate) mod launcher {
     ) {
     }
     #[inline]
+    pub(crate) fn result_decoded() {}
+    #[inline]
+    pub(crate) fn result_released() {}
+    #[inline]
+    pub(crate) fn reads_queues() -> bool {
+        true
+    }
+    #[inline]
     pub(crate) fn observe(_launcher: &Launcher) {}
     #[inline]
     pub(crate) fn on_wake() {}
     #[inline]
+    pub(crate) fn checked() {}
+    #[inline]
+    pub(crate) fn wait_begins() {}
+    #[inline]
+    pub(crate) fn wait_ends() {}
+    #[inline]
+    pub(crate) fn request_encoded() {}
+    #[inline]
     pub(crate) fn logged(_took: Duration) {}
+    #[inline]
+    pub(crate) fn dsm_size(_purpose: crate::segment::Purpose, size: usize) -> usize {
+        size
+    }
+}
+
+pub(crate) mod export {
+    #[inline]
+    pub(crate) fn offer_refused(_id: u64, _body: &[u8]) -> bool {
+        false
+    }
 }
 
 pub(crate) mod exporter {
@@ -145,6 +172,8 @@ pub(crate) mod collector {
     pub(crate) fn before_attach() {}
     #[inline]
     pub(crate) fn label_rejected_raw() {}
+    #[inline]
+    pub(crate) fn before_end(_database: &str) {}
 }
 
 pub(crate) mod handoff {

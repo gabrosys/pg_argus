@@ -1,16 +1,18 @@
 //! A reader of the Prometheus text format 0.0.4 as CNPG's endpoint writes it:
-//! `# TYPE` lines, samples without timestamps. No maintained crate for it is in
-//! the lock file.
+//! `# TYPE` lines, samples with or without a timestamp (CNPG writes none). No
+//! maintained crate for it is in the lock file.
 #![allow(dead_code, reason = "each test binary uses a part of it")]
 
 use std::collections::BTreeMap;
 
-/// One sample: the metric name, its labels in the order written, its value.
+/// One sample: the metric name, its labels in the order written, its value and
+/// its timestamp in milliseconds, if written.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sample {
     pub name: String,
     pub labels: Vec<(String, String)>,
     pub value: f64,
+    pub timestamp: Option<i64>,
 }
 
 /// The samples and the `# TYPE` of each metric name.
@@ -66,15 +68,21 @@ fn sample(line: &str) -> Option<Sample> {
             rest = after.get(close + 1..)?;
         }
     }
-    let value = match rest.trim() {
+    let mut fields = rest.split_whitespace();
+    let value = match fields.next()? {
         "+Inf" => f64::INFINITY,
         "-Inf" => f64::NEG_INFINITY,
         // Rust's parser takes "NaN" as Prometheus writes it.
         number => number.parse().ok()?,
     };
+    let timestamp = fields.next().map(str::parse).transpose().ok()?;
+    if fields.next().is_some() {
+        return None;
+    }
     Some(Sample {
         name: name.to_owned(),
         labels,
         value,
+        timestamp,
     })
 }

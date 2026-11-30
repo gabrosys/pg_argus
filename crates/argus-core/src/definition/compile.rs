@@ -155,7 +155,7 @@ impl Compiled {
 
 /// Why a query gets no metric. When more than one reason applies, the first
 /// in this order is reported.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum Disabled {
     /// The query text is empty.

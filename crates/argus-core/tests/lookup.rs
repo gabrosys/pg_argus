@@ -458,6 +458,8 @@ fn a_lookup_without_an_address_fails() {
     let uri: Uri = "http://a.example/".parse().unwrap();
     let got = cache.resolve(&uri, &Config::default(), next(secs(5)));
     assert!(matches!(got, Err(ureq::Error::HostNotFound)), "{got:?}");
+    let no_address = Some(LookupError::Failed("output has no address".into()));
+    assert_eq!(cache.last_error(), no_address);
     let options = ClientOptions {
         endpoint: Endpoint::full("http://b.example:4318/v1/metrics").unwrap(),
         signal: Signal::Metrics,
@@ -466,7 +468,7 @@ fn a_lookup_without_an_address_fails() {
         otlp_timeout: OTLP_TIMEOUT,
         version: "1.0.0",
     };
-    let client = Client::new(options, wait, cache).unwrap();
+    let client = Client::new(options, wait, cache.clone()).unwrap();
     let posted = client.post(
         &Headers::default(),
         &client.prepare(b"x"),
@@ -477,6 +479,7 @@ fn a_lookup_without_an_address_fails() {
     let class = classify(&posted, Signal::Metrics, 0);
     assert_eq!(class.action, Action::Retry(None));
     assert_eq!(script.calls().len(), 2);
+    assert_eq!(cache.last_error(), no_address);
 }
 
 #[test]

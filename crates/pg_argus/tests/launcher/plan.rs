@@ -370,14 +370,11 @@ fn a_superuser_role_plans_nothing() {
     let cluster = cluster(false, &dir, &[]);
     let server = &cluster.primary;
     wait_observed(server, "the query exported", |t| exported(t, "q"));
-    // The round under way when the grant commits may miss it; the next may not.
+    // The first round that starts after the grant commits plans nothing.
     let granted = rounds_after(server, "ALTER ROLE argus_monitor SUPERUSER");
     let text = wait_observed(server, "no job", |t| jobs(t).is_empty());
     let (rounds, _) = round(&text);
-    assert!(
-        rounds <= granted + 1,
-        "no job from round {rounds}, granted in {granted}"
-    );
+    assert_eq!(rounds, granted + 1, "no job from round {rounds}");
     // Self-metrics only (tests/builtin.rs checks their names).
     let all: Vec<&str> = text.lines().filter(|l| l.starts_with("series ")).collect();
     assert!(
@@ -391,10 +388,7 @@ fn a_superuser_role_plans_nothing() {
     let revoked = rounds_after(server, "ALTER ROLE argus_monitor NOSUPERUSER");
     let text = wait_observed(server, "jobs again", |t| !jobs(t).is_empty());
     let (rounds, _) = round(&text);
-    assert!(
-        rounds <= revoked + 1,
-        "jobs from round {rounds}, revoked in {revoked}"
-    );
+    assert_eq!(rounds, revoked + 1, "jobs from round {rounds}");
     assert_eq!(jobs(&text), ["q postgres"], "{text}");
     let text = wait_observed(server, "exported again", |t| exported(t, "q"));
     assert!(
@@ -403,15 +397,117 @@ fn a_superuser_role_plans_nothing() {
     );
 }
 
-/// Runs `statement` and reads the started rounds right after its commit.
+/// Runs `statement` while no round runs and none can start, and returns the count of
+/// started rounds, the last of which ended before the commit; rounds resume after.
 fn rounds_after(server: &Server, statement: &str) -> u64 {
-    sql(
+    let held = state(server).n("rounds_held");
+    set(server, "hold_rounds", 1);
+    // A due round skipped for the hold: the one before it has ended.
+    wait_state(server, "a round held", |s| s.n("rounds_held") > held);
+    sql(server, statement);
+    let started = state(server).n("rounds_started");
+    set(server, "hold_rounds", 0);
+    started
+}
+
+/// Waits for `n` more rounds to start, so that the ones before have ended.
+fn rounds_pass(server: &Server, n: u64) {
+    let seen = state(server).n("rounds_started");
+    wait_state(server, "more rounds", |s| s.n("rounds_started") > seen + n);
+}
+
+#[test]
+fn left_out_jobs_are_logged_once() {
+    let dir = query_dir();
+    let q = gauge("q", "SELECT 1 AS v", "  target_databases: ['db_*']\n");
+    write(&dir.join("a.yaml"), &format!("{q}{}", gauge("bad", "", "")));
+    let cluster = cluster(false, &dir, &["pg_argus.max_databases = 1"]);
+    let server = &cluster.primary;
+    sql(server, "CREATE DATABASE db_a");
+    sql(server, "CREATE DATABASE db_b");
+    let left = "pg_argus: query \"q\" is left out of database \"db_b\"";
+    let disabled = "pg_argus: query \"bad\" is disabled";
+    wait_until_within(EVENT, "both conditions logged", || {
+        let log = server.log();
+        log.contains(left) && log.contains(disabled)
+    });
+    rounds_pass(server, 3);
+    let log = server.log();
+    assert_eq!(log.matches(left).count(), 1, "{log}");
+    assert_eq!(log.matches(disabled).count(), 1, "{log}");
+
+    reload(server, "ALTER SYSTEM SET pg_argus.max_databases = 2;");
+    replace(
+        &dir.join("a.yaml"),
+        &format!("{q}{}", gauge("bad", "SELECT 1 AS v", "")),
+    );
+    let left_cleared = "pg_argus: query \"q\" is no longer left out of database \"db_b\"";
+    let disabled_cleared = "pg_argus: query \"bad\" is no longer disabled";
+    wait_until_within(EVENT, "both conditions cleared", || {
+        let log = server.log();
+        log.contains(left_cleared) && log.contains(disabled_cleared)
+    });
+    rounds_pass(server, 3);
+    let log = server.log();
+    for line in [left, disabled, left_cleared, disabled_cleared] {
+        assert_eq!(log.matches(line).count(), 1, "{line}:\n{log}");
+    }
+}
+
+/// Design 6.5 and 10.2: a disabled query that is no longer loaded is not logged
+/// as no longer disabled.
+#[test]
+fn removed_disabled_query_logs_nothing() {
+    let dir = query_dir();
+    // Its metric names start with `argus_self_`.
+    write(
+        &dir.join("a.yaml"),
+        &gauge("q", "SELECT 1 AS v", "  name: self\n"),
+    );
+    write(&dir.join("b.yaml"), &gauge("p", "SELECT 1 AS v", ""));
+    let cluster = cluster(false, &dir, &[]);
+    let server = &cluster.primary;
+    let disabled = "pg_argus: query \"q\" is disabled";
+    wait_log(server, disabled);
+    reloaded(
         server,
-        &format!("{statement}; SELECT launcher_value('rounds_started');"),
-    )
-    .lines()
-    .last()
-    .unwrap()
-    .parse()
-    .unwrap()
+        &format!(
+            "ALTER SYSTEM SET pg_argus.metrics_files = '{}/b.yaml';",
+            dir.display()
+        ),
+    );
+    rounds_pass(server, 3);
+    let log = server.log();
+    assert_eq!(log.matches(disabled).count(), 1, "{log}");
+    assert!(
+        !log.contains("pg_argus: query \"q\" is no longer disabled"),
+        "{log}"
+    );
+}
+
+/// Design 10.2: a query that stays disabled for another reason logs the new
+/// reason, not a clear.
+#[test]
+fn changed_disable_reason_logs_no_clear() {
+    let dir = query_dir();
+    // Its metric names start with `argus_self_`.
+    write(
+        &dir.join("a.yaml"),
+        &gauge("q", "SELECT 1 AS v", "  name: self\n"),
+    );
+    let cluster = cluster(false, &dir, &[]);
+    let server = &cluster.primary;
+    let reserved = "pg_argus: query \"q\" is disabled: metric names start with \"argus_self_\"";
+    wait_log(server, reserved);
+    replace(&dir.join("a.yaml"), &gauge("q", "", ""));
+    let empty = "pg_argus: query \"q\" is disabled: query text is empty";
+    wait_log(server, empty);
+    rounds_pass(server, 3);
+    let log = server.log();
+    assert_eq!(log.matches(reserved).count(), 1, "{log}");
+    assert_eq!(log.matches(empty).count(), 1, "{log}");
+    assert!(
+        !log.contains("pg_argus: query \"q\" is no longer disabled"),
+        "{log}"
+    );
 }

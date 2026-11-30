@@ -120,10 +120,19 @@ pub(crate) struct Counters {
     /// `otel.sdk.exporter.*.exported` without and with `error.type`.
     pub(crate) exported: [AtomicU64; 2],
     pub(crate) not_exported: [AtomicU64; 2],
-    /// `otel.sdk.exporter.operation.duration`, by exporter and by success (0)
-    /// or failure (1).
-    pub(crate) durations: [[Durations; 2]; 2],
+    /// `otel.sdk.exporter.operation.duration`, by exporter: one series per
+    /// status and `error.type`, in the order they came, one of them kept for
+    /// a success, and the last one for the errors that came once the others
+    /// were taken.
+    pub(crate) durations: [[Durations; DURATION_SERIES]; 2],
 }
+
+/// The duration series an exporter keeps. Until a success, which has no
+/// `error.type`, has a series, the one before the last is kept for it. The
+/// last one is kept for the errors whose status and `error.type` find no
+/// other free series: they are observed in it as `error.type="_OTHER"`
+/// without a status.
+pub(crate) const DURATION_SERIES: usize = 32;
 
 /// The bounds of the duration histogram, in seconds.
 pub(crate) const DURATION_BOUNDS: [f64; 14] = [
@@ -132,15 +141,90 @@ pub(crate) const DURATION_BOUNDS: [f64; 14] = [
 
 #[derive(Debug, Default)]
 pub(crate) struct Durations {
+    /// 0 while the series is free, else [`DurationKey::encode`].
+    pub(crate) key: AtomicU64,
     pub(crate) buckets: [AtomicU64; 15],
     pub(crate) sum_nanos: AtomicU64,
     pub(crate) count: AtomicU64,
-    /// The HTTP status of the last operation, 0 for none.
-    pub(crate) status: AtomicU64,
+}
+
+/// What tells the duration series apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DurationKey {
+    /// The HTTP status, 0 for none.
+    pub(crate) status: u16,
+    /// The index of `error.type` in `argus_core::export::ERROR_TYPES`, or
+    /// `None` for an operation that succeeded.
+    pub(crate) error: Option<u8>,
+}
+
+impl DurationKey {
+    const TAKEN: u64 = 1 << 32;
+
+    fn encode(self) -> u64 {
+        let error = self.error.map_or(0, |e| u64::from(e).saturating_add(1));
+        Self::TAKEN | (u64::from(self.status) << 16) | error
+    }
+
+    pub(crate) fn decode(key: u64) -> Option<Self> {
+        if key & Self::TAKEN == 0 {
+            return None;
+        }
+        let status = u16::try_from((key >> 16) & 0xffff).ok()?;
+        let error = u8::try_from(key & 0xffff).ok()?.checked_sub(1);
+        Some(Self { status, error })
+    }
+
+    /// The key of the last series: `error.type` index 0 is `_OTHER` in
+    /// `argus_core::export::ERROR_TYPES`, status 0 is none.
+    pub(crate) const OVERFLOW: Self = Self {
+        status: 0,
+        error: Some(0),
+    };
+
+    /// Observes `length` in the series of this key among `series`, which it
+    /// takes when none has the key yet, else in the last series, which has
+    /// [`DurationKey::OVERFLOW`]. An error takes the last free series before
+    /// that one only once a success has a series, so that a success never
+    /// goes to the overflow series: the exporter's successes have one key,
+    /// status 200 without `error.type`. One process writes a set of series.
+    pub(crate) fn observe(self, series: &[Durations], length: std::time::Duration) {
+        let Some((overflow, cells)) = series.split_last() else {
+            return;
+        };
+        let key = self.encode();
+        let overflow_key = Self::OVERFLOW.encode();
+        // An operation of the overflow key has its series in the last one,
+        // so that no two series have the same attributes.
+        if key != overflow_key {
+            let kept = cells.len().checked_sub(1);
+            let may_take_kept = self.error.is_none()
+                || cells.iter().any(|cell| {
+                    Self::decode(cell.key.load(Relaxed)).is_some_and(|k| k.error.is_none())
+                });
+            for (at, cell) in cells.iter().enumerate() {
+                let taken = cell.key.load(Relaxed);
+                let found = taken == key
+                    || (taken == 0
+                        && (may_take_kept || Some(at) != kept)
+                        && cell.key.compare_exchange(0, key, Relaxed, Relaxed).is_ok());
+                if found {
+                    cell.observe(length);
+                    return;
+                }
+            }
+        }
+        // Only this function writes the key of the last series, and only
+        // with the overflow key.
+        let _ = overflow
+            .key
+            .compare_exchange(0, overflow_key, Relaxed, Relaxed);
+        overflow.observe(length);
+    }
 }
 
 impl Durations {
-    pub(crate) fn observe(&self, length: std::time::Duration, status: u16) {
+    fn observe(&self, length: std::time::Duration) {
         let seconds = length.as_secs_f64();
         let bucket = DURATION_BOUNDS
             .iter()
@@ -152,7 +236,6 @@ impl Durations {
         let nanos = u64::try_from(length.as_nanos()).unwrap_or(u64::MAX);
         self.sum_nanos.fetch_add(nanos, Relaxed);
         self.count.fetch_add(1, Relaxed);
-        self.status.store(u64::from(status), Relaxed);
     }
 }
 
@@ -460,18 +543,11 @@ impl Created {
     pub(crate) fn new(key: RequestKey, payload: &[u8], points: u64) -> Option<Created> {
         let size = HEADER.checked_add(payload.len())?;
         let len = u64::try_from(payload.len()).ok()?;
-        let flags = pg_sys::DSM_CREATE_NULL_IF_MAXSEGMENTS as c_int;
-        // SAFETY: called on the process's only thread. Without a resource
-        // owner the mapping stays until it is detached; dsm_pin_mapping makes
-        // that so when the caller has one.
-        let seg = unsafe { pg_sys::dsm_create(size, flags) };
-        if seg.is_null() {
-            return None;
-        }
+        // Without a resource owner: the mapping stays until it is detached.
+        let seg = crate::segment::create(size, crate::segment::Purpose::Request)?;
         // SAFETY: `seg` is a new mapping of `size` bytes, aligned to a page,
         // which nothing else uses yet.
         unsafe {
-            pg_sys::dsm_pin_mapping(seg);
             let base = pg_sys::dsm_segment_address(seg).cast::<u8>();
             base.cast::<Header>().write(Header {
                 epoch: key.epoch,
