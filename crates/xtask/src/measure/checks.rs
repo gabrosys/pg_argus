@@ -509,42 +509,19 @@ fn start_delay(c: &mut Context<'_>) -> Result<bool, MeasureError> {
     let offset = procfs::boot_minus_mono_ns()
         .ok_or_else(|| MeasureError("CLOCK_BOOTTIME: unavailable".to_owned()))?;
     let per_second = procfs::ticks_per_second();
-    let changes: Vec<Mono> = polled
-        .records
-        .iter()
-        .filter(|r| r.kind == Kind::Launcher)
-        .filter_map(|r| procfs::start_on_mono(r.start_ticks, per_second, offset))
-        .collect();
     let interval = Duration::from_secs(u64::from(c.tier.interval_s));
     let collectors: Vec<&cpu::Record> = polled
         .records
         .iter()
         .filter(|r| r.kind == Kind::Collector)
         .collect();
-    let mut found = 0_usize;
-    let mut delays = Vec::new();
-    let mut outside = 0_usize;
-    for record in &collectors {
-        let name = record
-            .database_oid
-            .and_then(|oid| names.iter().find(|(o, _)| *o == oid).map(|(_, n)| n));
-        let Some(name) = name else {
-            println!(
-                "collector {} ({}): no database",
-                record.pid, record.start_ticks
-            );
-            continue;
-        };
-        found = found.saturating_add(1);
-        let start = procfs::start_on_mono(record.start_ticks, per_second, offset);
-        match (
-            start,
-            ticks::tick_of(name, &[interval], record.first_seen, &changes),
-        ) {
-            (Some(start), Some(tick)) => delays.push(ticks::delay_s(start, tick)),
-            _ => outside = outside.saturating_add(1),
-        }
+    let result = ticks::collector_delays(polled, &names, interval, offset, per_second);
+    for (pid, start_ticks) in &result.unmapped {
+        println!("collector {pid} ({start_ticks}): no database");
     }
+    let found = result.found;
+    let delays = result.delays_s;
+    let outside = found.saturating_sub(delays.len());
     let mut sorted = delays.clone();
     let p99 = super::p99(&mut sorted);
     let mut lifetimes: Vec<f64> = collectors

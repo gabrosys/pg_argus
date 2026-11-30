@@ -123,7 +123,7 @@ pub struct Noise {
     pub p99_latency_percent: f64,
 }
 
-/// A row of section 13.4.
+/// A row of section 13.4, or the delivery of section 13.5.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Target {
@@ -155,6 +155,10 @@ pub enum Target {
     LongestQuery,
     /// Transaction IDs used by pg_argus.
     Xids,
+    /// Delivery of the metrics (section 13.5): no gap, no counter that
+    /// decreases without a new start time, no schema error, no series that
+    /// should have disappeared.
+    Delivery,
 }
 
 impl Target {
@@ -185,6 +189,8 @@ pub enum Outcome {
     Pass,
     /// It is not.
     Fail,
+    /// The run did not take the figure: never a pass.
+    NotMeasured,
 }
 
 /// The verdict on one target.

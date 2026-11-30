@@ -34,6 +34,10 @@ fn gap_is_counted() {
     assert_eq!(stats.exports, 3);
     assert_eq!(stats.series, 2);
     assert_eq!(stats.gaps, 1);
+    let gapped = tracker.gapped();
+    assert_eq!(gapped.len(), 1);
+    assert_eq!(gapped[0].0.attribute("database"), Some("b"));
+    assert_eq!(gapped[0].1, 1);
 
     // The run of database b ended in export 2: its absence there is no gap.
     let mut tracker = Tracker::default();
@@ -42,6 +46,26 @@ fn gap_is_counted() {
     export(&mut tracker, 2, &["a"]);
     export(&mut tracker, 3, &["a", "b"]);
     assert_eq!(tracker.stats().gaps, 0);
+}
+
+#[test]
+fn restart_is_no_gap() {
+    // A series that the server exports again only some exports after its
+    // restart missed no export; a gap after the restart still counts.
+    let mut tracker = Tracker::default();
+    export(&mut tracker, 1, &["a", "b"]);
+    tracker.restart();
+    export(&mut tracker, 2, &["a"]);
+    // The series of the run before the restart still count.
+    assert_eq!(tracker.stats().series, 2);
+    export(&mut tracker, 3, &["a", "b"]);
+    assert_eq!(tracker.stats().gaps, 0);
+    export(&mut tracker, 4, &["a"]);
+    export(&mut tracker, 5, &["a", "b"]);
+    let stats = tracker.stats();
+    assert_eq!(stats.gaps, 1);
+    assert_eq!(stats.exports, 5);
+    assert_eq!(stats.series, 2);
 }
 
 #[test]

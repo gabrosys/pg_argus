@@ -18,7 +18,8 @@
 //! The [`Tracker`] counts:
 //! - a gap for each export that a series missed between two that it
 //!   appeared in, unless the test said that the run of its group (for
-//!   example its database) ended in that export ([`Tracker::run_ended`]);
+//!   example its database) ended in that export ([`Tracker::run_ended`]),
+//!   or the server restarted in between ([`Tracker::restart`]);
 //! - a decrease for each point of a cumulative monotonic sum, or of a
 //!   cumulative histogram by its count, lower than the last one with the
 //!   same start time;
@@ -282,6 +283,16 @@ impl Receiver {
     /// See [`Tracker::run_ended`].
     pub fn run_ended(&self, export: u64, group: impl Fn(&Series) -> bool + Send + 'static) {
         lock(&self.shared.tracker).run_ended(export, group);
+    }
+
+    /// See [`Tracker::gapped`].
+    pub fn gapped(&self) -> Vec<(Series, u64)> {
+        lock(&self.shared.tracker).gapped()
+    }
+
+    /// See [`Tracker::restart`].
+    pub fn restart(&self) {
+        lock(&self.shared.tracker).restart();
     }
 
     /// See [`Tracker::expect_gone`].

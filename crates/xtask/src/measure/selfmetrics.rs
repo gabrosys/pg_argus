@@ -86,6 +86,12 @@ impl SelfMetrics {
         self.exports.clear();
     }
 
+    /// The server restarted: its counters start from 0 again.
+    pub fn restart(&mut self) {
+        self.last.clear();
+        self.baseline.clear();
+    }
+
     /// Takes one request whose first byte came at `started` and whose body
     /// was read by `arrived`.
     pub fn observe(
@@ -271,5 +277,17 @@ mod tests {
                 .contains(&("query".to_owned(), "a".to_owned()))),
             0.0
         );
+    }
+
+    #[test]
+    fn restart_starts_counters_again() {
+        let t0 = Instant::now();
+        let mut state = SelfMetrics::default();
+        state.observe(&request(vec![skips(1, "a", 3.0)]), t0, t0);
+        // The server restarted: its counters start from 0 again.
+        state.restart();
+        state.reset();
+        state.observe(&request(vec![skips(2, "a", 1.0)]), t0, t0);
+        assert_eq!(state.figures().skips, 1);
     }
 }

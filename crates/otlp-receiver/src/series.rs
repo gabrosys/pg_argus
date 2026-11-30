@@ -99,6 +99,10 @@ pub struct Tracker {
     exports: HashMap<u64, u64>,
     /// The latest export time seen.
     latest: u64,
+    /// The number of the last export before the latest restart.
+    restarted_after: u64,
+    /// The gaps of each series that has one.
+    gapped: HashMap<Series, u64>,
     /// Export number and group: the run of that group ended in that export.
     ended: Vec<(u64, Group)>,
     /// Latest export time when the group was declared gone, and the group.
@@ -140,6 +144,30 @@ impl Tracker {
     /// a time after the latest export seen now counts in `vanished`.
     pub fn expect_gone(&mut self, group: impl Fn(&Series) -> bool + Send + 'static) {
         self.gone.push((self.latest, Box::new(group)));
+    }
+
+    /// Each series with a gap and its gaps, by name and attributes.
+    pub fn gapped(&self) -> Vec<(Series, u64)> {
+        let mut gapped: Vec<(Series, u64)> = self
+            .gapped
+            .iter()
+            .map(|(series, gaps)| (series.clone(), *gaps))
+            .collect();
+        gapped.sort_by(|a, b| {
+            (&a.0.name, &a.0.resource, &a.0.attributes).cmp(&(
+                &b.0.name,
+                &b.0.resource,
+                &b.0.attributes,
+            ))
+        });
+        gapped
+    }
+
+    /// The server restarted: its series start again, so a series that it
+    /// exports again only some exports later missed none of the exports
+    /// since its last point before the restart. Every count stays.
+    pub fn restart(&mut self) {
+        self.restarted_after = u64::try_from(self.exports.len()).unwrap_or(u64::MAX);
     }
 
     /// Counts a request that did not decode.
@@ -364,8 +392,16 @@ impl Tracker {
         if time < state.time {
             return;
         }
-        let missed = self.missed(&series, state.export, export);
+        let missed = if state.export <= self.restarted_after && export > self.restarted_after {
+            0
+        } else {
+            self.missed(&series, state.export, export)
+        };
         self.stats.gaps = self.stats.gaps.saturating_add(missed);
+        if missed > 0 {
+            let gaps = self.gapped.entry(series.clone()).or_insert(0);
+            *gaps = gaps.saturating_add(missed);
+        }
         let mut next = State {
             export: export.max(state.export),
             time,

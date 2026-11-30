@@ -20,6 +20,9 @@ use std::time::Duration;
 use argus_core::clock::Mono;
 use argus_core::plan::{SHARE, next_tick};
 
+use super::cpu::Polled;
+use super::procfs::{self, Kind};
+
 /// The latest tick of `database` for `interval` at or before `at`.
 pub fn latest_tick(database: &str, interval: Duration, at: Mono) -> Option<Mono> {
     let interval_ns = u64::try_from(interval.as_nanos()).ok()?;
@@ -62,6 +65,60 @@ pub fn delay_s(start: Mono, tick: Mono) -> f64 {
     let start = start.as_nanos() as f64;
     let tick = tick.as_nanos() as f64;
     (start - tick) / 1e9
+}
+
+/// The start delays of the collectors of one poll.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Delays {
+    /// Collectors seen.
+    pub seen: usize,
+    /// Collectors whose database the links of `/proc/<pid>/fd` named.
+    pub found: usize,
+    /// The delay of each collector with a tick and a start time, in seconds.
+    pub delays_s: Vec<f64>,
+    /// PID and start time, in clock ticks, of each collector without a
+    /// database.
+    pub unmapped: Vec<(u32, u64)>,
+}
+
+/// The start delays of the collectors that `polled` saw, with `names` the
+/// `(oid, datname)` pairs of `pg_database`, `interval` the interval of every
+/// job, `offset` `CLOCK_BOOTTIME - CLOCK_MONOTONIC` and `per_second` the
+/// clock ticks per second. A launcher start counts as a change of the
+/// queries, so the first runs after it have no tick.
+pub fn collector_delays(
+    polled: &Polled,
+    names: &[(u32, String)],
+    interval: Duration,
+    offset: i64,
+    per_second: u64,
+) -> Delays {
+    let changes: Vec<Mono> = polled
+        .records
+        .iter()
+        .filter(|r| r.kind == Kind::Launcher)
+        .filter_map(|r| procfs::start_on_mono(r.start_ticks, per_second, offset))
+        .collect();
+    let mut delays = Delays::default();
+    for record in polled.records.iter().filter(|r| r.kind == Kind::Collector) {
+        delays.seen = delays.seen.saturating_add(1);
+        let name = record
+            .database_oid
+            .and_then(|oid| names.iter().find(|(o, _)| *o == oid).map(|(_, n)| n));
+        let Some(name) = name else {
+            delays.unmapped.push((record.pid, record.start_ticks));
+            continue;
+        };
+        delays.found = delays.found.saturating_add(1);
+        let start = procfs::start_on_mono(record.start_ticks, per_second, offset);
+        if let (Some(start), Some(tick)) = (
+            start,
+            tick_of(name, &[interval], record.first_seen, &changes),
+        ) {
+            delays.delays_s.push(delay_s(start, tick));
+        }
+    }
+    delays
 }
 
 /// The `oid|datname` lines of `pg_database` as pairs.

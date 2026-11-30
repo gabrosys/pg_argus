@@ -2,13 +2,20 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::str::FromStr;
 use std::time::Instant;
 
+use time::OffsetDateTime;
+
+use crate::compare::{self, Step, Window};
 use crate::env::{EnvError, Environment};
 use crate::load::{self, LoadError, LoadResult};
-use crate::measure::{self, MeasureError, checks::Check};
-use crate::report::Arm;
+use crate::measure::procfs::{self, Selector};
+use crate::measure::{self, MeasureError, Probes, checks::Check, cpu, ticks};
+use crate::report::{
+    Arm, Fault, Figures, Machine, Noise, Outcome, Pair, Report, ReportError, Verdict,
+};
 use crate::tier::{self, Tier, TierError, TierName};
 
 /// The faults of section 13.5 that a run injects.
@@ -80,6 +87,10 @@ pub enum StressError {
     Measure(MeasureError),
     /// The part of the run named is not built yet.
     NotBuilt(&'static str),
+    /// The report cannot be written.
+    Report(ReportError),
+    /// Verdicts or faults failed; the report is written.
+    Failed(Vec<String>),
 }
 
 impl fmt::Display for StressError {
@@ -91,6 +102,8 @@ impl fmt::Display for StressError {
             Self::Load(err) => write!(f, "load: {err}"),
             Self::Measure(err) => write!(f, "measurements: {err}"),
             Self::NotBuilt(what) => write!(f, "{what} is not built yet"),
+            Self::Report(err) => write!(f, "report: {err}"),
+            Self::Failed(what) => write!(f, "failed: {}", what.join(", ")),
         }
     }
 }
@@ -102,7 +115,8 @@ impl std::error::Error for StressError {
             Self::Env(err) => Some(err),
             Self::Load(err) => Some(err),
             Self::Measure(err) => Some(err),
-            Self::Root | Self::NotBuilt(_) => None,
+            Self::Report(err) => Some(err),
+            Self::Root | Self::NotBuilt(_) | Self::Failed(_) => None,
         }
     }
 }
@@ -117,6 +131,14 @@ pub fn run(options: &Options) -> Result<(), StressError> {
         "tier {}: {} databases x {} tables, {} pairs of {} s after {} s of warm-up",
         options.tier, tier.databases, tier.tables, tier.pairs, tier.pair_length_s, tier.warm_up_s
     );
+    let full = !options.setup_only && options.load_only.is_none() && options.checks.is_empty();
+    // Checked before the environment is built, so that a fault that cannot
+    // run stops the run at once.
+    let faults = if full {
+        fault_plan(&options.faults)?
+    } else {
+        Vec::new()
+    };
     let env = Environment::build(&root, &tier, &options.data_dir).map_err(StressError::Env)?;
     if options.setup_only {
         return setup_only(env, &tier, &options.data_dir).map_err(StressError::Env);
@@ -129,18 +151,403 @@ pub fn run(options: &Options) -> Result<(), StressError> {
         return measure::checks::run(&mut env, &tier, seed, &options.data_dir, &options.checks)
             .map_err(StressError::Measure);
     }
-    // The steps of a run, in order:
-    // 1. environment: the package, the server in `options.data_dir`, the
-    //    databases and tables of `tier`, the query file, the receiver;
-    // 2. load: the `pgbench` processes of each hot database, seeded by `seed`;
-    // 3. measurements of each run;
-    // 4. comparison: warm-up, the server without pg_argus against itself
-    //    (the noise), then `tier.pairs` pairs in alternating order, and a
-    //    verdict per target;
-    // 5. faults: `options.faults`, drawn from `seed`;
-    // 6. the report, `report::Report::write`.
-    drop(env);
-    Err(StressError::NotBuilt("the measurements"))
+    full_run(env, &root, &tier, options, seed, &faults)
+}
+
+/// The faults of `selection` to inject. No fault is built yet, so only
+/// `none` runs.
+fn fault_plan(selection: &FaultSelection) -> Result<Vec<String>, StressError> {
+    match selection {
+        FaultSelection::None => Ok(Vec::new()),
+        FaultSelection::Pr | FaultSelection::All | FaultSelection::Named(_) => {
+            Err(StressError::NotBuilt("fault injection"))
+        }
+    }
+}
+
+/// Injects each of `faults` into `env`, after the comparison, and returns
+/// their results.
+fn inject(
+    _env: &mut Environment,
+    _tier: &Tier,
+    faults: &[String],
+) -> Result<Vec<Fault>, StressError> {
+    faults
+        .iter()
+        .map(|_| Err(StressError::NotBuilt("fault injection")))
+        .collect()
+}
+
+/// A comparison of `tier` in `env`, started without pg_argus as
+/// `Environment::build` leaves it, repeated while noisy, then the faults
+/// and the report; stops the server.
+fn full_run(
+    mut env: Environment,
+    root: &Path,
+    tier: &Tier,
+    options: &Options,
+    seed: u64,
+    faults: &[String],
+) -> Result<(), StressError> {
+    let at = OffsetDateTime::now_utc();
+    let runs = options.data_dir.join("stress");
+    let (windows, noise, noisy) = compare::repeat(options.tier, |attempt| {
+        let windows = comparison(&mut env, tier, seed, &runs.join(format!("run-{attempt}")))?;
+        let noise = aa_noise(&windows)?;
+        println!(
+            "attempt {attempt}: noise {:.3} % TPS, {:.3} % p99 latency, {}",
+            noise.tps_percent,
+            noise.p99_latency_percent,
+            if compare::is_noisy(options.tier, &noise) {
+                "noisy"
+            } else {
+                "not noisy"
+            }
+        );
+        Ok::<_, StressError>((windows, noise))
+    })?;
+    // Over every window with pg_argus of the run, warm-ups included.
+    let delivery = env.receiver().stats();
+    let postgresql_version = env
+        .server()
+        .psql("postgres", &["SHOW server_version"])
+        .map(|out| out.trim().to_owned())
+        .map_err(|err| StressError::Env(EnvError::Server(err)))?;
+    let fault_results = inject(&mut env, tier, faults)?;
+    env.stop().map_err(StressError::Env)?;
+
+    let pairs = pairs(&windows);
+    let verdicts = compare::verdicts(&compare::Inputs {
+        tier: options.tier,
+        pairs: &pairs,
+        noise: &noise,
+        saturated: false,
+        delivery,
+        query_timeout_s: compare::DEFAULT_QUERY_TIMEOUT_S,
+    });
+    let report = Report {
+        machine: machine(),
+        postgresql_version,
+        pg_argus_version: env.package().version.clone(),
+        commit: commit(root),
+        tier: options.tier,
+        seed,
+        pairs,
+        noise,
+        verdicts,
+        faults: fault_results,
+        noisy,
+    };
+    let path = report.write(root, at).map_err(StressError::Report)?;
+    println!(
+        "delivery: {} exports, {} series, {} gaps, {} counter decreases, {} schema errors, {} vanished",
+        delivery.exports,
+        delivery.series,
+        delivery.gaps,
+        delivery.decreases,
+        delivery.schema_errors,
+        delivery.vanished
+    );
+    for (series, gaps) in env.receiver().gapped() {
+        println!(
+            "gap: {gaps} in {} {:?} {:?}",
+            series.name, series.resource, series.attributes
+        );
+    }
+    let mut failed = Vec::new();
+    for verdict in &report.verdicts {
+        let name = target_name(verdict);
+        println!(
+            "verdict {name}: {} (measured {}, limit {})",
+            outcome_name(verdict.result),
+            verdict
+                .measured
+                .map_or_else(|| "none".to_owned(), |v| v.to_string()),
+            verdict
+                .limit
+                .map_or_else(|| "none".to_owned(), |v| v.to_string()),
+        );
+        if verdict.result == Outcome::Fail {
+            failed.push(name);
+        }
+    }
+    for fault in &report.faults {
+        println!("fault {}: {}", fault.name, outcome_name(fault.result));
+        if fault.result == Outcome::Fail {
+            failed.push(format!("fault {}", fault.name));
+        }
+    }
+    println!("noisy: {}", report.noisy);
+    println!("report: {}", path.display());
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(StressError::Failed(failed))
+    }
+}
+
+fn target_name(verdict: &Verdict) -> String {
+    serde_json::to_value(verdict.target)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_else(|| format!("{:?}", verdict.target))
+}
+
+fn outcome_name(outcome: Outcome) -> &'static str {
+    match outcome {
+        Outcome::Pass => "pass",
+        Outcome::Fail => "FAIL",
+        Outcome::NotMeasured => "not measured",
+    }
+}
+
+/// The windows of one attempt of the comparison of `tier`, in the order of
+/// `compare::order`, with their files under `dir`.
+fn comparison(
+    env: &mut Environment,
+    tier: &Tier,
+    seed: u64,
+    dir: &Path,
+) -> Result<Vec<(Step, Figures)>, StressError> {
+    let mut windows = Vec::new();
+    for (index, step) in compare::order(tier).into_iter().enumerate() {
+        let label = match step.window {
+            Window::AaFirst => "aa-1".to_owned(),
+            Window::AaSecond => "aa-2".to_owned(),
+            Window::Pair(pair) => format!("pair-{pair}-{}", arm_name(step.arm)),
+        };
+        if let Some(warm_up) = step.warm_up_s {
+            if env.arm().is_some() {
+                env.stop().map_err(StressError::Env)?;
+            }
+            env.start(step.arm).map_err(StressError::Env)?;
+            println!("start {} pg_argus, warm-up {warm_up} s", arm_name(step.arm));
+            if warm_up > 0 {
+                load_phase(
+                    env,
+                    tier,
+                    seed,
+                    &dir.join(format!("{index}-warm-up")),
+                    warm_up,
+                )?;
+            }
+        }
+        let figures = window(env, tier, seed, &dir.join(format!("{index}-{label}")), step)?;
+        println!(
+            "{label}: {} s, {} TPS, p99 latency {}, {} failed; pg_argus CPU {}, launcher {} B, collector {} B, run p99 {}, start delay p99 {}, skipped ticks {}, snapshot send {}, longest query {}, XIDs {}",
+            step.seconds,
+            show(figures.tps),
+            show(figures.p99_latency_s),
+            show(figures.failed_transactions),
+            show(figures.cpu_all_share),
+            show(figures.launcher_memory_bytes),
+            show(figures.collector_memory_bytes),
+            show(figures.collector_run_p99_s),
+            show(figures.start_delay_p99_s),
+            show(figures.skipped_ticks),
+            show(figures.snapshot_send_s),
+            show(figures.longest_query_s),
+            show(figures.xids),
+        );
+        windows.push((step, figures));
+    }
+    Ok(windows)
+}
+
+fn show<T: fmt::Display>(value: Option<T>) -> String {
+    value.map_or_else(|| "none".to_owned(), |v| v.to_string())
+}
+
+fn arm_name(arm: Arm) -> &'static str {
+    match arm {
+        Arm::Without => "without",
+        Arm::With => "with",
+    }
+}
+
+/// One measured window of `step` in `env`, which runs its arm: the load of
+/// `tier` and every measurement, the same in both arms, so that both carry
+/// the cost of the probes. The self-metrics and start delays are taken in
+/// the arm with pg_argus only.
+fn window(
+    env: &Environment,
+    tier: &Tier,
+    seed: u64,
+    dir: &Path,
+    step: Step,
+) -> Result<Figures, StressError> {
+    let measure_err = |err: String| StressError::Measure(MeasureError(err));
+    let server = env.server();
+    let data = server.data_dir();
+    let base = std::fs::canonicalize(data)
+        .map_err(|err| measure_err(format!("{}: {err}", data.display())))?
+        .join("base");
+    let probes = Probes {
+        cpu: Some(cpu::Options {
+            pm: server.pid().map_err(measure_err)?,
+            selector: Selector::PgArgus,
+            base: Some(base),
+            full_scan: false,
+        }),
+        memory: Some(Selector::PgArgus),
+        longest: true,
+        xids: true,
+    };
+    let with = step.arm == Arm::With;
+    if with {
+        env.reset_self_metrics();
+    }
+    let (load, measured) = measure::during(server, dir, &probes, || {
+        load_phase(env, tier, seed, &dir.join("load"), step.seconds)
+            .map_err(|err| MeasureError(err.to_string()))
+    })
+    .map_err(StressError::Measure)?;
+    let mut figures = Figures {
+        tps: Some(load.tps),
+        p99_latency_s: load.p99_latency_s,
+        failed_transactions: Some(load.failed),
+        ..Figures::default()
+    };
+    measured.apply(&mut figures, Some(&load));
+    if with {
+        let (own, _) = env.self_metrics("");
+        figures.collector_run_p99_s = own.run_p99_s;
+        figures.skipped_ticks = (own.exports > 0).then_some(own.skips);
+        figures.snapshot_send_s = own.snapshot_send_s;
+        figures.start_delay_p99_s = start_delay_p99(env, tier, measured.cpu.as_ref())?;
+    }
+    Ok(figures)
+}
+
+/// The p99 delay of the collector starts that `polled` saw; none without a
+/// poll or a delay.
+fn start_delay_p99(
+    env: &Environment,
+    tier: &Tier,
+    polled: Option<&cpu::Polled>,
+) -> Result<Option<f64>, StressError> {
+    let Some(polled) = polled else {
+        return Ok(None);
+    };
+    let measure_err = |err: String| StressError::Measure(MeasureError(err));
+    let out = env
+        .server()
+        .psql(
+            "postgres",
+            &["SELECT oid, datname FROM pg_catalog.pg_database"],
+        )
+        .map_err(measure_err)?;
+    let names =
+        ticks::databases(&out).ok_or_else(|| measure_err(format!("pg_database: {out:?}")))?;
+    let offset = procfs::boot_minus_mono_ns()
+        .ok_or_else(|| measure_err("CLOCK_BOOTTIME: unavailable".to_owned()))?;
+    let interval = std::time::Duration::from_secs(u64::from(tier.interval_s));
+    let mut delays =
+        ticks::collector_delays(polled, &names, interval, offset, procfs::ticks_per_second());
+    Ok(measure::p99(&mut delays.delays_s))
+}
+
+/// The noise of the A/A windows of `windows`.
+fn aa_noise(windows: &[(Step, Figures)]) -> Result<Noise, StressError> {
+    let of = |wanted: Window| {
+        windows
+            .iter()
+            .find(|(step, _)| step.window == wanted)
+            .map(|(_, figures)| figures)
+    };
+    of(Window::AaFirst)
+        .zip(of(Window::AaSecond))
+        .and_then(|(first, second)| compare::noise(first, second))
+        .ok_or_else(|| {
+            StressError::Measure(MeasureError(
+                "the A/A windows have no TPS or p99 latency".to_owned(),
+            ))
+        })
+}
+
+/// The pairs of `windows`, in run order.
+fn pairs(windows: &[(Step, Figures)]) -> Vec<Pair> {
+    let mut pairs: Vec<Pair> = Vec::new();
+    let mut open: Option<(u32, Arm, &Figures)> = None;
+    for (step, figures) in windows {
+        let Window::Pair(index) = step.window else {
+            continue;
+        };
+        match open.take() {
+            Some((first_index, first, first_figures)) if first_index == index => {
+                let (without, with) = match first {
+                    Arm::Without => (first_figures, figures),
+                    Arm::With => (figures, first_figures),
+                };
+                pairs.push(Pair {
+                    first,
+                    without: without.clone(),
+                    with: with.clone(),
+                });
+            }
+            _ => open = Some((index, step.arm, figures)),
+        }
+    }
+    pairs
+}
+
+/// The machine of the run, from `/proc` and the cgroup; `unknown` or 0 for
+/// what cannot be read.
+fn machine() -> Machine {
+    let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
+    let cpu_model = read("/proc/cpuinfo")
+        .lines()
+        .find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            (key.trim() == "model name").then(|| value.trim().to_owned())
+        })
+        .unwrap_or_else(|| "unknown".to_owned());
+    let cpus = std::thread::available_parallelism()
+        .map_or(0, |n| u32::try_from(n.get()).unwrap_or(u32::MAX));
+    let total = read("/proc/meminfo").lines().find_map(|line| {
+        let kib: u64 = line
+            .strip_prefix("MemTotal:")?
+            .trim()
+            .strip_suffix("kB")?
+            .trim()
+            .parse()
+            .ok()?;
+        kib.checked_mul(1024)
+    });
+    // The cgroup limit, when the run has one: "max" does not parse.
+    let limit = read("/sys/fs/cgroup/memory.max").trim().parse::<u64>().ok();
+    let memory_bytes = match (total, limit) {
+        (Some(total), Some(limit)) => total.min(limit),
+        (total, limit) => total.or(limit).unwrap_or(0),
+    };
+    let kernel = read("/proc/sys/kernel/osrelease").trim().to_owned();
+    Machine {
+        cpu_model,
+        cpus,
+        memory_bytes,
+        kernel: if kernel.is_empty() {
+            "unknown".to_owned()
+        } else {
+            kernel
+        },
+    }
+}
+
+/// `git rev-parse HEAD` of the workspace `root`, or `unknown`.
+fn commit(root: &Path) -> String {
+    let mut command = Command::new("git");
+    // The checkout can belong to another user, in a container.
+    command
+        .arg("-c")
+        .arg(format!("safe.directory={}", root.display()))
+        .arg("-C")
+        .arg(root)
+        .args(["rev-parse", "HEAD"]);
+    crate::env::server::run(&mut command)
+        .map(|out| out.trim().to_owned())
+        .ok()
+        .filter(|hash| !hash.is_empty())
+        .unwrap_or_else(|| "unknown".to_owned())
 }
 
 /// Runs the load of `tier` at its rate for `seconds` in the arm that `env`
@@ -196,10 +603,7 @@ fn load_only(
         }
         env.start(arm).map_err(StressError::Env)?;
     }
-    let arm_name = match arm {
-        Arm::Without => "without",
-        Arm::With => "with",
-    };
+    let arm_name = arm_name(arm);
     let run_dir = data_dir.join("stress").join(format!("load-{arm_name}"));
     let result = load_phase(&env, tier, seed, &run_dir, tier.pair_length_s)?;
     env.stop().map_err(StressError::Env)?;

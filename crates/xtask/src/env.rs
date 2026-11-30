@@ -277,6 +277,12 @@ impl Environment {
         let path = self.server.data_dir().join("postgresql.conf");
         let text = conf::postgresql_conf(&self.base_conf, arm, &self.settings);
         fs::write(&path, text).map_err(|err| EnvError::Io(path, err))?;
+        // A new server: its series and self-metrics counters start again.
+        self.receiver.restart();
+        self.self_metrics
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .restart();
         self.server.start().map_err(EnvError::Server)?;
         self.arm = Some(arm);
         self.started = Some(Instant::now());
