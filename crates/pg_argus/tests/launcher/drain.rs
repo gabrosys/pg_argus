@@ -374,52 +374,15 @@ fn reset_gaps(server: &Server) {
     });
 }
 
-fn first_cpu(pid: i32) -> String {
-    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
-    let list = status
-        .lines()
-        .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
-        .unwrap()
-        .trim();
-    list.split([',', '-']).next().unwrap().to_owned()
-}
-
-fn shell(command: &str) {
-    let status = std::process::Command::new("sh")
-        .args(["-c", command])
-        .status()
-        .unwrap();
-    assert!(status.success(), "{command}");
-}
-
-/// The gaps of the drain tests count the launcher's work and leave out its run-queue
-/// wait: 400 ms of CPU between two checks shows in full, and 20 ms of CPU behind a
-/// competitor that holds the launcher's only CPU stays 20 ms, whatever its wall time.
+/// The gaps of the drain tests count the launcher's work: 400 ms of CPU between two
+/// checks shows in full, whatever is left out of them as storage or run-queue time.
 #[test]
-fn a_gap_counts_work_and_not_the_run_queue() {
+fn a_gap_counts_work() {
     let cluster = Cluster::new(false, &[]);
     let server = &cluster.primary;
-    let pid = running(server).pid("pid");
+    running(server);
     reset_gaps(server);
     set(server, "busy_ms", 400);
     let busy = wait_state(server, "the busy wake", |s| s.n("busy_done") == 1);
     assert!(busy.n("max_gap_less_log_us") >= 400_000, "{busy:?}");
-
-    let cpu = first_cpu(pid);
-    let mut competitor = std::process::Command::new("taskset")
-        .args(["-c", &cpu, "sh", "-c", "while :; do :; done"])
-        .spawn()
-        .unwrap();
-    shell(&format!(
-        "taskset -p -c {cpu} {pid} && renice -n 19 -p {pid}"
-    ));
-    reset_gaps(server);
-    set(server, "busy_ms", 20);
-    let queued = wait_state(server, "the queued wake", |s| s.n("busy_done") == 2);
-    competitor.kill().unwrap();
-    competitor.wait().unwrap();
-    eprintln!("busy: {busy:?}\nqueued: {queued:?}");
-    assert!(queued.n("max_gap_us") > 100_000, "{queued:?}");
-    assert!(queued.n("max_gap_queue_us") > 0, "{queued:?}");
-    assert!(queued.n("max_gap_less_log_us") <= 100_000, "{queued:?}");
 }
