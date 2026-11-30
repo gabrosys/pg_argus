@@ -1,0 +1,417 @@
+//! Planning rounds (design sections 3.2, 6.5, 6.6, S7, S8), observed through the
+//! file that the launcher's test hook writes in the data directory.
+
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::PathBuf;
+
+use super::*;
+use harness::wait_until_within;
+
+/// N2: a test waits at most 10 s for one event.
+pub(super) const EVENT: Duration = Duration::from_secs(10);
+
+pub(super) const ROLE: &str = "CREATE ROLE argus_monitor; GRANT pg_monitor TO argus_monitor;";
+
+pub(super) fn observed(server: &Server) -> String {
+    fs::read_to_string(server.data().join("../pg_argus_test_launcher.txt")).unwrap_or_default()
+}
+
+pub(super) fn wait_observed(
+    server: &Server,
+    what: &str,
+    condition: impl Fn(&str) -> bool,
+) -> String {
+    let mut last = String::new();
+    let found = (|| {
+        let start = Instant::now();
+        while start.elapsed() < EVENT {
+            last = observed(server);
+            if condition(&last) {
+                return true;
+            }
+            sleep(Duration::from_millis(50));
+        }
+        false
+    })();
+    assert!(found, "{what} within {EVENT:?}; observed:\n{last}");
+    last
+}
+
+pub(super) fn jobs(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|l| l.strip_prefix("job "))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The launcher's count of started rounds and the end of the last one (`Mono`
+/// nanoseconds), as of the plan in `text`.
+pub(super) fn round(text: &str) -> (u64, u64) {
+    let line = text
+        .lines()
+        .find_map(|l| l.strip_prefix("round "))
+        .unwrap_or_else(|| panic!("no round: {text}"));
+    let (n, ended) = line.split_once(" ended=").unwrap();
+    (n.parse().unwrap(), ended.parse().unwrap())
+}
+
+pub(super) fn outcome<'a>(text: &'a str, query: &str, database: &str) -> Option<&'a str> {
+    let prefix = format!("outcome {query} {database} ");
+    text.lines().find_map(|l| l.strip_prefix(prefix.as_str()))
+}
+
+/// The series lines of `query` in `database`.
+pub(super) fn series<'a>(text: &'a str, query: &str, database: &str) -> Vec<&'a str> {
+    let prefix = format!("series {query} {database} ");
+    text.lines()
+        .filter_map(|l| l.strip_prefix(prefix.as_str()))
+        .collect()
+}
+
+/// A directory of query files that passes the checks of design section 5.
+pub(super) fn query_dir() -> PathBuf {
+    let dir = harness::new_directory().join("queries");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    dir
+}
+
+pub(super) fn write(path: &Path, text: &str) {
+    fs::write(path, text).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+/// Written beside and renamed over, as design section 6.5 asks.
+pub(super) fn replace(path: &Path, text: &str) {
+    let tmp = path.with_extension("tmp");
+    write(&tmp, text);
+    fs::rename(&tmp, path).unwrap();
+}
+
+pub(super) fn gauge(key: &str, sql: &str, extra: &str) -> String {
+    format!("{key}:\n  query: \"{sql}\"\n{extra}  metrics:\n    - v: {{usage: GAUGE}}\n")
+}
+
+/// A primary with the role, the query files of `dir` and one-second rounds.
+pub(super) fn cluster(standby: bool, dir: &Path, conf: &[&str]) -> Cluster {
+    let files = format!("pg_argus.metrics_files = '{}/*.yaml'", dir.display());
+    let mut lines = vec![
+        "pg_argus.plan_interval = 1s",
+        "pg_argus.default_interval = 1s",
+        // The built-ins of tests/builtin.rs would add jobs to every plan here.
+        "pg_argus.builtin_metrics = off",
+        files.as_str(),
+    ];
+    lines.extend_from_slice(conf);
+    let cluster = Cluster::new(standby, &lines);
+    sql(&cluster.primary, ROLE);
+    cluster.replayed();
+    cluster
+}
+
+pub(super) fn reload(server: &Server, settings: &str) {
+    sql(server, &format!("{settings} SELECT pg_reload_conf();"));
+}
+
+#[test]
+fn databases_and_connect() {
+    let dir = query_dir();
+    write(
+        &dir.join("a.yaml"),
+        &gauge("q", "SELECT 1 AS v", "  target_databases: ['*']\n"),
+    );
+    let cluster = cluster(false, &dir, &[]);
+    let server = &cluster.primary;
+    for statement in [
+        "CREATE DATABASE ok_db",
+        "CREATE DATABASE noconn_db",
+        "REVOKE CONNECT ON DATABASE noconn_db FROM PUBLIC",
+        "CREATE DATABASE invalid_db",
+        "UPDATE pg_database SET datconnlimit = -2 WHERE datname = 'invalid_db'",
+        "CREATE DATABASE tmpl_db IS_TEMPLATE true",
+    ] {
+        sql(server, statement);
+    }
+    wait_observed(server, "the plan of ok_db", |t| {
+        jobs(t).contains(&"q ok_db".to_owned())
+    });
+    sleep(Duration::from_millis(1500));
+    let text = observed(server);
+    let mut planned = jobs(&text);
+    planned.sort();
+    assert_eq!(planned, ["q ok_db", "q postgres"], "{text}");
+}
+
+/// A `pg_database` row whose `datacl` is in its TOAST table, with no CONNECT for
+/// the role.
+pub(super) fn toasted_database(server: &Server, name: &str) {
+    sql(server, &format!("CREATE DATABASE {name}"));
+    sql(
+        server,
+        &format!(
+            "REVOKE CONNECT ON DATABASE {name} FROM PUBLIC;
+             DO $$ BEGIN
+               FOR i IN 1..3000 LOOP EXECUTE format('CREATE ROLE t6_r%s', i); END LOOP;
+               EXECUTE 'GRANT CONNECT ON DATABASE {name} TO '
+                 || (SELECT string_agg('t6_r' || i, ',') FROM generate_series(1, 3000) i);
+             END $$;"
+        ),
+    );
+    assert_ne!(
+        sql(server, "SELECT count(*) FROM pg_toast.pg_toast_1262"),
+        "0",
+        "datacl is out of line"
+    );
+}
+
+#[test]
+fn an_out_of_line_datacl_is_kept_without_the_check() {
+    let dir = query_dir();
+    write(
+        &dir.join("a.yaml"),
+        &gauge("q", "SELECT 1 AS v", "  target_databases: ['toast_*']\n"),
+    );
+    let cluster = cluster(false, &dir, &[]);
+    let server = &cluster.primary;
+    let pid = running(server).pid("pid");
+    toasted_database(server, "toast_db");
+    let text = wait_observed(server, "a denied job in toast_db", |t| {
+        outcome(t, "q", "toast_db") == Some("denied")
+    });
+    assert!(jobs(&text).contains(&"q toast_db".to_owned()), "{text}");
+    assert_eq!(running(server).pid("pid"), pid, "the launcher did not end");
+}
+
+fn starts_in(log: &str, database: &str) -> Vec<u64> {
+    let prefix = format!("pg_argus test: run started in {database} at ");
+    log.lines()
+        .filter_map(|l| l.split_once(prefix.as_str()))
+        .filter_map(|(_, rest)| rest.strip_suffix(" ms")?.parse().ok())
+        .collect()
+}
+
+#[test]
+fn a_denied_database_runs_once_per_plan_interval() {
+    let dir = query_dir();
+    write(
+        &dir.join("a.yaml"),
+        &gauge("q", "SELECT 1 AS v", "  target_databases: ['toast_*']\n"),
+    );
+    let cluster = cluster(false, &dir, &["pg_argus.plan_interval = 2s"]);
+    let server = &cluster.primary;
+    let started = "the collector of database \"toast_db\" ended before it connected";
+    // The runs once the condition has started: a run can start before the
+    // first one has ended.
+    let denied = || {
+        let log = server.log();
+        log.split_once(started)
+            .map(|(_, after)| starts_in(after, "toast_db"))
+            .unwrap_or_default()
+    };
+    toasted_database(server, "toast_db");
+    wait_until_within(
+        Duration::from_secs(20),
+        "three runs of the denied database",
+        || denied().len() >= 3,
+    );
+    let starts = denied();
+    for pair in starts.windows(2) {
+        assert!(pair[1] - pair[0] >= 1800, "runs {starts:?}");
+    }
+    let cleared = "a collector connected to database \"toast_db\" again";
+    sql(
+        server,
+        "GRANT CONNECT ON DATABASE toast_db TO argus_monitor",
+    );
+    wait_observed(server, "an ok job in toast_db", |t| {
+        outcome(t, "q", "toast_db") == Some("ok")
+    });
+    sleep(Duration::from_secs(3));
+    let log = server.log();
+    assert_eq!(log.matches(started).count(), 1, "{log}");
+    assert_eq!(log.matches(cleared).count(), 1, "{log}");
+}
+
+fn exported(text: &str, query: &str) -> bool {
+    !series(text, query, "postgres").is_empty()
+}
+
+#[test]
+fn reload_and_swap() {
+    let dir = query_dir();
+    write(
+        &dir.join("a.yaml"),
+        &format!(
+            "{}{}",
+            gauge("qa", "SELECT 1 AS v", ""),
+            gauge("dup", "SELECT 1 AS v", "")
+        ),
+    );
+    write(
+        &dir.join("b.yaml"),
+        &format!(
+            "{}{}",
+            gauge("qb", "SELECT 1 AS v", ""),
+            gauge("dup", "SELECT 2 AS v", "")
+        ),
+    );
+    let cluster = cluster(false, &dir, &[]);
+    let server = &cluster.primary;
+    // Two files of the pattern, in name order: b's `dup` wins.
+    let text = wait_observed(server, "both files", |t| {
+        exported(t, "qa") && exported(t, "qb") && exported(t, "dup")
+    });
+    let dup = series(&text, "dup", "postgres");
+    assert!(dup.len() == 1 && dup[0].contains("} 2 "), "{text}");
+
+    // Rounds that start after the rename: the second one plans the query,
+    // and its run exports it before the third.
+    let before = state(server).n("rounds_started");
+    replace(&dir.join("a.yaml"), &gauge("qa2", "SELECT 1 AS v", ""));
+    let text = wait_observed(server, "the renamed file's query", |t| {
+        exported(t, "qa2") && !exported(t, "qa")
+    });
+    let (rounds, _) = round(&text);
+    assert!(
+        rounds <= before + 2,
+        "exported after round {rounds}, renamed after {before}"
+    );
+
+    reload(server, "ALTER SYSTEM SET pg_argus.plan_interval = '30s';");
+    sleep(Duration::from_secs(2));
+    write(&dir.join("c.yaml"), &gauge("qc", "SELECT 1 AS v", ""));
+    // The launcher's clock just before the SIGHUP.
+    let sent: u64 = sql(
+        server,
+        "SELECT launcher_value('now'); SELECT pg_reload_conf();",
+    )
+    .lines()
+    .next()
+    .unwrap()
+    .parse()
+    .unwrap();
+    let text = wait_observed(server, "the query after SIGHUP", |t| {
+        jobs(t).contains(&"qc postgres".to_owned())
+    });
+    let took = Duration::from_nanos(round(&text).1.saturating_sub(sent));
+    assert!(
+        took <= Duration::from_secs(2),
+        "at once plus the second check: {took:?}"
+    );
+}
+
+#[test]
+fn a_file_written_in_two_parts_is_not_read_half() {
+    let dir = query_dir();
+    let cluster = cluster(false, &dir, &["pg_argus.plan_interval = 2s"]);
+    let server = &cluster.primary;
+    let half = gauge("half", "SELECT 1 AS v", "");
+    let full = format!("{half}{}", gauge("full", "SELECT 1 AS v", ""));
+    let path = dir.join("a.yaml");
+    write(&path, &half);
+    let seen = state(server).n("rounds_started");
+    wait_state(server, "a round that sees the half", |s| {
+        s.n("rounds_started") > seen
+    });
+    fs::write(&path, &full).unwrap();
+    let start = Instant::now();
+    let mut half_alone = false;
+    let mut done = false;
+    while start.elapsed() < EVENT && !done {
+        let planned = jobs(&observed(server));
+        let has = |q: &str| planned.contains(&format!("{q} postgres"));
+        half_alone |= has("half") && !has("full");
+        done = has("half") && has("full");
+        sleep(Duration::from_millis(20));
+    }
+    assert!(done, "the complete file is planned");
+    assert!(!half_alone, "a query of the half file was planned");
+}
+
+fn primary_only(standby: bool) {
+    assert!(standby);
+    let dir = query_dir();
+    write(
+        &dir.join("a.yaml"),
+        &format!(
+            "{}{}",
+            gauge("any", "SELECT 1 AS v", ""),
+            gauge("prim", "SELECT 1 AS v", "  primary: true\n")
+        ),
+    );
+    let cluster = cluster(true, &dir, &[]);
+    let standby = cluster.target();
+    let text = wait_observed(standby, "the standby's plan", |t| {
+        outcome(t, "any", "postgres") == Some("ok")
+    });
+    assert!(!jobs(&text).contains(&"prim postgres".to_owned()), "{text}");
+    sleep(Duration::from_millis(1500));
+    let text = observed(standby);
+    assert_eq!(outcome(&text, "prim", "postgres"), None, "{text}");
+    let before = state(standby).n("rounds_started");
+    sql(standby, "SELECT pg_promote()");
+    wait_observed(standby, "a run of the primary-only query", |t| {
+        outcome(t, "prim", "postgres") == Some("ok")
+    });
+    // The first round after the promotion planned it.
+    let rounds = state(standby).n("rounds_started") - before;
+    assert!(rounds <= 2, "{rounds} rounds");
+}
+
+#[test]
+fn primary_only_on_a_standby() {
+    primary_only(true);
+}
+
+#[test]
+fn a_superuser_role_plans_nothing() {
+    let dir = query_dir();
+    write(&dir.join("a.yaml"), &gauge("q", "SELECT 1 AS v", ""));
+    let cluster = cluster(false, &dir, &[]);
+    let server = &cluster.primary;
+    wait_observed(server, "the query exported", |t| exported(t, "q"));
+    // The round under way when the grant commits may miss it; the next may not.
+    let granted = rounds_after(server, "ALTER ROLE argus_monitor SUPERUSER");
+    let text = wait_observed(server, "no job", |t| jobs(t).is_empty());
+    let (rounds, _) = round(&text);
+    assert!(
+        rounds <= granted + 1,
+        "no job from round {rounds}, granted in {granted}"
+    );
+    // Self-metrics only (tests/builtin.rs checks their names).
+    let all: Vec<&str> = text.lines().filter(|l| l.starts_with("series ")).collect();
+    assert!(
+        all.iter().all(|l| l.split(' ').nth(2) == Some("")),
+        "{text}"
+    );
+    assert!(
+        all.contains(&"series argus_self_check  argus_self_check {check=superuser} 1 start=0"),
+        "{text}"
+    );
+    let revoked = rounds_after(server, "ALTER ROLE argus_monitor NOSUPERUSER");
+    let text = wait_observed(server, "jobs again", |t| !jobs(t).is_empty());
+    let (rounds, _) = round(&text);
+    assert!(
+        rounds <= revoked + 1,
+        "jobs from round {rounds}, revoked in {revoked}"
+    );
+    assert_eq!(jobs(&text), ["q postgres"], "{text}");
+    let text = wait_observed(server, "exported again", |t| exported(t, "q"));
+    assert!(
+        text.contains("argus_self_check {check=superuser} 0 "),
+        "{text}"
+    );
+}
+
+/// Runs `statement` and reads the started rounds right after its commit.
+fn rounds_after(server: &Server, statement: &str) -> u64 {
+    sql(
+        server,
+        &format!("{statement}; SELECT launcher_value('rounds_started');"),
+    )
+    .lines()
+    .last()
+    .unwrap()
+    .parse()
+    .unwrap()
+}

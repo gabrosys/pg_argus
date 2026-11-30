@@ -121,6 +121,31 @@ pub struct Compiled {
 }
 
 impl Compiled {
+    /// A query that the launcher compiled, as a collector decodes it.
+    pub(crate) fn from_parts(
+        namespace: String,
+        columns: Vec<CompiledColumn>,
+        labels: Vec<String>,
+        metrics: Vec<MetricDef>,
+        fingerprint: [u8; 32],
+    ) -> Self {
+        let by_name = columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (Arc::clone(&c.name), i))
+            .collect();
+        Self {
+            namespace,
+            expected_columns: columns.len(),
+            columns,
+            labels,
+            metrics,
+            run_on_server: None,
+            fingerprint,
+            by_name,
+        }
+    }
+
     /// The column of the result with this name.
     #[must_use]
     pub fn column(&self, name: &str) -> Option<&CompiledColumn> {

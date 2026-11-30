@@ -9,12 +9,8 @@ use std::sync::Arc;
 use crate::definition::Kind;
 use crate::snapshot::{Exported, Snapshot, View};
 
-/// The winners of the snapshot as an export found it, kept until its end.
-///
-/// It holds hashes and no series, so nothing that leaves the snapshot stays
-/// in memory. A series takes 12 bytes, and so does a metric name. Two
-/// different series with the same 64-bit hash would count as the same: the
-/// later one would wait for the next export. The keys of the hash are random.
+/// The winners of the snapshot as an export found it. Hashes, not series,
+/// so nothing that leaves the snapshot stays in memory.
 #[derive(Debug, Clone)]
 pub(super) struct Winners {
     hasher: RandomState,
@@ -31,37 +27,14 @@ pub(super) struct Winners {
     room: usize,
 }
 
-/// A hash, and what belongs to it. In halves, to take 12 bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Record {
-    id: [u32; 2],
-    tag: u32,
-}
-
-impl Record {
-    fn new((id, tag): (u64, u32)) -> Self {
-        Self {
-            id: halves(id),
-            tag,
-        }
-    }
-}
-
-fn halves(id: u64) -> [u32; 2] {
-    let [a, b, c, d, e, f, g, h] = id.to_be_bytes();
-    [
-        u32::from_be_bytes([a, b, c, d]),
-        u32::from_be_bytes([e, f, g, h]),
-    ]
-}
+type Record = (u64, u32);
 
 fn find(records: &[Record], id: u64) -> Option<u32> {
-    let at = records.binary_search_by_key(&halves(id), |r| r.id).ok()?;
-    records.get(at).map(|r| r.tag)
+    let at = records.binary_search_by_key(&id, |r| r.0).ok()?;
+    records.get(at).map(|r| r.1)
 }
 
 impl Winners {
-    /// The winners of `snapshot` now.
     pub(super) fn new(snapshot: &Snapshot) -> Self {
         let hasher = RandomState::new();
         let mut names: Vec<Record> = Vec::new();
@@ -69,10 +42,10 @@ impl Winners {
         let mut last = None;
         for item in snapshot.iter() {
             if last != Some(&item.metric.name) {
-                names.push(Record::new(of_name(&hasher, &item)));
+                names.push(of_name(&hasher, &item));
                 last = Some(&item.metric.name);
             }
-            series.push(Record::new(of_series(&hasher, &item)));
+            series.push(of_series(&hasher, &item));
         }
         names.sort_unstable();
         names.dedup();
@@ -132,7 +105,6 @@ impl Winners {
 const NAME: u8 = 0;
 const SERIES: u8 = 1;
 
-/// The metric name, and its kind.
 fn of_name(hasher: &RandomState, item: &Exported<'_>) -> (u64, u32) {
     let kind = match item.metric.kind {
         Kind::Counter => 0,
@@ -150,7 +122,12 @@ fn of_series(hasher: &RandomState, item: &Exported<'_>) -> (u64, u32) {
         .iter()
         .map(|label| hash(hasher, label))
         .fold(hash(hasher, (SERIES, &item.metric.name)), u64::wrapping_add);
-    let [_, place] = halves(hash(hasher, item.place()));
+    // The low half of the hash.
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "32 bits of a hash are enough"
+    )]
+    let place = hash(hasher, item.place()) as u32;
     (id, place)
 }
 

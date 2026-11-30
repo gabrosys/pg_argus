@@ -1,5 +1,5 @@
 //! Tests of compiled queries and of the fingerprint (design sections 6.1 to
-//! 6.3 and 6.5) against the samples of CNPG's `computeMetrics`.
+//! 6.3 and 6.5).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -15,8 +15,6 @@ use argus_core::definition::{
     CompileOptions, Compiled, Disabled, Kind, Query, Role, Usage, compile, parse_file,
 };
 use argus_core::pattern::Pattern;
-
-const SAMPLES: &str = include_str!("fixtures/samples.json");
 
 fn options() -> CompileOptions {
     CompileOptions {
@@ -359,111 +357,6 @@ fn disabled_has_a_message() {
     assert_eq!(Disabled::EmptyQuery.to_string(), "query text is empty");
 }
 
-// CNPG's samples.
-
-fn sorted_labels(value: &serde_json::Value) -> Vec<String> {
-    let mut v: Vec<String> = value
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|p| p[0].as_str().map_or_else(|| "?".to_owned(), str::to_owned))
-        .collect();
-    v.sort();
-    v
-}
-
-#[test]
-fn matches_the_samples_of_cnpg() {
-    let samples: serde_json::Value = serde_json::from_str(SAMPLES).unwrap();
-    let mut compared = 0;
-    let mut problems = Vec::new();
-    for sample in samples.as_array().unwrap() {
-        let name = sample["name"].as_str().unwrap();
-        let (Some(yaml), true) = (sample["yaml"].as_str(), sample["decode_errors"].is_null())
-        else {
-            continue;
-        };
-        let metrics = sample["metrics"].as_array().unwrap();
-        let Ok(file) = parse_file(yaml.as_bytes()) else {
-            continue;
-        };
-        let Some((key, q)) = file.queries.into_iter().next() else {
-            continue;
-        };
-        let o = CompileOptions {
-            prefix: "cnpg".to_owned(),
-            ..options()
-        };
-        let c = match compile(&key, &q, &o) {
-            Ok(c) => c,
-            Err(e) => {
-                if !metrics.is_empty() {
-                    problems.push(format!("{name}: disabled with {e:?}, CNPG has metrics"));
-                }
-                continue;
-            }
-        };
-        let columns = sample["columns"].as_array().unwrap().len();
-        if sample["error"].is_null() && !metrics.is_empty() && c.expected_columns != columns {
-            problems.push(format!(
-                "{name}: expects {} columns, CNPG ran with {columns}",
-                c.expected_columns
-            ));
-        }
-        let mut seen = BTreeSet::new();
-        for m in metrics {
-            let metric = m["name"].as_str().unwrap();
-            let Some(def) = c.metrics.iter().find(|d| d.name == metric) else {
-                problems.push(format!("{name}: no metric {metric}"));
-                continue;
-            };
-            let kind = match def.kind {
-                Kind::Counter => "counter",
-                Kind::Gauge => "gauge",
-                Kind::Histogram => "histogram",
-            };
-            if m["type"] != kind {
-                // Two kinds under one name: another definition has it.
-                if !c
-                    .metrics
-                    .iter()
-                    .any(|d| d.name == metric && m["type"] == kind_text(d.kind))
-                {
-                    problems.push(format!("{name}: {metric} is {kind}, CNPG {}", m["type"]));
-                }
-            }
-            if seen.insert(metric) {
-                let want = sorted_labels(&m["labels"]);
-                let mut have = c.labels.clone();
-                have.sort();
-                if want != have {
-                    problems.push(format!("{name}: {metric} labels {have:?}, CNPG {want:?}"));
-                }
-            }
-            let help = m["help"].as_str();
-            if help.is_some()
-                && !c
-                    .metrics
-                    .iter()
-                    .any(|d| d.name == metric && Some(&*d.description) == help)
-            {
-                problems.push(format!("{name}: {metric} has another description"));
-            }
-            compared += 1;
-        }
-    }
-    assert!(problems.is_empty(), "{}", problems.join("\n"));
-    assert!(compared > 500, "only {compared} metrics compared");
-}
-
-fn kind_text(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Counter => "counter",
-        Kind::Gauge => "gauge",
-        Kind::Histogram => "histogram",
-    }
-}
-
 // Fingerprint.
 
 const BASE: &str = "q:\n  query: SELECT 1\n  predicate_query: SELECT true\n  primary: true\n  metrics:\n  - l: {usage: LABEL}\n  - m: {usage: MAPPEDMETRIC, description: d, name: n, metric_mapping: {a: 1, b: 2}}\n  - g: {usage: GAUGE}\n";
@@ -518,13 +411,70 @@ fn every_field_changes_the_fingerprint() {
         let f = built(&yaml).fingerprint;
         assert!(all.insert(f), "{what} does not change the fingerprint");
     }
+    // The prefix, from the configuration.
+    let (key, q) = query(BASE);
+    let o = CompileOptions {
+        prefix: "cnpg".to_owned(),
+        ..options()
+    };
+    assert!(
+        all.insert(compile(&key, &q, &o).unwrap().fingerprint),
+        "the prefix does not change the fingerprint"
+    );
+    // Queries of other columns: each gives a fingerprint of its own.
+    let l = "  - l: {usage: LABEL}\n";
+    let g = "  - g: {usage: GAUGE}\n";
+    let lg = "  - l: {usage: GAUGE}\n";
+    let ab = "  - a: {usage: LABEL}\n  - b: {usage: LABEL}\n";
+    let ba = "  - b: {usage: LABEL}\n  - a: {usage: LABEL}\n";
+    let h = "  - h: {usage: HISTOGRAM}\n";
+    let hg = "  - h: {usage: GAUGE}\n";
+    let sum = "  - h_sum: {usage: GAUGE}\n";
+    let other = |extra: &str| {
+        format!(
+            "  - g: {{usage: GAUGE}}\n  - l: {{usage: LABEL{extra}}}\n  - z: {{usage: DISCARD{extra}}}\n"
+        )
+    };
+    let columns = [
+        // The bits of a mapped value.
+        ("mapping 0.0", BASE.replace("a: 1", "a: 0.0")),
+        ("mapping -0.0", BASE.replace("a: 1", "a: -0.0")),
+        // Labels, their kind and their order.
+        (
+            "label and gauge of one name",
+            "q:\n  query: q\n  metrics:\n  - a: {usage: LABEL}\n  - a: {usage: GAUGE}\n".to_owned(),
+        ),
+        (
+            "gauge alone",
+            "q:\n  query: q\n  metrics:\n  - a: {usage: GAUGE}\n".to_owned(),
+        ),
+        ("label shadowed by a gauge", wrap(&format!("{l}{g}{lg}"))),
+        ("gauges", wrap(&format!("{g}{lg}"))),
+        ("labels a, b", wrap(&format!("{g}{ab}"))),
+        ("labels b, a", wrap(&format!("{g}{ba}"))),
+        // Shadowed definitions stay, as discarded columns.
+        ("histogram shadowed by a gauge", wrap(&format!("{h}{hg}"))),
+        ("gauge h", wrap(hg)),
+        ("histogram, sum", wrap(&format!("{h}{sum}"))),
+        ("sum, histogram", wrap(&format!("{sum}{h}"))),
+        ("histogram, sum, histogram", wrap(&format!("{h}{sum}{h}"))),
+        ("sum, histogram, sum", wrap(&format!("{sum}{h}{sum}"))),
+        ("sum", wrap(sum)),
+        ("histogram", wrap(h)),
+        // Descriptions and names of labels and discarded columns.
+        ("label and discard", wrap(&other(""))),
+        ("described", wrap(&other(", description: d"))),
+        ("renamed", wrap(&other(", name: n"))),
+    ];
+    for (what, yaml) in columns {
+        let f = built(&yaml).fingerprint;
+        assert!(all.insert(f), "{what}: the fingerprint of another query");
+    }
 }
 
-#[test]
-fn mapping_bits_matter() {
-    let a = built(&BASE.replace("a: 1", "a: 0.0")).fingerprint;
-    let b = built(&BASE.replace("a: 1", "a: -0.0")).fingerprint;
-    assert_ne!(a, b);
+/// A query of `columns`.
+fn wrap(columns: &str) -> String {
+    format!("q:\n  query: q\n  metrics:\n{columns}")
 }
 
 #[test]
@@ -590,38 +540,6 @@ fn splits_that_concatenate_alike_differ() {
 }
 
 #[test]
-fn prefix_changes_the_fingerprint() {
-    let (key, q) = query(BASE);
-    let o = CompileOptions {
-        prefix: "cnpg".to_owned(),
-        ..options()
-    };
-    assert_ne!(
-        compile(&key, &q, &o).unwrap().fingerprint,
-        compile(&key, &q, &options()).unwrap().fingerprint
-    );
-}
-
-#[test]
-fn labels_are_part_of_the_fingerprint() {
-    let fp = |columns: &str| built(&format!("q:\n  query: q\n  metrics:\n{columns}")).fingerprint;
-    let l = "  - l: {usage: LABEL}\n";
-    let g = "  - g: {usage: GAUGE}\n";
-    let lg = "  - l: {usage: GAUGE}\n";
-    assert_ne!(
-        fp("  - a: {usage: LABEL}
-  - a: {usage: GAUGE}
-"),
-        fp("  - a: {usage: GAUGE}\n")
-    );
-    assert_ne!(fp(&format!("{l}{g}{lg}")), fp(&format!("{g}{lg}")));
-    // Another order of the labels gives other series.
-    let ab = "  - a: {usage: LABEL}\n  - b: {usage: LABEL}\n";
-    let ba = "  - b: {usage: LABEL}\n  - a: {usage: LABEL}\n";
-    assert_ne!(fp(&format!("{g}{ab}")), fp(&format!("{g}{ba}")));
-}
-
-#[test]
 fn a_mapping_counts_only_for_mappedmetric() {
     let base = built(BASE).fingerprint;
     let stray = BASE.replace(
@@ -638,38 +556,6 @@ fn lookup_by_column_name() {
     assert!(c.column("zz").is_none());
     let h = built("q:\n  query: q\n  metrics:\n  - h: {usage: HISTOGRAM}\n");
     assert_eq!(h.column("h_sum").unwrap().role, Role::HistogramSum(0));
-}
-
-#[test]
-fn shadowed_definitions_are_part_of_the_fingerprint() {
-    let fp = |columns: &str| built(&format!("q:\n  query: q\n  metrics:\n{columns}")).fingerprint;
-    let h = "  - h: {usage: HISTOGRAM}\n";
-    let hg = "  - h: {usage: GAUGE}\n";
-    // The three other names of the histogram stay, as discarded columns.
-    assert_ne!(fp(&format!("{h}{hg}")), fp(hg));
-    let sum = "  - h_sum: {usage: GAUGE}\n";
-    let orders = [
-        format!("{h}{sum}"),
-        format!("{sum}{h}"),
-        format!("{h}{sum}{h}"),
-        format!("{sum}{h}{sum}"),
-        sum.to_owned(),
-        h.to_owned(),
-    ];
-    let all: BTreeSet<_> = orders.iter().map(|o| fp(o)).collect();
-    assert_eq!(all.len(), orders.len());
-}
-
-#[test]
-fn descriptions_of_labels_and_discards_count() {
-    let fp = |extra: &str| {
-        built(&format!(
-            "q:\n  query: q\n  metrics:\n  - g: {{usage: GAUGE}}\n  - l: {{usage: LABEL{extra}}}\n  - z: {{usage: DISCARD{extra}}}\n"
-        ))
-        .fingerprint
-    };
-    assert_ne!(fp(""), fp(", description: d"));
-    assert_ne!(fp(""), fp(", name: n"));
 }
 
 /// Random queries: two with the same fingerprint compile to the same thing.

@@ -1,0 +1,422 @@
+//! Test workers that drive the hand-off slot of the metrics exporter; scaffolding,
+//! not the launcher and exporters of the extension.
+
+use std::ffi::c_int;
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
+use std::time::Duration;
+
+use argus_core::clock::{Deadline, Mono};
+use argus_core::handoff::{Failed, Outcome, RequestKey, SlotState};
+use pgrx::bgworkers::{BackgroundWorkerBuilder, BgWorkerStartTime};
+use pgrx::prelude::*;
+use pgrx::{PGRXSharedMemory, PgAtomic, pg_shmem_init};
+
+use crate::shmem::{self, Attached, Counters, Created, Exporter, Own};
+use crate::signals;
+use crate::wait::latch_wait;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Take = 1,
+    Attach = 2,
+    Send = 3,
+}
+
+fn death(text: &str) -> Option<u32> {
+    if text.is_empty() {
+        return Some(0);
+    }
+    let (stage, kind) = text.split_once(':')?;
+    let stage = match stage {
+        "take" => Stage::Take,
+        "attach" => Stage::Attach,
+        "send" => Stage::Send,
+        _ => return None,
+    };
+    (kind == "pause").then_some(stage as u32)
+}
+
+/// Each field is written by one side.
+#[derive(Debug, Default)]
+pub(crate) struct Control {
+    wanted: AtomicU64,
+    death: AtomicU32,
+    deadline_ms: AtomicU64,
+    bad_header: AtomicBool,
+    launcher_hold: AtomicBool,
+    exporter_hold: AtomicBool,
+    resume: AtomicBool,
+    /// As storage that stalls holds the write of the FATAL line.
+    hold_fatal: AtomicBool,
+    launcher_starts: AtomicU32,
+    offered: AtomicU64,
+    last_id: AtomicU64,
+    last_epoch: AtomicU64,
+    last_handle: AtomicU32,
+    last_deadline: AtomicU64,
+    last_outcome: AtomicU32,
+    last_failed_by_launcher: AtomicU32,
+    last_alive: AtomicBool,
+    last_end: AtomicU64,
+    stale_discards: AtomicU32,
+    stale_failed_at: AtomicU64,
+    exporter_exit_at: AtomicU64,
+    fatal_emit_at: AtomicU64,
+    exporter_starts: AtomicU32,
+    last_reaped: AtomicBool,
+    paused_at: AtomicU32,
+    attach_errors: AtomicU32,
+    delivered: AtomicU64,
+    refused_finish: AtomicU32,
+}
+
+// SAFETY: atomics only, which work across processes that map the same memory.
+unsafe impl PGRXSharedMemory for Control {}
+
+// SAFETY: no other structure of the server has this name.
+static CONTROL: PgAtomic<Control> = unsafe { PgAtomic::new(c"pg_argus test handoff") };
+
+pub(crate) fn init_shmem() {
+    pg_shmem_init!(CONTROL);
+    super::export::init_shmem();
+}
+
+fn control() -> &'static Control {
+    CONTROL.get()
+}
+
+#[pg_extern(sql = false)]
+fn pg_argus_test_start_handoff_worker(function: &str, name: &str, restart: i32) -> bool {
+    let restart = u64::try_from(restart)
+        .ok()
+        .filter(|seconds| *seconds > 0)
+        .map(Duration::from_secs);
+    BackgroundWorkerBuilder::new(name)
+        .set_library("pg_argus")
+        .set_function(function)
+        .enable_shmem_access(None)
+        .set_restart_time(restart)
+        .set_start_time(BgWorkerStartTime::ConsistentState)
+        .load_dynamic()
+        .is_ok()
+}
+
+#[pg_extern(sql = false)]
+fn pg_argus_test_handoff_request(death_at: &str, deadline_ms: i64) -> bool {
+    let Some(code) = death(death_at) else {
+        return false;
+    };
+    let control = control();
+    control.death.store(code, SeqCst);
+    control
+        .deadline_ms
+        .store(u64::try_from(deadline_ms).unwrap_or(0), SeqCst);
+    control.wanted.fetch_add(1, SeqCst);
+    shmem::wake_launcher();
+    true
+}
+
+#[pg_extern(sql = false)]
+fn pg_argus_test_handoff_set(flag: &str, on: bool) -> bool {
+    let control = control();
+    let cell = match flag {
+        "launcher_hold" => &control.launcher_hold,
+        "exporter_hold" => &control.exporter_hold,
+        "resume" => &control.resume,
+        "bad_header" => &control.bad_header,
+        "hold_fatal" => &control.hold_fatal,
+        _ => return false,
+    };
+    cell.store(on, SeqCst);
+    shmem::wake_launcher();
+    shmem::wake_exporter(Exporter::Metrics);
+    true
+}
+
+#[pg_extern(sql = false)]
+fn pg_argus_test_handoff_state() -> String {
+    let shmem::Snapshot {
+        slot,
+        exporter_pid,
+        launcher_pid,
+        epoch,
+    } = shmem::snapshot(Exporter::Metrics);
+    let state = match slot.state() {
+        SlotState::Free => "free",
+        SlotState::Ready => "ready",
+        SlotState::Taken => "taken",
+        SlotState::Done(Outcome::Failed) => "failed",
+        SlotState::Done(_) => "done",
+    };
+    let counters = shmem::COUNTERS.get();
+    let c = control();
+    let values: [(&str, u64); 26] = [
+        ("epoch", epoch),
+        ("launcher_pid", u64::try_from(launcher_pid).unwrap_or(0)),
+        ("exporter_pid", u64::try_from(exporter_pid).unwrap_or(0)),
+        ("slot_epoch", slot.key().map_or(0, |key| key.epoch)),
+        (
+            "failed_by_launcher",
+            Counters::get(&counters.failed_by_launcher, Exporter::Metrics),
+        ),
+        (
+            "failed_by_new_exporter",
+            Counters::get(&counters.failed_by_new_exporter, Exporter::Metrics),
+        ),
+        ("launcher_starts", c.launcher_starts.load(SeqCst).into()),
+        ("last_id", c.last_id.load(SeqCst)),
+        ("last_epoch", c.last_epoch.load(SeqCst)),
+        ("last_handle", c.last_handle.load(SeqCst).into()),
+        ("last_deadline", c.last_deadline.load(SeqCst)),
+        ("last_outcome", c.last_outcome.load(SeqCst).into()),
+        (
+            "last_failed_by_launcher",
+            c.last_failed_by_launcher.load(SeqCst).into(),
+        ),
+        ("last_alive", c.last_alive.load(SeqCst).into()),
+        ("last_end", c.last_end.load(SeqCst)),
+        ("stale_discards", c.stale_discards.load(SeqCst).into()),
+        ("stale_failed_at", c.stale_failed_at.load(SeqCst)),
+        ("exporter_exit_at", c.exporter_exit_at.load(SeqCst)),
+        ("fatal_emit_at", c.fatal_emit_at.load(SeqCst)),
+        ("exporter_starts", c.exporter_starts.load(SeqCst).into()),
+        ("last_reaped", c.last_reaped.load(SeqCst).into()),
+        ("paused_at", c.paused_at.load(SeqCst).into()),
+        ("attach_errors", c.attach_errors.load(SeqCst).into()),
+        ("delivered", c.delivered.load(SeqCst)),
+        ("refused_finish", c.refused_finish.load(SeqCst).into()),
+        ("now", Mono::now().as_nanos()),
+    ];
+    let mut text = format!("state={state}\n");
+    for (name, value) in values {
+        let _ = writeln!(text, "{name}={value}");
+    }
+    text
+}
+
+fn unblock_signals() {
+    // SAFETY: called at the start of a worker, on its only thread, while
+    // signals are still blocked; `die` has the signature of pqsigfunc.
+    unsafe {
+        pg_sys::pqsignal_be(signals::SIGTERM, Some(signals::die));
+        pg_sys::BackgroundWorkerUnblockSignals();
+    }
+}
+
+/// No timeout of its own: a wake that is lost hangs the test.
+fn wait(timeout: Option<Duration>) {
+    latch_wait(timeout, pg_sys::PG_WAIT_EXTENSION);
+    pgrx::check_for_interrupts();
+}
+
+#[unsafe(no_mangle)]
+#[pg_guard]
+pub extern "C-unwind" fn pg_argus_test_launcher_main(_arg: pg_sys::Datum) {
+    unblock_signals();
+    let c = control();
+    let epoch = shmem::launcher_start();
+    c.launcher_starts.fetch_add(1, SeqCst);
+    let mut next_id: u64 = 0;
+    let mut current: Option<(RequestKey, Created, Deadline)> = None;
+    loop {
+        if !c.launcher_hold.load(SeqCst) {
+            let own = current.as_ref().map(|(key, _, _)| *key);
+            let checked = shmem::launcher_check(Exporter::Metrics, epoch, own, Mono::now());
+            if checked.discarded_stale {
+                c.stale_discards.fetch_add(1, SeqCst);
+            }
+            if checked.failed_stale {
+                c.stale_failed_at.store(Mono::now().as_nanos(), SeqCst);
+            }
+            match checked.own {
+                Some(Own::Ended(outcome)) => {
+                    c.last_alive.store(checked.exporter_alive, SeqCst);
+                    c.last_failed_by_launcher.store(
+                        match checked.failed {
+                            Failed::No => 0,
+                            Failed::Ready => 1,
+                            Failed::Taken => 2,
+                        },
+                        SeqCst,
+                    );
+                    c.last_end.store(Mono::now().as_nanos(), SeqCst);
+                    c.last_outcome.store(
+                        match outcome {
+                            Outcome::Accepted => 1,
+                            Outcome::Failed => 2,
+                            _ => 3,
+                        },
+                        SeqCst,
+                    );
+                    if let Some((_, segment, _)) = current.take() {
+                        segment.detach();
+                    }
+                }
+                Some(Own::Missing | Own::Pending) | None => {}
+            }
+            if current.is_none() && c.wanted.load(SeqCst) > c.offered.load(SeqCst) {
+                next_id = next_id.saturating_add(1);
+                current = offer(epoch, next_id);
+            }
+        }
+        let now = Mono::now();
+        let timeout = current
+            .as_ref()
+            .map(|(_, _, deadline)| *deadline)
+            .filter(|deadline| !deadline.has_passed(now))
+            .and_then(|deadline| deadline.remaining(now));
+        wait(timeout);
+    }
+}
+
+fn offer(epoch: u64, id: u64) -> Option<(RequestKey, Created, Deadline)> {
+    let c = control();
+    let key = RequestKey { epoch, id };
+    let header = if c.bad_header.load(SeqCst) {
+        RequestKey {
+            epoch,
+            id: id.saturating_add(1000),
+        }
+    } else {
+        key
+    };
+    let segment = Created::new(header, b"pg_argus test request", 1)?;
+    let deadline = match c.deadline_ms.load(SeqCst) {
+        0 => Deadline::None,
+        ms => Deadline::At(Mono::now().saturating_add(Duration::from_millis(ms))),
+    };
+    c.last_outcome.store(0, SeqCst);
+    c.last_id.store(id, SeqCst);
+    c.last_epoch.store(epoch, SeqCst);
+    c.last_handle.store(segment.handle(), SeqCst);
+    c.last_deadline.store(deadline.to_raw(), SeqCst);
+    if shmem::offer(Exporter::Metrics, key, segment.handle(), deadline) {
+        c.offered.fetch_add(1, SeqCst);
+        Some((key, segment, deadline))
+    } else {
+        segment.detach();
+        None
+    }
+}
+
+#[unsafe(no_mangle)]
+#[pg_guard]
+pub extern "C-unwind" fn pg_argus_test_exporter_main(_arg: pg_sys::Datum) {
+    unblock_signals();
+    let c = control();
+    let reaped = shmem::exporter_start(Exporter::Metrics);
+    // SAFETY: on the single thread of the worker, outside shmem_exit; the
+    // callback has the type of pg_on_exit_callback. Registered after
+    // `exporter_start`'s, it runs before it (callbacks run in reverse).
+    unsafe { pg_sys::before_shmem_exit(Some(exporter_exiting), pg_sys::Datum::from(0)) };
+    // SAFETY: on the single thread, before any report of this worker; the
+    // hook has the type of emit_log_hook_type and chains no other hook,
+    // because a background worker of this library has none.
+    unsafe { pg_sys::emit_log_hook = Some(fatal_emitted) };
+    c.fatal_emit_at.store(0, SeqCst);
+    c.last_reaped.store(reaped, SeqCst);
+    c.exporter_starts.fetch_add(1, SeqCst);
+    loop {
+        if !c.exporter_hold.load(SeqCst)
+            && let Some(taken) = shmem::exporter_take(Exporter::Metrics)
+        {
+            let death = c.death.swap(0, SeqCst);
+            at(Stage::Take, death);
+            let outcome = match Attached::new(&taken) {
+                Ok(segment) => {
+                    at(Stage::Attach, death);
+                    let sent = std::hint::black_box(segment.payload()).len();
+                    at(Stage::Send, death);
+                    segment.detach();
+                    c.delivered.fetch_add(1, SeqCst);
+                    if sent > 0 {
+                        Outcome::Accepted
+                    } else {
+                        Outcome::Rejected
+                    }
+                }
+                Err(_) => {
+                    c.attach_errors.fetch_add(1, SeqCst);
+                    Outcome::Failed
+                }
+            };
+            if !shmem::exporter_finish(Exporter::Metrics, taken.key, outcome) {
+                c.refused_finish.fetch_add(1, SeqCst);
+            }
+        }
+        wait(None);
+    }
+}
+
+/// Interrupts are not serviced inside the emission, so the loop only polls the flag.
+#[pg_guard]
+unsafe extern "C-unwind" fn fatal_emitted(edata: *mut pg_sys::ErrorData) {
+    // SAFETY: PostgreSQL passes the report it emits.
+    let level = unsafe { (*edata).elevel };
+    if level != pg_sys::FATAL as c_int {
+        return;
+    }
+    let c = control();
+    let _ = c
+        .fatal_emit_at
+        .compare_exchange(0, Mono::now().as_nanos(), SeqCst, SeqCst);
+    while c.hold_fatal.load(SeqCst) {
+        // SAFETY: a plain sleep of 1 ms.
+        unsafe { pg_sys::pg_usleep(1000) };
+    }
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn exporter_exiting(_code: c_int, _arg: pg_sys::Datum) {
+    control()
+        .exporter_exit_at
+        .store(Mono::now().as_nanos(), SeqCst);
+}
+
+fn at(stage: Stage, death: u32) {
+    if death != stage as u32 {
+        return;
+    }
+    let c = control();
+    c.resume.store(false, SeqCst);
+    c.paused_at.store(stage as u32, SeqCst);
+    while !c.resume.load(SeqCst) {
+        wait(None);
+    }
+    c.paused_at.store(0, SeqCst);
+}
+
+/// A C ERROR: the lookup of a tranche that does not exist (lwlock.c, the same
+/// message on 18 and 19).
+fn raise_c_error() {
+    // SAFETY: the function only reads the tranche list, and raises an ERROR
+    // for a name that is not there, which pgrx's guard turns into a panic.
+    unsafe {
+        pg_sys::GetNamedLWLockTranche(c"pg_argus test: no such tranche".as_ptr());
+    }
+}
+
+#[unsafe(no_mangle)]
+#[pg_guard]
+pub extern "C-unwind" fn pg_argus_test_caught_error_main(_arg: pg_sys::Datum) {
+    unblock_signals();
+    PgTryBuilder::new(|| shmem::under_lock(raise_c_error))
+        .catch_others(|_| ())
+        .execute();
+    let after_catch = shmem::lock_held_by_me();
+    shmem::release_after_caught_error();
+    let after_release = shmem::lock_held_by_me();
+    // The lock is free: this would wait forever otherwise.
+    let epoch = shmem::snapshot(Exporter::Metrics).epoch;
+    warning!(
+        "pg_argus test: lock held after the catch: {after_catch}, after the release: {after_release}, epoch {epoch}"
+    );
+}
+
+#[unsafe(no_mangle)]
+#[pg_guard]
+pub extern "C-unwind" fn pg_argus_test_uncaught_error_main(_arg: pg_sys::Datum) {
+    unblock_signals();
+    shmem::under_lock(raise_c_error);
+}

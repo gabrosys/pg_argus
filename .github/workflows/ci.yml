@@ -5,6 +5,8 @@ name: ci
 on:
   pull_request:
   workflow_call:
+  # A run of a branch with the arm64 entries, which pull requests skip.
+  workflow_dispatch:
 
 permissions: {}
 
@@ -24,6 +26,8 @@ env:
   # checks.
   GO_VERSION: 1.27.4
 
+# pg_argus builds only against a server: the job "extension" covers it, and the
+# other jobs exclude it.
 jobs:
   lint:
     runs-on: ubuntu-24.04
@@ -95,13 +99,23 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked --features test-support -- -D warnings
+        run: cargo clippy --workspace --exclude pg_argus --all-targets --locked --features test-support -- -D warnings
       - name: Documentation
-        run: cargo doc --workspace --no-deps --locked --features test-support
+        run: cargo doc --workspace --exclude pg_argus --no-deps --locked --features test-support
         env:
           RUSTDOCFLAGS: -D warnings
       - name: Dependency policy
         run: cargo deny --locked check
+      # S1: a build with panic = "abort" stops at the crate's compile_error!.
+      # The flag after -- reaches only the crate that is built.
+      - name: A build with panic = "abort" is refused
+        run: |
+          set -euo pipefail
+          if out=$(cargo rustc -p argus-core --lib --locked --profile check -- -C panic=abort 2>&1); then
+            echo "::error::argus-core built with panic = abort"
+            exit 1
+          fi
+          grep -F 'argus-core must be built with panic = "unwind"' <<<"$out"
       # The fuzz crate is its own workspace, with its own manifest and lock.
       - name: Format of the fuzz crate
         run: cargo fmt --manifest-path fuzz/Cargo.toml --check
@@ -109,10 +123,6 @@ jobs:
         run: cargo clippy --manifest-path fuzz/Cargo.toml --bins --locked -- -D warnings
       - name: Dependency policy of the fuzz crate
         run: cargo deny --locked --manifest-path fuzz/Cargo.toml check
-      - name: Panic strategy
-        run: |
-          tools/test-check-panic.sh
-          tools/check-panic.sh
       - name: Shell scripts
         run: git ls-files -z '*.sh' | xargs -0 --no-run-if-empty shellcheck
       - name: Workflows
@@ -240,8 +250,8 @@ jobs:
 
   # "timing" enforces the upper time limits of the tests, which bound for
   # example a shutdown; its wide factor absorbs the noise of a hosted runner. The
-  # arm64 entry runs on a push only, to spare the minutes of pull requests (a
-  # called workflow has the event of its caller).
+  # arm64 entry runs on a push and on a manual run only, to spare the minutes
+  # of pull requests (a called workflow has the event of its caller).
   test:
     name: test (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
@@ -252,7 +262,7 @@ jobs:
       fail-fast: false
       matrix:
         include: >-
-          ${{ fromJSON(github.event_name == 'push'
+          ${{ fromJSON((github.event_name == 'push' || github.event_name == 'workflow_dispatch')
           && '[{"name":"amd64","os":"ubuntu-24.04","timing":"","factor":"5"},{"name":"timing","os":"ubuntu-24.04","timing":"1","factor":"10"},{"name":"arm64","os":"ubuntu-24.04-arm","timing":"","factor":"5"}]'
           || '[{"name":"amd64","os":"ubuntu-24.04","timing":"","factor":"5"},{"name":"timing","os":"ubuntu-24.04","timing":"1","factor":"10"}]') }}
     steps:
@@ -276,7 +286,7 @@ jobs:
         env:
           ARGUS_TEST_TIMING: ${{ matrix.timing }}
           ARGUS_TEST_TIME_FACTOR: ${{ matrix.factor }}
-        run: cargo test --workspace --locked --features test-support --no-fail-fast
+        run: cargo test --workspace --exclude pg_argus --locked --features test-support --no-fail-fast
 
   container:
     runs-on: ubuntu-24.04
@@ -308,10 +318,13 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+    # arm64 on a push and on a manual run only, like the job test.
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        os: >-
+          ${{ fromJSON((github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+          && '["ubuntu-24.04", "ubuntu-24.04-arm"]' || '["ubuntu-24.04"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -328,4 +341,224 @@ jobs:
       - name: Install the toolchain
         run: rustup toolchain install --profile minimal
       - name: Build
-        run: cargo build --release --workspace --locked
+        run: cargo build --release --workspace --exclude pg_argus --locked
+
+  # amd64: PostgreSQL built from source with assertions. `cargo pgrx init` would
+  # take the newest minor release, unchecked, so the sources are pinned here and
+  # built with its flags. arm64: the PGDG packages, without assertions. A
+  # pull request runs amd64 in the debug profile only, which has every check;
+  # arm64 and the release profile run on a push and on a manual run.
+  extension:
+    # One entry per architecture, major and profile, so that each fits the
+    # time limit and a cold entry builds one server.
+    name: extension (${{ matrix.arch }}, ${{ matrix.major }}, ${{ matrix.profile }})
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: >-
+          ${{ fromJSON((github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+          && '["amd64", "arm64"]' || '["amd64"]') }}
+        major: ["18", "19"]
+        profile: >-
+          ${{ fromJSON((github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+          && '["debug", "release"]' || '["debug"]') }}
+    env:
+      CARGO_PGRX_VERSION: 0.20.1
+      MAJOR: ${{ matrix.major }}
+      BUILD_PROFILE: ${{ matrix.profile }}
+      ARCH: ${{ matrix.arch }}
+      PG18_VERSION: "18.7"
+      PG19_VERSION: "19.0"
+      # sha256 of postgresql-<version>.tar.bz2, as published next to it.
+      PG18_SHA256: 441dfae4280cae3e0425e5f876f80559fb0731c140f1aae22b3e5a54d0411bfd
+      PG19_SHA256: a89fd70efbad6a08c7dbed8d4872e3af30170d9e5ca9dc7906523be95b4e692d
+      # The signing key of apt.postgresql.org.
+      PGDG_FINGERPRINT: B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Cache the cargo registry
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-extension-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-registry-extension-${{ runner.os }}-${{ runner.arch }}-
+      - name: Install the toolchain
+        run: rustup toolchain install --profile minimal
+      - name: Install the build dependencies
+        if: matrix.arch == 'amd64'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            bison flex libclang-18-dev libicu-dev liburing-dev libreadline-dev pkg-config \
+            strace zlib1g-dev
+      - name: Cache PostgreSQL
+        if: matrix.arch == 'amd64'
+        id: cache-postgres
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/postgres/${{ matrix.major }}
+          # One server per key. 2: 19 is built with liburing, for the tests
+          # with io_method = io_uring. 3: contrib/test_decoding is installed.
+          key: postgres-cassert-${{ runner.os }}-${{ runner.arch }}-${{ matrix.major }}-${{ matrix.major == '18' && env.PG18_SHA256 || env.PG19_SHA256 }}-3
+      - name: Build PostgreSQL
+        if: matrix.arch == 'amd64' && steps.cache-postgres.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          build() { # VERSION SHA256 [CONFIGURE OPTION...]
+            local dir version=$1 sha=$2
+            shift 2
+            dir=$(mktemp -d)
+            curl --fail --silent --show-error --location --retry 3 --output "$dir/pg.tar.bz2" \
+              "https://ftp.postgresql.org/pub/source/v$version/postgresql-$version.tar.bz2"
+            echo "$sha  $dir/pg.tar.bz2" | sha256sum --check --strict -
+            tar --extract --bzip2 --file "$dir/pg.tar.bz2" --directory "$dir"
+            cd "$dir/postgresql-$version"
+            CPPFLAGS='-DUSE_ASSERT_CHECKING=1 -DRANDOMIZE_ALLOCATED_MEMORY=1' ./configure --quiet \
+              --prefix="$HOME/.local/postgres/${version%%.*}" --enable-debug --enable-cassert "$@"
+            make --silent -j"$(nproc)"
+            make --silent install
+            # The logical slots of the barrier tests decode with it.
+            make --silent -C contrib/test_decoding install
+          }
+          if [[ $MAJOR == 18 ]]; then
+            (build "$PG18_VERSION" "$PG18_SHA256")
+          else
+            (build "$PG19_VERSION" "$PG19_SHA256" --with-liburing)
+          fi
+      - name: Install PostgreSQL from PGDG
+        if: matrix.arch == 'arm64'
+        run: |
+          set -euo pipefail
+          dir=$(mktemp -d)
+          curl --fail --silent --show-error --location --retry 3 --output "$dir/key.asc" \
+            https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          found=$(gpg --homedir "$dir" --show-keys --with-colons "$dir/key.asc" | awk -F: '$1 == "fpr" { print $10 }')
+          [[ $found == "$PGDG_FINGERPRINT" ]]
+          sudo install -D -m 0644 "$dir/key.asc" /usr/share/keyrings/pgdg.asc
+          echo "deb [signed-by=/usr/share/keyrings/pgdg.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" |
+            sudo tee /etc/apt/sources.list.d/pgdg.list
+          # The tests make their own clusters.
+          sudo mkdir -p /etc/postgresql-common/createcluster.d
+          echo 'create_main_cluster = false' | sudo tee /etc/postgresql-common/createcluster.d/ci.conf
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends libclang-18-dev strace \
+            "postgresql-$MAJOR" "postgresql-server-dev-$MAJOR"
+      - name: Choose the server
+        env:
+          ASSERTIONS: ${{ matrix.arch == 'amd64' && 'on' || 'off' }}
+        run: |
+          set -euo pipefail
+          if [[ $ARCH == amd64 ]]; then
+            pg_config=$HOME/.local/postgres/$MAJOR/bin/pg_config
+          else
+            pg_config=/usr/lib/postgresql/$MAJOR/bin/pg_config
+          fi
+          "$pg_config" --version
+          bin=$("$pg_config" --bindir)
+          # A server that is not what the job says it tests.
+          [[ $("$bin/postgres" --version) == "postgres (PostgreSQL) $MAJOR."* ]]
+          "$bin/initdb" -D "$RUNNER_TEMP/probe" --no-sync >/dev/null
+          [[ $("$bin/postgres" -D "$RUNNER_TEMP/probe" -C debug_assertions) == "$ASSERTIONS" ]]
+          echo "PG_CONFIG=$pg_config" >> "$GITHUB_ENV"
+      - name: Cache cargo-pgrx
+        id: cache-pgrx
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/cargo-pgrx
+          key: cargo-pgrx-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ env.CARGO_PGRX_VERSION }}
+      - name: Install cargo-pgrx
+        if: steps.cache-pgrx.outputs.cache-hit != 'true'
+        run: cargo install --locked --version "=$CARGO_PGRX_VERSION" --root ~/.local/cargo-pgrx cargo-pgrx
+      - name: Put cargo-pgrx on PATH
+        run: echo "$HOME/.local/cargo-pgrx/bin" >> "$GITHUB_PATH"
+      # An immediate stop during a lookup must leave no core file of the
+      # child. A core_pattern that pipes to a program ignores the core limit,
+      # so the test needs a plain file pattern, which only root can set.
+      - name: Write core files to a directory
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/cores"
+          sudo sysctl -w "kernel.core_pattern=$RUNNER_TEMP/cores/core.%e.%p"
+          echo "PG_ARGUS_CORE_DIR=$RUNNER_TEMP/cores" >> "$GITHUB_ENV"
+      - name: Lint, build, load and test
+        env:
+          PGRX_HOME: ${{ runner.temp }}/pgrx-home
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          set -euo pipefail
+          mkdir -p "$PGRX_HOME"
+          # Every command runs, also after a failure of another, as
+          # --no-fail-fast does within one test run; the step fails at the end.
+          failed=0
+          check() {
+            "$@" || { failed=$((failed + 1)); echo "::error::failed: $*"; }
+          }
+          # For the core file test: the servers may write core files. A
+          # failure is counted like any other and the commands still run; the
+          # core file test then fails on its own check of the limit.
+          check ulimit -c unlimited
+          export PGRX_PG_CONFIG_PATH=$PG_CONFIG
+          export CARGO_TARGET_DIR=$PWD/target/pg$MAJOR
+          build=(-p pg_argus --locked --features "pg$MAJOR,test-hooks")
+          profile=()
+          [[ $BUILD_PROFILE == release ]] && profile=(--release)
+          # S1: a build of pg_argus alone with panic = "abort" stops at its
+          # compile_error!; the flag after -- reaches only pg_argus, so the
+          # guard of argus-core does not hide it.
+          abort_refused() {
+            local out
+            if out=$(cargo rustc -p pg_argus --lib --locked --features "pg$MAJOR" --profile check \
+              -- -C panic=abort 2>&1); then
+              echo "pg_argus built with panic = abort"
+              return 1
+            fi
+            grep -F 'pg_argus must be built with panic = "unwind"' <<<"$out"
+          }
+          # The lints and the documentation do not depend on the profile: the
+          # debug entry checks them, and the refusal of panic = "abort". The
+          # lints also refuse an allocation under the lock (clippy.toml of the
+          # crate).
+          if [[ $BUILD_PROFILE == debug ]]; then
+            check abort_refused
+            check cargo clippy -p pg_argus --all-targets --locked --features "pg$MAJOR" -- -D warnings
+            check cargo clippy "${build[@]}" --all-targets -- -D warnings
+            check cargo doc "${build[@]}" --no-deps
+          fi
+          # The tests that need the package run in both profiles.
+          check cargo pgrx package -p pg_argus --pg-config "$PGRX_PG_CONFIG_PATH" --no-default-features \
+            --features "pg$MAJOR" --out-dir "$CARGO_TARGET_DIR/package" --cargo=--locked
+          # --show-output: the times that passing tests print reach the log.
+          # The tests start servers with the library of their own profile,
+          # and with the package for those that are ignored without it.
+          export PG_ARGUS_PG_CONFIG=$PGRX_PG_CONFIG_PATH PG_ARGUS_PACKAGE=$CARGO_TARGET_DIR/package
+          # 19 of amd64 is built with liburing. The other servers have no
+          # io_uring, so the test of the io_uring descriptors, which fails
+          # without PG_ARGUS_IO_URING, is skipped for them by name.
+          # The package tests need the packages of tools/package in
+          # PG_ARGUS_PACKAGES_DIR, which this job does not build.
+          skip=(--skip the_deb_installs_and_loads --skip the_rpm_installs_and_loads
+            --skip the_oci_image_has_the_layout)
+          if [[ $MAJOR == 19 && $ARCH == amd64 ]]; then
+            export PG_ARGUS_IO_URING=1
+          else
+            unset PG_ARGUS_IO_URING
+            skip+=(--skip with_io_uring_the_child_gets_only_its_own_descriptors)
+          fi
+          # The debug profile runs every test, with the debug assertions; the
+          # release profile the load of the library, its allocator and the
+          # package.
+          tests=()
+          [[ $BUILD_PROFILE == release ]] && tests=(--test load)
+          check cargo test "${build[@]}" "${profile[@]}" "${tests[@]}" --no-fail-fast -- --include-ignored --show-output "${skip[@]}"
+          check git diff --exit-code -- Cargo.lock
+          [[ $failed -eq 0 ]] || { echo "::error::$failed commands failed"; exit 1; }

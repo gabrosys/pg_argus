@@ -1,79 +1,25 @@
-//! The TLS connector of the HTTP client (design sections 4.6 and 9.4).
-//!
-//! [`TlsConnector`] is a ureq [`Connector`] that wraps the transport of the
-//! connector before it in TLS for an `https` URL and passes any other
-//! transport through. ureq's own rustls connector cannot carry
-//! `otlp_tls_min_version` and `otlp_tls_server_name`, offers every TLS
-//! version, and panics on a client key that does not match its certificate
-//! (`src/tls/rustls.rs` in ureq 3.5.2), so this one builds the rustls
-//! configuration itself.
-//!
-//! # Configuration
-//!
-//! - The crypto provider is `ring`, set on the builder: the connector never
-//!   reads or sets the process default, which belongs to the host program.
-//! - The roots are those of `rustls-native-certs` (the system store, or
-//!   `SSL_CERT_FILE` and `SSL_CERT_DIR`, which replace it) plus the CA file of
-//!   the settings. They are read once, in [`TlsConnector::new`]; no
-//!   connection reads a file, looks a name up or starts a thread. A single
-//!   root that cannot be loaded does not fail the connector while another
-//!   loads; no root at all does.
-//! - The server name is the one in the settings, else the host of the URL,
-//!   an IP address as such (IPv6 without brackets). Verification of the
-//!   certificate and of the name cannot be turned off.
-//! - A client certificate needs its key and the other way round. The key is
-//!   PKCS#8, PKCS#1 or SEC1, the first key of its file, and rustls compares
-//!   it with the certificate when the connector is made, so a key that does
-//!   not match is a [`TlsError`] and no handshake fails later.
-//! - There is no ALPN (the client speaks HTTP/1.1 only) and no early data.
-//!   Session resumption is rustls' default: an in-memory store of at most 256
-//!   server names with at most 8 TLS 1.3 tickets each, a few hundred bytes
-//!   a ticket. The exporter talks to one server, so it holds a handful of
-//!   them.
-//!
-//! # Waits and errors
-//!
-//! The connector does no I/O of its own: every read and write goes through
-//! the transport below, so its waits watch the shutdown signal, and the
-//! handshake is bounded by the time the connection has left. Errors pass
-//! through unchanged, so that a shutdown is still recognised by
-//! [`is_interrupted`](super::socket::is_interrupted) and a timeout is still
-//! [`Timeout`]. A TLS failure is an [`Error::Other`] that
-//! holds the [`rustls::Error`], or an [`Error::Io`] that does when the
-//! failure came with a read; [`tls_error`] finds it in either form. A peer
-//! that closes the connection without `close_notify` is an
-//! [`io::ErrorKind::UnexpectedEof`], so that a response cut short is never
-//! taken for a whole one.
-//!
-//! # An answer before the request is sent
-//!
-//! As the socket transport (see [`socket`](super::socket)), this one stops a
-//! send that cannot go on when the peer has answered, ended its side or sent
-//! an alert, or when the connection broke; discards the rest of the output;
-//! and reads what the peer sent, writing nothing more. What the peer sends
-//! during a send is decrypted to tell: a session ticket or a key update ends
-//! no send, nor does an interim answer. The connection is not used again.
-//!
-//! Dropping the transport sends no `close_notify`: it would be a write that
-//! could block.
+//! The TLS connector of the HTTP client (design sections 4.6 and 9.4). ureq's
+//! own cannot carry the settings and panics on a key that does not match.
 
-use std::fmt;
+use std::collections::HashSet;
 use std::io::{self, Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::{env, fmt, fs};
 
 use rustls::pki_types::pem::{self, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use rustls::{
-    ClientConfig, ClientConnection, ProtocolVersion, RootCertStore, SupportedProtocolVersion,
-};
+use rustls::{ClientConfig, ClientConnection, RootCertStore, SupportedProtocolVersion};
 use ureq::unversioned::transport::time::{Duration as UDuration, Instant as UInstant};
 use ureq::unversioned::transport::{
     Buffers, ConnectionDetails, Connector, Either, LazyBuffers, NextTimeout, Transport,
 };
 use ureq::{Error, Timeout};
 
-use super::socket::{Received, SendSome, Sent, elapsed, is_interim, not_an_end};
+use crate::read::{self, ReadError};
+
+use super::socket::{SendSome, Sent, elapsed, is_interim, not_an_end};
 
 /// The oldest TLS version the client offers (`pg_argus.otlp_tls_min_version`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -104,9 +50,7 @@ pub struct TlsSettings {
     pub min_version: TlsVersion,
 }
 
-/// A TLS setting that cannot be used.
-///
-/// None of the messages carries key material; paths are named.
+/// A TLS setting that cannot be used. No message carries key material.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum TlsError {
@@ -196,12 +140,14 @@ pub enum RootErrorKind {
     Os,
     /// A PEM file was malformed.
     Pem,
+    /// A file named by `SSL_CERT_FILE` is not a regular file.
+    NotRegular,
+    /// A file is larger than [`crate::read::MAX_FILE_SIZE`].
+    TooLarge,
 }
 
-/// A ureq [`Connector`] that wraps an `https` connection in TLS.
-///
-/// It holds the rustls configuration, built once; a connection costs no file
-/// read. The type is [`Send`] and [`Sync`].
+/// A ureq [`Connector`] that wraps an `https` connection in TLS, with the
+/// rustls configuration built once, so a connection reads no file.
 pub struct TlsConnector {
     config: Arc<ClientConfig>,
     server_name: Option<ServerName<'static>>,
@@ -223,15 +169,8 @@ impl fmt::Debug for TlsConnector {
 }
 
 impl TlsConnector {
-    /// Builds the connector: reads the roots, the client certificate and its
-    /// key, and checks the key against the certificate.
-    ///
-    /// # Errors
-    ///
-    /// A [`TlsError`] for a server name that is not valid, a file that is
-    /// missing, unreadable or without a certificate or key, a certificate
-    /// that is not valid, a client certificate without its key or the other
-    /// way round, a key that does not match, and no root at all.
+    /// Builds the connector, and checks the key against the certificate so that
+    /// no handshake fails on it later.
     pub fn new(settings: &TlsSettings) -> Result<Self, TlsError> {
         let server_name = match &settings.server_name {
             Some(n) => {
@@ -246,20 +185,10 @@ impl TlsConnector {
         };
 
         let mut roots = RootCertStore::empty();
-        // Errors on single certificates or directories are not fatal: the
-        // rest of the store is as good as it was, and a store with nothing
-        // is caught below.
-        let system = rustls_native_certs::load_native_certs();
-        let root_errors = system
-            .errors
-            .iter()
-            .map(|e| match &e.kind {
-                rustls_native_certs::ErrorKind::Io { inner, .. } => RootErrorKind::Io(inner.kind()),
-                rustls_native_certs::ErrorKind::Os(_) => RootErrorKind::Os,
-                _ => RootErrorKind::Pem,
-            })
-            .collect();
-        let (_, roots_ignored) = roots.add_parsable_certificates(system.certs);
+        // A single certificate or directory that fails is not fatal; a store with
+        // nothing is caught below.
+        let (system, root_errors) = system_roots();
+        let (_, roots_ignored) = roots.add_parsable_certificates(system);
         if let Some(path) = &settings.ca_file {
             add_ca_file(&mut roots, path)?;
         }
@@ -295,9 +224,8 @@ impl TlsConnector {
         })
     }
 
-    /// What failed while the system roots were read, one entry for each
-    /// error: the connector works with the roots that did load, so this is
-    /// for a warning. It holds kinds and no paths.
+    /// What failed while the system roots were read, for a warning; kinds and
+    /// no paths.
     #[must_use]
     pub fn root_errors(&self) -> &[RootErrorKind] {
         &self.root_errors
@@ -327,6 +255,109 @@ fn pem_reason(e: &pem::Error) -> String {
     }
 }
 
+fn root_error(e: &ReadError) -> RootErrorKind {
+    match e {
+        ReadError::Io(e) => RootErrorKind::Io(e.kind()),
+        ReadError::TooLarge => RootErrorKind::TooLarge,
+        _ => RootErrorKind::NotRegular,
+    }
+}
+
+/// The certificates of a PEM file; a malformed section ends the file.
+fn add_pem(
+    content: &[u8],
+    certs: &mut Vec<CertificateDer<'static>>,
+    errors: &mut Vec<RootErrorKind>,
+) {
+    for cert in CertificateDer::pem_slice_iter(content) {
+        match cert {
+            Ok(c) => certs.push(c),
+            Err(_) => {
+                errors.push(RootErrorKind::Pem);
+                break;
+            }
+        }
+    }
+}
+
+/// The system roots: those of `SSL_CERT_FILE` and `SSL_CERT_DIR`, read here
+/// with the rules of `rustls-native-certs` 0.8.5 for directory entries,
+/// because it opens files without `O_NONBLOCK` and without a size limit
+/// (design section 9.4); those of `rustls-native-certs` when neither is set.
+fn system_roots() -> (Vec<CertificateDer<'static>>, Vec<RootErrorKind>) {
+    let file = env::var_os("SSL_CERT_FILE").map(PathBuf::from);
+    let dirs: Vec<PathBuf> = env::var_os("SSL_CERT_DIR")
+        .map(|d| {
+            env::split_paths(&d)
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if file.is_none() && dirs.is_empty() {
+        let system = rustls_native_certs::load_native_certs();
+        let errors = system
+            .errors
+            .iter()
+            .map(|e| match &e.kind {
+                rustls_native_certs::ErrorKind::Io { inner, .. } => RootErrorKind::Io(inner.kind()),
+                rustls_native_certs::ErrorKind::Os(_) => RootErrorKind::Os,
+                _ => RootErrorKind::Pem,
+            })
+            .collect();
+        return (system.certs, errors);
+    }
+    let mut certs = Vec::new();
+    let mut errors = Vec::new();
+    // Hash links and named links reach one file: read it once.
+    let mut seen = HashSet::new();
+    if let Some(path) = &file {
+        match read::open_file(path).and_then(|mut f| {
+            seen.insert((f.status().dev, f.status().ino));
+            f.read()
+        }) {
+            Ok(content) => add_pem(&content, &mut certs, &mut errors),
+            Err(e) => errors.push(root_error(&e)),
+        }
+    }
+    for dir in &dirs {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                errors.push(RootErrorKind::Io(e.kind()));
+                continue;
+            }
+        };
+        for entry in entries {
+            let path = match entry {
+                Ok(entry) => entry.path(),
+                Err(e) => {
+                    errors.push(RootErrorKind::Io(e.kind()));
+                    continue;
+                }
+            };
+            // Links followed; a dangling link or a non-file is never opened.
+            let meta = match fs::metadata(&path) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    errors.push(RootErrorKind::Io(e.kind()));
+                    continue;
+                }
+            };
+            if !meta.is_file() || !seen.insert((meta.dev(), meta.ino())) {
+                continue;
+            }
+            match read::read_file(&path) {
+                Ok(content) => add_pem(&content, &mut certs, &mut errors),
+                Err(e) => errors.push(root_error(&e)),
+            }
+        }
+    }
+    certs.sort_unstable_by(|a, b| a.as_ref().cmp(b.as_ref()));
+    certs.dedup();
+    (certs, errors)
+}
+
 fn read_identity(
     cert: &Path,
     key: &Path,
@@ -335,19 +366,24 @@ fn read_identity(
         path: cert.to_path_buf(),
         reason,
     };
-    let chain = CertificateDer::pem_file_iter(cert)
-        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+    let content = read::read_file(cert).map_err(|e| cert_err(e.to_string()))?;
+    let chain = CertificateDer::pem_slice_iter(&content)
+        .collect::<Result<Vec<_>, _>>()
         .map_err(|e| cert_err(pem_reason(&e)))?;
     if chain.is_empty() {
         return Err(cert_err("no certificate found".to_owned()));
     }
     // The first key of the file, whatever its form.
-    let key = PrivateKeyDer::from_pem_file(key).map_err(|e| TlsError::ClientKey {
+    let key_err = |reason: String| TlsError::ClientKey {
         path: key.to_path_buf(),
-        reason: match e {
+        reason,
+    };
+    let content = read::read_file(key).map_err(|e| key_err(e.to_string()))?;
+    let key = PrivateKeyDer::from_pem_slice(&content).map_err(|e| {
+        key_err(match e {
             pem::Error::NoItemsFound => "no private key found".to_owned(),
             other => pem_reason(&other),
-        },
+        })
     })?;
     Ok((chain, key))
 }
@@ -357,8 +393,9 @@ fn add_ca_file(roots: &mut RootCertStore, path: &Path) -> Result<(), TlsError> {
         path: path.to_path_buf(),
         reason,
     };
-    let certs = CertificateDer::pem_file_iter(path)
-        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+    let content = read::read_file(path).map_err(|e| err(e.to_string()))?;
+    let certs = CertificateDer::pem_slice_iter(&content)
+        .collect::<Result<Vec<_>, _>>()
         .map_err(|e| err(pem_reason(&e)))?;
     if certs.is_empty() {
         return Err(err("no certificate found".to_owned()));
@@ -371,13 +408,8 @@ fn add_ca_file(roots: &mut RootCertStore, path: &Path) -> Result<(), TlsError> {
     Ok(())
 }
 
-/// The TLS failure behind `error`: a [`rustls::Error`] (refused certificate
-/// or name, alert, protocol error), or the [`TlsError::ServerName`] of a URL
-/// host that is not a name, which the connector finds when it connects.
-/// `downcast_ref` tells them apart.
-///
-/// It looks in the forms of this module: [`Error::Other`] and an
-/// [`Error::Io`] that wraps a [`rustls::Error`].
+/// The TLS failure behind `error`: a [`rustls::Error`] or a
+/// [`TlsError::ServerName`]; `downcast_ref` tells them apart.
 #[must_use]
 pub fn tls_error(error: &Error) -> Option<&(dyn std::error::Error + 'static)> {
     match error {
@@ -411,9 +443,8 @@ fn from_io(e: io::Error) -> Error {
         // `get_ref` just said there is an inner error.
         return Error::Io(io::Error::other("TLS error"));
     }
-    // Unwraps a ureq error that the transport below put in an io::Error. An
-    // end that rustls reports (a stream cut without `close_notify`) is not
-    // given the kind that ureq reads as the end of a body.
+    // An end that rustls reports is not given the kind that ureq reads as the
+    // end of a body.
     match Error::from(e) {
         Error::Io(e) => Error::Io(not_an_end(e)),
         other => other,
@@ -494,7 +525,6 @@ enum Stop {
     Broken,
 }
 
-/// The length of the header of a TLS record.
 const RECORD_HEADER: u8 = 5;
 
 /// Follows the TLS records in what rustls is given: rustls does not say
@@ -551,7 +581,6 @@ struct Stream<In: SendSome> {
     established: bool,
     /// Why the last write stopped, when it did.
     stop: Option<Stop>,
-    /// The records that were read.
     records: Records,
 }
 
@@ -579,7 +608,6 @@ impl<In: SendSome> Stream<In> {
         self.set_at = (self.now)();
     }
 
-    /// The timeout less the time since it was set.
     fn left(&self) -> NextTimeout {
         let mut t = self.timeout;
         if let UDuration::Exact(after) = t.after {
@@ -626,14 +654,7 @@ impl<In: SendSome> Write for Stream<In> {
     }
 }
 
-/// The most that a look at an idle connection reads of session tickets and
-/// key updates: 16 KiB, where a ticket is mostly below 1 KiB. A connection on
-/// which more has arrived is not reused.
-const IDLE_INPUT: usize = 16 * 1024;
-
 /// A transport in TLS, over the transport of the connector before.
-///
-/// After an error it is closed for good.
 pub struct TlsTransport<In: SendSome> {
     buffers: LazyBuffers,
     conn: ClientConnection,
@@ -667,9 +688,7 @@ impl<In: SendSome> TlsTransport<In> {
                 "more output than the buffer holds",
             )));
         };
-        // rustls holds a limited amount of plaintext (64 KiB by default), so
-        // the data goes in parts, and each part is sent before the next. Not
-        // through `rustls::Stream::write`, which ignores an error of the
+        // Not through `rustls::Stream::write`, which ignores an error of the
         // transport: a timeout or a shutdown must reach the caller.
         let mut rest = data;
         while !rest.is_empty() {
@@ -706,56 +725,16 @@ impl<In: SendSome> TlsTransport<In> {
         Ok(())
     }
 
-    /// Whether rustls holds nothing from the peer, not even the start of a
-    /// record: it processes what it has already read and looks for plaintext,
-    /// an end or an error. It reads nothing from the socket.
+    /// Reads nothing from the socket.
     fn nothing_pending(&mut self) -> bool {
         if self.conn.process_new_packets().is_err() {
             return false;
         }
-        // A byte of plaintext, the end (`Ok(0)`) and an end without
-        // `close_notify` all mean that the connection is not idle; only
-        // `WouldBlock` does.
+        // Only `WouldBlock` means the connection is idle.
         matches!(
             self.conn.reader().read(&mut [0_u8; 1]),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock
         ) && self.sock.records.whole()
-    }
-
-    /// Reads and processes what has arrived on an idle connection, without a
-    /// wait, and tells whether all of it was whole records of session tickets
-    /// and key updates. The answer to a key update goes with the next send:
-    /// rustls keeps it until then.
-    fn settle(&mut self) -> bool {
-        let mut left = IDLE_INPUT;
-        loop {
-            let waiting = self.sock.inner.buffers().input();
-            if waiting.is_empty() {
-                if left == 0 {
-                    return false;
-                }
-                match self.sock.inner.receive_now(left) {
-                    Ok(Received::Some) => continue,
-                    Ok(Received::Nothing) => return self.nothing_pending(),
-                    Err(_) => return false,
-                }
-            }
-            if waiting.len() > left {
-                return false;
-            }
-            // From the buffer, not through the `Read` of the stream, which
-            // can wait.
-            let n = match self.conn.read_tls(&mut &*waiting) {
-                Ok(n) if n > 0 => n,
-                _ => return false,
-            };
-            self.sock.records.feed(waiting.get(..n).unwrap_or_default());
-            self.sock.inner.buffers().input_consume(n);
-            left = left.saturating_sub(n);
-            if self.conn.process_new_packets().is_err() {
-                return false;
-            }
-        }
     }
 
     fn receive(&mut self) -> Result<bool, Error> {
@@ -805,11 +784,8 @@ fn other(e: rustls::Error) -> Error {
     Error::Other(Box::new(e))
 }
 
-/// What [`look`] found.
 enum Found {
-    /// Nothing that ends a send.
     Nothing,
-    /// An interim answer.
     Interim,
     /// An answer, the end of the peer's side, or a failure such as an alert.
     End(Option<rustls::Error>),
@@ -860,37 +836,15 @@ impl<In: SendSome> Transport for TlsTransport<In> {
         r
     }
 
-    /// Open when no request was cut short on it and nothing waits on an idle
-    /// connection, at any layer: the socket has no byte and is not closed, the
-    /// transport below holds no input, and rustls has no plaintext, no alert,
-    /// no `close_notify` (a peer may send it and keep the socket open) and no
-    /// part of a record. Anything there is not the answer to the next request,
-    /// so the connection is not reused.
-    ///
-    /// A TLS 1.3 server may send session tickets and key updates at any time.
-    /// They are read here, without a wait and at most 16 KiB a call, and do
-    /// not end the connection, with one exception: a record of which only a
-    /// part has arrived does, when the connection goes back to the pool as
-    /// when it is taken from it. What the rest will be cannot be known before
-    /// it can be decrypted, so it could be an answer that nobody asked for,
-    /// and the next request makes a handshake instead. A ticket in several
-    /// records of which some have arrived whole does not show, so the
-    /// connection stays open. That is safe: rustls takes no data before the
-    /// rest of the ticket, and fails the read otherwise.
-    ///
-    /// Before TLS 1.3 nothing is due on an idle connection, so any byte ends
-    /// it, also one of a `HelloRequest` or of a warning.
+    /// Anything waiting at any layer is not the answer to the next request, so
+    /// the connection is not reused.
     fn is_open(&mut self) -> bool {
         if self.closed || self.stopped {
             return false;
         }
-        let open = if self.conn.protocol_version() == Some(ProtocolVersion::TLSv1_3) {
-            self.settle()
-        } else {
-            self.sock.inner.buffers().input().is_empty()
-                && self.sock.inner.is_open()
-                && self.nothing_pending()
-        };
+        let open = self.sock.inner.buffers().input().is_empty()
+            && self.sock.inner.is_open()
+            && self.nothing_pending();
         if !open {
             self.closed = true;
         }

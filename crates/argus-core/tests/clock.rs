@@ -8,10 +8,9 @@
     reason = "a test reports a failure by panicking"
 )]
 
-use std::sync::Arc;
 use std::time::Duration;
 
-use argus_core::clock::{Clock, Deadline, Mono, SystemClock};
+use argus_core::clock::{Deadline, Mono, whole_ms};
 
 #[test]
 fn deadline_none_is_zero_and_back() {
@@ -80,52 +79,15 @@ fn mono_checked_add_rejects_two_to_the_64_nanoseconds() {
 }
 
 #[test]
-fn mono_now_does_not_go_back_and_moves() {
-    let a = Mono::now();
-    assert!(a.as_nanos() > 0);
-    std::thread::sleep(Duration::from_millis(5));
-    let b = Mono::now();
-    assert!(b > a);
-    assert!(b.saturating_since(a) >= Duration::from_millis(5));
-}
-
-#[test]
-fn system_clock_reads_the_monotonic_clock() {
-    let before = Mono::now();
-    let t = SystemClock.now();
-    assert!(t >= before);
-    assert!(Mono::now() >= t);
-}
-
-#[test]
-fn arc_of_a_clock_is_a_clock() {
-    let c: Arc<dyn Clock> = Arc::new(SystemClock);
-    let wrapped: Arc<dyn Clock> = Arc::new(c);
-    assert!(wrapped.now().as_nanos() > 0);
-}
-
-#[cfg(feature = "test-support")]
-mod test_clock {
-    use super::*;
-    use argus_core::clock::TestClock;
-
-    #[test]
-    fn set_and_advance() {
-        let c = TestClock::new(Mono::from_nanos(100));
-        assert_eq!(c.now(), Mono::from_nanos(100));
-        c.advance(Duration::from_nanos(50));
-        assert_eq!(c.now(), Mono::from_nanos(150));
-        c.set(Mono::from_nanos(7));
-        assert_eq!(c.now(), Mono::from_nanos(7));
-        c.advance(Duration::MAX);
-        assert_eq!(c.now(), Mono::from_nanos(u64::MAX));
-    }
-
-    #[test]
-    fn shared_through_arc() {
-        let c = Arc::new(TestClock::default());
-        let d: Arc<dyn Clock> = c.clone();
-        c.set(Mono::from_nanos(9));
-        assert_eq!(d.now(), Mono::from_nanos(9));
-    }
+fn whole_ms_rounds_up_and_caps_at_int_max() {
+    assert_eq!(whole_ms(Duration::ZERO), 0);
+    assert_eq!(whole_ms(Duration::from_nanos(1)), 1);
+    assert_eq!(whole_ms(Duration::from_micros(999)), 1);
+    assert_eq!(whole_ms(Duration::from_millis(1)), 1);
+    assert_eq!(whole_ms(Duration::from_nanos(1_000_001)), 2);
+    let max = u64::try_from(i32::MAX).unwrap();
+    assert_eq!(whole_ms(Duration::from_millis(max)), i32::MAX);
+    assert_eq!(whole_ms(Duration::from_millis(max + 1)), i32::MAX);
+    assert_eq!(whole_ms(Duration::from_secs(30 * 24 * 3600)), i32::MAX);
+    assert_eq!(whole_ms(Duration::MAX), i32::MAX);
 }

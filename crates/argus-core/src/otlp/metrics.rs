@@ -1,24 +1,16 @@
-//! Metric requests (design sections 6.3, 6.4, 9.2, 9.3 and 9.5).
-//!
-//! # Memory
-//!
-//! A request is built in two passes over the series that it takes. The first
-//! one only measures: it picks the points that fit and adds up the size of
-//! each metric. The second allocates the body once, at its final size, and
-//! writes every point into the place of its metric. Besides the body, a call
-//! holds one record per metric of the request and one data point at a time.
-//! Between its requests an export keeps its winners, see [`Cursor`].
+//! Metric requests (design sections 6.3, 6.4, 9.2, 9.3 and 9.5). Two passes:
+//! the first measures, so that the second allocates the body once.
 
 use std::collections::HashMap;
 use std::mem;
 
-use opentelemetry_proto::tonic::common::v1::{AnyValue, InstrumentationScope, KeyValue, any_value};
+use opentelemetry_proto::tonic::common::v1::{InstrumentationScope, KeyValue};
 use opentelemetry_proto::tonic::metrics::v1::{
     HistogramDataPoint, NumberDataPoint, number_data_point,
 };
 use prost::Message;
 
-use super::resource::Resource;
+use super::resource::{Resource, string_attribute};
 use super::winners::Winners;
 use crate::definition::Kind;
 use crate::snapshot::{Exported, Labels, Position, SampleRef, Snapshot};
@@ -65,48 +57,13 @@ pub struct EncodedRequest {
     pub body: Vec<u8>,
     /// The points in the body.
     pub points: usize,
-    /// The points that this call left out for good: those whose request
-    /// alone would be above [`Encoder::max_bytes`] (design section 9.2), and
-    /// series whose kind does not fit their value, which the snapshot never
-    /// gives. They are passed over, not part of a later request.
-    ///
-    /// A call that finds nothing but such points at the end of an export
-    /// gives a request with `points` 0 and an empty body, which is not to be
-    /// sent.
+    /// The points this call left out for good. A call with nothing but these
+    /// gives `points` 0 and an empty body, which is not to be sent.
     pub dropped: usize,
 }
 
-/// Where an export of the snapshot is (design section 9.3).
-///
-/// An export visits every exported series of the snapshot once. It starts
-/// after a position (the end of the previous export, when that was partial),
-/// goes to the end of the order of the snapshot, then wraps to its beginning
-/// and stops at the position it started after, which it includes.
-///
-/// The cursor holds no reference to the snapshot, and the snapshot may
-/// change between two requests. What comes next is decided by the identity of
-/// the last series that was taken, see [`Position`]. A series that is
-/// exported from the beginning to the end of the export is sent once,
-/// whatever happens to the others. One that is removed is not sent, and one
-/// that is added is sent when the export has not passed its place. No place
-/// of the order comes twice, so the export ends.
-///
-/// Of several entries that have a series of the same name and attributes, or
-/// a name with several instrument kinds, the first wins (design section 6.3).
-/// The winners are those of the snapshot at the first request of the export,
-/// until the export ends, so no name and attributes come twice and no name
-/// has two kinds. A winner that stops being exported before it is sent is not
-/// replaced: its name and attributes are missing from this export, and the
-/// next one has the new winner. A series that is added and wins only over
-/// what is gone by then waits for the next export too.
-///
-/// For that, an export of more than one request keeps 12 bytes per series and
-/// per metric name. For each series that was added and sent it keeps 20 to 39
-/// bytes, and as much again for a metric name that was added with it (a table
-/// entry of 16 bytes and one control byte, in a table that is at most 7/8 full
-/// and doubles). There are at most [`Snapshot::query_series_limit`] of these
-/// entries, names included, and those of one request. A series above that
-/// waits for the next export.
+/// Where an export of the snapshot is (design section 9.3). It holds no
+/// reference to the snapshot, which may change between two requests.
 #[derive(Debug, Clone)]
 pub struct Cursor {
     place: Place,
@@ -137,9 +94,8 @@ impl Cursor {
         }
     }
 
-    /// Where the last request ended: the last series that it took or dropped.
-    /// Before the first request it is the position the export started after.
-    /// Store it to start the next export after it when this one was cut short.
+    /// Where the last request ended; store it to start the next export after it
+    /// when this one was cut short.
     #[must_use]
     pub fn position(&self) -> Option<Position> {
         let Place { start, last } = &self.place;
@@ -152,8 +108,7 @@ impl Cursor {
         self.done
     }
 
-    /// The points that the export still has to send, which are unsent when it
-    /// stops here (design sections 9.3 and 10.1). Nothing is encoded, so
+    /// The points that the export still has to send. Nothing is encoded, so
     /// points that [`EncodedRequest::dropped`] would count are among them.
     #[must_use]
     pub fn remaining_points(&self, snapshot: &Snapshot) -> usize {
@@ -206,7 +161,6 @@ impl Place {
         })
     }
 
-    /// The series that the export still has to visit.
     fn every<'a>(
         &self,
         snapshot: &'a Snapshot,
@@ -235,7 +189,6 @@ impl Place {
         }
     }
 
-    /// The series up to `start`, from the beginning.
     fn before(snapshot: &Snapshot, start: Position) -> impl Iterator<Item = (Exported<'_>, bool)> {
         snapshot
             .every(None)
@@ -243,7 +196,6 @@ impl Place {
     }
 }
 
-/// How a series is sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Instrument {
     Sum,
@@ -261,7 +213,6 @@ impl Instrument {
         }
     }
 
-    /// The tag of the data field of `Metric`.
     const fn tag(self) -> u8 {
         match self {
             Self::Sum => SUM,
@@ -286,7 +237,6 @@ impl Instrument {
     }
 }
 
-/// A data point of either shape.
 enum Point {
     Number(NumberDataPoint),
     Histogram(HistogramDataPoint),
@@ -312,17 +262,10 @@ impl Point {
 fn attributes(labels: Labels<'_>) -> Vec<KeyValue> {
     labels
         .iter()
-        .map(|(name, value)| KeyValue {
-            key: name.to_owned(),
-            value: Some(AnyValue {
-                value: Some(any_value::Value::StringValue(value.to_owned())),
-            }),
-            key_strindex: 0,
-        })
+        .map(|(name, value)| string_attribute(name, value))
         .collect()
 }
 
-/// A series, ready to be written.
 struct Prepared<'a> {
     instrument: Instrument,
     name: &'a str,
@@ -380,7 +323,6 @@ impl<'a> Prepared<'a> {
     }
 }
 
-/// The metric of a request.
 struct Group<'a> {
     name: &'a str,
     description: &'a str,
@@ -422,7 +364,6 @@ impl Fixed {
         }
     }
 
-    /// The size of a request whose metrics take `metrics` bytes.
     fn total(&self, metrics: usize) -> usize {
         let scope = field_len(self.scope.len()).saturating_add(metrics);
         field_len(self.resource.saturating_add(field_len(scope)))
@@ -448,7 +389,6 @@ impl<'a> Plan<'a> {
         }
     }
 
-    /// The size of the request with one more point of `p`.
     fn total_with(&self, fixed: &Fixed, p: &Prepared<'a>) -> usize {
         let metrics = match self
             .index
@@ -500,19 +440,8 @@ impl<'a> Plan<'a> {
 }
 
 impl Encoder {
-    /// The next request of the export that `cursor` follows, at most
-    /// `max_points` points and `max_bytes` bytes long; `None` when the export
-    /// is complete. Every point carries `export_unix_nanos` as its time.
-    ///
-    /// Points go in the order of the snapshot. A metric (a name and an
-    /// instrument) is one `Metric` of the request, in order of first
-    /// appearance, with all its points of the request. A series that does not
-    /// fit in the request ends it and is the first of the next. Of a series
-    /// whose request alone would be too large, see
-    /// [`EncodedRequest::dropped`].
-    ///
-    /// The snapshot is borrowed for the call only. The cursor moves past the
-    /// series that were taken.
+    /// The next request of the export that `cursor` follows; `None` when the
+    /// export is complete.
     pub fn next_request(
         &self,
         snapshot: &Snapshot,
@@ -699,36 +628,19 @@ impl<'a> Out<'a> {
         head
     }
 
-    /// A tag and the length of what follows.
     fn tagged(&mut self, tag: u8, len: usize) {
         self.put(&[tag]);
-        let (bytes, n) = varint(len);
-        self.put(bytes.get(..n).unwrap_or_default());
+        let mut dst = self.take(prost::length_delimiter_len(len));
+        self.failed |= prost::encode_length_delimiter(len, &mut dst).is_err();
     }
-}
-
-/// A varint of up to 10 bytes, and its length.
-fn varint(n: usize) -> ([u8; 10], usize) {
-    let mut n = u64::try_from(n).unwrap_or(u64::MAX);
-    let mut bytes = [0_u8; 10];
-    let mut len = 0_usize;
-    for slot in &mut bytes {
-        let low = u8::try_from(n & 0x7f).unwrap_or(0);
-        n >>= 7;
-        len = len.saturating_add(1);
-        if n == 0 {
-            *slot = low;
-            break;
-        }
-        *slot = low | 0x80;
-    }
-    (bytes, len)
 }
 
 /// The size of a field with `len` bytes of content, tag and length included.
 /// The tags of this module take one byte.
 fn field_len(len: usize) -> usize {
-    1_usize.saturating_add(varint(len).1).saturating_add(len)
+    1_usize
+        .saturating_add(prost::length_delimiter_len(len))
+        .saturating_add(len)
 }
 
 /// The size of a string field, 0 for an empty string.

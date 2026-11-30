@@ -1,6 +1,0 @@
-a:
-  metrics:
-  - c:
-      metric_mapping:
-        ? "off"
-        : 1

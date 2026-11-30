@@ -1,0 +1,53 @@
+[package]
+name = "pg_argus"
+# Not released: release-please manages argus-core only, so this version stays
+# as written. The control file takes it as the extension version.
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "PostgreSQL metrics and logs export over OTLP"
+
+[lib]
+# The tests load the cdylib. Cargo builds it for them only as a dependency of
+# theirs, which takes a library that can be linked, the rlib.
+crate-type = ["cdylib", "rlib"]
+# A unit-test executable would not link: the symbols of PostgreSQL exist only
+# in a server. Code that needs no PostgreSQL is tested in argus-core.
+# `cargo test` with a name filter still builds that executable unless it names
+# the test targets: `cargo test -p pg_argus --test '*' FILTER` or
+# `--test <suite> FILTER`.
+test = false
+doctest = false
+
+# No default: one of pg18 and pg19 is always named.
+[features]
+pg18 = ["pgrx/pg18"]
+pg19 = ["pgrx/pg19"]
+# Worker functions and fault injection of the server tests. A package never
+# enables it.
+test-hooks = ["dep:opentelemetry-proto", "dep:prost"]
+
+[dependencies]
+# The hand-off slot, the monotonic clock and the collector deadlines.
+argus-core = { path = "../argus-core" }
+# close_range, which rustix 1.1.6 does not have, and fcntl on descriptors
+# known by number.
+libc = "=0.2.191"
+pgrx = { version = "=0.20.1", default-features = false, features = ["cshim"] }
+# The test hooks encode a gauge request: argus-core's versions and features.
+opentelemetry-proto = { version = "=0.33.1", default-features = false, features = ["gen-tonic-messages", "metrics"], optional = true }
+prost = { version = "=0.14.6", default-features = false, features = ["std"], optional = true }
+
+[dev-dependencies]
+# The end-to-end test reads the CNPG fixtures: JSON, the queries in base64.
+base64 = { version = "=0.23.1", default-features = false, features = ["alloc"] }
+serde_json = "=1.0.154"
+# The receiver of the tests decodes requests, gzip or not.
+flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
+opentelemetry-proto = { version = "=0.33.1", default-features = false, features = ["gen-tonic-messages", "metrics"] }
+prost = { version = "=0.14.6", default-features = false, features = ["std"] }
+
+[lints]
+workspace = true

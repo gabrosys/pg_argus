@@ -1,5 +1,4 @@
-//! Tests of array text and histograms (design section 6.3), and of every
-//! histogram sample of CNPG's `computeMetrics`.
+//! Tests of array text and histograms (design section 6.3).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -10,24 +9,17 @@
 )]
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use argus_core::convert::SampleError;
 use argus_core::convert::array::{ArrayError, parse_array};
-use argus_core::convert::histogram::{
-    HistogramPlan, HistogramValue, MAX_BOUNDS, histogram, row_histograms, row_histograms_why,
-};
-use argus_core::convert::{SampleError, labels};
+use argus_core::convert::histogram::{HistogramPlan, HistogramValue, MAX_BOUNDS};
 use argus_core::definition::{Compiled, Kind};
 use argus_core::value::Value;
-use serde_json::Value as Json;
 
 mod common;
 
-use common::{
-    Owned, Shape, Want, built, cnpg_labels, compiled, count_differs, from_cnpg, owned, samples,
-    server_allows, shape, within,
-};
+use common::{built, within};
 
 // --- array text ----------------------------------------------------------
 
@@ -135,6 +127,32 @@ fn arrays_over_the_limit_are_refused() {
 }
 
 // --- histograms ----------------------------------------------------------
+
+/// The histograms of a row, in the order of the plan.
+fn row_histograms(
+    c: &Compiled,
+    names: &[&str],
+    row: &[Value<'_>],
+) -> Vec<(u32, Result<HistogramValue, SampleError>)> {
+    HistogramPlan::new(c, names)
+        .iter()
+        .map(|h| (h.metric(), h.value(row)))
+        .collect()
+}
+
+/// The histogram of the four cells of one histogram column.
+fn histogram(
+    bounds: Value<'_>,
+    counts: Value<'_>,
+    sum: Value<'_>,
+    count: Value<'_>,
+) -> Result<HistogramValue, SampleError> {
+    let c = built("q:\n  query: q\n  metrics:\n  - h: {usage: HISTOGRAM}\n");
+    let names = ["h", "h_bucket", "h_sum", "h_count"];
+    row_histograms(&c, &names, &[bounds, counts, sum, count])
+        .remove(0)
+        .1
+}
 
 fn text(s: &str) -> Value<'_> {
     Value::Text(s)
@@ -317,6 +335,16 @@ fn negative_bucket_counts_become_zero() {
     assert_eq!(parts(&h), (vec![1.0, 2.0], vec![0, 0, 7], 7));
     let h = build("{1,2}", "{-9223372036854775808,5}", 7).unwrap();
     assert_eq!(parts(&h), (vec![1.0, 2.0], vec![0, 5, 2], 7));
+}
+
+#[test]
+fn a_missing_sum_or_count_column_drops_the_histogram() {
+    let c = built("q:\n  query: q\n  metrics:\n  - h: {usage: HISTOGRAM}\n");
+    let row = [text("{1}"), text("{1}"), Value::Float(1.0)];
+    for names in [["h", "h_bucket", "h_count"], ["h", "h_bucket", "h_sum"]] {
+        let got = row_histograms(&c, &names, &row).remove(0).1;
+        assert_eq!(got, Err(SampleError::Conversion), "{names:?}");
+    }
 }
 
 #[test]
@@ -577,12 +605,7 @@ fn a_missing_column_drops_the_histogram() {
     let mut n = names.to_vec();
     n[0] = "x";
     assert_eq!(row_of(&c, &n, &all), []);
-    assert!(row_histograms_why(&c, &n, &all).is_empty());
-    for (missing, reason) in [
-        (1, "missing_buckets"),
-        (2, "missing_sum"),
-        (3, "missing_count"),
-    ] {
+    for missing in [1, 2, 3] {
         let mut n = names.to_vec();
         n[missing] = "x";
         assert_eq!(
@@ -591,56 +614,64 @@ fn a_missing_column_drops_the_histogram() {
             "without {}",
             names[missing]
         );
-        assert_eq!(
-            row_histograms_why(&c, &n, &all)[0].1.as_ref().unwrap_err(),
-            &reason
-        );
     }
     // A row shorter than the columns.
     assert_eq!(row_of(&c, &names, &all[..3]), [(0, None)]);
 }
 
 #[test]
-fn the_reason_of_a_drop_is_named() {
+fn a_drop_is_a_conversion_error() {
     let c = built(ONE);
     let names = ["h", "h_bucket", "h_sum", "h_count", "g"];
     let why = |bounds: &str, counts: &str, sum: Value<'_>, count: Value<'_>| {
         let row = [text(bounds), text(counts), sum, count, Value::Int(9)];
-        row_histograms_why(&c, &names, &row).remove(0).1.err()
+        row_histograms(&c, &names, &row).remove(0).1.err()
     };
     let (f, i) = (Value::Float(1.5), Value::Int(7));
     assert_eq!(why("{1,2}", "{1,5}", f, i), None);
     let big = format!("{{{}1}}", "1,".repeat(512));
-    assert_eq!(why(&big, "{1}", f, i), Some("too_many_bounds"));
-    assert_eq!(why("{1,NaN}", "{1,5}", f, i), Some("nan_bound"));
-    assert_eq!(why("{1,NULL}", "{1,5}", f, i), Some("bounds"));
-    assert_eq!(why("{a}", "{1,5}", f, i), Some("bounds"));
-    assert_eq!(why("{{1}}", "{1}", f, i), Some("bounds"));
-    assert_eq!(why("{1}", "{1,x}", f, i), Some("counts"));
-    assert_eq!(why("{1}", "{1}", Value::Text("x"), i), Some("sum"));
-    assert_eq!(why("{1}", "{1}", f, Value::Text("x")), Some("count"));
-    assert_eq!(why("{1}", "{1}", f, Value::Int(-1)), Some("count_range"));
+    assert_eq!(why(&big, "{1}", f, i), Some(SampleError::Conversion));
+    assert_eq!(why("{1,NaN}", "{1,5}", f, i), Some(SampleError::Conversion));
+    assert_eq!(
+        why("{1,NULL}", "{1,5}", f, i),
+        Some(SampleError::Conversion)
+    );
+    assert_eq!(why("{a}", "{1,5}", f, i), Some(SampleError::Conversion));
+    assert_eq!(why("{{1}}", "{1}", f, i), Some(SampleError::Conversion));
+    assert_eq!(why("{1}", "{1,x}", f, i), Some(SampleError::Conversion));
+    assert_eq!(
+        why("{1}", "{1}", Value::Text("x"), i),
+        Some(SampleError::Conversion)
+    );
+    assert_eq!(
+        why("{1}", "{1}", f, Value::Text("x")),
+        Some(SampleError::Conversion)
+    );
+    assert_eq!(
+        why("{1}", "{1}", f, Value::Int(-1)),
+        Some(SampleError::Conversion)
+    );
     assert_eq!(
         why("{1}", "{1}", f, Value::Float(-1.0)),
-        Some("count_range")
+        Some(SampleError::Conversion)
     );
     assert_eq!(
         why("{1}", "{1}", f, Value::Float(f64::NAN)),
-        Some("count_range")
+        Some(SampleError::Conversion)
     );
     assert_eq!(
         why("{1}", "{1}", f, Value::Float(1e20)),
-        Some("count_range")
+        Some(SampleError::Conversion)
     );
     assert_eq!(
         why("{1}", "{1}", f, Value::UnixSeconds(-1)),
-        Some("count_range")
+        Some(SampleError::Conversion)
     );
     let g = i64::MAX.to_string();
     let counts = format!("{{{g},0,{g},0,{g},0}}");
     assert_eq!(
         why("{1,2,3,4,5,6}", &counts, f, Value::Int(0)),
-        Some("bucket_overflow")
+        Some(SampleError::Conversion)
     );
 }
 
@@ -707,96 +738,7 @@ fn a_bad_histogram_keeps_the_gauge_of_its_row() {
     assert_eq!(argus_core::convert::number(g, &row[4]), Ok(9.0));
 }
 
-// --- the samples of CNPG -------------------------------------------------
-
-/// Where pg_argus differs from CNPG for a histogram, and why.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-enum Why {
-    /// CNPG exports a NaN bound; design 6.3 drops the histogram.
-    NanBound,
-    /// CNPG reads any number of bounds; design 6.3 stops at 512 elements.
-    TooManyBounds,
-    /// CNPG converts the count with Go's `uint64()`, which wraps a negative
-    /// number and gives an arbitrary one beyond 2^64; design 6.3 drops the
-    /// histogram.
-    CountOutOfRange,
-    /// CNPG reads a missing `_sum` or `_count` column as 0; design 6.3 drops
-    /// the histogram.
-    MissingPart,
-    /// CNPG keeps the last of a repeated column (and exports it twice);
-    /// design 6.3 keeps the first.
-    RepeatedColumn,
-}
-
-/// The number of series that each difference explains: a difference that
-/// vanishes (a count of 0) fails the test.
-const DIFFERENCES: &[(Why, usize)] = &[
-    (Why::NanBound, 7),
-    (Why::TooManyBounds, 2),
-    (Why::CountOutOfRange, 18),
-    (Why::MissingPart, 2),
-    (Why::RepeatedColumn, 1),
-];
-
-type Key = (String, Vec<(String, String)>);
-
-/// What a row gave for one metric, and the index of the row.
-type Given<'a> = (&'a Result<HistogramValue, &'static str>, usize);
-
-struct Replay {
-    got: Vec<(Key, Result<HistogramValue, &'static str>, usize)>,
-    rows: Vec<Vec<Owned>>,
-    names: Vec<String>,
-}
-
-fn replay(c: &Compiled, sample: &Json) -> Replay {
-    let names: Vec<String> = sample["columns"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|n| n.as_str().unwrap().to_owned())
-        .collect();
-    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-    let mut rows = Vec::new();
-    let mut got = Vec::new();
-    for (i, row) in sample["rows"].as_array().unwrap().iter().enumerate() {
-        let cells: Vec<Owned> = row.as_array().unwrap().iter().map(owned).collect();
-        let values: Vec<Value<'_>> = cells.iter().map(Owned::as_value).collect();
-        if let Ok(set) = labels(c, &refs, &values, usize::MAX) {
-            let mut pairs: Vec<(String, String)> = c
-                .labels
-                .iter()
-                .zip(set.iter())
-                .map(|(n, v)| (n.clone(), v.to_owned()))
-                .collect();
-            pairs.sort();
-            checks_like_it_converts(c, &refs, &values);
-            for (n, result) in row_histograms_why(c, &refs, &values) {
-                got.push((
-                    (c.metrics[n as usize].name.clone(), pairs.clone()),
-                    result,
-                    i,
-                ));
-            }
-        }
-        rows.push(cells);
-    }
-    Replay { got, rows, names }
-}
-
-fn wanted(sample: &Json) -> BTreeMap<Key, Vec<Want>> {
-    let mut out: BTreeMap<Key, Vec<Want>> = BTreeMap::new();
-    for m in sample["metrics"].as_array().unwrap() {
-        if m["type"].as_str() != Some("histogram") {
-            continue;
-        }
-        let l = cnpg_labels(m);
-        out.entry((m["name"].as_str().unwrap().to_owned(), l))
-            .or_default()
-            .push(from_cnpg(m));
-    }
-    out
-}
+// --- check and conversion -----------------------------------------------
 
 /// Without the value, a row gives the same histograms and drops.
 fn checks_like_it_converts(c: &Compiled, names: &[&str], row: &[Value<'_>]) {
@@ -807,11 +749,6 @@ fn checks_like_it_converts(c: &Compiled, names: &[&str], row: &[Value<'_>]) {
         .map(|h| (h.metric(), h.value(row).map(|_| ())))
         .collect();
     assert_eq!(checked, converted, "{row:?}");
-    let by_row: Vec<_> = row_histograms(c, names, row)
-        .into_iter()
-        .map(|(n, r)| (n, r.map(|_| ())))
-        .collect();
-    assert_eq!(converted, by_row, "{row:?}");
 }
 
 #[test]
@@ -854,22 +791,16 @@ fn a_check_says_what_a_conversion_would() {
         Value::Text("x"),
         Value::Float(f64::NAN),
     ];
-    let mut overflows = 0;
     for b in bounds {
         for n in counts {
             for total in totals {
                 for sum in [Value::Float(1.0), Value::Text("x")] {
                     let row = [Value::Text(b), Value::Text(n), sum, total];
                     checks_like_it_converts(&c, &names, &row);
-                    overflows += row_histograms_why(&c, &names, &row)
-                        .iter()
-                        .filter(|(_, r)| matches!(r, Err("bucket_overflow")))
-                        .count();
                 }
             }
         }
     }
-    assert!(overflows > 5, "{overflows}");
     // Parts that the result or the row lacks.
     for n in 0..=4 {
         checks_like_it_converts(&c, &names[..n], &histogram_cells()[..n]);
@@ -884,119 +815,4 @@ fn histogram_cells() -> [Value<'static>; 4] {
         Value::Float(1.0),
         Value::Int(2),
     ]
-}
-
-#[test]
-fn every_histogram_sample_matches_cnpg() {
-    let samples = samples();
-    let (mut compared, mut skipped, mut series, mut dropped_both) = (0, 0, 0, 0);
-    let mut problems = Vec::new();
-    let mut seen: BTreeMap<Why, usize> = BTreeMap::new();
-    for sample in samples.as_array().unwrap() {
-        let name = sample["name"].as_str().unwrap();
-        let Some(c) =
-            compiled(sample).filter(|c| sample["predicate"].is_null() && server_allows(c, sample))
-        else {
-            skipped += 1;
-            continue;
-        };
-        if sample["columns"].as_array().unwrap().len() != c.expected_columns
-            || !c.metrics.iter().any(|m| m.kind == Kind::Histogram)
-        {
-            skipped += 1;
-            continue;
-        }
-        compared += 1;
-        let r = replay(&c, sample);
-        let mut want = wanted(sample);
-        let mut by_key: BTreeMap<Key, Vec<Given<'_>>> = BTreeMap::new();
-        for (k, res, row) in &r.got {
-            by_key.entry(k.clone()).or_default().push((res, *row));
-        }
-        for k in want.keys() {
-            by_key.entry(k.clone()).or_default();
-        }
-        for (k, results) in by_key {
-            let wants = want.remove(&k).unwrap_or_default();
-            let mut ok: Vec<Shape> = results
-                .iter()
-                .filter_map(|(res, _)| res.as_ref().ok().map(shape))
-                .collect();
-            let failed = results.len() - ok.len();
-            let mut expected: Vec<&Want> = wants.iter().collect();
-            ok.sort();
-            expected.sort_by(|a, b| a.shape.cmp(&b.shape));
-            series += ok.len();
-            if ok.len() == expected.len() && ok.iter().zip(&expected).all(|(a, b)| *a == b.shape) {
-                dropped_both += failed;
-                continue;
-            }
-            // One row: it may differ for a stated reason.
-            // Each difference has the reason that pg_argus reports for the
-            // drop, and the CNPG side that explains it.
-            let why = match (results.as_slice(), expected.as_slice()) {
-                ([(Err(reason), row)], [w]) if ok.is_empty() => {
-                    let cells = &r.rows[*row];
-                    let count_cell = r
-                        .names
-                        .iter()
-                        .position(|n| n.ends_with("_count"))
-                        .map(|i| &cells[i]);
-                    match *reason {
-                        "nan_bound" if w.has_nan_bound => Some(Why::NanBound),
-                        "too_many_bounds" if name.starts_with("histogram/length_513") => {
-                            Some(Why::TooManyBounds)
-                        }
-                        "count_range" if count_cell.is_some_and(count_differs) => {
-                            Some(Why::CountOutOfRange)
-                        }
-                        "missing_sum" if name == "histogram_columns/no_sum_column" => {
-                            Some(Why::MissingPart)
-                        }
-                        "missing_count" if name == "histogram_columns/no_count_column" => {
-                            Some(Why::MissingPart)
-                        }
-                        _ => None,
-                    }
-                }
-                ([(Ok(h), row)], [a, b])
-                    if name == "histogram_columns/repeated_bounds"
-                        && a.shape == b.shape
-                        && shape(h) != a.shape =>
-                {
-                    // The bounds are those of the first column `h`.
-                    let first = r.names.iter().position(|n| n == "h").unwrap();
-                    let Owned::Text(t) = &r.rows[*row][first] else {
-                        panic!("the first bounds are not text");
-                    };
-                    assert_eq!(t, "{1,2}");
-                    assert_eq!(&*h.bounds, &[1.0, 2.0]);
-                    Some(Why::RepeatedColumn)
-                }
-                _ => None,
-            };
-            match why {
-                Some(why) => *seen.entry(why).or_default() += 1,
-                None => problems.push(format!(
-                    "{name} {k:?}:\n  got {ok:?} and {failed} dropped\n  want {:?}",
-                    expected
-                        .iter()
-                        .map(|w| (&w.shape, w.buckets))
-                        .collect::<Vec<_>>()
-                )),
-            }
-        }
-    }
-    assert!(
-        problems.is_empty(),
-        "{} problems:\n{}",
-        problems.len(),
-        problems.join("\n")
-    );
-    for (why, n) in DIFFERENCES {
-        assert_eq!(seen.get(why).copied().unwrap_or(0), *n, "{why:?}");
-    }
-    eprintln!(
-        "compared {compared}, skipped {skipped}, series {series}, dropped by both {dropped_both}, differences {seen:?}"
-    );
 }

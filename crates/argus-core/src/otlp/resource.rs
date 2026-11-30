@@ -8,7 +8,7 @@ use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
 use opentelemetry_proto::tonic::resource::v1::Resource as ProtoResource;
 use prost::Message;
 
-use crate::percent::{self, PercentError};
+use crate::percent::{PairError, PercentError, parse_pairs};
 
 /// The attributes of the table of section 9.6. The extra attributes cannot
 /// take any of these keys, also when the table leaves one out.
@@ -56,26 +56,16 @@ pub struct ResourceInput {
     pub extra_env: Vec<(String, String)>,
 }
 
-/// The resource of an export: string attributes in a fixed order.
-///
-/// The order is that of the table of section 9.6, which leaves out what is
-/// not set, then the extra attributes: first those of the GUC, then those of
-/// the environment, each in the order it was given. Of a key that is given
-/// twice, the first one stays, so the GUC wins over the environment. The
-/// order never changes between calls with the same input.
+/// The resource of an export: string attributes in a fixed order (design
+/// section 9.6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resource {
-    attributes: Vec<(String, String)>,
     /// The `Resource` message.
     encoded: Vec<u8>,
 }
 
 impl Resource {
     /// The resource for `input`.
-    ///
-    /// Where the table has `<NAMESPACE>.<POD_NAME>.postgres` and `NAMESPACE`
-    /// is not set, the instance id is `<POD_NAME>.postgres`. Without a pod
-    /// and without a host name there is no instance id.
     #[must_use]
     pub fn new(input: &ResourceInput) -> Self {
         let mut attributes: Vec<(String, String)> = Vec::new();
@@ -131,25 +121,15 @@ impl Resource {
             ..ProtoResource::default()
         }
         .encode_to_vec();
-        Self {
-            attributes,
-            encoded,
-        }
+        Self { encoded }
     }
 
-    /// The attributes, in order.
-    #[must_use]
-    pub fn attributes(&self) -> &[(String, String)] {
-        &self.attributes
-    }
-
-    /// The `Resource` message, encoded.
     pub(crate) fn encoded(&self) -> &[u8] {
         &self.encoded
     }
 }
 
-fn string_attribute(key: &str, value: &str) -> KeyValue {
+pub(super) fn string_attribute(key: &str, value: &str) -> KeyValue {
     KeyValue {
         key: key.to_owned(),
         value: Some(AnyValue {
@@ -199,41 +179,19 @@ impl Error for ResourceAttributeError {}
 
 /// Reads `key=value` pairs separated by commas, as
 /// `OTEL_RESOURCE_ATTRIBUTES` and `pg_argus.resource_attributes` give them.
-///
-/// Blanks around a key and around a value are trimmed, and a value is
-/// percent-decoded. A key is taken as it is. A value may hold `=`. A list
-/// that is empty or only blanks gives no attribute. An element that is
-/// empty, has no `=` or no key, or has a bad escape, refuses the whole list.
-///
-/// # Errors
-///
-/// [`ResourceAttributeError`], with the number of the element.
 pub fn parse_resource_attributes(
     list: &str,
 ) -> Result<Vec<(String, String)>, ResourceAttributeError> {
-    if list.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::new();
-    for (n, element) in list.split(',').enumerate() {
-        let n = n.saturating_add(1);
-        if element.trim().is_empty() {
-            return Err(ResourceAttributeError::Empty(n));
-        }
-        let (key, value) = element
-            .split_once('=')
-            .ok_or(ResourceAttributeError::NoSeparator(n))?;
-        let key = key.trim();
-        if key.is_empty() {
-            return Err(ResourceAttributeError::EmptyKey(n));
-        }
-        out.push((
-            key.to_owned(),
-            percent::decode(value.trim()).map_err(|e| match e {
-                PercentError::BadEscape => ResourceAttributeError::BadEscape(n),
-                PercentError::NotUtf8 => ResourceAttributeError::NotUtf8(n),
-            })?,
-        ));
-    }
-    Ok(out)
+    parse_pairs(
+        list,
+        |n, e| match e {
+            PairError::Empty => ResourceAttributeError::Empty(n),
+            PairError::NoSeparator => ResourceAttributeError::NoSeparator(n),
+            PairError::EmptyKey => ResourceAttributeError::EmptyKey(n),
+            PairError::Value(PercentError::BadEscape) => ResourceAttributeError::BadEscape(n),
+            PairError::Value(PercentError::NotUtf8) => ResourceAttributeError::NotUtf8(n),
+        },
+        |_, _| Ok(()),
+        |_, _| Ok(()),
+    )
 }

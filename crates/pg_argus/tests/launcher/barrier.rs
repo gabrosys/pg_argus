@@ -1,0 +1,284 @@
+//! ProcSignal barriers: the commands of S4 and their replay, with a launcher that
+//! checks, one that never checks, and an exporter in a long wait.
+
+use super::*;
+
+const EXPORTER: &str = "pg_argus test exporter";
+
+/// Without a ProcSignal slot: a worker that waits on its latch and nothing else.
+fn start_exporter(server: &Server) {
+    assert_eq!(
+        sql(
+            server,
+            &format!("SELECT start_handoff('pg_argus_test_exporter_main', '{EXPORTER}', 0)")
+        ),
+        "t"
+    );
+    wait_until("the exporter runs", || {
+        server.worker_pid(EXPORTER).is_some()
+    });
+}
+
+fn barrier_wait(name: &str) -> String {
+    format!(
+        "SET application_name = 'barrier_sampler';
+         DO $do$ DECLARE n int := 0; ms int := 0; w text; BEGIN
+           WHILE NOT EXISTS (SELECT 1 FROM pg_stat_activity WHERE application_name = '{name}') LOOP
+             PERFORM pg_stat_clear_snapshot();
+             PERFORM pg_sleep(0.005);
+             n := n + 1;
+             IF n > 24000 THEN RAISE EXCEPTION 'no session {name} in 120 s'; END IF;
+           END LOOP;
+           -- The command starts only once this name shows: a fast one cannot end unseen.
+           PERFORM set_config('application_name', 'barrier_sampling', false);
+           LOOP
+             PERFORM pg_stat_clear_snapshot();
+             SELECT wait_event INTO w FROM pg_stat_activity WHERE application_name = '{name}';
+             EXIT WHEN NOT FOUND;
+             IF w = 'ProcSignalBarrier' THEN ms := ms + 5; END IF;
+             PERFORM pg_sleep(0.005);
+           END LOOP;
+           PERFORM set_config('argus_test.barrier_ms', ms::text, false);
+         END $do$;
+         SELECT current_setting('argus_test.barrier_ms');"
+    )
+}
+
+fn still_waiting(pid: i32) -> String {
+    format!("still waiting for backend with PID {pid} to accept ProcSignalBarrier")
+}
+
+struct Barrier<'a> {
+    setup: &'a str,
+    command: &'a str,
+    cleanup: &'a str,
+    /// One mechanism for every command, so one command runs the controls.
+    controls: bool,
+}
+
+fn barrier(case: &Barrier<'_>) {
+    let cluster = Cluster::new(true, &["allow_in_place_tablespaces = on"]);
+    let primary = &cluster.primary;
+    let standby = cluster.standby.as_ref().unwrap();
+    let primary_pid = running(primary).pid("pid");
+    let standby_pid = running(standby).pid("pid");
+    start_exporter(primary);
+    start_exporter(standby);
+    let exporters = [
+        primary.worker_pid(EXPORTER).unwrap(),
+        standby.worker_pid(EXPORTER).unwrap(),
+    ];
+
+    sql(primary, case.setup);
+    cluster.replayed();
+    let start = Instant::now();
+    // Sampled every 5 ms: the time in the barrier wait is what S4 bounds, not its
+    // checkpoints and copies.
+    let barrier_ms = scope(|s| {
+        let sampler = s.spawn(|| sql(primary, &barrier_wait("barrier_cmd")));
+        // A barrier that never completes would end here, as an error.
+        sql(
+            primary,
+            &format!(
+                "SET application_name = 'barrier_cmd'; {}SET statement_timeout = '120s'; {}",
+                until(
+                    "EXISTS (SELECT 1 FROM pg_stat_activity
+                                WHERE application_name = 'barrier_sampling')"
+                ),
+                case.command
+            ),
+        );
+        sampler.join().unwrap().lines().last().unwrap().to_owned()
+    });
+    let on_primary = start.elapsed();
+    let lsn = sql(primary, "SELECT pg_current_wal_insert_lsn()");
+    harness::wait_for("the replay", || try_replayed(standby, &lsn));
+    let with_replay = start.elapsed();
+    let checkpoints: Vec<String> = primary
+        .log()
+        .lines()
+        .filter(|line| line.contains("checkpoint complete"))
+        .map(str::to_owned)
+        .collect();
+    eprintln!(
+        "{}: {on_primary:?} on the primary, {barrier_ms} ms of it in the barrier, \
+         {with_replay:?} with the replay, load {}; checkpoints: {checkpoints:#?}",
+        case.command,
+        load()
+    );
+    let barrier_ms: u64 = barrier_ms.parse().unwrap();
+    assert!(barrier_ms < 250, "{barrier_ms} ms in the barrier wait");
+    // A command that waits 5 s for one process logs it (procsignal.c): the absence of
+    // the line is the check; under I/O load SET TABLESPACE took 51 s with no wait logged.
+    assert!(with_replay < Duration::from_secs(120), "{with_replay:?}");
+    assert!(!primary.log().contains(&still_waiting(primary_pid)));
+    assert!(!standby.log().contains(&still_waiting(standby_pid)));
+    sql(primary, case.cleanup);
+    cluster.replayed();
+    if case.controls {
+        controls(&cluster, case, [primary_pid, standby_pid]);
+    }
+
+    for log in [primary.log(), standby.log()] {
+        for pid in exporters {
+            assert!(!log.contains(&still_waiting(pid)), "{log}");
+        }
+    }
+    assert_eq!(primary.worker_pid(EXPORTER), Some(exporters[0]));
+    assert_eq!(standby.worker_pid(EXPORTER), Some(exporters[1]));
+}
+
+fn controls(cluster: &Cluster, case: &Barrier<'_>, [primary_pid, standby_pid]: [i32; 2]) {
+    let primary = &cluster.primary;
+    let standby = cluster.standby.as_ref().unwrap();
+    // Control: the primary's launcher never checks.
+    sql(primary, case.setup);
+    cluster.replayed();
+    set(primary, "nocheck", 1);
+    scope(|s| {
+        let command = s.spawn(|| primary.psql(case.command));
+        sleep(Duration::from_millis(2500));
+        assert!(!command.is_finished(), "{} hangs", case.command);
+        wait_log(primary, &still_waiting(primary_pid));
+        set(primary, "nocheck", 0);
+        command.join().unwrap().unwrap();
+    });
+    cluster.replayed();
+    sql(primary, case.cleanup);
+    cluster.replayed();
+
+    // Control: the standby's launcher never checks.
+    sql(primary, case.setup);
+    cluster.replayed();
+    set(standby, "nocheck", 1);
+    sql(primary, case.command);
+    let lsn = sql(primary, "SELECT pg_current_wal_insert_lsn()");
+    sleep(Duration::from_millis(2500));
+    assert!(
+        !replayed(standby, &lsn),
+        "the replay of {} hangs",
+        case.command
+    );
+    wait_log(standby, &still_waiting(standby_pid));
+    set(standby, "nocheck", 0);
+    harness::wait_for("the replay", || try_replayed(standby, &lsn));
+    sql(primary, case.cleanup);
+    cluster.replayed();
+}
+
+mod barriers {
+    use super::{Barrier, barrier};
+
+    #[test]
+    fn drop_database() {
+        barrier(&Barrier {
+            setup: "CREATE DATABASE db1",
+            command: "DROP DATABASE db1",
+            cleanup: "SELECT 1",
+            controls: true,
+        });
+    }
+
+    #[test]
+    fn set_tablespace() {
+        barrier(&Barrier {
+            setup: "CREATE TABLESPACE ts1 LOCATION ''; CREATE DATABASE db1",
+            command: "ALTER DATABASE db1 SET TABLESPACE ts1",
+            cleanup: "DROP DATABASE db1; DROP TABLESPACE ts1",
+            controls: false,
+        });
+    }
+
+    #[test]
+    fn drop_tablespace_with_lingering_files() {
+        // The file of the dropped table stays until the next checkpoint.
+        barrier(&Barrier {
+            setup: "CREATE TABLESPACE ts2 LOCATION '';
+                    CREATE TABLE t2 (a int) TABLESPACE ts2;
+                    INSERT INTO t2 VALUES (1); DROP TABLE t2",
+            command: "DROP TABLESPACE ts2",
+            cleanup: "SELECT 1",
+            controls: false,
+        });
+    }
+
+    #[cfg(feature = "pg19")]
+    #[test]
+    fn first_logical_slot() {
+        barrier(&Barrier {
+            setup: "SELECT 1",
+            command: "SELECT 1 FROM pg_create_logical_replication_slot('ls', 'test_decoding')",
+            cleanup: "SELECT pg_drop_replication_slot('ls');
+                      DO $$ BEGIN
+                        WHILE current_setting('effective_wal_level') <> 'replica' LOOP
+                          PERFORM pg_sleep(0.05);
+                        END LOOP;
+                      END $$",
+            controls: false,
+        });
+    }
+}
+
+/// It needs a running-transactions record from the primary, which the primary
+/// writes on request.
+#[cfg(feature = "pg19")]
+fn standby_slot(primary: &Server, standby: &Server) {
+    scope(|s| {
+        let create = s.spawn(|| {
+            standby.psql("SELECT 1 FROM pg_create_logical_replication_slot('sb', 'test_decoding')")
+        });
+        while !create.is_finished() {
+            sql(primary, "SELECT pg_log_standby_snapshot()");
+            sleep(Duration::from_millis(200));
+        }
+        assert_eq!(create.join().unwrap().as_deref(), Ok("1"));
+    });
+}
+
+/// On 19 the end of recovery waits for a barrier when the standby has a
+/// logical slot (logicalctl.c:766).
+#[cfg(feature = "pg19")]
+#[test]
+fn a_promotion_with_a_logical_slot() {
+    let opts = Options::default();
+    let primary = Server::start(&opts);
+    sql(&primary, &format!("{}{FUNCTIONS}", harness::HANDOFF_SQL));
+    running(&primary);
+    sql(
+        &primary,
+        "SELECT 1 FROM pg_create_logical_replication_slot('p', 'test_decoding')",
+    );
+    let main = primary.standby(&opts);
+    let control = primary.standby(&opts);
+    for standby in [&main, &control] {
+        running(standby);
+        harness::wait_for("decoding is on", || {
+            Ok(try_sql(standby, "SHOW effective_wal_level")? == "logical")
+        });
+        standby_slot(&primary, standby);
+    }
+
+    let running_pid = running(&main).pid("pid");
+    start_exporter(&main);
+    let exporter = main.worker_pid(EXPORTER).unwrap();
+    let start = Instant::now();
+    // As in the first phase of `barrier`: the check is the absence of the
+    // line, the time is bounded only against a hang (16.7 s seen at load 21).
+    assert_eq!(sql(&main, "SELECT pg_promote(true, 120)"), "t");
+    let promoted = start.elapsed();
+    eprintln!("promotion: {promoted:?}, load {}", load());
+    assert!(promoted < Duration::from_secs(120), "{promoted:?}");
+    assert!(!main.log().contains(&still_waiting(running_pid)));
+    assert!(!main.log().contains(&still_waiting(exporter)));
+
+    // Control: a launcher that never checks holds up the promotion.
+    let pid = running(&control).pid("pid");
+    set(&control, "nocheck", 1);
+    assert_eq!(sql(&control, "SELECT pg_promote(true, 3)"), "f");
+    assert_eq!(sql(&control, "SELECT pg_is_in_recovery()"), "t");
+    wait_log(&control, &still_waiting(pid));
+    set(&control, "nocheck", 0);
+    harness::wait_for("the promotion", || {
+        Ok(try_sql(&control, "SELECT pg_is_in_recovery()")? == "f")
+    });
+}

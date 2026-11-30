@@ -16,12 +16,12 @@ use std::time::{Duration, Instant};
 
 mod common;
 
-use argus_core::definition::{
-    Column, Query, QueryFile, Usage, Warning, WarningKind, merge, parse_file,
+use argus_core::definition::{Column, Query, QueryFile, Usage, Warning, WarningKind, parse_file};
+use argus_core::yaml::events;
+use common::{
+    DEPTH, NODES, READER_REFUSES, group_refusal, input, on_small_stack, reader_group, within,
+    yaml_documents,
 };
-use common::within;
-
-const YAML: &str = include_str!("fixtures/yaml.json");
 
 /// How pg_argus differs from CNPG on a document.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -34,20 +34,8 @@ enum Difference {
     Accepted(usize),
 }
 
-const CONTROL: &str = "section 5: a control character anywhere in the file is refused";
-const UTF8: &str = "section 5: invalid UTF-8 anywhere in the file is refused";
-const UTF16: &str = "section 5: UTF-16 is refused";
-const BINARY: &str = "section 5: !!binary text that is not UTF-8 is refused";
-const DEPTH: &str = "section 5: nesting is limited to 255 levels";
-const NODES: &str = "section 5: a document may have 100 000 nodes, with those of its aliases";
-const VERSION: &str = "section 5: %YAML other than 1.1 before a later document is refused";
-const KEY: &str = "section 5: an implicit key of more than 1024 characters is refused";
-const SEPARATOR: &str = "appendix D: U+2028 and U+2029 are refused";
-const MARK: &str = "appendix D: a byte order mark outside quoted and block text is refused";
-const NEXT_DOCUMENT: &str = "appendix D: the start of the document after the first";
-
-/// The documents that CNPG accepts and pg_argus refuses, with the error and
-/// where the specification states it.
+/// The documents that CNPG accepts and pg_argus refuses, besides those of
+/// [`READER_REFUSES`], with the error and where the specification states it.
 const REFUSED: &[(&str, &str, &str)] = &[
     (
         "edge/alias_nodes_110000",
@@ -65,74 +53,9 @@ const REFUSED: &[(&str, &str, &str)] = &[
         DEPTH,
     ),
     (
-        "edge/bom_in_plain",
-        "line 1: byte order mark is not at the start of the file",
-        MARK,
-    ),
-    (
-        "edge/bom_inside",
-        "line 2: byte order mark is not at the start of the file",
-        MARK,
-    ),
-    (
         "edge/bomb",
         "line 7: document has more than 100000 nodes",
         NODES,
-    ),
-    (
-        "edge/control_2028",
-        "line 1: line separator U+2028 is not allowed",
-        SEPARATOR,
-    ),
-    (
-        "edge/control_2028_break",
-        "line 1: line separator U+2028 is not allowed",
-        SEPARATOR,
-    ),
-    (
-        "edge/control_2028_literal",
-        "line 3: line separator U+2028 is not allowed",
-        SEPARATOR,
-    ),
-    (
-        "edge/control_2028_quoted",
-        "line 1: line separator U+2028 is not allowed",
-        SEPARATOR,
-    ),
-    (
-        "edge/control_2029",
-        "line 1: paragraph separator U+2029 is not allowed",
-        SEPARATOR,
-    ),
-    (
-        "edge/control_7f",
-        "line 1: control character U+007F is not allowed",
-        CONTROL,
-    ),
-    (
-        "edge/control_80",
-        "line 1: control character U+0080 is not allowed",
-        CONTROL,
-    ),
-    (
-        "edge/control_85",
-        "line 1: control character U+0085 is not allowed",
-        CONTROL,
-    ),
-    (
-        "edge/control_85_break",
-        "line 1: control character U+0085 is not allowed",
-        CONTROL,
-    ),
-    (
-        "edge/control_85_quoted",
-        "line 1: control character U+0085 is not allowed",
-        CONTROL,
-    ),
-    (
-        "edge/control_9f",
-        "line 1: control character U+009F is not allowed",
-        CONTROL,
     ),
     (
         "edge/deep_alias_chain",
@@ -144,429 +67,6 @@ const REFUSED: &[(&str, &str, &str)] = &[
         "line 256: collections are nested deeper than 255 levels",
         DEPTH,
     ),
-    (
-        "edge/deep_block_256",
-        "line 256: collections are nested deeper than 255 levels",
-        DEPTH,
-    ),
-    (
-        "edge/deep_block_300",
-        "line 256: collections are nested deeper than 255 levels",
-        DEPTH,
-    ),
-    (
-        "edge/deep_flow_map_1000",
-        "line 1: collections are nested deeper than 255 levels",
-        DEPTH,
-    ),
-    (
-        "edge/deep_flow_map_256",
-        "line 1: collections are nested deeper than 255 levels",
-        DEPTH,
-    ),
-    (
-        "edge/deep_unknown_1000",
-        "line 1: collections are nested deeper than 255 levels",
-        DEPTH,
-    ),
-    (
-        "edge/deep_unknown_254",
-        "line 1: collections are nested deeper than 255 levels",
-        DEPTH,
-    ),
-    (
-        "edge/key_1025",
-        "line 1: mapping value is not allowed here",
-        KEY,
-    ),
-    (
-        "edge/key_1025_multibyte",
-        "line 1: mapping value is not allowed here",
-        KEY,
-    ),
-    (
-        "edge/key_1200",
-        "line 1: mapping value is not allowed here",
-        KEY,
-    ),
-    (
-        "edge/key_binary_invalid_utf8",
-        "line 1: !!binary text is not valid UTF-8",
-        BINARY,
-    ),
-    ("edge/key_flow_1200", "line 1: expected \",\" or \"}\"", KEY),
-    (
-        "edge/key_nested_1200",
-        "line 4: mapping value is not allowed here",
-        KEY,
-    ),
-    (
-        "edge/key_quoted_1023",
-        "line 1: mapping value is not allowed here",
-        KEY,
-    ),
-    (
-        "edge/key_quoted_1200",
-        "line 1: mapping value is not allowed here",
-        KEY,
-    ),
-    (
-        "edge/key_single_1200",
-        "line 1: mapping value is not allowed here",
-        KEY,
-    ),
-    (
-        "edge/key_spaces_1200",
-        "line 1: mapping value is not allowed here",
-        KEY,
-    ),
-    (
-        "edge/multi_second_control_across_blocks_offset_1024",
-        "line 5: control character U+0001 is not allowed",
-        CONTROL,
-    ),
-    (
-        "edge/multi_second_control_block_100_lines",
-        "line 103: control character U+0001 is not allowed",
-        CONTROL,
-    ),
-    (
-        "edge/multi_second_control_far_document_offset_2048",
-        "line 5: control character U+0001 is not allowed",
-        CONTROL,
-    ),
-    (
-        "edge/multi_second_control_flow_80k",
-        "line 20004: control character U+0001 is not allowed",
-        CONTROL,
-    ),
-    (
-        "edge/multi_second_control_offset_512",
-        "line 4: control character U+0001 is not allowed",
-        CONTROL,
-    ),
-    (
-        "edge/multi_second_control_second_token_long",
-        "line 4: control character U+0001 is not allowed",
-        CONTROL,
-    ),
-    (
-        "edge/multi_second_control_sequence_100_lines",
-        "line 104: control character U+0001 is not allowed",
-        CONTROL,
-    ),
-    (
-        "edge/multi_second_directive_12",
-        "line 3: %YAML directive is not 1.1",
-        VERSION,
-    ),
-    (
-        "edge/multi_second_invalid_utf8_across_blocks_offset_1024",
-        "line 5: invalid UTF-8",
-        UTF8,
-    ),
-    (
-        "edge/multi_second_invalid_utf8_block_100_lines",
-        "line 103: invalid UTF-8",
-        UTF8,
-    ),
-    (
-        "edge/multi_second_invalid_utf8_far_document_offset_2048",
-        "line 5: invalid UTF-8",
-        UTF8,
-    ),
-    (
-        "edge/multi_second_invalid_utf8_flow_8k",
-        "line 2004: invalid UTF-8",
-        UTF8,
-    ),
-    (
-        "edge/multi_second_invalid_utf8_offset_512",
-        "line 4: invalid UTF-8",
-        UTF8,
-    ),
-    (
-        "edge/multi_second_invalid_utf8_sequence_100_lines",
-        "line 104: invalid UTF-8",
-        UTF8,
-    ),
-    (
-        "edge/trailing_after_end_bad",
-        "line 3: bracket does not match the open one",
-        NEXT_DOCUMENT,
-    ),
-    ("edge/utf16_be", "UTF-16 is not supported", UTF16),
-    ("edge/utf16_bom_only", "UTF-16 is not supported", UTF16),
-    ("edge/utf16_le", "UTF-16 is not supported", UTF16),
-    (
-        r#"scalar/column/!!binary "/w==""#,
-        "line 3: !!binary text is not valid UTF-8",
-        BINARY,
-    ),
-    (
-        r#"scalar/column_name/!!binary "/w==""#,
-        "line 4: !!binary text is not valid UTF-8",
-        BINARY,
-    ),
-    (
-        r#"scalar/description/!!binary "/w==""#,
-        "line 4: !!binary text is not valid UTF-8",
-        BINARY,
-    ),
-    (
-        r#"scalar/mapping_key/!!binary "/w==""#,
-        "line 5: !!binary text is not valid UTF-8",
-        BINARY,
-    ),
-    (
-        r#"scalar/name/!!binary "/w==""#,
-        "line 2: !!binary text is not valid UTF-8",
-        BINARY,
-    ),
-    (
-        r#"scalar/pg_version/!!binary "/w==""#,
-        "line 4: !!binary text is not valid UTF-8",
-        BINARY,
-    ),
-    (
-        r#"scalar/predicate_query/!!binary "/w==""#,
-        "line 2: !!binary text is not valid UTF-8",
-        BINARY,
-    ),
-    (
-        r#"scalar/query/!!binary "/w==""#,
-        "line 2: !!binary text is not valid UTF-8",
-        BINARY,
-    ),
-    (
-        r#"scalar/query_key/!!binary "/w==""#,
-        "line 1: !!binary text is not valid UTF-8",
-        BINARY,
-    ),
-    (
-        r#"scalar/runonserver/!!binary "/w==""#,
-        "line 2: !!binary text is not valid UTF-8",
-        BINARY,
-    ),
-    (
-        r#"scalar/target_databases_element/!!binary "/w==""#,
-        "line 3: !!binary text is not valid UTF-8",
-        BINARY,
-    ),
-    (
-        r#"scalar/unknown/!!binary "/w==""#,
-        "line 2: !!binary text is not valid UTF-8",
-        BINARY,
-    ),
-    (
-        r#"scalar/unknown_key/!!binary "/w==""#,
-        "line 3: !!binary text is not valid UTF-8",
-        BINARY,
-    ),
-    (
-        r#"scalar/usage/!!binary "/w==""#,
-        "line 4: !!binary text is not valid UTF-8",
-        BINARY,
-    ),
-];
-
-/// The documents that CNPG refuses for `cache_seconds` only, with the queries
-/// that pg_argus reads. Section 6.1 states that the key is ignored.
-const CACHE_SECONDS: &[(&str, usize)] = &[
-    ("edge/cache_seconds_bad_merge", 2),
-    ("edge/cache_seconds_bad_only", 1),
-    ("edge/cache_seconds_bad_two", 2),
-    ("scalar/cache_seconds/! 12", 1),
-    ("scalar/cache_seconds/! true", 1),
-    ("scalar/cache_seconds/! x", 1),
-    (r#"scalar/cache_seconds/!!binary "AA==""#, 1),
-    ("scalar/cache_seconds/!!binary '*'", 1),
-    ("scalar/cache_seconds/!!binary aGk", 1),
-    ("scalar/cache_seconds/!!binary aGk=", 1),
-    (r#"scalar/cache_seconds/!!bool "true""#, 1),
-    (r#"scalar/cache_seconds/!!bool "yes""#, 1),
-    ("scalar/cache_seconds/!!bool 1", 1),
-    ("scalar/cache_seconds/!!bool true", 1),
-    ("scalar/cache_seconds/!!bool x", 1),
-    ("scalar/cache_seconds/!!bool yes", 1),
-    (r#"scalar/cache_seconds/!!float "1.5""#, 1),
-    ("scalar/cache_seconds/!!float 1.5", 1),
-    ("scalar/cache_seconds/!!float x", 1),
-    ("scalar/cache_seconds/!!foo x", 1),
-    ("scalar/cache_seconds/!!int 1.0", 1),
-    ("scalar/cache_seconds/!!int x", 1),
-    ("scalar/cache_seconds/!!int {}", 1),
-    ("scalar/cache_seconds/!!map {}", 1),
-    ("scalar/cache_seconds/!!null x", 1),
-    ("scalar/cache_seconds/!!seq []", 1),
-    ("scalar/cache_seconds/!!str", 1),
-    (r#"scalar/cache_seconds/!!str "x""#, 1),
-    (r#"scalar/cache_seconds/!!str "yes""#, 1),
-    ("scalar/cache_seconds/!!str &x 1", 1),
-    ("scalar/cache_seconds/!!str 12", 1),
-    ("scalar/cache_seconds/!!str 2001-01-01", 1),
-    ("scalar/cache_seconds/!!str []", 1),
-    ("scalar/cache_seconds/!!str true", 1),
-    ("scalar/cache_seconds/!!str yes", 1),
-    ("scalar/cache_seconds/!!str ~", 1),
-    ("scalar/cache_seconds/!!timestamp 2001-01-01", 1),
-    ("scalar/cache_seconds/!!timestamp x", 1),
-    ("scalar/cache_seconds/!<!foo> x", 1),
-    ("scalar/cache_seconds/!<tag:yaml.org,2002:str> 12", 1),
-    ("scalar/cache_seconds/!foo", 1),
-    ("scalar/cache_seconds/!foo 12", 1),
-    ("scalar/cache_seconds/!foo bar", 1),
-    ("scalar/cache_seconds/!foo true", 1),
-    (r#"scalar/cache_seconds/"""#, 1),
-    (r#"scalar/cache_seconds/".inf""#, 1),
-    (r#"scalar/cache_seconds/".nan""#, 1),
-    (r#"scalar/cache_seconds/"0""#, 1),
-    (r#"scalar/cache_seconds/"1""#, 1),
-    (r#"scalar/cache_seconds/"1.5""#, 1),
-    (r#"scalar/cache_seconds/"2001-01-01""#, 1),
-    (r#"scalar/cache_seconds/"30""#, 1),
-    (r#"scalar/cache_seconds/"<<""#, 1),
-    (r#"scalar/cache_seconds/"N""#, 1),
-    (r#"scalar/cache_seconds/"NO""#, 1),
-    (r#"scalar/cache_seconds/"ON""#, 1),
-    (r#"scalar/cache_seconds/"True""#, 1),
-    (r#"scalar/cache_seconds/"YES""#, 1),
-    (r#"scalar/cache_seconds/"\/""#, 1),
-    (r#"scalar/cache_seconds/"\0""#, 1),
-    (r#"scalar/cache_seconds/"\U0001F600""#, 1),
-    (r#"scalar/cache_seconds/"\x01""#, 1),
-    (r#"scalar/cache_seconds/"\xff""#, 1),
-    (r#"scalar/cache_seconds/"a\tb\x41\u00e9""#, 1),
-    (r#"scalar/cache_seconds/"false""#, 1),
-    (r#"scalar/cache_seconds/"n""#, 1),
-    (r#"scalar/cache_seconds/"no""#, 1),
-    (r#"scalar/cache_seconds/"null""#, 1),
-    (r#"scalar/cache_seconds/"off""#, 1),
-    (r#"scalar/cache_seconds/"on""#, 1),
-    (r#"scalar/cache_seconds/"t""#, 1),
-    (r#"scalar/cache_seconds/"true""#, 1),
-    (r#"scalar/cache_seconds/"y""#, 1),
-    (r#"scalar/cache_seconds/"yEs""#, 1),
-    (r#"scalar/cache_seconds/"yes""#, 1),
-    (r#"scalar/cache_seconds/"~""#, 1),
-    ("scalar/cache_seconds/&x !!str 1", 1),
-    ("scalar/cache_seconds/&x true", 1),
-    ("scalar/cache_seconds/''", 1),
-    ("scalar/cache_seconds/'1e3'", 1),
-    ("scalar/cache_seconds/'Y'", 1),
-    ("scalar/cache_seconds/'Yes'", 1),
-    ("scalar/cache_seconds/'a''b'", 1),
-    ("scalar/cache_seconds/'true'", 1),
-    ("scalar/cache_seconds/+.inf", 1),
-    ("scalar/cache_seconds/+.nan", 1),
-    ("scalar/cache_seconds/+1.5", 1),
-    ("scalar/cache_seconds/+Inf", 1),
-    ("scalar/cache_seconds/--", 1),
-    ("scalar/cache_seconds/---x", 1),
-    ("scalar/cache_seconds/-.5", 1),
-    ("scalar/cache_seconds/-.inf", 1),
-    ("scalar/cache_seconds/-0b1", 1),
-    ("scalar/cache_seconds/-0o17", 1),
-    ("scalar/cache_seconds/-0x10", 1),
-    ("scalar/cache_seconds/-1", 1),
-    ("scalar/cache_seconds/-1.5", 1),
-    ("scalar/cache_seconds/-1e400", 1),
-    ("scalar/cache_seconds/-9223372036854775808", 1),
-    ("scalar/cache_seconds/-9223372036854775809", 1),
-    ("scalar/cache_seconds/-inf", 1),
-    ("scalar/cache_seconds/.", 1),
-    ("scalar/cache_seconds/.5", 1),
-    ("scalar/cache_seconds/.INF", 1),
-    ("scalar/cache_seconds/.Inf", 1),
-    ("scalar/cache_seconds/.NAN", 1),
-    ("scalar/cache_seconds/.NaN", 1),
-    ("scalar/cache_seconds/.iNf", 1),
-    ("scalar/cache_seconds/.inf", 1),
-    ("scalar/cache_seconds/.nAn", 1),
-    ("scalar/cache_seconds/.nan", 1),
-    ("scalar/cache_seconds/0.1", 1),
-    ("scalar/cache_seconds/00.5", 1),
-    ("scalar/cache_seconds/0b2", 1),
-    ("scalar/cache_seconds/0o18", 1),
-    ("scalar/cache_seconds/0x", 1),
-    ("scalar/cache_seconds/0x1.8", 1),
-    ("scalar/cache_seconds/0x1p-2", 1),
-    ("scalar/cache_seconds/1 2", 1),
-    ("scalar/cache_seconds/1,5", 1),
-    ("scalar/cache_seconds/1.2.3", 1),
-    ("scalar/cache_seconds/1.50", 1),
-    ("scalar/cache_seconds/1.5_0", 1),
-    ("scalar/cache_seconds/123456789012345678901234567890", 1),
-    ("scalar/cache_seconds/12:30:45", 1),
-    ("scalar/cache_seconds/18446744073709551616", 1),
-    ("scalar/cache_seconds/190:20:30.15", 1),
-    ("scalar/cache_seconds/1:30", 1),
-    ("scalar/cache_seconds/1_0.5", 1),
-    ("scalar/cache_seconds/1e", 1),
-    ("scalar/cache_seconds/1e-3", 1),
-    ("scalar/cache_seconds/1e20", 1),
-    ("scalar/cache_seconds/1e21", 1),
-    ("scalar/cache_seconds/1e400", 1),
-    ("scalar/cache_seconds/2001-01-01", 1),
-    ("scalar/cache_seconds/2001-01-01 00:00:00", 1),
-    ("scalar/cache_seconds/2001-01-01T00:00:00Z", 1),
-    ("scalar/cache_seconds/2001-01-01t00:00:00.5+02:00", 1),
-    ("scalar/cache_seconds/2001-1-1", 1),
-    ("scalar/cache_seconds/2001-12-14 21:59:43.10 -5", 1),
-    ("scalar/cache_seconds/2001-13-01", 1),
-    ("scalar/cache_seconds/30s", 1),
-    ("scalar/cache_seconds/:x", 1),
-    ("scalar/cache_seconds/=", 1),
-    ("scalar/cache_seconds/?x", 1),
-    ("scalar/cache_seconds/FALSE", 1),
-    ("scalar/cache_seconds/False", 1),
-    ("scalar/cache_seconds/Inf", 1),
-    ("scalar/cache_seconds/Infinity", 1),
-    ("scalar/cache_seconds/N", 1),
-    ("scalar/cache_seconds/NO", 1),
-    ("scalar/cache_seconds/NaN", 1),
-    ("scalar/cache_seconds/No", 1),
-    ("scalar/cache_seconds/OFF", 1),
-    ("scalar/cache_seconds/ON", 1),
-    ("scalar/cache_seconds/Off", 1),
-    ("scalar/cache_seconds/On", 1),
-    ("scalar/cache_seconds/TRUE", 1),
-    ("scalar/cache_seconds/True", 1),
-    ("scalar/cache_seconds/Y", 1),
-    ("scalar/cache_seconds/YES", 1),
-    ("scalar/cache_seconds/Yes", 1),
-    ("scalar/cache_seconds/[1]", 1),
-    ("scalar/cache_seconds/[[]]", 1),
-    ("scalar/cache_seconds/[]", 1),
-    ("scalar/cache_seconds/[a, b]", 1),
-    (r#"scalar/cache_seconds/[yes, 1.50, "x"]"#, 1),
-    ("scalar/cache_seconds/[~]", 1),
-    ("scalar/cache_seconds/_1", 1),
-    ("scalar/cache_seconds/a #b", 1),
-    ("scalar/cache_seconds/a#b", 1),
-    ("scalar/cache_seconds/a:b", 1),
-    ("scalar/cache_seconds/e3", 1),
-    ("scalar/cache_seconds/f", 1),
-    ("scalar/cache_seconds/false", 1),
-    ("scalar/cache_seconds/inf", 1),
-    ("scalar/cache_seconds/infinity", 1),
-    ("scalar/cache_seconds/n", 1),
-    ("scalar/cache_seconds/nUll", 1),
-    ("scalar/cache_seconds/nan", 1),
-    ("scalar/cache_seconds/no", 1),
-    ("scalar/cache_seconds/off", 1),
-    ("scalar/cache_seconds/on", 1),
-    ("scalar/cache_seconds/t", 1),
-    ("scalar/cache_seconds/tRue", 1),
-    ("scalar/cache_seconds/true", 1),
-    ("scalar/cache_seconds/y", 1),
-    ("scalar/cache_seconds/yEs", 1),
-    ("scalar/cache_seconds/yes", 1),
-    ("scalar/cache_seconds/{? a}", 1),
-    ("scalar/cache_seconds/{a: 1}", 1),
-    ("scalar/cache_seconds/{}", 1),
-    ("scalar/cache_seconds/é", 1),
-    ("scalar/cache_seconds/日本", 1),
 ];
 
 /// The other differences, with where the specification states them.
@@ -584,19 +84,17 @@ const OTHER: &[(&str, Difference, &str)] = &[
 ];
 
 fn known() -> BTreeMap<&'static str, Difference> {
-    let refused = REFUSED
+    let refused = READER_REFUSES
         .iter()
+        .chain(REFUSED)
         .map(|&(name, error, _)| (name, Difference::Refused(error)));
-    let accepted = CACHE_SECONDS
-        .iter()
-        .map(|&(name, queries)| (name, Difference::Accepted(queries)));
     let other = OTHER
         .iter()
         .map(|&(name, difference, _)| (name, difference));
-    let known: BTreeMap<_, _> = refused.chain(accepted).chain(other).collect();
+    let known: BTreeMap<_, _> = refused.chain(other).collect();
     assert_eq!(
         known.len(),
-        REFUSED.len() + CACHE_SECONDS.len() + OTHER.len(),
+        READER_REFUSES.len() + REFUSED.len() + OTHER.len(),
         "repeated document"
     );
     known
@@ -609,30 +107,12 @@ struct Document {
     result: Result<serde_json::Value, Vec<String>>,
 }
 
-fn base64(text: &str) -> Vec<u8> {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = Vec::new();
-    let (mut bits, mut count) = (0_u32, 0);
-    for c in text.bytes().filter(|&c| c != b'=') {
-        let value = ALPHABET.iter().position(|&a| a == c).expect("base64");
-        bits = (bits << 6) | u32::try_from(value).unwrap();
-        count += 6;
-        if count >= 8 {
-            count -= 8;
-            out.push(u8::try_from((bits >> count) & 0xff).unwrap());
-        }
-    }
-    out
-}
-
 fn documents() -> Vec<Document> {
-    let rows: serde_json::Value = serde_json::from_str(YAML).unwrap();
-    rows.as_array()
-        .unwrap()
+    yaml_documents()
         .iter()
         .map(|row| Document {
             name: row["name"].as_str().unwrap().to_owned(),
-            input: base64(row["input"].as_str().unwrap()),
+            input: input(row),
             result: match &row["decode_errors"] {
                 serde_json::Value::Null => Ok(row["queries"].clone()),
                 errors => Err(errors
@@ -762,9 +242,9 @@ fn compare(d: &Document, ours: &Result<QueryFile, String>) -> String {
 #[test]
 fn definitions_match_go() {
     let documents = documents();
-    assert_eq!(documents.len(), 3774, "fixture size changed");
+    assert_eq!(documents.len(), 3831, "fixture size changed");
     let known = known();
-    let (mut accepted, mut refused, mut differing) = (0, 0, 0);
+    let (mut accepted, mut refused, mut differing, mut cache_seconds, mut groups) = (0, 0, 0, 0, 0);
     let mut report = String::new();
     for d in &documents {
         match d.result {
@@ -773,9 +253,30 @@ fn definitions_match_go() {
         }
         let ours = parse_file(&d.input).map_err(|e| e.to_string());
         let found = compare(d, &ours);
-        let expected = known
-            .get(&*d.name)
-            .map_or("same".to_owned(), |difference| format!("{difference:?}"));
+        let expected = match known.get(&*d.name) {
+            Some(difference) => format!("{difference:?}"),
+            None if refused_for_cache_seconds(d) && events(&d.input).is_ok() => {
+                cache_seconds += 1;
+                let without = parse_file(&without_cache_seconds(d)).unwrap();
+                format!("{:?}", Difference::Accepted(without.queries.len()))
+            }
+            None => match reader_group(&d.name) {
+                Some((error, _)) => {
+                    if let Some(wrong) =
+                        group_refusal(error, ours.as_ref().map(|_| ()).map_err(Clone::clone))
+                    {
+                        writeln!(report, "{}: {wrong}", d.name).unwrap();
+                    }
+                    groups += usize::from(found != "same");
+                    if d.result.is_ok() {
+                        found.clone()
+                    } else {
+                        "same".to_owned()
+                    }
+                }
+                None => "same".to_owned(),
+            },
+        };
         if found != "same" {
             differing += 1;
         }
@@ -789,69 +290,67 @@ fn definitions_match_go() {
         }
     }
     assert!(report.is_empty(), "{report}");
-    assert_eq!(accepted, 2044, "documents that CNPG accepts");
-    assert_eq!(refused, 1730, "documents that CNPG refuses");
-    assert_eq!(differing, known.len(), "differences");
-    assert_eq!(REFUSED.len(), 67);
-    assert_eq!(CACHE_SECONDS.len(), 194);
+    assert_eq!(accepted, 1584, "documents that CNPG accepts");
+    assert_eq!(refused, 2247, "documents that CNPG refuses");
+    assert_eq!(
+        differing,
+        known.len() + cache_seconds + groups,
+        "differences"
+    );
+    assert_eq!(
+        cache_seconds, CACHE_SECONDS_COUNT,
+        "refused for cache_seconds only"
+    );
 }
 
-/// Only `cache_seconds` makes pg_argus accept a file that CNPG refuses.
-#[test]
-fn accepted_files_are_wrong_in_cache_seconds_only() {
-    let mut accepted = 0;
-    for d in documents() {
-        let Err(errors) = &d.result else { continue };
-        if d.name == "edge/alias_ratio_above_99" {
-            continue;
-        }
-        // The reader refuses this one in any place.
-        if d.name == r#"scalar/cache_seconds/!!binary "/w==""# {
-            continue;
-        }
-        let bad_number = errors.iter().all(|e| e.ends_with(" into uint64"));
-        let in_place = d.name.starts_with("scalar/cache_seconds/");
-        let ours = parse_file(&d.input);
-        if bad_number {
-            assert!(ours.is_ok(), "{}: {:?}", d.name, ours.unwrap_err());
-        }
-        if ours.is_ok() {
-            accepted += 1;
-            assert!(bad_number || in_place, "{}: {errors:?}", d.name);
-        }
+/// The documents that CNPG refuses for `cache_seconds` only.
+const CACHE_SECONDS_COUNT: usize = 46;
+
+/// Whether CNPG refuses the document for `cache_seconds` only: a value there,
+/// or errors that each are a value that is not a `uint64`. Section 6.1 states
+/// that the key is ignored, so pg_argus reads the file as it is without the
+/// key, once the YAML reader takes it (section 5).
+fn refused_for_cache_seconds(d: &Document) -> bool {
+    d.result.as_ref().is_err_and(|errors| {
+        d.name.starts_with("scalar/cache_seconds/")
+            || d.name.starts_with("edge/cache_seconds_value_")
+            || errors.iter().all(|e| e.ends_with(" into uint64"))
+    })
+}
+
+/// The input of `d` without `cache_seconds`.
+fn without_cache_seconds(d: &Document) -> Vec<u8> {
+    // These two have the key in a flow mapping, not on a line of its own.
+    match &*d.name {
+        "edge/cache_seconds_bad_merge" => return b"x: &x {}\na:\n  <<: *x\n".to_vec(),
+        "edge/cache_seconds_bad_two" => return b"a: {}\nb: {}\n".to_vec(),
+        _ => {}
     }
-    assert_eq!(accepted, CACHE_SECONDS.len());
-}
-
-/// `input` without the lines of `cache_seconds`.
-fn without_cache_seconds(input: &[u8]) -> Vec<u8> {
-    let lines: Vec<&[u8]> = input
+    let lines: Vec<&[u8]> = d
+        .input
         .split(|&b| b == b'\n')
         .filter(|line| !line.trim_ascii_start().starts_with(b"cache_seconds"))
         .collect();
     lines.join(&b'\n')
 }
 
-/// The files that CNPG refuses and pg_argus accepts read as the same files
-/// without their `cache_seconds` lines. The stripped text is itself a fixture
-/// where CNPG's recorded result is the reference; where it is not, the
-/// reference is pg_argus's own reading of the stripped text. The file that
-/// CNPG refuses for its aliases has no such line: its queries all have to
-/// equal the one that the aliases stand for.
+/// The files that CNPG refuses for `cache_seconds` only read as the same
+/// files without the key. The stripped text is itself a fixture where CNPG's
+/// recorded result is the reference; where it is not, the reference is
+/// pg_argus's own reading of the stripped text. The file that CNPG refuses for
+/// its aliases has no such key: its queries all have to equal the one that the
+/// aliases stand for.
 #[test]
 fn accepted_files_read_as_without_cache_seconds() {
     let documents = documents();
     let (mut recorded, mut own) = (0, 0);
-    for &(name, queries) in CACHE_SECONDS {
-        let d = documents.iter().find(|d| d.name == name).expect(name);
+    for d in documents.iter().filter(|d| refused_for_cache_seconds(d)) {
+        let name = &d.name;
+        if events(&d.input).is_err() {
+            continue;
+        }
         let ours = parse_file(&d.input).unwrap_or_else(|e| panic!("{name}: {e}"));
-        assert_eq!(ours.queries.len(), queries, "{name}");
-        // These two have the key in a flow mapping, not on a line of its own.
-        let stripped = match name {
-            "edge/cache_seconds_bad_merge" => b"x: &x {}\na:\n  <<: *x\n".to_vec(),
-            "edge/cache_seconds_bad_two" => b"a: {}\nb: {}\n".to_vec(),
-            _ => without_cache_seconds(&d.input),
-        };
+        let stripped = without_cache_seconds(d);
         let reference = match documents.iter().find(|s| s.input == stripped) {
             Some(Document {
                 result: Ok(value), ..
@@ -875,10 +374,11 @@ fn accepted_files_read_as_without_cache_seconds() {
         );
     }
     // The ones without a fixture: `edge/cache_seconds_bad_merge`,
-    // `edge/cache_seconds_bad_two` and `edge/cache_seconds_bad_only`.
+    // `edge/cache_seconds_bad_two`, `edge/cache_seconds_bad_only` and the 11
+    // of `edge/cache_seconds_value_*` that CNPG refuses.
     assert_eq!(
         (recorded, own),
-        (191, 3),
+        (32, 14),
         "references of the stripped texts"
     );
     let d = documents
@@ -920,7 +420,7 @@ fn warnings_of_the_fixtures() {
             assert!((1..=lines).contains(&usize::try_from(w.line()).unwrap()));
         }
     }
-    assert_eq!((warnings, unmapped), (476, 474));
+    assert_eq!((warnings, unmapped), (347, 345));
 }
 
 fn file(input: &str) -> QueryFile {
@@ -1029,196 +529,6 @@ fn a_file_without_queries() {
     assert_eq!(query("a:\n", "a"), Query::default());
 }
 
-#[test]
-fn booleans_are_those_of_go() {
-    for text in [
-        "true",
-        "True",
-        "TRUE",
-        "y",
-        "Y",
-        "yes",
-        "Yes",
-        "YES",
-        "on",
-        "On",
-        "ON",
-        "\"yes\"",
-        "'on'",
-        "\"y\"",
-        "!!str yes",
-        "!!bool true",
-        "!!bool \"true\"",
-        "! \"yes\"",
-    ] {
-        assert!(
-            query(&format!("a: {{primary: {text}}}"), "a").primary,
-            "{text}"
-        );
-    }
-    for text in [
-        "false",
-        "False",
-        "FALSE",
-        "n",
-        "N",
-        "no",
-        "No",
-        "NO",
-        "off",
-        "Off",
-        "OFF",
-        "\"no\"",
-        "~",
-        "",
-        "null",
-        "<<",
-        "!!merge x",
-    ] {
-        assert!(
-            !query(&format!("a: {{primary: {text}}}"), "a").primary,
-            "{text}"
-        );
-    }
-    for text in [
-        "\"true\"",
-        "'false'",
-        "!!str true",
-        "1",
-        "0",
-        "yEs",
-        "t",
-        "1.0",
-        "[]",
-        "{}",
-        "foo",
-        "!foo yes",
-        "! yes",
-        "!!binary eWVz",
-        "!!bool yes",
-        "!!bool \"yes\"",
-        "2001-01-01",
-    ] {
-        error_text(&format!("a: {{primary: {text}}}"));
-    }
-}
-
-#[test]
-fn numbers_are_those_of_go() {
-    let value = |text: &str| mapping(&format!("{{metric_mapping: {{k: {text}}}}}"));
-    for (text, number) in [
-        ("1", 1.0),
-        ("+1", 1.0),
-        ("-1", -1.0),
-        ("0x1F", 31.0),
-        ("0X1f", 31.0),
-        ("-0x10", -16.0),
-        ("0o17", 15.0),
-        ("017", 15.0),
-        ("0b101", 5.0),
-        // Not octal, so a float.
-        ("018", 18.0),
-        ("00.5", 0.5),
-        ("1_000", 1000.0),
-        ("1__0", 10.0),
-        ("1_", 1.0),
-        ("0x_1_0", 16.0),
-        ("1_0.5", 10.5),
-        (".5", 0.5),
-        (".5_0", 0.5),
-        ("-._5", -0.5),
-        ("5.", 5.0),
-        ("+.5", 0.5),
-        ("1e3", 1000.0),
-        ("1E+3", 1000.0),
-        ("1e-400", 0.0),
-        ("-0", -0.0),
-        ("-0.0", -0.0),
-        ("-00", 0.0),
-        ("-0x0", 0.0),
-        ("-0.00", -0.0),
-        ("9223372036854775807", 9_223_372_036_854_775_807.0),
-        ("18446744073709551615", 18_446_744_073_709_551_615.0),
-        ("18446744073709551616", 18_446_744_073_709_551_616.0),
-        ("-9223372036854775808", -9_223_372_036_854_775_808.0),
-        ("-9223372036854775809", -9_223_372_036_854_775_809.0),
-        ("+18446744073709551615", 18_446_744_073_709_551_615.0),
-        ("0xFFFFFFFFFFFFFFFF", 18_446_744_073_709_551_615.0),
-        (".inf", f64::INFINITY),
-        ("+.INF", f64::INFINITY),
-        ("-.Inf", f64::NEG_INFINITY),
-        ("!!float 1", 1.0),
-        ("!!float 0x10", 16.0),
-        ("!!float \"1.5\"", 1.5),
-        ("!!int \"1\"", 1.0),
-        ("~", 0.0),
-        ("", 0.0),
-        ("!!null ~", 0.0),
-    ] {
-        let found = value(text);
-        assert_eq!(found.len(), 1, "{text}");
-        assert_eq!(found[0].1.to_bits(), number.to_bits(), "{text}");
-    }
-    for text in [".nan", ".NaN", ".NAN"] {
-        assert!(value(text)[0].1.is_nan(), "{text}");
-    }
-    // A merge key as a value is nothing, and the entry is left out.
-    assert!(value("<<").is_empty());
-    for text in [
-        "\"1\"",
-        "'1.5'",
-        "!!str 1",
-        "true",
-        "x",
-        "1e400",
-        "-1e400",
-        ".iNf",
-        ".nAn",
-        "+.nan",
-        "inf",
-        "NaN",
-        "0x",
-        "0o18",
-        "0b2",
-        "0x1p-2",
-        "0x1.8",
-        "0xFFFFFFFFFFFFFFFFF",
-        "-0xFFFFFFFFFFFFFFFF",
-        ".",
-        "-",
-        "+",
-        "--1",
-        "++1",
-        "1e",
-        "1e+",
-        ".e1",
-        "1.2.3",
-        "1:30",
-        "._5",
-        ".5_",
-        "_1",
-        "1 2",
-        "2001-01-01",
-        "!!int 1.0",
-        "!!int x",
-        "!!float x",
-        "!!int ~",
-        "!!float \"\"",
-        "!!null 1",
-        "!!timestamp 1",
-        "!foo 1",
-        "! 1",
-        "!!binary MQ==",
-        "[1]",
-        "{a: 1}",
-        "\u{661}",
-    ] {
-        error_text(&format!(
-            "q:\n  metrics: [c: {{metric_mapping: {{k: {text}}}}}]\n"
-        ));
-    }
-}
-
 /// `unstated`: section 6.3 states this difference for the values of a result,
 /// and nothing states it for the numbers of a file. Go reads a number of more
 /// than 800 digits before the point as a power of ten too small.
@@ -1230,40 +540,10 @@ fn a_number_of_more_than_800_digits_is_read_correctly() {
     assert_ne!(value.to_bits(), 0x61b7_a3cd_b9a7_75e7, "Go's value");
 }
 
+/// The text of `edge/text_*`, `scalar/name/*` and `edge/usage_*` is compared
+/// with Go; these are the errors of pg_argus.
 #[test]
 fn text_is_taken_as_written() {
-    let name = |text: &str| {
-        query(&format!("a:\n  name: {text}\n"), "a")
-            .name
-            .to_string()
-    };
-    for (text, expected) in [
-        ("1", "1"),
-        ("0x1F", "0x1F"),
-        ("1.50", "1.50"),
-        (".inf", ".inf"),
-        ("true", "true"),
-        ("yes", "yes"),
-        ("2001-01-01", "2001-01-01"),
-        ("<<", "<<"),
-        ("!!merge x", "x"),
-        ("!foo x", "x"),
-        ("! 1", "1"),
-        ("!!seq x", "x"),
-        ("\"~\"", "~"),
-        ("!!str ~", "~"),
-        ("!!str", ""),
-        ("~", ""),
-        ("!!null \"\"", ""),
-        ("!!binary aGk=", "hi"),
-        ("!!binary \"aG\\nk=\"", "hi"),
-        ("!!binary AA==", "\0"),
-        ("\"a\\0b\"", "a\0b"),
-        ("!!timestamp 2001-01-01", "2001-01-01"),
-        ("!!bool true", "true"),
-    ] {
-        assert_eq!(name(text), expected, "{text}");
-    }
     for (text, message) in [
         ("[]", "expected text for \"name\", found a list"),
         ("{}", "expected text for \"name\", found a mapping"),
@@ -1280,78 +560,6 @@ fn text_is_taken_as_written() {
             error_text(&format!("a:\n  name: {text}\n")),
             format!("line 2: {message}")
         );
-    }
-    // A usage is a type of its own, which takes no unknown tag and no merge key.
-    assert_eq!(
-        columns("[c: {usage: !!str GAUGE}]")[0].usage,
-        Some(Usage::Gauge)
-    );
-    assert_eq!(
-        columns("[c: {usage: !!binary R0FVR0U=}]")[0].usage,
-        Some(Usage::Gauge)
-    );
-    assert_eq!(columns("[c: {usage: !!merge GAUGE}]")[0].usage, None);
-    for text in ["!foo GAUGE", "! GAUGE", "!!seq GAUGE", "[GAUGE]"] {
-        error_text(&format!("q: {{metrics: [c: {{usage: {text}}}]}}"));
-    }
-    // `pg_version` is ignored, but it is text.
-    assert_eq!(columns("[c: {pg_version: '<10'}]").len(), 1);
-    error_text("q: {metrics: [c: {pg_version: []}]}");
-}
-
-#[test]
-fn explicit_timestamps_are_those_of_go() {
-    for (text, valid) in [
-        ("2001-01-01", true),
-        ("2001-1-1", true),
-        ("2000-02-29", true),
-        ("2001-02-29", false),
-        ("1900-02-29", false),
-        ("0000-02-29", true),
-        ("2001-04-31", false),
-        ("2001-04-30", true),
-        ("2001-12-31", true),
-        ("2001-13-01", false),
-        ("2001-00-01", false),
-        ("2001-01-00", false),
-        ("2001-012-1", false),
-        ("201-01-01", false),
-        ("20010-01-01", false),
-        ("2001-01-01 ", false),
-        ("2001-01-01T00:00:00Z", true),
-        ("2001-01-01t0:0:0Z", true),
-        ("2001-01-01T00:00:00z", false),
-        ("2001-01-01T00:00:00", false),
-        ("2001-01-01T00:00Z", false),
-        ("2001-01-01T24:00:00Z", false),
-        ("2001-01-01T23:60:00Z", false),
-        ("2001-01-01T23:59:60Z", false),
-        ("2001-01-01T23:59:59.123456789123Z", true),
-        ("2001-01-01T23:59:59,5Z", true),
-        ("2001-01-01T23:59:59.Z", false),
-        ("2001-01-01T23:59:59+02:00", true),
-        ("2001-01-01T23:59:59-24:60", true),
-        ("2001-01-01T23:59:59+25:00", false),
-        ("2001-01-01T23:59:59+00:61", false),
-        ("2001-01-01T23:59:59+0200", false),
-        ("2001-01-01T23:59:59+2:00", false),
-        ("2001-01-01T23:59:59+02:00x", false),
-        ("2001-01-01 23:59:59", true),
-        ("2001-01-01   3:9:9.5", true),
-        ("2001-01-01 23:59:59Z", false),
-        ("2001-01-01 23:59:59.", false),
-        ("2001-01-01 23:59:59 ", false),
-        ("2001-01-01 23:59:59.x", false),
-        ("2001-12-14 21:59:43.10 -5", false),
-        ("2001-01-01 23:59", false),
-        ("2001-01-01T 23:59:59Z", false),
-        ("2001-01-01é", false),
-        ("x", false),
-        ("2001", false),
-        ("", false),
-    ] {
-        let input = format!("a: {{name: !!timestamp '{text}'}}");
-        assert_eq!(parse_file(input.as_bytes()).is_ok(), valid, "{text}");
     }
 }
 
@@ -1512,71 +720,6 @@ fn a_usage_that_is_unknown_gives_a_warning() {
             "x".repeat(40)
         )]
     );
-}
-
-#[test]
-fn target_databases_are_a_list_of_text() {
-    let databases = |body: &str| -> Vec<String> {
-        let q = query(&format!("a:\n  target_databases: {body}\n"), "a");
-        q.target_databases.iter().map(|d| d.to_string()).collect()
-    };
-    assert_eq!(
-        databases("[1, true, ~, 1.50, \"x\", yes, <<]"),
-        ["1", "true", "1.50", "x", "yes", "<<"]
-    );
-    for body in ["", "~", "[]", "[~]", "<<"] {
-        assert!(databases(body).is_empty(), "{body}");
-    }
-    for body in ["x", "\"*\"", "{x: y}", "[[x]]", "[{}]"] {
-        error_text(&format!("a:\n  target_databases: {body}\n"));
-    }
-}
-
-#[test]
-fn cache_seconds_is_not_read() {
-    for value in [
-        "30",
-        "30s",
-        "-1",
-        "~",
-        "",
-        "x",
-        "true",
-        "1.5",
-        "[1]",
-        "{a: 1, a: 2}",
-        "!!int x",
-        "!!binary '*'",
-        "{<<: 1}",
-        "!foo x",
-    ] {
-        let q = query(&format!("a:\n  cache_seconds: {value}\n  name: n\n"), "a");
-        assert_eq!(&*q.name, "n", "{value}");
-    }
-    // It is still a key, which is there once.
-    error_text("a: {cache_seconds: 1, cache_seconds: 1}");
-    error_text("a: {name: &c cache_seconds, cache_seconds: 1, *c : 1}");
-    // No other error hides behind it.
-    error_text("a: {cache_seconds: 30s, primary: 1}");
-}
-
-#[test]
-fn unknown_keys_are_ignored() {
-    let input = "a:\n  foo: {x: 1, x: 2}\n  bar: !!int x\n  Query: q\n  baz: {<<: 1}\n  name: n\n  \
-                 metrics: [c: {foo: [[]], usage: GAUGE}]\n";
-    let q = query(input, "a");
-    assert_eq!((&*q.name, &*q.sql, q.columns.len()), ("n", "", 1));
-    assert!(warnings(input).is_empty());
-    // The key itself is read.
-    for input in [
-        "a: {foo: 1, foo: 2}",
-        "a: {!!int foo: 1}",
-        "a: {!!binary '*': 1}",
-        "a: {[foo]: 1}",
-        "a: {? {foo: bar} : 1}",
-    ] {
-        error_text(input);
-    }
 }
 
 /// The order of errors that the documentation of the module states.
@@ -1873,7 +1016,7 @@ fn error_messages_follow_the_style_guide() {
             None => assert_eq!(text, "UTF-16 is not supported", "{}", d.name),
         }
     }
-    assert_eq!(seen, 1602);
+    assert_eq!(seen, 2272);
     let long = "é".repeat(100);
     assert_eq!(
         error_text(&format!("a: {{primary: {long}}}")),
@@ -1882,25 +1025,6 @@ fn error_messages_follow_the_style_guide() {
             "é".repeat(40)
         )
     );
-}
-
-#[test]
-fn files_are_merged_in_order() {
-    let files = vec![
-        file("a: {name: 1}\nb: {name: 1}\nc: {metrics: [d: ]}"),
-        file("b: {name: 2}\nd: {name: 2}"),
-        file("d: {name: 3}\nb: {}"),
-    ];
-    let merged = merge(files);
-    let names: Vec<_> = merged
-        .queries
-        .iter()
-        .map(|(key, q)| (key.as_str(), &*q.name))
-        .collect();
-    assert_eq!(names, [("a", "1"), ("b", ""), ("c", ""), ("d", "3")]);
-    assert_eq!(merged.overridden, ["b", "d"]);
-    let none = merge(Vec::new());
-    assert!(none.queries.is_empty() && none.overridden.is_empty());
 }
 
 /// What aliases stand for is shared, not copied.
@@ -1919,16 +1043,6 @@ fn aliased_text_is_shared() {
     ));
     let key = |i: usize| q.columns[i].mapping.keys().next().unwrap();
     assert!(Arc::ptr_eq(key(0), key(1)));
-}
-
-/// Runs `f` on a thread with a 2 MiB stack.
-fn on_small_stack(f: impl FnOnce() + Send + 'static) {
-    std::thread::Builder::new()
-        .stack_size(2 << 20)
-        .spawn(f)
-        .unwrap()
-        .join()
-        .unwrap();
 }
 
 #[test]
@@ -1998,7 +1112,10 @@ fn every_input_is_read_or_refused() {
     // Cut anywhere, a document is an error or a file.
     let mut read = 0;
     for d in documents() {
-        if d.input.len() > 300 || !d.name.starts_with("edge/") {
+        let cut = ["edge/", "scalar/", "suite/"]
+            .iter()
+            .any(|p| d.name.starts_with(p));
+        if d.input.len() > 300 || !cut {
             continue;
         }
         for end in 0..d.input.len() {

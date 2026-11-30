@@ -1,10 +1,4 @@
 //! The monotonic clock (design sections 3.4 and 9.1).
-//!
-//! Every duration, schedule, deadline and age in pg_argus uses
-//! `CLOCK_MONOTONIC`, which is the same in the postmaster and all its
-//! children, so a change of the system clock moves none of them. The
-//! [`Clock`] trait lets the code that reads time run against [`TestClock`]
-//! in tests, and phase 2 may provide its own implementation.
 
 use std::sync::Arc;
 #[cfg(feature = "test-support")]
@@ -13,20 +7,13 @@ use std::time::Duration;
 
 use rustix::time::{ClockId, clock_gettime};
 
-/// A point on `CLOCK_MONOTONIC`, in nanoseconds since the clock's origin.
-///
-/// The origin is unspecified (on Linux, the boot), so a value means
-/// something only next to another from the same clock. All arithmetic is
-/// checked or saturating.
+/// A point on `CLOCK_MONOTONIC`, in nanoseconds since its unspecified
+/// origin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Mono(u64);
 
 impl Mono {
-    /// Reads `CLOCK_MONOTONIC`.
-    ///
-    /// The call cannot fail on a supported system. Should the kernel ever
-    /// return a negative reading, the result is `Mono(0)`, and a reading
-    /// beyond 584 years saturates at `u64::MAX`; it never panics.
+    /// Reads `CLOCK_MONOTONIC`; it never panics.
     #[must_use]
     pub fn now() -> Self {
         let ts = clock_gettime(ClockId::Monotonic);
@@ -69,10 +56,15 @@ impl Mono {
     }
 }
 
+/// `left` in whole milliseconds, rounded up so that a wait never ends
+/// before `left` or spins on a rest below 1 ms; at most `i32::MAX`.
+#[must_use]
+pub fn whole_ms(left: Duration) -> i32 {
+    let ms = left.as_nanos().div_ceil(1_000_000);
+    i32::try_from(ms).unwrap_or(i32::MAX)
+}
+
 /// An optional point in time at which work must end.
-///
-/// Shared memory stores it as a `u64` where 0 means no deadline (design
-/// section 3.4); see [`Deadline::to_raw`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Deadline {
     /// No deadline.
@@ -83,10 +75,8 @@ pub enum Deadline {
 }
 
 impl Deadline {
-    /// The stored form: 0 for [`Deadline::None`], else the nanoseconds.
-    ///
-    /// A real deadline of 0 ns would read back as none, so it is stored as
-    /// 1 ns. The change is far below any timer's resolution.
+    /// 0 for [`Deadline::None`]: a real deadline of 0 ns is stored as 1 ns,
+    /// far below any timer's resolution.
     #[must_use]
     pub const fn to_raw(self) -> u64 {
         match self {
@@ -146,9 +136,6 @@ impl Clock for SystemClock {
 }
 
 /// A clock that moves only when a test says so.
-///
-/// Available with the `test-support` feature. It is shared by reference
-/// (`Arc<TestClock>` is a [`Clock`] too).
 #[cfg(feature = "test-support")]
 #[derive(Debug, Default)]
 pub struct TestClock(AtomicU64);

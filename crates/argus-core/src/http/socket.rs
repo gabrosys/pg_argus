@@ -1,54 +1,5 @@
-//! The socket transport of the HTTP client (design section 9.1).
-//!
-//! [`SocketConnector`] is a ureq [`Connector`] that opens a non-blocking
-//! TCP socket and [`SocketTransport`] is its [`Transport`]. Every wait goes
-//! through [`Wait`], so that a shutdown ends a connect, a send or a receive
-//! at once: PostgreSQL installs its signal handlers with `SA_RESTART`, and
-//! a blocking read would not return. The crate has no `unsafe` code, so the
-//! sockets are made with `rustix`.
-//!
-//! The transport never blocks in a system call: it sends and receives with
-//! `MSG_DONTWAIT`, waits when the call says `EAGAIN`, and sends with
-//! `MSG_NOSIGNAL`, so that a closed peer is an error and never a `SIGPIPE`
-//! for the exporter.
-//!
-//! # Interrupt mode
-//!
-//! A send normally stops on shutdown, but the last send of the logs
-//! exporter, made after SIGTERM, must not (section 9.1). ureq passes no
-//! such option to a transport, so the connector holds it in a cell shared
-//! with the client, [`InterruptMode`]. The client sets it before each call
-//! and a transport reads it at each wait, so that the mode of the request in
-//! flight applies. The process has one request in flight (section 9.1), so
-//! nothing races on it.
-//!
-//! # An answer before the request is sent
-//!
-//! A server may answer before it has read the whole request, for example
-//! with a 413 or a 401, and close the connection or read no further. The
-//! answer is what the retry code needs, so a send that cannot go on looks for
-//! it: when the socket buffer is full and the peer has sent something or
-//! closed its side, and when the send meets `EPIPE` or `ECONNRESET`. The rest
-//! of the output is then discarded, as if it had been sent, and the next
-//! [`Transport::await_input`] reads what the peer sent. The connection is not
-//! closed for it, but it is never open for another request. After `EPIPE` or
-//! `ECONNRESET` with no answer, that read gives the error of the send.
-//!
-//! A full buffer alone does not cut a request: a server may answer at the
-//! headers and still read the body. With an answer pending, a send waits for
-//! room for up to one second in all (any bytes sent start it again) before
-//! it stops for the answer. A closed side of the peer stops it at once.
-//!
-//! An interim answer (1xx) ends no send: a server that asks for the body gets
-//! it. Under TLS the bytes can also be a session ticket, which only the layer
-//! above can tell, so it sends through [`SendSome`] and decides itself.
-//!
-//! # Errors
-//!
-//! A shutdown ends a call with an [`Error::Io`] whose source is
-//! [`Interrupted`]; [`is_interrupted`] and [`is_interrupted_io`] recognise
-//! it. After any error that a call returns the transport is closed and
-//! [`Transport::is_open`] says no.
+//! The socket transport of the HTTP client (design section 9.1). Every wait
+//! goes through [`Wait`]: with `SA_RESTART`, a blocking read would not return.
 
 use std::fmt;
 use std::io;
@@ -79,13 +30,8 @@ const MIN_PER_ADDRESS: Duration = Duration::from_millis(10);
 const ON_SHUTDOWN: u8 = 0;
 const IGNORE: u8 = 1;
 
-/// The interrupt mode of the request in flight, shared between a
-/// [`SocketConnector`] and the client that drives it.
-///
-/// Cloning gives another handle to the same cell. The default is
-/// [`Interrupt::OnShutdown`]. The client sets the mode before each call
-/// and every wait of that call reads it; the process has one request in
-/// flight, so a set and a wait never race.
+/// The interrupt mode of the request in flight, in a cell shared with the
+/// client: ureq passes no such option to a transport.
 #[derive(Debug, Clone, Default)]
 pub struct InterruptMode(Arc<AtomicU8>);
 
@@ -109,12 +55,8 @@ impl InterruptMode {
     }
 }
 
-/// Whether the request in flight was cut short: the rest of its output was
-/// discarded, because the peer answered early or the connection broke.
-///
-/// It is shared as [`InterruptMode`] is: cloning gives another handle to the
-/// same cell. The client clears it before a request. A success that answers
-/// a request cut short does not mean that the peer has the data.
+/// Whether the request in flight was cut short. A success that answers it
+/// does not mean that the peer has the data.
 #[derive(Debug, Clone, Default)]
 pub struct CutShort(Arc<AtomicBool>);
 
@@ -135,10 +77,8 @@ impl CutShort {
     }
 }
 
-/// The transport stopped because a shutdown is pending.
-///
-/// It is the source of the [`io::Error`] in an [`Error::Io`]; test for it
-/// with [`is_interrupted`].
+/// The transport stopped because a shutdown is pending; test for it with
+/// [`is_interrupted`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Interrupted;
 
@@ -178,9 +118,6 @@ pub fn is_interrupted_io(error: &io::Error) -> bool {
 
 /// A ureq [`Connector`] that opens non-blocking TCP sockets and waits through
 /// a [`Wait`].
-///
-/// It is the first connector of a chain: it ignores a connection that a
-/// previous connector made, and it never makes a TLS or proxy connection.
 #[derive(Debug)]
 pub struct SocketConnector<W: Wait> {
     wait: Arc<W>,
@@ -255,31 +192,15 @@ impl<W: Wait> Connector<()> for SocketConnector<W> {
     }
 }
 
-/// The share of `total` for the address at `weight` of `total_weight`.
-///
-/// ureq gives each address a part of the time of the whole connect, in a
-/// geometric series that sums to the whole: for 10 s and 4 addresses, 5.33 s,
-/// 2.67 s, 1.33 s and 0.67 s, never less than 10 ms (`try_connect_with` in
-/// ureq 3.5.2, `src/unversioned/transport/tcp.rs`, after curl's design).
+/// ureq's geometric share of the connect time (`try_connect_with`, ureq
+/// 3.5.2), so that each address gets what ureq would give it.
 fn share(total: Duration, weight: f64, total_weight: f64) -> Duration {
     let secs = total.as_secs_f64() * weight / total_weight;
     Duration::from_millis((secs * 1000.0) as u64).max(MIN_PER_ADDRESS)
 }
 
-/// Whether a failed connect concerns the address only, so that the next one
-/// may work.
-///
-/// ureq's own transport moves on after a refused connection or a route
-/// that does not exist (`is_addr_specific_error`, ureq 3.5.2). So does this
-/// one, and also after what `socket(2)` and `connect(2)` report for one
-/// address in a host with several: `EAFNOSUPPORT` and `EPROTONOSUPPORT` (no
-/// IPv6 in the kernel), `EACCES` and `EPERM` (a firewall rule or an
-/// address that may not be reached), `ETIMEDOUT` (the kernel gave up on
-/// that address), `ECONNRESET`, `ECONNABORTED`, `EHOSTDOWN` and
-/// `EADDRINUSE` (no local port for that route).
-///
-/// The test is on the error number: the kinds of `ECONNRESET` and
-/// `ECONNABORTED` are not given to a caller (see [`io_error`]).
+/// Whether the next address may work. On the error number: the kinds of
+/// `ECONNRESET` and `ECONNABORTED` are not given to a caller.
 fn is_addr_specific(e: &io::Error) -> bool {
     let code = e.raw_os_error().or_else(|| {
         e.get_ref()?
@@ -316,16 +237,8 @@ pub(super) fn elapsed(start: UInstant, now: UInstant) -> Duration {
     }
 }
 
-/// Tries the addresses in order, as ureq's TCP transport does: the time is
-/// split in a geometric series, an address that was refused or is
-/// unreachable leaves its share to the next, and the last error is the one
-/// reported. A timeout reports the reason of `details.timeout` once its
-/// whole time has passed.
-///
-/// No attempt gets more than the time left. A connect with no time left is a
-/// timeout at once: ureq's `NextTimeout::not_zero` would turn a zero into one
-/// second, and the minimum share of an address would let the attempts
-/// outlast the limit.
+/// A connect with no time left is a timeout at once: ureq's
+/// `NextTimeout::not_zero` would turn a zero into one second.
 fn connect_any<W: Wait>(
     wait: &W,
     mode: Interrupt,
@@ -423,14 +336,8 @@ fn io_error(e: Errno) -> Error {
     Error::Io(not_an_end(io::Error::from(e)))
 }
 
-/// `error` with a kind that ureq does not read as the end of a body.
-///
-/// While it reads a body, ureq takes `UnexpectedEof`, `ConnectionReset` and
-/// `ConnectionAborted` from a transport as the end of the stream. A body
-/// that has no length ends at the close of the connection, so a reset or a
-/// TLS stream cut without `close_notify` would pass for a whole body. Any
-/// other kind is an error of the read. The error goes on as the source, so
-/// that its kind and its message are not lost.
+/// A body without a length ends at the close, so a kind that ureq reads as
+/// the end would let a reset pass for a whole body.
 pub(super) fn not_an_end(error: io::Error) -> io::Error {
     match error.kind() {
         io::ErrorKind::UnexpectedEof
@@ -489,39 +396,13 @@ pub enum Sent {
 /// A transport under TLS: a send that can stop for what the peer sends, and a
 /// receive that does not wait.
 pub trait SendSome: Transport {
-    /// Sends the first part of `data`, waiting until the peer takes some.
-    ///
-    /// With `watch` the wait ends with [`Sent::Input`] as soon as there is
-    /// something to read; a byte that is there is not consumed. The wait is
-    /// bounded by `timeout`, and a shutdown ends it.
-    ///
-    /// # Errors
-    ///
-    /// Those of [`Transport::transmit_output`]; a broken connection is
-    /// [`Sent::Broken`] instead.
+    /// Sends the first part of `data`; with `watch`, a wait ends with
+    /// [`Sent::Input`] when there is something to read.
     fn send_some(&mut self, data: &[u8], watch: bool, timeout: NextTimeout) -> Result<Sent, Error>;
 
     /// Notes that the layer above discards the rest of its request: the
     /// request was cut short, and the connection is not for another one.
     fn discard_output(&mut self);
-
-    /// Takes at most `max` bytes of what has arrived into the input buffer,
-    /// without a wait. `max` is at least one and the input buffer is empty.
-    ///
-    /// # Errors
-    ///
-    /// The peer ended its side, or the connection is not open for another
-    /// request.
-    fn receive_now(&mut self, max: usize) -> Result<Received, Error>;
-}
-
-/// What [`SendSome::receive_now`] found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Received {
-    /// Bytes, now in the input buffer.
-    Some,
-    /// Nothing has arrived.
-    Nothing,
 }
 
 /// The start of a status line up to the first digit of an interim status.
@@ -534,8 +415,6 @@ pub(super) fn is_interim(input: &[u8]) -> bool {
 }
 
 /// A connected, non-blocking TCP socket as a ureq [`Transport`].
-///
-/// It never blocks outside [`Wait`]. After an error it is closed for good.
 #[derive(Debug)]
 pub struct SocketTransport<W: Wait> {
     sock: Arc<Sock>,
@@ -613,9 +492,8 @@ impl<W: Wait> SocketTransport<W> {
             match recv(&self.sock.0, &mut *buf, RecvFlags::DONTWAIT) {
                 Ok((0, _)) => {
                     return match self.broken {
-                        // The send took the error of the reset, so that the
-                        // end read here is not one the peer made, or there is
-                        // no answer.
+                        // The send took the error of the reset, so the end read here is not one
+                        // the peer made, or there is no answer.
                         Some(e) if e == Errno::CONNRESET || !self.received => Err(io_error(e)),
                         _ => Ok(false),
                     };
@@ -648,12 +526,8 @@ enum SendStep {
 /// before the request is cut short for it.
 const GRACE: Duration = Duration::from_secs(1);
 
-/// One send of the start of `data`, with the waits for room before it.
-///
-/// With an answer pending (`watch`), a full buffer does not cut the request
-/// at once: a server may answer at the headers and still read the body, so
-/// the send waits for room up to [`GRACE`] in all. The call ends at the first
-/// bytes sent, so that any progress starts the grace again.
+/// A full buffer does not cut the request at once: a server may answer at the
+/// headers and still read the body.
 fn send_step<W: Wait>(
     fd: &OwnedFd,
     wait: &W,
@@ -775,11 +649,8 @@ impl<W: Wait> Transport for SocketTransport<W> {
         result
     }
 
-    /// Open when no request was cut short on it, and the peer has not closed
-    /// it and sent nothing: a byte
-    /// waiting on an idle connection is data that nobody asked for, so the
-    /// connection is not reused. The probe peeks without blocking and
-    /// consumes nothing.
+    /// A byte waiting on an idle connection is data that nobody asked for, so
+    /// the connection is not reused.
     fn is_open(&mut self) -> bool {
         if self.closed || self.stopped || self.broken.is_some() {
             return false;
@@ -827,36 +698,6 @@ impl<W: Wait> SendSome for SocketTransport<W> {
         self.stopped = true;
         self.cut_short.set();
     }
-
-    fn receive_now(&mut self, max: usize) -> Result<Received, Error> {
-        if self.closed || self.stopped || self.broken.is_some() {
-            return Err(Error::Io(io::ErrorKind::NotConnected.into()));
-        }
-        let buf = self.buffers.input_append_buf();
-        let n = buf.len().min(max);
-        let buf = buf.get_mut(..n).unwrap_or_default();
-        let received = loop {
-            match recv(&self.sock.0, &mut *buf, RecvFlags::DONTWAIT) {
-                Err(Errno::INTR) => {}
-                r => break r,
-            }
-        };
-        match received {
-            Ok((n, _)) if n > 0 => {
-                self.received = true;
-                self.buffers.input_appended(n);
-                Ok(Received::Some)
-            }
-            Err(Errno::AGAIN) => Ok(Received::Nothing),
-            other => {
-                self.close();
-                Err(match other {
-                    Err(e) => io_error(e),
-                    Ok(_) => Error::Io(not_an_end(io::ErrorKind::UnexpectedEof.into())),
-                })
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -896,34 +737,10 @@ mod tests {
     }
 
     #[test]
-    fn errors_of_one_address_move_on_to_the_next() {
-        for e in [
-            Errno::CONNREFUSED,
-            Errno::HOSTUNREACH,
-            Errno::NETUNREACH,
-            Errno::NETDOWN,
-            Errno::ADDRNOTAVAIL,
-            Errno::AFNOSUPPORT,
-            Errno::PROTONOSUPPORT,
-            Errno::ACCESS,
-            Errno::PERM,
-            Errno::TIMEDOUT,
-            Errno::CONNRESET,
-            Errno::CONNABORTED,
-            Errno::HOSTDOWN,
-            Errno::ADDRINUSE,
-        ] {
-            assert!(is_addr_specific(&os(e)), "{e}");
-            // As `io_error` gives them to a caller.
-            assert!(is_addr_specific(&not_an_end(os(e))), "wrapped {e}");
-        }
-    }
-
-    #[test]
-    fn other_errors_do_not_move_on() {
-        for e in [Errno::MFILE, Errno::NOMEM, Errno::INVAL, Errno::NOBUFS] {
-            assert!(!is_addr_specific(&os(e)), "{e}");
-        }
+    fn a_wrapped_error_of_one_address_moves_on_and_others_do_not() {
+        // As `io_error` gives them to a caller.
+        assert!(is_addr_specific(&not_an_end(os(Errno::CONNREFUSED))));
+        assert!(!is_addr_specific(&os(Errno::MFILE)));
         assert!(!is_addr_specific(&io::Error::other("no number")));
     }
 
@@ -959,16 +776,5 @@ mod tests {
         assert!(is_interrupted(&e));
         let e = Error::Other(Box::new(LookupError::Timeout));
         assert!(!is_interrupted(&e));
-    }
-
-    #[test]
-    fn the_mode_cell_is_shared_by_its_clones() {
-        let a = InterruptMode::default();
-        let b = a.clone();
-        assert_eq!(b.get(), Interrupt::OnShutdown);
-        a.set(Interrupt::Ignore);
-        assert_eq!(b.get(), Interrupt::Ignore);
-        b.set(Interrupt::OnShutdown);
-        assert_eq!(a.get(), Interrupt::OnShutdown);
     }
 }

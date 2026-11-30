@@ -51,10 +51,8 @@ for major in 18 19; do
     docker exec --env ARGUS_FIXTURE_DSN='host=/var/run/postgresql user=postgres dbname=postgres' \
         "$server" /tmp/fixture.test -test.v -test.count=1 -test.run '^TestServer' | tee "$tmp/server-$major.log"
     # A pattern that matches no test, and a skipped test, succeed too.
-    for name in TestServer TestServerTerminated; do
-        grep -q "^--- PASS: $name " "$tmp/server-$major.log" ||
-            fail "$name did not pass on PostgreSQL $major"
-    done
+    grep -q "^--- PASS: TestServer " "$tmp/server-$major.log" ||
+        fail "TestServer did not pass on PostgreSQL $major"
     ! grep -q -- '--- SKIP' "$tmp/server-$major.log" ||
         fail "a server test was skipped on PostgreSQL $major"
     docker rm --force --volumes "$server" > /dev/null

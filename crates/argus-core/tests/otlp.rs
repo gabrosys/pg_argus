@@ -23,10 +23,10 @@ use argus_core::otlp::split::{Halves, halve_logs, halve_metrics};
 use argus_core::otlp::{
     Cursor, EncodedRequest, Encoder, Resource, ResourceInput, parse_resource_attributes,
 };
-use argus_core::result::{Limits, RunBuilder, RunResult};
-use argus_core::snapshot::{EntryKey, Position, QueryDef, RunFailure, Snapshot};
+use argus_core::result::RunResult;
+use argus_core::snapshot::{Position, QueryDef, Snapshot};
 use argus_core::value::Value;
-use common::{Planned, built};
+use common::{COUNTER, Planned, built, key, run_with};
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
@@ -43,25 +43,10 @@ const NOW: u64 = 5_000;
 const VERSION: &str = "9.8.7-lib";
 
 const QUERY: &str = "q:\n  query: q\n  metrics:\n  - l: {usage: LABEL}\n  - m: {usage: LABEL}\n  - c: {usage: COUNTER, description: a counter}\n  - g: {usage: GAUGE}\n";
-const COUNTER_ONLY: &str =
-    "q:\n  query: q\n  metrics:\n  - l: {usage: LABEL}\n  - c: {usage: COUNTER}\n";
 const HISTOGRAM: &str = "q:\n  query: q\n  metrics:\n  - l: {usage: LABEL}\n  - h: {usage: HISTOGRAM, description: a histogram}\n";
 
 fn run(c: &Compiled, names: &[&str], rows: &[Vec<Value<'_>>]) -> RunResult {
-    let limits = Limits {
-        max_series: 1_000_000,
-        max_label_len: 100_000,
-    };
-    let mut b = RunBuilder::new(c, limits);
-    b.columns(names).unwrap();
-    for row in rows {
-        assert!(b.row(row).is_continue());
-    }
-    b.finish()
-}
-
-fn key(query: &str, database: &str) -> EntryKey {
-    EntryKey::new(query, database)
+    run_with(c, names, rows, 1_000_000, 100_000)
 }
 
 fn encoder(max_points: usize, max_bytes: usize) -> Encoder {
@@ -78,7 +63,7 @@ fn resource() -> Resource {
 
 /// A snapshot of counters `c` in `databases`, each with the labels `0..n`.
 fn counters(databases: &[&str], n: usize, observed: u64) -> Snapshot {
-    let c = built(COUNTER_ONLY);
+    let c = built(COUNTER);
     let d = Arc::new(QueryDef::new(&c));
     let mut s = Snapshot::new(10_000_000);
     for db in databases {
@@ -296,7 +281,7 @@ fn scope_and_resource_are_set_once() {
         .iter()
         .map(|kv| (kv.key.clone(), text(&kv.value)))
         .collect();
-    assert_eq!(got, resource().attributes());
+    assert_eq!(got, attributes_of(&resource()));
 }
 
 #[test]
@@ -519,7 +504,7 @@ fn a_request_never_exceeds_the_byte_limit_and_the_limit_is_exact() {
 
 #[test]
 fn a_point_above_the_byte_limit_is_dropped_and_counted() {
-    let c = built(COUNTER_ONLY);
+    let c = built(COUNTER);
     let d = Arc::new(QueryDef::new(&c));
     let big = "x".repeat(5_000);
     let rows = [
@@ -555,7 +540,7 @@ fn a_point_above_the_byte_limit_is_dropped_and_counted() {
 
 #[test]
 fn a_dropped_point_at_the_end_of_the_export_is_reported() {
-    let c = built(COUNTER_ONLY);
+    let c = built(COUNTER);
     let d = Arc::new(QueryDef::new(&c));
     let big = "x".repeat(5_000);
     let r = run(
@@ -586,7 +571,7 @@ fn ids_of(reqs: &[EncodedRequest]) -> Vec<String> {
 
 /// A snapshot with one counter per database, labelled by it.
 fn per_database(names: &[&str]) -> (Snapshot, Compiled, Arc<QueryDef>) {
-    let c = built(COUNTER_ONLY);
+    let c = built(COUNTER);
     let d = Arc::new(QueryDef::new(&c));
     let mut s = Snapshot::new(1000);
     for n in names {
@@ -741,7 +726,7 @@ fn new_values_between_requests_repeat_and_skip_nothing() {
 
 #[test]
 fn an_entry_that_changes_its_series_is_followed_by_identity() {
-    let c = built(COUNTER_ONLY);
+    let c = built(COUNTER);
     let d = Arc::new(QueryDef::new(&c));
     let e = encoder(2, 1 << 20);
     // (before, after, what the rest of the export sends)
@@ -842,7 +827,7 @@ fn a_series_that_stays_is_sent_exactly_once_whatever_the_others_do() {
                 match rng.below(6) {
                     0 => s.retain(&|k, _| &*k.database != db),
                     1 => {
-                        s.fail(&key("q", db), &d.fingerprint, RunFailure::Error);
+                        s.fail(&key("q", db), &d.fingerprint);
                     }
                     _ => shuffle(&mut s, &c, &d, db, &mut rng),
                 }
@@ -916,7 +901,7 @@ fn the_remaining_points_are_counted_without_encoding() {
     let mut cur = Cursor::start_after(None);
     put(&mut s, &c, &d, "e", &["a", "e"]);
     assert_eq!(cur.remaining_points(&s), 5);
-    s.fail(&key("q", "b"), &d.fingerprint, RunFailure::Error);
+    s.fail(&key("q", "b"), &d.fingerprint);
     assert_eq!(cur.remaining_points(&s), 4);
     // Nothing is left of a finished export, also when series are added.
     all(&encoder(100, 1 << 20), &s, &resource(), &mut cur);
@@ -935,7 +920,7 @@ fn rest(e: &Encoder, s: &Snapshot, cur: &mut Cursor) -> Vec<String> {
 }
 
 fn fail(s: &mut Snapshot, d: &QueryDef, db: &str) {
-    s.fail(&key("q", db), &d.fingerprint, RunFailure::Error);
+    s.fail(&key("q", db), &d.fingerprint);
 }
 
 #[test]
@@ -1142,7 +1127,7 @@ fn a_series_without_labels_that_is_added_does_not_stand_for_its_name() {
 
 #[test]
 fn what_is_added_and_remembered_is_limited() {
-    let c = built(COUNTER_ONLY);
+    let c = built(COUNTER);
     let d = Arc::new(QueryDef::new(&c));
     let mut s = Snapshot::new(3);
     put(&mut s, &c, &d, "a", &["a1", "a2"]);
@@ -1338,15 +1323,35 @@ fn no_attributes_come_twice_in_an_export_whatever_changes() {
 
 // --- the resource ----------------------------------------------------------
 
-fn get<'a>(r: &'a Resource, k: &str) -> Option<&'a str> {
-    r.attributes()
+/// The attributes of the resource, as an export sends them.
+fn attributes_of(r: &Resource) -> Vec<(String, String)> {
+    let s = counters(&["db"], 1, NOW);
+    let reqs = all(
+        &encoder(2000, 1 << 24),
+        &s,
+        r,
+        &mut Cursor::start_after(None),
+    );
+    let req = decode(&reqs[0].body);
+    req.resource_metrics[0]
+        .resource
+        .as_ref()
+        .unwrap()
+        .attributes
         .iter()
-        .find(|(key, _)| key == k)
-        .map(|(_, v)| v.as_str())
+        .map(|kv| (kv.key.clone(), text(&kv.value)))
+        .collect()
 }
 
-fn names(r: &Resource) -> Vec<&str> {
-    r.attributes().iter().map(|(k, _)| k.as_str()).collect()
+fn get(r: &Resource, k: &str) -> Option<String> {
+    attributes_of(r)
+        .into_iter()
+        .find(|(key, _)| key == k)
+        .map(|(_, v)| v)
+}
+
+fn names(r: &Resource) -> Vec<String> {
+    attributes_of(r).into_iter().map(|(k, _)| k).collect()
 }
 
 fn pair(k: &str, v: &str) -> (String, String) {
@@ -1357,7 +1362,7 @@ fn pair(k: &str, v: &str) -> (String, String) {
 fn the_resource_of_nothing_is_the_default_service() {
     let r = Resource::new(&ResourceInput::default());
     assert_eq!(
-        r.attributes(),
+        attributes_of(&r),
         [
             pair("service.name", "postgresql"),
             pair("db.system.name", "postgresql")
@@ -1400,7 +1405,7 @@ fn the_resource_on_cnpg() {
     };
     let r = Resource::new(&i);
     assert_eq!(
-        r.attributes(),
+        attributes_of(&r),
         [
             pair("service.name", "pg"),
             pair("service.namespace", "db"),
@@ -1426,7 +1431,7 @@ fn the_resource_of_a_self_managed_server() {
     };
     let r = Resource::new(&i);
     assert_eq!(
-        r.attributes(),
+        attributes_of(&r),
         [
             pair("service.name", "main"),
             pair("service.instance.id", "db1:5433"),
@@ -1434,7 +1439,7 @@ fn the_resource_of_a_self_managed_server() {
             pair("db.system.name", "postgresql"),
         ]
     );
-    assert_eq!(get(&r, "k8s.container.name"), None);
+    assert_eq!(get(&r, "k8s.container.name").as_deref(), None);
 }
 
 #[test]
@@ -1446,10 +1451,10 @@ fn a_k8s_attribute_is_left_out_when_empty() {
         ..ResourceInput::default()
     };
     let r = Resource::new(&i);
-    assert_eq!(get(&r, "service.namespace"), Some("db"));
-    assert_eq!(get(&r, "k8s.namespace.name"), Some("db"));
-    assert_eq!(get(&r, "k8s.pod.name"), None);
-    assert_eq!(get(&r, "service.instance.id"), Some("h:1"));
+    assert_eq!(get(&r, "service.namespace").as_deref(), Some("db"));
+    assert_eq!(get(&r, "k8s.namespace.name").as_deref(), Some("db"));
+    assert_eq!(get(&r, "k8s.pod.name").as_deref(), None);
+    assert_eq!(get(&r, "service.instance.id").as_deref(), Some("h:1"));
 }
 
 #[test]
@@ -1472,15 +1477,15 @@ fn extra_attributes_are_added_and_cannot_override_the_table() {
         ..ResourceInput::default()
     };
     let r = Resource::new(&i);
-    assert_eq!(get(&r, "service.name"), Some("postgresql"));
-    assert_eq!(get(&r, "service.namespace"), Some("db"));
-    assert_eq!(get(&r, "db.system.name"), Some("postgresql"));
+    assert_eq!(get(&r, "service.name").as_deref(), Some("postgresql"));
+    assert_eq!(get(&r, "service.namespace").as_deref(), Some("db"));
+    assert_eq!(get(&r, "db.system.name").as_deref(), Some("postgresql"));
     for absent in ["k8s.pod.uid", "host.name", "k8s.container.name"] {
         assert_eq!(get(&r, absent), None, "{absent}");
     }
     // The GUC wins over the environment, and the extras follow the table.
-    assert_eq!(get(&r, "team"), Some("a"));
-    assert_eq!(get(&r, "env"), Some("prod"));
+    assert_eq!(get(&r, "team").as_deref(), Some("a"));
+    assert_eq!(get(&r, "env").as_deref(), Some("prod"));
     let n = names(&r);
     assert_eq!(&n[n.len() - 2..], ["team", "env"]);
 }
@@ -1500,7 +1505,7 @@ fn many_extra_attributes_take_linear_time() {
             let r = Resource::new(&input);
             let took = common::thread_cpu() - started;
             // Each key once, after the two of the table.
-            assert_eq!(r.attributes().len(), n + 2);
+            assert_eq!(attributes_of(&r).len(), n + 2);
             took
         });
         runs.min().unwrap()
@@ -1518,7 +1523,7 @@ fn empty_strings_count_as_not_set() {
         pod_name: String::new(),
         ..ResourceInput::default()
     };
-    assert_eq!(Resource::new(&i).attributes().len(), 2);
+    assert_eq!(attributes_of(&Resource::new(&i)).len(), 2);
 }
 
 #[test]
@@ -1528,8 +1533,8 @@ fn the_resource_is_stable() {
         ..ResourceInput::default()
     };
     assert_eq!(
-        Resource::new(&i).attributes(),
-        Resource::new(&i).attributes()
+        attributes_of(&Resource::new(&i)),
+        attributes_of(&Resource::new(&i))
     );
     assert_eq!(&names(&Resource::new(&i))[2..], ["b", "a"]);
 }

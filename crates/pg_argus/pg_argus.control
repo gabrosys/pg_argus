@@ -1,0 +1,7 @@
+comment = 'export PostgreSQL metrics and logs over OTLP'
+default_version = '@CARGO_VERSION@'
+module_pathname = 'pg_argus'
+relocatable = false
+superuser = true
+trusted = false
+schema = argus

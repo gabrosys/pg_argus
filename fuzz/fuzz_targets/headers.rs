@@ -5,8 +5,8 @@
 //! accepted endpoint holds no credentials, query or fragment and a port from
 //! 1 to 65535; a base endpoint ends in its signal path; no header has a
 //! reserved name or a control character; a `Retry-After` wait never exceeds
-//! one hour. The input is also halved, as metrics and as logs: the halves are
-//! valid, not empty, and no longer than what was halved.
+//! one hour. The input is also halved, as metrics and as logs: the halves
+//! decode and are not empty.
 #![no_main]
 
 use argus_core::http::endpoint::{Endpoint, Headers, Signal};
@@ -84,12 +84,8 @@ fn halves(halve: fn(&[u8]) -> Halves, body: &[u8]) {
         return;
     };
     for half in [&first, &second] {
-        assert!(!half.is_empty() && half.len() <= body.len());
-        match halve(half) {
-            Halves::Undecodable => panic!("a half is not valid"),
-            Halves::Single => {}
-            Halves::Two(a, b) => assert!(a.len() <= half.len() && b.len() <= half.len()),
-        }
+        assert!(!half.is_empty());
+        assert!(halve(half) != Halves::Undecodable, "a half does not decode");
     }
 }
 

@@ -1,19 +1,14 @@
-//! OTLP endpoints and request headers (design sections 4.6 and 9.1).
-//!
-//! Neither type shows a secret: an error names the rule that failed and, for
-//! a list, the number of the element, never the text; `Debug` of an
-//! [`Endpoint`] leaves out the path and `Debug` and `Display` of
-//! [`Headers`] leave out the values.
+//! OTLP endpoints and request headers (design sections 4.6 and 9.1). Neither
+//! type shows a secret in an error, `Debug` or `Display`.
 
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use ureq::http::Uri;
+use ureq::http::{HeaderName, Uri};
 
 use super::lookup::{HostError, HostName};
-use crate::percent::{self, PercentError};
+use crate::percent::{PairError, PercentError, parse_pairs};
 
-/// The path that follows a base URL.
 const METRICS_PATH: &str = "/v1/metrics";
 const LOGS_PATH: &str = "/v1/logs";
 
@@ -111,12 +106,8 @@ impl std::error::Error for EndpointError {
     }
 }
 
-/// A checked OTLP/HTTP endpoint URL.
-///
-/// The scheme is `http` or `https`; the host is an IP address or a name that
-/// [`HostName`] accepts; the port, when given, is 1 to 65535. User
-/// information, a query and a fragment are refused, so credentials come only
-/// from [`Headers`].
+/// A checked OTLP/HTTP endpoint URL. User information is refused, so
+/// credentials come only from [`Headers`].
 #[derive(Clone, PartialEq, Eq)]
 pub struct Endpoint {
     uri: Uri,
@@ -126,13 +117,6 @@ pub struct Endpoint {
 
 impl Endpoint {
     /// A base URL: `/v1/metrics` or `/v1/logs` is appended to its path.
-    ///
-    /// Trailing slashes of the base path are dropped first and the rest of
-    /// the path, with its percent-encoding, is kept.
-    ///
-    /// # Errors
-    ///
-    /// [`EndpointError`] for the first rule `url` breaks.
     pub fn base(url: &str, signal: Signal) -> Result<Self, EndpointError> {
         let (uri, scheme, port) = parse(url)?;
         let path = uri.path().trim_end_matches('/');
@@ -141,10 +125,6 @@ impl Endpoint {
     }
 
     /// A full URL, used as it is. An empty path becomes `/`.
-    ///
-    /// # Errors
-    ///
-    /// [`EndpointError`] for the first rule `url` breaks.
     pub fn full(url: &str) -> Result<Self, EndpointError> {
         let (uri, scheme, port) = parse(url)?;
         let path = uri.path().to_owned();
@@ -340,63 +320,40 @@ impl fmt::Display for HeadersError {
 impl std::error::Error for HeadersError {}
 
 /// Request headers from `key=value` pairs.
-///
-/// A repeated name keeps both pairs in order. `Debug` and `Display` list the
-/// names and hide the values.
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct Headers(Vec<(String, String)>);
 
 impl Headers {
     /// Reads pairs separated by commas, as the headers file and
     /// `OTEL_EXPORTER_OTLP_HEADERS` give them.
-    ///
-    /// Blanks around a name and a value are trimmed and a value is
-    /// percent-decoded. A list that is empty or only blanks gives no header.
-    /// An element that is empty (also after a trailing comma), has no `=`,
-    /// has an empty name or one that is not an HTTP token, or a bad escape,
-    /// a decoded value that is not UTF-8 or holds a control character
-    /// refuses the whole list, and so does a name that the client sets, in
-    /// any case: `Content-Type`, `Content-Encoding`, `Content-Length`,
-    /// `Host`, `Transfer-Encoding`, `Connection`, `User-Agent`, `Expect`,
-    /// `Accept-Encoding`, `TE`, `Trailer`, `Upgrade`, `Keep-Alive` and
-    /// `Proxy-Connection`.
-    ///
-    /// # Errors
-    ///
-    /// [`HeadersError`], with the number of the element.
     pub fn parse(list: &str) -> Result<Self, HeadersError> {
-        if list.trim().is_empty() {
-            return Ok(Self::default());
-        }
-        let mut out = Vec::new();
-        for (n, element) in list.split(',').enumerate() {
-            let n = n.saturating_add(1);
-            if element.trim().is_empty() {
-                return Err(HeadersError::Empty(n));
-            }
-            let (key, value) = element
-                .split_once('=')
-                .ok_or(HeadersError::NoSeparator(n))?;
-            let key = key.trim();
-            if key.is_empty() {
-                return Err(HeadersError::EmptyKey(n));
-            }
-            if !key.bytes().all(is_token_byte) {
-                return Err(HeadersError::BadKey(n));
-            }
-            if RESERVED.iter().any(|r| key.eq_ignore_ascii_case(r)) {
-                return Err(HeadersError::Reserved(n));
-            }
-            let value = percent::decode(value.trim()).map_err(|e| match e {
-                PercentError::BadEscape => HeadersError::BadEscape(n),
-                PercentError::NotUtf8 => HeadersError::NotUtf8(n),
-            })?;
-            if value.chars().any(char::is_control) {
-                return Err(HeadersError::BadValue(n));
-            }
-            out.push((key.to_owned(), value));
-        }
-        Ok(Self(out))
+        parse_pairs(
+            list,
+            |n, e| match e {
+                PairError::Empty => HeadersError::Empty(n),
+                PairError::NoSeparator => HeadersError::NoSeparator(n),
+                PairError::EmptyKey => HeadersError::EmptyKey(n),
+                PairError::Value(PercentError::BadEscape) => HeadersError::BadEscape(n),
+                PairError::Value(PercentError::NotUtf8) => HeadersError::NotUtf8(n),
+            },
+            |n, key| {
+                if HeaderName::from_bytes(key.as_bytes()).is_err() {
+                    Err(HeadersError::BadKey(n))
+                } else if RESERVED.iter().any(|r| key.eq_ignore_ascii_case(r)) {
+                    Err(HeadersError::Reserved(n))
+                } else {
+                    Ok(())
+                }
+            },
+            |n, value| {
+                if value.chars().any(char::is_control) {
+                    Err(HeadersError::BadValue(n))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .map(Self)
     }
 
     /// The pairs in the order given.
@@ -415,28 +372,6 @@ impl Headers {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
-}
-
-/// A byte of an HTTP token (RFC 9110 section 5.6.2).
-const fn is_token_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(
-            b,
-            b'!' | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'.'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'|'
-                | b'~'
-        )
 }
 
 impl fmt::Debug for Headers {

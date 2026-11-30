@@ -82,10 +82,14 @@ func run(cnpg, suite, recorded, out string) error {
 	if err != nil {
 		return fmt.Errorf("run the samples: %w", err)
 	}
+	pathMatch, err := pathMatchRecords()
+	if err != nil {
+		return fmt.Errorf("pathmatch.json: %w", err)
+	}
 	files := []file{
 		{"yaml.json", yamlRecords(documents)},
 		{"semver.json", semverRecords()},
-		{"pathmatch.json", pathMatchRecords()},
+		{"pathmatch.json", pathMatch},
 		{"gotext.json", goTextRecords()},
 		{"samples.json", sampleRecords},
 	}

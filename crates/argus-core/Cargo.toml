@@ -8,9 +8,8 @@ publish.workspace = true
 description = "PostgreSQL-independent core of pg_argus"
 
 [features]
-# Test helpers shared with integration tests and benches: `TestClock` and
-# `TestWait`, the reasons of a dropped histogram, and how many series a run
-# holds. A test binary that uses them lists the feature in `required-features`
+# Test helpers shared with integration tests and benches: `TestClock`,
+# `TestWait` and how many series a run holds. A test binary that uses them lists the feature in `required-features`
 # below, so a plain `cargo test` skips it; run it with
 # `--features test-support`.
 test-support = []
@@ -23,18 +22,12 @@ required-features = ["test-support"]
 name = "histogram"
 required-features = ["test-support"]
 
-# Its own `main`: the process has one thread.
-[[test]]
-name = "wait_interrupted"
-harness = false
-required-features = ["test-support"]
-
 [[test]]
 name = "lookup"
 required-features = ["test-support"]
 
 [[test]]
-name = "transport"
+name = "getent"
 required-features = ["test-support"]
 
 [[test]]
@@ -67,16 +60,24 @@ granit-parser = { version = "=2.2.0", default-features = false, features = ["std
 regex-lite = "=0.1.9"
 sha2 = { version = "=0.11.1", default-features = false }
 opentelemetry-proto = { version = "=0.33.1", default-features = false, features = ["gen-tonic-messages", "metrics", "logs"] }
-prost = { version = "=0.14.6", default-features = false, features = ["std"] }
+prost = { version = "=0.14.6", default-features = false, features = ["std", "derive"] }
 flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
 ureq = { version = "=3.5.2", default-features = false }
 rustls = { version = "=0.23.46", default-features = false, features = ["std", "tls12", "ring"] }
 rustls-native-certs = "=0.8.5"
 rustix = { version = "=1.1.6", default-features = false, features = ["std", "net", "fs", "process", "event", "time"] }
+httpdate = "=1.0.3"
+base64 = { version = "=0.23.1", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 serde_json = "=1.0.154"
 rcgen = "=0.14.10"
+# Seeded random runs of the tests.
+fastrand = "=2.5.0"
+# The default action of the signals that the getent tests send.
+libc = "=0.2.191"
+# The page size, which the snapshot_memory benchmark needs.
+rustix = { version = "=1.1.6", default-features = false, features = ["param"] }
 
 [lints]
 workspace = true

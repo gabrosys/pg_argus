@@ -1,0 +1,77 @@
+# What must not run while an LWLock is held: an allocation, formatting,
+# logging and panics. The crate root allows these lints and the modules that
+# take a lock deny them: `shmem` and the lock of the test collector. A call to
+# a function that does one of these is not seen.
+#
+# Why, from the source of 18.7 and 19.0:
+# - The holder runs with interrupts held (HOLD_INTERRUPTS in LWLockAcquire,
+#   lwlock.c:1219 on 18.7, :1189 on 19.0), so its SIGTERM waits for the
+#   release.
+# - Every other process that wants the lock sleeps on its semaphore with no
+#   interrupt check (PGSemaphoreLock, lwlock.c:1299 on 18.7, :1269 on 19.0):
+#   the launcher and the exporters then hold up their SIGTERM too (S3).
+# - So nothing under the lock may wait: an allocation can wait in reclaim, a
+#   log line or a panic's report on storage that stalls (3.1).
+# - An ERROR raised under the lock and caught outside a transaction leaves
+#   the lock held (see the module comment of shmem).
+# Not a reason: a FATAL under the lock does not block the exit callbacks that
+# take it again. shmem_exit releases every LWLock before the
+# before_shmem_exit callbacks run (ipc.c:238 on 18.7 and 19.0).
+disallowed-types = [
+    { path = "alloc::string::String", reason = "allocates" },
+    { path = "alloc::ffi::CString", reason = "allocates" },
+    { path = "alloc::vec::Vec", reason = "allocates" },
+    { path = "alloc::boxed::Box", reason = "allocates" },
+    { path = "alloc::rc::Rc", reason = "allocates" },
+    { path = "alloc::sync::Arc", reason = "allocates" },
+    { path = "std::collections::HashMap", reason = "allocates" },
+    { path = "std::collections::HashSet", reason = "allocates" },
+    { path = "alloc::collections::BTreeMap", reason = "allocates" },
+    { path = "alloc::collections::BTreeSet", reason = "allocates" },
+    { path = "alloc::collections::VecDeque", reason = "allocates" },
+]
+disallowed-methods = [
+    { path = "alloc::string::ToString::to_string", reason = "allocates" },
+    { path = "alloc::borrow::ToOwned::to_owned", reason = "allocates" },
+    { path = "core::iter::Iterator::collect", reason = "allocates" },
+    { path = "core::clone::Clone::clone", reason = "can allocate" },
+    { path = "core::iter::Extend::extend", reason = "can allocate" },
+    { path = "core::option::Option::unwrap", reason = "panics" },
+    { path = "core::option::Option::expect", reason = "panics" },
+    { path = "core::result::Result::unwrap", reason = "panics" },
+    { path = "core::result::Result::expect", reason = "panics" },
+]
+disallowed-macros = [
+    { path = "std::format", reason = "allocates" },
+    { path = "alloc::format", reason = "allocates" },
+    { path = "std::vec", reason = "allocates" },
+    { path = "alloc::vec", reason = "allocates" },
+    { path = "std::print", reason = "writes and can panic" },
+    { path = "std::println", reason = "writes and can panic" },
+    { path = "std::eprint", reason = "writes and can panic" },
+    { path = "std::eprintln", reason = "writes and can panic" },
+    { path = "core::write", reason = "formats" },
+    { path = "core::writeln", reason = "formats" },
+    { path = "core::panic", reason = "panics" },
+    { path = "std::panic", reason = "panics" },
+    { path = "core::assert", reason = "panics" },
+    { path = "core::assert_eq", reason = "panics" },
+    { path = "core::assert_ne", reason = "panics" },
+    { path = "core::debug_assert", reason = "panics" },
+    { path = "core::debug_assert_eq", reason = "panics" },
+    { path = "core::debug_assert_ne", reason = "panics" },
+    { path = "core::unreachable", reason = "panics" },
+    { path = "core::todo", reason = "panics" },
+    { path = "core::unimplemented", reason = "panics" },
+    { path = "pgrx::ereport", reason = "raises or logs" },
+    { path = "pgrx::error", reason = "raises" },
+    { path = "pgrx::warning", reason = "logs" },
+    { path = "pgrx::notice", reason = "logs" },
+    { path = "pgrx::info", reason = "logs" },
+    { path = "pgrx::log", reason = "logs" },
+    { path = "pgrx::debug1", reason = "logs" },
+    { path = "pgrx::debug2", reason = "logs" },
+    { path = "pgrx::debug3", reason = "logs" },
+    { path = "pgrx::debug4", reason = "logs" },
+    { path = "pgrx::debug5", reason = "logs" },
+]

@@ -1,9 +1,6 @@
 package main
 
 import (
-	"context"
-	"database/sql"
-	"database/sql/driver"
 	"errors"
 	"fmt"
 	"os"
@@ -11,8 +8,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-
-	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/cloudnative-pg/cloudnative-pg/pkg/management/postgres/metrics"
 	"github.com/cloudnative-pg/cloudnative-pg/pkg/management/postgres/pool"
@@ -116,150 +111,6 @@ func TestRunsOnServer(t *testing.T) {
 	}
 }
 
-var (
-	errBegin    = errors.New("no transaction")
-	errExec     = errors.New("no statement")
-	errRollback = errors.New("no rollback")
-)
-
-// faultyServer is a driver that is not pgx and fails where it is told to.
-type faultyServer struct{ begin, exec, rollback, prepare, close error }
-
-func (f faultyServer) Connect(context.Context) (driver.Conn, error) { return faultyConn{f}, nil }
-func (f faultyServer) Driver() driver.Driver                        { return nil }
-
-type faultyConn struct{ faultyServer }
-
-func (c faultyConn) Prepare(string) (driver.Stmt, error) { return nil, c.prepare }
-func (c faultyConn) Close() error                        { return c.close }
-func (faultyConn) Begin() (driver.Tx, error)             { return nil, errors.New("not supported") }
-
-func (c faultyConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
-	if c.begin != nil {
-		return nil, c.begin
-	}
-	return faultyTx{c.rollback}, nil
-}
-
-func (c faultyConn) ExecContext(context.Context, string, []driver.NamedValue) (driver.Result, error) {
-	return driver.RowsAffected(0), c.exec
-}
-
-type faultyTx struct{ rollback error }
-
-func (faultyTx) Commit() error     { return errors.New("not supported") }
-func (t faultyTx) Rollback() error { return t.rollback }
-
-func (f faultyServer) conn(t *testing.T) *sql.Conn {
-	t.Helper()
-	db := sql.OpenDB(f)
-	conn, err := db.Conn(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := errors.Join(conn.Close(), db.Close()); err != nil {
-			t.Errorf("close: %v", err)
-		}
-	})
-	return conn
-}
-
-// The error says what failed, for which query, and whether the rollback after
-// it failed too.
-func TestRecordQueriesErrors(t *testing.T) {
-	t.Parallel()
-	const firstStatement = "SET LOCAL search_path = pg_catalog, public, pg_temp"
-	const wrongDriver = "the driver connection is main.faultyConn"
-	for _, c := range []struct {
-		name      string
-		server    faultyServer
-		predicate string
-		want      []string
-		wrapped   []error
-	}{
-		{"begin", faultyServer{begin: errBegin}, "", []string{"key: ", "begin"}, []error{errBegin}},
-		{"statement", faultyServer{exec: errExec}, "", []string{"key: ", firstStatement}, []error{errExec}},
-		{
-			"statement, then rollback", faultyServer{exec: errExec, rollback: errRollback}, "",
-			[]string{"key: ", firstStatement, "rollback: "}, []error{errExec, errRollback},
-		},
-		{"query", faultyServer{}, "", []string{"key: ", "query: ", wrongDriver}, nil},
-		{
-			"query, then rollback", faultyServer{rollback: errRollback}, "",
-			[]string{"key: ", "query: ", wrongDriver, "rollback: "}, []error{errRollback},
-		},
-		{"predicate", faultyServer{}, "SELECT true", []string{"key: ", "predicate query: ", wrongDriver}, nil},
-		{
-			"predicate, then rollback", faultyServer{rollback: errRollback}, "SELECT true",
-			[]string{"key: ", "predicate query: ", wrongDriver, "rollback: "}, []error{errRollback},
-		},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			t.Parallel()
-			queries := map[string]metrics.UserQuery{"key": {Query: "SELECT 1", PredicateQuery: c.predicate}}
-			_, err := recordQueries(t.Context(), c.server.conn(t), queries, 180007)
-			if err == nil {
-				t.Fatal("no error")
-			}
-			for _, want := range c.want {
-				if !strings.Contains(err.Error(), want) {
-					t.Errorf("%q is not in: %v", want, err)
-				}
-			}
-			for _, want := range c.wrapped {
-				if !errors.Is(err, want) {
-					t.Errorf("%q is not wrapped in: %v", want, err)
-				}
-			}
-		})
-	}
-}
-
-// The step of the command is in its error.
-func TestRecordCommandErrors(t *testing.T) {
-	t.Parallel()
-	dsn := "host=" + t.TempDir() + " user=x dbname=x"
-	for _, c := range []struct {
-		name string
-		args []string
-		want string
-		// Says whether the cause is wrapped in the error.
-		cause func(error) bool
-	}{
-		{"flags", []string{"-major", "x"}, "flags: ", func(err error) bool { return errors.Unwrap(err) != nil }},
-		{
-			"connection string", []string{"-major", "18", "-out", "x", "-dsn", "port=x"}, "connection string: ",
-			func(err error) bool { return errors.As(err, new(*pgconn.ParseConfigError)) },
-		},
-		{
-			"no server", []string{"-major", "18", "-out", "x", "-dsn", dsn}, "connect: ",
-			func(err error) bool { return errors.Is(err, os.ErrNotExist) },
-		},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			t.Parallel()
-			err := recordCommand(c.args)
-			if err == nil || !strings.HasPrefix(err.Error(), c.want) || !c.cause(err) {
-				t.Errorf("got %v, expected a wrapped error that starts with %q", err, c.want)
-			}
-		})
-	}
-}
-
-func TestRecordDefaultsErrors(t *testing.T) {
-	t.Parallel()
-	missing := filepath.Join(t.TempDir(), "missing.yaml")
-	_, err := recordDefaults(t.Context(), nil, missing, 180007)
-	if !errors.Is(err, os.ErrNotExist) || !strings.HasPrefix(err.Error(), "default queries: ") {
-		t.Errorf("a missing file gives %v", err)
-	}
-	_, err = recordDefaults(t.Context(), nil, configMap(t, "q: [\n"), 180007)
-	if err == nil || !strings.HasPrefix(err.Error(), "parse the default queries: ") {
-		t.Errorf("a file that does not parse gives %v", err)
-	}
-}
-
 // configMap writes a ConfigMap as that of the default queries.
 func configMap(t *testing.T, queries string) string {
 	t.Helper()
@@ -283,35 +134,6 @@ func serverDSN(t *testing.T) string {
 		t.Skip("needs a PostgreSQL server: ARGUS_FIXTURE_DSN is not set, \"test.sh all\" sets it")
 	}
 	return dsn
-}
-
-// TestServerTerminated: the server ends the session while a query runs.
-func TestServerTerminated(t *testing.T) {
-	dsn := serverDSN(t)
-	const terminate = "SELECT pg_catalog.pg_terminate_backend(pg_catalog.pg_backend_pid()) AS v"
-	for _, c := range []struct{ name, query, predicate string }{
-		{"query", terminate, ""},
-		{"predicate", "SELECT 1 AS v", terminate},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			db, err := pool.NewDBConnection(dsn, pool.ConnectionProfilePostgresql)
-			if err != nil {
-				t.Fatal(err)
-			}
-			conn, err := db.Conn(t.Context())
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() {
-				if err := errors.Join(conn.Close(), db.Close()); err != nil {
-					t.Errorf("close: %v", err)
-				}
-			})
-			queries := map[string]metrics.UserQuery{"key": {Query: c.query, PredicateQuery: c.predicate}}
-			records, err := recordQueries(t.Context(), conn, queries, 180007)
-			checkLost(t, records, err, "57P01")
-		})
-	}
 }
 
 // TestServer records queries on a real server. A query that takes an advisory

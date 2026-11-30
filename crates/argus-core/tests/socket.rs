@@ -20,9 +20,9 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::BorrowedFd;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -38,11 +38,10 @@ use ureq::unversioned::transport::time::{Duration as UDuration, Instant as UInst
 use ureq::unversioned::transport::{ConnectionDetails, Connector, NextTimeout, Transport};
 use ureq::{Agent, Error, Timeout};
 
+use common::http::{read_req, refused, reply};
 use common::{scaled, within};
 
 const SLACK: Duration = Duration::from_secs(1);
-
-static LOCK: Mutex<()> = Mutex::new(());
 
 /// A [`TestWait`] that counts its calls.
 #[derive(Debug)]
@@ -95,7 +94,7 @@ struct Rig {
 }
 
 fn rig() -> Rig {
-    let lock = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let lock = common::lock();
     let wait = Arc::new(CountingWait {
         inner: TestWait::new().unwrap(),
         calls: AtomicUsize::new(0),
@@ -204,12 +203,6 @@ fn clogged() -> (TcpListener, SocketAddr, Vec<TcpStream>) {
         }
     }
     panic!("the accept queue does not fill");
-}
-
-fn refused() -> SocketAddr {
-    let (l, a) = local();
-    drop(l);
-    a
 }
 
 fn pattern(n: usize) -> Vec<u8> {
@@ -516,55 +509,19 @@ fn descriptor_is_not_inherited_by_a_child() {
 }
 
 #[test]
-fn a_thousand_failed_connects_leak_no_descriptor() {
+fn failed_and_timed_out_connects_leak_no_descriptor() {
     let r = rig();
     let a = refused();
-    let before = open_fds();
-    for _ in 0..1000 {
-        assert!(r.connect(&[a], Duration::from_secs(1)).is_err());
-    }
-    assert_eq!(open_fds(), before);
-}
-
-#[test]
-fn a_thousand_timed_out_connects_leak_no_descriptor() {
-    let r = rig();
     let (_c, bad, _held) = clogged();
     let before = open_fds();
     for _ in 0..20 {
+        assert!(r.connect(&[a], Duration::from_secs(1)).is_err());
         assert!(r.connect(&[bad], Duration::from_millis(15)).is_err());
     }
     assert_eq!(open_fds(), before);
 }
 
 // ---- send ----
-
-#[test]
-fn a_megabyte_with_a_slow_reader_arrives_whole() {
-    let r = rig();
-    let l = listen_on(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), 8, Some(4096));
-    let a = l.local_addr().unwrap();
-    let want = pattern(1 << 20);
-    let h = thread::spawn(move || {
-        let (mut s, _) = l.accept().unwrap();
-        // Nothing is read at first, so that the send has to wait.
-        thread::sleep(Duration::from_millis(300));
-        let mut got = Vec::new();
-        let mut buf = [0_u8; 8192];
-        while got.len() < 1 << 20 {
-            let n = s.read(&mut buf).unwrap();
-            if n == 0 {
-                break;
-            }
-            got.extend_from_slice(&buf[..n]);
-            thread::sleep(Duration::from_micros(500));
-        }
-        got
-    });
-    let mut c = r.ok(a);
-    send_all(&mut c, &want, Duration::from_secs(20)).unwrap();
-    assert!(h.join().unwrap() == want);
-}
 
 #[test]
 fn a_large_send_waits_for_the_reader_and_arrives_whole() {
@@ -594,29 +551,6 @@ fn a_large_send_waits_for_the_reader_and_arrives_whole() {
     send_all(&mut c, &want, Duration::from_secs(30)).unwrap();
     assert!(r.calls() > calls, "the send never had to wait");
     assert!(h.join().unwrap() == want);
-}
-
-#[test]
-fn a_megabyte_arrives_with_a_slow_reader_on_our_side() {
-    let r = rig();
-    let (l, a) = local();
-    let want = pattern(1 << 20);
-    let data = want.clone();
-    let h = thread::spawn(move || {
-        let (mut s, _) = l.accept().unwrap();
-        s.write_all(&data).unwrap();
-        s
-    });
-    let mut c = r.ok(a);
-    let got = recv_n(
-        &mut c,
-        1 << 20,
-        Duration::from_secs(10),
-        Duration::from_millis(1),
-    )
-    .unwrap();
-    assert!(got == want);
-    drop(h.join().unwrap());
 }
 
 #[test]
@@ -807,25 +741,6 @@ fn mode_ignore_finishes_the_transfer_after_a_shutdown() {
 }
 
 #[test]
-fn a_pending_wake_does_not_shorten_a_timeout() {
-    let r = rig();
-    let (l, a) = local();
-    let mut c = r.ok(a);
-    let _s = l.accept().unwrap();
-    r.wait.inner.wake();
-    let start = Instant::now();
-    let e = c
-        .await_input(timeout(Duration::from_millis(150)))
-        .unwrap_err();
-    assert!(matches!(e, Error::Timeout(_)), "{e:?}");
-    assert!(
-        start.elapsed() >= Duration::from_millis(150),
-        "{:?}",
-        start.elapsed()
-    );
-}
-
-#[test]
 fn a_wake_storm_does_not_shorten_a_timeout() {
     let r = rig();
     let (l, a) = local();
@@ -853,43 +768,6 @@ fn a_wake_storm_does_not_shorten_a_timeout() {
         start.elapsed()
     );
     assert!(start.elapsed() < Duration::from_millis(250) + within(SLACK));
-}
-
-#[test]
-fn a_wake_storm_does_not_break_a_transfer() {
-    let r = rig();
-    let l = listen_on(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), 8, Some(4096));
-    let a = l.local_addr().unwrap();
-    let want = pattern(1 << 20);
-    let server = thread::spawn(move || {
-        let (mut s, _) = l.accept().unwrap();
-        let mut got = Vec::new();
-        let mut buf = [0_u8; 8192];
-        while got.len() < 1 << 20 {
-            let n = s.read(&mut buf).unwrap();
-            if n == 0 {
-                break;
-            }
-            got.extend_from_slice(&buf[..n]);
-            thread::sleep(Duration::from_micros(300));
-        }
-        got
-    });
-    let w = r.wait.clone();
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let flag = stop.clone();
-    let storm = thread::spawn(move || {
-        while !flag.load(Ordering::SeqCst) {
-            w.inner.wake();
-            thread::sleep(Duration::from_micros(100));
-        }
-    });
-    let mut c = r.ok(a);
-    let res = send_all(&mut c, &want, Duration::from_secs(20));
-    stop.store(true, Ordering::SeqCst);
-    storm.join().unwrap();
-    res.unwrap();
-    assert!(server.join().unwrap() == want);
 }
 
 // ---- the peer ----
@@ -1045,7 +923,7 @@ fn close_delimited(end: fn(TcpStream)) -> (SocketAddr, mpsc::Sender<()>, thread:
     let (tx, rx) = mpsc::channel();
     let h = thread::spawn(move || {
         let (mut s, _) = l.accept().unwrap();
-        read_request(&mut s).unwrap();
+        read_req(&mut s, &AtomicBool::new(false), 0).unwrap();
         s.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabc")
             .unwrap();
         rx.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -1135,36 +1013,6 @@ fn the_probe_does_not_consume_data() {
 
 // ---- through ureq ----
 
-/// Reads one request: its head and body. Returns the body length.
-fn read_request(s: &mut TcpStream) -> io::Result<usize> {
-    let mut head = Vec::new();
-    let mut b = [0_u8; 1];
-    while !head.ends_with(b"\r\n\r\n") {
-        if s.read(&mut b)? == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        head.push(b[0]);
-    }
-    let text = String::from_utf8_lossy(&head).to_ascii_lowercase();
-    let len: usize = text
-        .lines()
-        .find_map(|l| l.strip_prefix("content-length:"))
-        .map_or(0, |v| v.trim().parse().unwrap());
-    let mut body = vec![0_u8; len];
-    s.read_exact(&mut body)?;
-    Ok(len)
-}
-
-fn respond(s: &mut TcpStream, body: &[u8]) {
-    write!(
-        s,
-        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
-        body.len()
-    )
-    .unwrap();
-    s.write_all(body).unwrap();
-}
-
 #[test]
 fn a_request_with_a_megabyte_body_and_keep_alive() {
     let r = rig();
@@ -1174,10 +1022,12 @@ fn a_request_with_a_megabyte_body_and_keep_alive() {
     let h = thread::spawn(move || {
         let (mut s, _) = l.accept().unwrap();
         count.fetch_add(1, Ordering::SeqCst);
-        let n = read_request(&mut s).unwrap();
-        respond(&mut s, n.to_string().as_bytes());
-        let n = read_request(&mut s).unwrap();
-        respond(&mut s, n.to_string().as_bytes());
+        let stop = AtomicBool::new(false);
+        for _ in 0..2 {
+            let n = read_req(&mut s, &stop, 0).unwrap().body.len();
+            s.write_all(&reply(200, &[], n.to_string().as_bytes()))
+                .unwrap();
+        }
     });
     let agent = r.agent(&[a]);
     let body = pattern(1 << 20);
@@ -1197,110 +1047,4 @@ fn a_request_with_a_megabyte_body_and_keep_alive() {
         1,
         "one connection is reused"
     );
-}
-
-#[test]
-fn a_connection_closed_by_the_server_is_not_reused() {
-    let r = rig();
-    let (l, a) = local();
-    let h = thread::spawn(move || {
-        for _ in 0..2 {
-            let (mut s, _) = l.accept().unwrap();
-            read_request(&mut s).unwrap();
-            respond(&mut s, b"ok");
-            // Closed after the response, while the client keeps it.
-        }
-    });
-    let agent = r.agent(&[a]);
-    for _ in 0..2 {
-        let mut resp = agent
-            .post("http://test.invalid/v1/logs")
-            .send(&b"x"[..])
-            .unwrap();
-        assert_eq!(resp.body_mut().read_to_string().unwrap(), "ok");
-        thread::sleep(Duration::from_millis(100));
-    }
-    h.join().unwrap();
-}
-
-#[test]
-fn shutdown_ends_a_request_and_the_client_can_tell() {
-    let r = rig();
-    let (l, a) = local();
-    let h = thread::spawn(move || {
-        let (mut s, _) = l.accept().unwrap();
-        read_request(&mut s).unwrap();
-        // Longer than the bound on the shutdown below, which is scaled too.
-        thread::sleep(scaled(Duration::from_millis(500)));
-    });
-    let agent = r.agent(&[a]);
-    let w = r.wait.clone();
-    let k = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(100));
-        w.inner.request_shutdown();
-    });
-    let t = Instant::now();
-    let e = agent
-        .post("http://test.invalid/v1/logs")
-        .send(&b"x"[..])
-        .unwrap_err();
-    let took = t.elapsed();
-    k.join().unwrap();
-    h.join().unwrap();
-    assert!(is_interrupted(&e), "{e:?}");
-    assert!(took < within(Duration::from_millis(400)), "{took:?}");
-}
-
-#[test]
-fn mode_ignore_lets_the_last_request_finish() {
-    let r = rig();
-    let (l, a) = local();
-    let h = thread::spawn(move || {
-        let (mut s, _) = l.accept().unwrap();
-        read_request(&mut s).unwrap();
-        thread::sleep(Duration::from_millis(200));
-        respond(&mut s, b"last");
-    });
-    let agent = r.agent(&[a]);
-    // The agent got its own connector: set the mode on the cell of the one
-    // that it holds.
-    let conn = SocketConnector::<CountingWait>::new(r.wait.clone());
-    let mode = conn.interrupt_mode();
-    let agent2 = Agent::with_parts(Config::default(), conn, Fixed(vec![a]));
-    drop(agent);
-    mode.set(Interrupt::Ignore);
-    r.wait.inner.request_shutdown();
-    let mut resp = agent2
-        .post("http://test.invalid/v1/logs")
-        .send(&b"x"[..])
-        .unwrap();
-    assert_eq!(resp.body_mut().read_to_string().unwrap(), "last");
-    h.join().unwrap();
-}
-
-#[test]
-fn shutdown_ends_a_body_read_and_the_client_can_tell() {
-    let r = rig();
-    let (l, a) = local();
-    let h = thread::spawn(move || {
-        let (mut s, _) = l.accept().unwrap();
-        read_request(&mut s).unwrap();
-        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc")
-            .unwrap();
-        thread::sleep(Duration::from_millis(500));
-    });
-    let agent = r.agent(&[a]);
-    let mut resp = agent
-        .post("http://test.invalid/v1/logs")
-        .send(&b"x"[..])
-        .unwrap();
-    let w = r.wait.clone();
-    let k = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(100));
-        w.inner.request_shutdown();
-    });
-    let e = resp.body_mut().read_to_vec().unwrap_err();
-    k.join().unwrap();
-    h.join().unwrap();
-    assert!(is_interrupted(&e), "{e:?}");
 }

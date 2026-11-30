@@ -1,12 +1,10 @@
-//! Percent decoding of list values (design section 4.6), shared by the
-//! resource attributes and the headers.
+//! Lists of `key=value` pairs with percent-encoded values (design section
+//! 4.6), shared by the resource attributes and the headers.
 
-/// Why a value does not decode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PercentError {
     /// A `%` is not followed by two hexadecimal digits.
     BadEscape,
-    /// The decoded bytes are not UTF-8.
     NotUtf8,
 }
 
@@ -37,4 +35,44 @@ const fn hex(b: u8) -> Option<u8> {
         b'A'..=b'F' => Some(b.saturating_sub(b'A').saturating_add(10)),
         _ => None,
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PairError {
+    Empty,
+    NoSeparator,
+    EmptyKey,
+    Value(PercentError),
+}
+
+/// Reads `key=value` pairs separated by commas, as the headers and the
+/// resource attributes share them; `error` gets the number of the element.
+pub(crate) fn parse_pairs<E>(
+    list: &str,
+    error: impl Fn(usize, PairError) -> E,
+    key: impl Fn(usize, &str) -> Result<(), E>,
+    value: impl Fn(usize, &str) -> Result<(), E>,
+) -> Result<Vec<(String, String)>, E> {
+    if list.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for (n, element) in list.split(',').enumerate() {
+        let n = n.saturating_add(1);
+        if element.trim().is_empty() {
+            return Err(error(n, PairError::Empty));
+        }
+        let (k, v) = element
+            .split_once('=')
+            .ok_or_else(|| error(n, PairError::NoSeparator))?;
+        let k = k.trim();
+        if k.is_empty() {
+            return Err(error(n, PairError::EmptyKey));
+        }
+        key(n, k)?;
+        let v = decode(v.trim()).map_err(|e| error(n, PairError::Value(e)))?;
+        value(n, &v)?;
+        out.push((k.to_owned(), v));
+    }
+    Ok(out)
 }
