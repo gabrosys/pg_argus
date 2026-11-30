@@ -21,6 +21,16 @@ pub(crate) mod launcher {
         Some(crate::signals::die)
     }
     #[inline]
+    pub(crate) fn sighup_handler() -> pgrx::pg_sys::pqsigfunc {
+        Some(crate::signals::on_config_reload)
+    }
+    #[inline]
+    pub(crate) fn round_timeout(timeout: Duration) -> Duration {
+        timeout
+    }
+    #[inline]
+    pub(crate) fn round_scheduled(_interval: Duration) {}
+    #[inline]
     pub(crate) fn keep_timeouts() -> bool {
         false
     }

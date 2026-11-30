@@ -11,15 +11,13 @@ fn sigterm_in_abort(standby: bool) {
     let server = cluster.target();
     let before = running(server);
     let pid = before.pid("pid");
-    // An abort before the failing round is impossible, so the armed signal waits for it.
+    // The next round fails, and its abort sends the signal: no other abort takes it.
     set(server, "term_on_abort", 1);
-    set(server, "fail_rounds", 1);
     wait_until("the launcher ends", || !runs_in(pid, &server.data()));
     let after = wait_state(server, "a new launcher", |s| {
         s.n("starts") == before.n("starts") + 1 && s.n("pid") == s.n("block_pid")
     });
     assert_eq!(after.n("epoch"), before.n("epoch") + 1, "{after:?}");
-    assert_eq!(after.n("fail_rounds_left"), 0, "{after:?}");
     let log = server.log();
     assert!(
         log.contains(&format!(
@@ -104,7 +102,7 @@ fn dsm_error(standby: bool) {
     assert_eq!(after.n("starts"), before.n("starts"), "{after:?}");
     assert_eq!(server.worker_pid(NAME), Some(pid));
     let log = server.log();
-    assert!(!log.contains("exited with exit code 1"), "{log}");
+    assert_eq!(exit_lines(&log, pid), 0, "{log}");
     server.assert_no_crash_restart();
 }
 

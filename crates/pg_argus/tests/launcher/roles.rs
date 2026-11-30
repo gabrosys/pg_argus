@@ -92,6 +92,8 @@ fn acl_under_timeout(standby: bool) {
     let cluster = Cluster::new(standby, &[]);
     let server = cluster.target();
     let before = running(server);
+    // A test of the round timer.
+    set(server, "round_timer", 1);
     set(server, "round_ms", 200);
     // The lock outlives the restart of the launcher: its first rounds call
     // initialize_acl(), which waits for pg_database and times out.
@@ -99,7 +101,6 @@ fn acl_under_timeout(standby: bool) {
         &cluster,
         LOCK_PG_DATABASE,
         PG_DATABASE,
-        40,
         &format!(
             "{}SELECT launcher_state();
              SELECT pg_terminate_backend({pid});
@@ -194,23 +195,23 @@ transaction_timeout = 100ms
         }))
     });
     assert_eq!(before.n("timeouts_zero"), u64::from(!keep), "{before:?}");
-    // The probe's transaction lasts 1 s, ten times transaction_timeout.
+    // The launcher waits for the lock: its transaction lasts at least 1 s, ten
+    // times transaction_timeout. In the control a round under the lock can meet
+    // transaction_timeout before the probe does: either ends the launcher, and
+    // the lock is held until it has.
+    let gone =
+        format!("NOT EXISTS (SELECT 1 FROM pg_stat_get_activity({pid}) WHERE pid IS NOT NULL)");
+    let observe = if keep {
+        until(&gone)
+    } else {
+        format!("{}SELECT pg_sleep(1);", until(&waits_on_lock(pid)))
+    };
     retry(|| {
         Ok(under_lock(
             &cluster,
             LOCK_PG_DATABASE,
             PG_DATABASE,
-            10,
-            &format!(
-                "SELECT launcher_set('probe', 1); {}SELECT pg_sleep(1);",
-                // In the control a round under the lock can meet
-                // transaction_timeout before the probe does: either ends it.
-                if keep {
-                    String::new()
-                } else {
-                    until(&waits_on_lock(pid))
-                }
-            ),
+            &format!("SELECT launcher_set('probe', 1); {observe}"),
         ))
     });
     // The timeouts also end connections that are slow to start: the
@@ -294,11 +295,9 @@ fn settings_read(standby: bool) {
     wait_log(server, "pg_argus: role \"other_role\" does not exist");
     let start = Instant::now();
     let first = state(server).n("rounds_started");
-    harness::wait_until_within(
-        harness::bound(Duration::from_secs(4)),
-        "3 rounds within 4 s",
-        || state(server).n("rounds_started") >= first + 3,
-    );
+    let after = wait_state(server, "3 rounds", |s| s.n("rounds_started") >= first + 3);
+    // The interval that the launcher scheduled its rounds with, not the default.
+    assert_eq!(after.n("round_interval_ms"), 1000, "{after:?}");
     if harness::timing() {
         assert!(start.elapsed() <= Duration::from_secs(4));
     }

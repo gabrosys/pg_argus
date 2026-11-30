@@ -74,7 +74,7 @@ fn install_signals() {
     // pqsigfunc for this major.
     unsafe {
         pg_sys::pqsignal_be(signals::SIGTERM, hooks::sigterm_handler());
-        pg_sys::pqsignal_be(signals::SIGHUP, Some(signals::on_config_reload));
+        pg_sys::pqsignal_be(signals::SIGHUP, hooks::sighup_handler());
         pg_sys::pqsignal_be(signals::SIGINT, ignore);
         pg_sys::BackgroundWorkerUnblockSignals();
     }
@@ -171,7 +171,8 @@ impl RoundTimer {
         reason = "the caught error moves out unchanged: boxing it would allocate before the abort releases what the ERROR held"
     )]
     fn run<T>(&self, body: impl FnOnce() -> T) -> Result<T, Failure> {
-        let millis = c_int::try_from(ROUND_TIMEOUT.as_millis()).unwrap_or(c_int::MAX);
+        let timeout = hooks::round_timeout(ROUND_TIMEOUT);
+        let millis = c_int::try_from(timeout.as_millis()).unwrap_or(c_int::MAX);
         // SAFETY: the timeout was registered by this process.
         unsafe { pg_sys::enable_timeout_after(self.id, millis) };
         let body = AssertUnwindSafe(body);
@@ -1156,6 +1157,7 @@ impl Launcher {
                 }
                 let interval =
                     hooks::plan_interval().unwrap_or_else(|| guc::seconds(&guc::PLAN_INTERVAL));
+                hooks::round_scheduled(interval);
                 next_round = Mono::now().saturating_add(interval);
                 if let Some(check) = self.files.next_check() {
                     next_round = next_round.min(check);

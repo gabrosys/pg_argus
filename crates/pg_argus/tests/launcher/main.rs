@@ -209,14 +209,18 @@ fn parse_state(lines: &[String]) -> State {
 }
 
 /// On a primary one session takes the lock and observes; on a standby the observer
-/// starts first and waits for the replayed lock.
-fn under_lock(cluster: &Cluster, lock: &str, oid: u32, seconds: u32, observe: &str) -> String {
+/// starts first and waits for the replayed lock, and the holder keeps it until the
+/// observer has ended.
+fn under_lock(cluster: &Cluster, lock: &str, oid: u32, observe: &str) -> String {
     let Some(standby) = &cluster.standby else {
         return sql(
             &cluster.primary,
             &format!("BEGIN; {lock}; {observe} COMMIT;"),
         );
     };
+    let release = cluster.primary.data().parent().unwrap().join("release");
+    // Left by an earlier call, it would release the holder at once.
+    let _ = fs::remove_file(&release);
     scope(|s| {
         let observer = s.spawn(|| {
             standby.psql(&format!(
@@ -237,12 +241,15 @@ fn under_lock(cluster: &Cluster, lock: &str, oid: u32, seconds: u32, observe: &s
                 .psql(&format!(
                     "BEGIN; {lock};
                      SELECT 1 FROM pg_switch_wal();
-                     SELECT pg_sleep({seconds}); COMMIT;"
+                     {}COMMIT;",
+                    until(&file_exists(&release))
                 ))
         });
         // A holder that failed leaves the observer waiting until its own limit; both
-        // results are reported.
+        // results are reported. The observer's end, also by an error, releases the
+        // holder.
         let observed = observer.join().unwrap();
+        fs::write(&release, "").unwrap();
         let held = holder.join().unwrap();
         let (Ok(output), Ok(_)) = (&observed, &held) else {
             panic!("observer: {observed:?}; holder: {held:?}");
@@ -358,8 +365,8 @@ fn cancel(standby: bool) {
             "t"
         );
     }
+    // An ignored signal is discarded when it is sent: nothing stays pending.
     kill(pid, SIGINT);
-    sleep(Duration::from_secs(1));
     let after = state(server);
     assert_eq!(after.pid("pid"), pid, "{after:?}");
     assert_eq!(after.n("starts"), before.n("starts"), "{after:?}");
@@ -432,6 +439,13 @@ fn terminate(standby: bool) {
             "{restart:?}"
         );
     }
+    // The postmaster reaps the old launcher after its exit callbacks, and starts
+    // the new one at least `bgw_restart_time` after the reap.
+    let restarted = Duration::from_nanos(after.n("spawn_at").saturating_sub(after.n("exit_at")));
+    assert!(
+        after.n("exit_at") != 0 && restarted >= Duration::from_secs(10),
+        "{restarted:?} {after:?}"
+    );
     assert_eq!(after.n("epoch"), before.n("epoch") + 1, "{after:?}");
     assert_eq!(after.n("block_epoch"), after.n("epoch"), "{after:?}");
     assert_ne!(after.pid("pid"), pid);
@@ -523,7 +537,6 @@ fn sigterm_in_lock_wait(standby: bool) {
             &cluster,
             LOCK_PG_DATABASE,
             PG_DATABASE,
-            15,
             &format!(
                 "SELECT launcher_set('probe', 1);
                  {}{}SELECT extract(epoch FROM clock_timestamp());
@@ -565,32 +578,52 @@ fn sigterm_in_lock_wait(standby: bool) {
 
 both!(a_wake_consumed_by_a_lock_wait_is_not_lost, consumed_wake);
 
-/// Design 3.2: a lock wait resets the latch at each wake (proc.c). On a primary the
-/// release may set the latch once more; `inner_wake` is the deterministic version.
-fn consumed_wake(standby: bool) {
-    let cluster = Cluster::new(standby, &[]);
-    let server = cluster.target();
+/// No round, collector run or export tick wakes the launcher within the hang guard:
+/// a wake that a wait inside PostgreSQL consumed is recovered by the launcher
+/// itself, or never.
+const QUIET: [&str; 2] = [
+    "pg_argus.builtin_metrics = off",
+    "pg_argus.export_interval = 3600s",
+];
+const QUIET_ROUND_MS: i64 = 3_600_000;
+
+/// After a reload and the round that it runs at once, the next round is an hour
+/// away.
+fn quiet(server: &Server) -> State {
     let pid = running(server).pid("pid");
-    set(server, "round_ms", 60_000);
+    set(server, "round_ms", QUIET_ROUND_MS);
     let before = state(server);
     kill(pid, SIGHUP);
-    wait_state(server, "the reload", |s| {
-        s.n("reloads") == before.n("reloads") + 1 && s.n("rounds_ok") > before.n("rounds_ok")
-    });
-    let before = state(server);
+    wait_state(server, "the reload and its round", |s| {
+        s.n("reloads") == before.n("reloads") + 1 && s.n("last_ok_round") > s.n("reload_round")
+    })
+}
+
+/// Design 3.2: a lock wait resets the latch at each wake (proc.c). The signal is
+/// counted as it arrives, while the probe waits for the lock that the observer
+/// holds, and the probe is still waiting after it. The release of the lock can set
+/// the latch once more: a launcher whose `pending()` leaves out the reload passes
+/// here too, and `inner_wake` is the version that fails for it.
+fn consumed_wake(standby: bool) {
+    let cluster = Cluster::new(standby, &QUIET);
+    let server = cluster.target();
+    let before = quiet(server);
+    let pid = before.pid("pid");
     let output = under_lock(
         &cluster,
         LOCK_PG_DATABASE,
         PG_DATABASE,
-        10,
         &format!(
             "SELECT launcher_set('probe', 1);
-             {}SELECT pg_reload_conf(); SELECT pg_sleep(0.3);
-             {}SELECT launcher_value('reloads');
-             {}SELECT wait_event FROM pg_stat_get_activity({pid});",
+             {}SELECT pg_reload_conf();
+             {}{}{}SELECT launcher_value('reloads');",
+            until(&waits_on_lock(pid)),
+            until(&format!(
+                "launcher_value('sighups') > {}",
+                before.n("sighups")
+            )),
             until(&waits_on_lock(pid)),
             mark("reloads"),
-            mark("wait"),
         ),
     );
     let found = marks(&output);
@@ -599,11 +632,10 @@ fn consumed_wake(standby: bool) {
         before.n("reloads").to_string(),
         "not yet"
     );
-    assert_eq!(found["wait"][0], "relation");
     let after = wait_state(server, "the reload after the lock", |s| {
         s.n("reloads") == before.n("reloads") + 1
     });
-    let late = Duration::from_nanos(after.n("reload_at") - after.n("probe_end"));
+    let late = Duration::from_nanos(after.n("reload_at").saturating_sub(after.n("probe_end")));
     eprintln!(
         "consumed wake: reload {late:?} after the lock, load {}",
         load()
@@ -618,24 +650,19 @@ fn consumed_wake(standby: bool) {
 
 primary!(a_wake_consumed_by_an_inner_wait_is_not_lost, inner_wake);
 
-/// Design 3.2: the inner wait ends at its own timeout only, so no later wake rescues
-/// the consumed one. A read right after the signal proves it came during the wait.
+/// Design 3.2: the inner wait ends when the test releases it, which sets no latch,
+/// so no later wake rescues the consumed one. A read right after the signal proves
+/// it came during the wait.
 fn inner_wake(standby: bool) {
-    let cluster = Cluster::new(standby, &[]);
+    let cluster = Cluster::new(standby, &QUIET);
     let server = cluster.target();
-    let pid = running(server).pid("pid");
-    set(server, "round_ms", 60_000);
-    let before = state(server);
-    kill(pid, SIGHUP);
-    wait_state(server, "the reload", |s| {
-        s.n("reloads") == before.n("reloads") + 1 && s.n("rounds_ok") > before.n("rounds_ok")
-    });
-    let before = state(server);
-    set(server, "inner_ms", 10_000);
+    let before = quiet(server);
+    let pid = before.pid("pid");
+    set(server, "inner", 1);
     wait_state(server, "the inner wait", |s| s.n("inner_active") == 1);
     kill(pid, SIGHUP);
     // Still inside: a signal sent before this read was taken during the wait,
-    // whose loop runs until it clears `inner_active`.
+    // whose loop runs until the release below.
     let during = state(server);
     assert_eq!(during.n("inner_active"), 1, "inside the wait: {during:?}");
     assert_eq!(during.n("inner_end"), before.n("inner_end"), "{during:?}");
@@ -644,6 +671,7 @@ fn inner_wake(standby: bool) {
         before.n("reloads"),
         "not yet: {during:?}"
     );
+    set(server, "inner", 0);
     let after = wait_state(server, "the reload after the inner wait", |s| {
         s.n("reloads") == before.n("reloads") + 1
     });

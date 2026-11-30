@@ -21,19 +21,22 @@ pub(crate) struct Control {
     round_ms: AtomicU64,
     tick_ms: AtomicU64,
     cold: AtomicBool,
+    round_timer: AtomicBool,
     probes: AtomicU64,
-    inner_ms: AtomicU64,
+    inner_start: AtomicBool,
+    inner_hold: AtomicBool,
     die: AtomicU32,
     gap_reset: AtomicU64,
     fail_rounds: AtomicU64,
     term_on_abort: AtomicBool,
-    scan_ms: AtomicU64,
+    scan_hold: AtomicBool,
     scans_held: AtomicU64,
     conflicts: AtomicU64,
     skip_acl: AtomicBool,
     keep_timeouts: AtomicBool,
     hold_start: AtomicBool,
     hold_rounds: AtomicBool,
+    pass_rounds: AtomicU64,
     rounds_held: AtomicU64,
     starts: AtomicU32,
     pid: AtomicI32,
@@ -53,6 +56,11 @@ pub(crate) struct Control {
     role_monitor: AtomicBool,
     reloads: AtomicU64,
     reload_at: AtomicU64,
+    reload_round: AtomicU64,
+    sighups: AtomicU64,
+    round_interval_ms: AtomicU64,
+    spawn_at: AtomicU64,
+    exit_at: AtomicU64,
     acl_calls: AtomicU64,
     probes_done: AtomicU64,
     probe_end: AtomicU64,
@@ -70,6 +78,8 @@ pub(crate) struct Control {
     max_gap_less_log_us: AtomicU64,
     gap_reset_seen: AtomicU64,
     last_check: AtomicU64,
+    checks: AtomicU64,
+    checks_at_busy: AtomicU64,
     waiting: AtomicBool,
     encoded: AtomicU64,
     fail_run_segments: AtomicU64,
@@ -117,10 +127,15 @@ pub(crate) fn checks_interrupts() -> bool {
 }
 
 /// A round that is due while `hold_rounds` is set is skipped and counted, so that a
-/// test knows when no round runs and none can start.
+/// test knows when no round runs and none can start; `pass_rounds` lets that many
+/// run through the hold.
 pub(crate) fn rounds_run() -> bool {
     let c = control();
-    if c.hold_rounds.load(SeqCst) {
+    if c.hold_rounds.load(SeqCst)
+        && c.pass_rounds
+            .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+            .is_err()
+    {
         c.rounds_held.fetch_add(1, SeqCst);
         return false;
     }
@@ -132,13 +147,35 @@ pub(crate) fn pending() -> bool {
     checks_interrupts()
         && (c.probes.load(SeqCst) > c.probes_done.load(SeqCst)
             || c.die.load(SeqCst) != 0
-            || c.inner_ms.load(SeqCst) != 0)
+            || c.inner_start.load(SeqCst))
 }
 
 pub(crate) fn plan_interval() -> Option<Duration> {
     match control().round_ms.load(SeqCst) {
         0 => None,
         ms => Some(Duration::from_millis(ms)),
+    }
+}
+
+/// The interval that the launcher scheduled its next round with.
+pub(crate) fn round_scheduled(interval: Duration) {
+    control().round_interval_ms.store(
+        u64::try_from(interval.as_millis()).unwrap_or(u64::MAX),
+        SeqCst,
+    );
+}
+
+/// Longer than any test waits, so that only a test about the round timer, which
+/// sets `round_timer`, meets it: a loaded runner could otherwise end any round by
+/// its timer and add a failed round to the counts and the log lines that a test
+/// asserts.
+const NO_ROUND_TIMER: Duration = Duration::from_secs(3600);
+
+pub(crate) fn round_timeout(timeout: Duration) -> Duration {
+    if control().round_timer.load(SeqCst) {
+        timeout
+    } else {
+        NO_ROUND_TIMER
     }
 }
 
@@ -195,10 +232,35 @@ pub(crate) fn sigterm_handler() -> pg_sys::pqsigfunc {
     Some(timed_die)
 }
 
+#[cfg(feature = "pg18")]
+unsafe extern "C-unwind" fn counted_reload(signal: std::ffi::c_int) {
+    control().sighups.fetch_add(1, SeqCst);
+    // SAFETY: PostgreSQL's handler, with the arguments of this one.
+    unsafe { crate::signals::on_config_reload(signal) }
+}
+
+#[cfg(feature = "pg19")]
+unsafe extern "C-unwind" fn counted_reload(
+    signal: std::ffi::c_int,
+    info: *const pg_sys::pg_signal_info,
+) {
+    control().sighups.fetch_add(1, SeqCst);
+    // SAFETY: PostgreSQL's handler, with the arguments of this one.
+    unsafe { crate::signals::on_config_reload(signal, info) }
+}
+
+/// Counts each SIGHUP as it arrives, before its handler sets the latch, so that a
+/// test knows that a signal came while the launcher waited inside PostgreSQL.
+pub(crate) fn sighup_handler() -> pg_sys::pqsigfunc {
+    Some(counted_reload)
+}
+
 /// From the exit callbacks: `die` ends the launcher by FATAL, so no code of its
-/// loop sees the signal.
+/// loop sees the signal. The time of the exit is a lower bound of the postmaster's
+/// reap, from which the restart delay counts.
 #[pg_guard]
-unsafe extern "C-unwind" fn log_sigterm(_code: std::ffi::c_int, _arg: pg_sys::Datum) {
+unsafe extern "C-unwind" fn exiting(_code: std::ffi::c_int, _arg: pg_sys::Datum) {
+    control().exit_at.store(Mono::now().as_nanos(), SeqCst);
     if let Some(at) = super::time_of_day(SIGTERM_AT.load(SeqCst)) {
         log!("pg_argus test: launcher SIGTERM at {at}");
     }
@@ -207,6 +269,7 @@ unsafe extern "C-unwind" fn log_sigterm(_code: std::ffi::c_int, _arg: pg_sys::Da
 /// So that a test sees the state between the old launcher's exit and the new one's
 /// start; the latch is not published yet, so the wait polls the flag every 100 ms.
 pub(crate) fn hold_start() {
+    control().spawn_at.store(Mono::now().as_nanos(), SeqCst);
     while control().hold_start.load(SeqCst) {
         latch_wait(Some(Duration::from_millis(100)), pg_sys::PG_WAIT_EXTENSION);
         pgrx::check_for_interrupts();
@@ -216,7 +279,7 @@ pub(crate) fn hold_start() {
 pub(crate) fn started(epoch: u64) {
     // SAFETY: on the launcher's only thread, outside shmem_exit; the
     // callback is guarded and has the type of pg_on_exit_callback.
-    unsafe { pg_sys::before_shmem_exit(Some(log_sigterm), pg_sys::Datum::from(0)) };
+    unsafe { pg_sys::before_shmem_exit(Some(exiting), pg_sys::Datum::from(0)) };
     let c = control();
     record_timeouts();
     c.epoch.store(epoch, SeqCst);
@@ -233,6 +296,7 @@ pub(crate) fn reloaded() {
     record_timeouts();
     let c = control();
     c.reload_at.store(Mono::now().as_nanos(), SeqCst);
+    c.reload_round.store(c.rounds_started.load(SeqCst), SeqCst);
     c.reloads.fetch_add(1, SeqCst);
 }
 
@@ -273,11 +337,14 @@ pub(crate) fn in_round() {
     c.round_faults.store(major_faults(), SeqCst);
     c.round_queue.store(run_queue_us("self"), SeqCst);
     c.rounds_started.fetch_add(1, SeqCst);
-    if c.term_on_abort.swap(false, SeqCst) {
+    // The round that takes the arm fails, so its abort is the one that gets the
+    // signal.
+    let term = c.term_on_abort.swap(false, SeqCst);
+    if term {
         super::abort::arm();
     }
     let left = c.fail_rounds.load(SeqCst);
-    if left > 0 {
+    if term || left > 0 {
         c.fail_rounds.store(left.saturating_sub(1), SeqCst);
         ereport!(
             ERROR,
@@ -309,17 +376,15 @@ fn collide() {
     pgrx::check_for_interrupts();
 }
 
-/// Holds the scan's snapshot and buffer pin while it checks interrupts, so that a
-/// recovery conflict can cancel the scan; the round timeout still bounds the wait.
+/// Holds the scan's snapshot and buffer pin while it checks interrupts, until the
+/// test clears `scan_hold`, so that a recovery conflict can cancel the scan.
 pub(crate) fn in_scan() {
     let c = control();
-    let ms = c.scan_ms.load(SeqCst);
-    if ms == 0 {
+    if !c.scan_hold.load(SeqCst) {
         return;
     }
     c.scans_held.fetch_add(1, SeqCst);
-    let start = Mono::now();
-    while Mono::now().saturating_since(start) < Duration::from_millis(ms) {
+    while c.scan_hold.load(SeqCst) {
         latch_wait(Some(Duration::from_millis(5)), pg_sys::PG_WAIT_EXTENSION);
         pgrx::check_for_interrupts();
     }
@@ -384,6 +449,7 @@ pub(crate) fn round_ended(launcher: &Launcher, result: &Result<Catalogs, Failure
 /// run-queue wait.
 pub(crate) fn checked() {
     let c = control();
+    c.checks.fetch_add(1, SeqCst);
     let now = Mono::now().as_nanos();
     let reset = c.gap_reset.load(SeqCst);
     let last = c.last_check.swap(now, SeqCst);
@@ -452,11 +518,12 @@ pub(crate) fn on_wake() {
     let busy = c.busy_ms.swap(0, SeqCst);
     if busy != 0 {
         spin(Duration::from_millis(busy));
+        // The next check records the gap of the work.
+        c.checks_at_busy.store(c.checks.load(SeqCst), SeqCst);
         c.busy_done.fetch_add(1, SeqCst);
     }
-    let inner = c.inner_ms.swap(0, SeqCst);
-    if inner != 0 {
-        inner_wait(Duration::from_millis(inner));
+    if c.inner_start.swap(false, SeqCst) {
+        inner_wait();
         c.inner_end.store(Mono::now().as_nanos(), SeqCst);
         // It checks interrupts at every wake.
         c.last_check.store(Mono::now().as_nanos(), SeqCst);
@@ -668,6 +735,8 @@ pub(crate) fn observe(launcher: &Launcher) {
         "counters started={} no_slot={} failed={} deadline_connect={} deadline_run={} exits={}",
         c.started, c.no_slot, c.failed, c.deadline_connect, c.deadline_run, c.exits
     );
+    // The round whose plan the jobs above are: a later round that failed keeps it.
+    let _ = writeln!(text, "plan_round {}", round.last_ok_round.load(SeqCst));
     let _ = writeln!(text, "held most={}", HELD.with(|h| h.get().1));
     let _ = writeln!(text, "decoded {}", DECODED.with(std::cell::Cell::get));
     // A reader that does not find this last line read the file in part.
@@ -683,16 +752,19 @@ pub(crate) fn observe(launcher: &Launcher) {
     // Beside the data directory, not in it: on ntfs3 a rename in a directory can make a
     // concurrent readdir return an entry twice, and a base backup then fails on `base`.
     // A write that the storage holds, as a log write (3.1), and the hook's own,
-    // which no production launcher makes: its time is no gap.
+    // which no production launcher makes: its time is no gap. Its run-queue wait
+    // stays in, since the gap leaves out the run-queue wait of the whole gap.
     if changed {
         let start = Mono::now();
+        let queue = run_queue_us("self");
         let _ = std::fs::write("../pg_argus_test_launcher.tmp", &text).and_then(|()| {
             std::fs::rename(
                 "../pg_argus_test_launcher.tmp",
                 "../pg_argus_test_launcher.txt",
             )
         });
-        logged(Mono::now().saturating_since(start));
+        let queued = Duration::from_micros(run_queue_us("self").saturating_sub(queue));
+        logged(Mono::now().saturating_since(start).saturating_sub(queued));
     }
 }
 
@@ -702,17 +774,13 @@ fn rust_panic() {
 }
 
 /// As a wait inside PostgreSQL does: each wake resets the latch and the wait goes
-/// on, so that a signal's wake is consumed.
-fn inner_wait(length: Duration) {
+/// on, so that a signal's wake is consumed. It ends when the test clears
+/// `inner_hold`, which sets no latch: the wait sees it at its next poll.
+fn inner_wait() {
     let c = control();
     c.inner_active.store(true, SeqCst);
-    let end = Mono::now().saturating_add(length);
-    loop {
-        let left = end.saturating_since(Mono::now());
-        if left.is_zero() {
-            break;
-        }
-        latch_wait(Some(left), pg_sys::PG_WAIT_TIMEOUT);
+    while c.inner_hold.load(SeqCst) {
+        latch_wait(Some(Duration::from_millis(10)), pg_sys::PG_WAIT_TIMEOUT);
         pgrx::check_for_interrupts();
     }
     c.inner_active.store(false, SeqCst);
@@ -743,16 +811,26 @@ fn pg_argus_test_launcher_set(name: &str, value: i64) -> bool {
         "round_ms" => c.round_ms.store(value, SeqCst),
         "tick_ms" => c.tick_ms.store(value, SeqCst),
         "cold" => c.cold.store(value != 0, SeqCst),
+        "round_timer" => c.round_timer.store(value != 0, SeqCst),
         "collide" => c.collide.store(value != 0, SeqCst),
         "busy_ms" => c.busy_ms.store(value, SeqCst),
         "fail_rounds" => c.fail_rounds.store(value, SeqCst),
         "term_on_abort" => c.term_on_abort.store(value != 0, SeqCst),
-        "scan_ms" => c.scan_ms.store(value, SeqCst),
+        "scan_hold" => c.scan_hold.store(value != 0, SeqCst),
         "skip_acl" => c.skip_acl.store(value != 0, SeqCst),
         "keep_timeouts" => c.keep_timeouts.store(value != 0, SeqCst),
         "hold_start" => c.hold_start.store(value != 0, SeqCst),
         "hold_rounds" => c.hold_rounds.store(value != 0, SeqCst),
-        "inner_ms" => c.inner_ms.store(value, SeqCst),
+        "pass_rounds" => c.pass_rounds.store(value, SeqCst),
+        "inner" => {
+            if value == 0 {
+                // No wake: a wake would rescue the one that the wait consumed.
+                c.inner_hold.store(false, SeqCst);
+                return true;
+            }
+            c.inner_hold.store(true, SeqCst);
+            c.inner_start.store(true, SeqCst);
+        }
         "probe" => {
             c.probes.fetch_add(1, SeqCst);
         }
@@ -770,7 +848,7 @@ fn pg_argus_test_launcher_set(name: &str, value: i64) -> bool {
     true
 }
 
-fn values() -> [(&'static str, u64); 56] {
+fn values() -> [(&'static str, u64); 67] {
     let block = shmem::snapshot(shmem::Exporter::Metrics);
     let (block_pid, block_epoch) = (block.launcher_pid, block.epoch);
     let c = control();
@@ -799,6 +877,16 @@ fn values() -> [(&'static str, u64); 56] {
         ),
         ("role_monitor", c.role_monitor.load(SeqCst).into()),
         ("reloads", c.reloads.load(SeqCst)),
+        ("reload_round", c.reload_round.load(SeqCst)),
+        ("sighups", c.sighups.load(SeqCst)),
+        ("round_interval_ms", c.round_interval_ms.load(SeqCst)),
+        ("spawn_at", c.spawn_at.load(SeqCst)),
+        ("exit_at", c.exit_at.load(SeqCst)),
+        ("checks", c.checks.load(SeqCst)),
+        ("checks_at_busy", c.checks_at_busy.load(SeqCst)),
+        ("round_timer", c.round_timer.load(SeqCst).into()),
+        ("pass_rounds_left", c.pass_rounds.load(SeqCst)),
+        ("scan_hold", c.scan_hold.load(SeqCst).into()),
         ("probes_done", c.probes_done.load(SeqCst)),
         ("probe_end", c.probe_end.load(SeqCst)),
         ("max_gap_us", c.max_gap_us.load(SeqCst)),
@@ -816,6 +904,7 @@ fn values() -> [(&'static str, u64); 56] {
         ("max_round_log_us", c.max_round_log_us.load(SeqCst)),
         ("max_round_faults", c.max_round_faults.load(SeqCst)),
         ("inner_active", c.inner_active.load(SeqCst).into()),
+        ("inner_hold", c.inner_hold.load(SeqCst).into()),
         ("inner_end", c.inner_end.load(SeqCst)),
         ("nocheck", c.nocheck.load(SeqCst).into()),
         ("round_ms", c.round_ms.load(SeqCst)),

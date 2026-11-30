@@ -57,6 +57,13 @@ fn the_launcher_ends_its_collectors_when_it_ends() {
                 "{case}: the collector took {took:?}"
             );
         }
+        // Terminated, not ended by its query, which sleeps 60 s.
+        wait_log(
+            server,
+            &format!(
+                "[{collector}] FATAL:  terminating background worker \"pg_argus collector\" due to administrator command"
+            ),
+        );
         let line = format!("(PID {collector}) exited with exit code 1");
         wait_log(server, &line);
         // The launcher restarts 10 s after it ends.
@@ -116,14 +123,22 @@ fn deadlines_use_the_values_the_run_started_with() {
         })
     };
     wait_until("the collector ended", || after("ended").is_some());
-    let bounds = 12_000..=14_000;
-    for what in ["terminated", "ended"] {
-        let ms = after(what).unwrap();
-        assert!(ms >= *bounds.start(), "{what} {ms} ms after it connected");
-        if harness::timing() {
+    // The run deadline with the values the run started with is 1 + 2 x 1 + 10 s
+    // after the connection; with the reloaded ones it would be 60 + 2 x 60 + 10 s.
+    let (terminated, ended) = (after("terminated").unwrap(), after("ended").unwrap());
+    assert!(
+        (13_000..190_000).contains(&terminated),
+        "terminated {terminated} ms after it connected"
+    );
+    assert!(
+        ended >= terminated,
+        "ended {ended} ms, terminated {terminated} ms"
+    );
+    if harness::timing() {
+        for ms in [terminated, ended] {
             assert!(
-                bounds.contains(&ms),
-                "{what} {ms} ms after it connected, not 1 + 2 x 1 + 10 s"
+                (12_000..=14_000).contains(&ms),
+                "{ms} ms after it connected, not 1 + 2 x 1 + 10 s"
             );
         }
     }
@@ -299,19 +314,32 @@ fn exits(text: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// Ends once the test inserts a row: each statement of a volatile function takes a
+/// new snapshot.
+const GATE: &str = "CREATE TABLE gate (open bool);
+GRANT SELECT ON gate TO PUBLIC;
+CREATE FUNCTION argus_test_gate() RETURNS int LANGUAGE plpgsql VOLATILE AS $$
+BEGIN
+  WHILE NOT EXISTS (SELECT 1 FROM gate) LOOP
+    PERFORM pg_sleep(0.01);
+  END LOOP;
+  RETURN 1;
+END $$;";
+
 /// Design 6.5.
 #[test]
 fn a_late_result_of_an_old_version_is_discarded() {
     let dir = query_dir();
     let file = dir.join("a.yaml");
-    write(&file, &gauge("q", "SELECT 1 AS v FROM pg_sleep(2)", ""));
-    let cluster = cluster(false, &dir, &[]);
+    // Its run deadline is past the hang guard.
+    let cluster = cluster(false, &dir, &["pg_argus.query_timeout = '3600s'"]);
     let server = &cluster.primary;
+    sql(server, GATE);
+    // The old version runs until the gate opens, after the new version is planned.
+    write(&file, &gauge("q", "SELECT argus_test_gate() AS v", ""));
     sleeping_collector(server);
-    // A reload starts the two checks of the file at once: the new version is
-    // planned about 1 s later, while the run sleeps.
-    // The new version sleeps too, so that the end of the old run is seen
-    // before the new one ends.
+    // The new version sleeps, so that the end of the old run is seen before the
+    // new one ends.
     replace(&file, &gauge("q", "SELECT 2 AS v FROM pg_sleep(0.5)", ""));
     reload(server, "");
     let ok = |t: &str| {
@@ -337,6 +365,9 @@ fn a_late_result_of_an_old_version_is_discarded() {
         " argus_self_config_loads_total {{source={},outcome=ok}} 2 ",
         file.display()
     );
+    let planned = wait_observed(server, "the new version planned", |t| t.contains(&loads));
+    assert_eq!(exits(&planned), 0, "the old run still runs:\n{planned}");
+    sql(server, "INSERT INTO gate VALUES (true)");
     let start = Instant::now();
     let mut old_ended = false;
     let text = loop {

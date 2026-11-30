@@ -146,9 +146,10 @@ fn controls(cluster: &Cluster, case: &Barrier<'_>, [primary_pid, standby_pid]: [
     set(primary, "nocheck", 1);
     scope(|s| {
         let command = s.spawn(|| primary.psql(case.command));
-        sleep(Duration::from_millis(2500));
-        assert!(!command.is_finished(), "{} hangs", case.command);
+        // Logged after 5 s of waiting for this launcher (procsignal.c), which never
+        // absorbs the barrier until `nocheck` is cleared.
         wait_log(primary, &still_waiting(primary_pid));
+        assert!(!command.is_finished(), "{} hangs", case.command);
         set(primary, "nocheck", 0);
         command.join().unwrap().unwrap();
     });
@@ -162,13 +163,12 @@ fn controls(cluster: &Cluster, case: &Barrier<'_>, [primary_pid, standby_pid]: [
     set(standby, "nocheck", 1);
     sql(primary, case.command);
     let lsn = sql(primary, "SELECT pg_current_wal_insert_lsn()");
-    sleep(Duration::from_millis(2500));
+    wait_log(standby, &still_waiting(standby_pid));
     assert!(
         !replayed(standby, &lsn),
         "the replay of {} hangs",
         case.command
     );
-    wait_log(standby, &still_waiting(standby_pid));
     set(standby, "nocheck", 0);
     harness::wait_for("the replay", || try_replayed(standby, &lsn));
     sql(primary, case.cleanup);
@@ -317,6 +317,7 @@ fn a_barrier_pending_at_the_cancel_of_a_round_is_absorbed() {
     let pid = running(primary).pid("pid");
     sql(primary, "CREATE DATABASE victim");
     set(primary, "round_ms", 20);
+    let before = state(primary);
     set(primary, "collide", 1);
     wait_state(primary, "a round holds interrupts", |s| {
         s.n("colliding") == 1
@@ -329,12 +330,11 @@ fn a_barrier_pending_at_the_cancel_of_a_round_is_absorbed() {
             harness::LIMIT.as_secs()
         ),
     );
-    let after = state(primary);
-    assert_eq!(
-        (after.n("collisions"), after.n("collided_with_barrier")),
-        (1, 1),
-        "{after:?}"
-    );
+    // The barrier is absorbed at the check inside the round; the round ends after.
+    let after = wait_state(primary, "the round of the collision ended", |s| {
+        s.n("collisions") == 1 && s.n("rounds_failed") > before.n("rounds_failed")
+    });
+    assert_eq!(after.n("collided_with_barrier"), 1, "{after:?}");
     assert_eq!(after.n("last_code"), after.n("query_canceled"), "{after:?}");
     assert_eq!(after.pid("pid"), pid, "{after:?}");
     let log = primary.log();
