@@ -1,6 +1,8 @@
 //! Transaction IDs used by pg_argus (design section 13.3): the advance of
 //! `pg_snapshot_xmax(pg_current_snapshot())` over a run, minus the
-//! transactions of the application load, failed ones included. Autovacuum
+//! transactions of the application load, failed ones included. A client
+//! that pgbench aborted leaves a transaction that may or may not have an
+//! ID, so a run with one has no figure. Autovacuum
 //! is off in both arms, and the statements of the harness assign no
 //! transaction ID: [`XMAX`] and the reads of `pg_stat_activity` and
 //! `pg_database` are plain `SELECT`s of functions and views that assign none.

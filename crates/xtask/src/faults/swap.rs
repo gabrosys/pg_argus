@@ -15,8 +15,10 @@
 //!   number of a broken version is exported;
 //! - no run uses a mix of two versions: in each export, both queries carry
 //!   the same number.
+//!
+//! After the recovery the queries are removed, and their series must be gone
+//! from the exports after the round that removes them.
 
-use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use super::driver::{self, Context};
@@ -134,13 +136,13 @@ pub fn run(ctx: &mut Context<'_>) -> Result<Vec<Condition>, StressError> {
                 .checked_mul(n.saturating_sub(1))
                 .and_then(|d| start.checked_add(d))
                 .unwrap_or(start);
-            thread::sleep(at.saturating_duration_since(Instant::now()));
+            crate::interrupt::sleep_until(at);
             match driver::replace(&file, &text(n)) {
                 Ok(()) => last = unix_ns(SystemTime::now()),
                 Err(err) => failed.push(err.to_string()),
             }
         }
-        thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        crate::interrupt::sleep_until(deadline);
         (last, failed)
     })?;
     let (last, failed) = observed.injected.clone();
@@ -177,8 +179,16 @@ pub fn run(ctx: &mut Context<'_>) -> Result<Vec<Condition>, StressError> {
             .unwrap_or(0.0);
         (seen, run_s)
     });
-    ctx.write_fault_file("")?;
+    // The queries' series must be gone after the round that removes them:
+    // an export after that shows it.
+    let after = ctx.remove_queries(&["fault_swap_a", "fault_swap_b"])?;
+    let exported = driver::wait_for_export_after(ctx.env, after);
     let mut all = conditions(&seen, last, interval, run_s);
+    all.push(Condition::new(
+        "an export after the removal of the queries, for their series to be gone",
+        format!("after {after}: {exported}"),
+        exported,
+    ));
     if !failed.is_empty() {
         all.push(Condition::new(
             "every version was written",

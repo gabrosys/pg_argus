@@ -155,7 +155,7 @@ pub fn run(ctx: &mut Context<'_>) -> Result<Vec<Condition>, StressError> {
         wait.as_secs_f64(),
         LEAD.as_secs()
     );
-    thread::sleep(wait);
+    crate::interrupt::sleep(wait);
     let observed = driver::observe(ctx, Name::Endpoint, inject)?;
     ctx.env.set_reply(Reply::Status(200));
     let resumed = ctx.env.with_history(|h| h.accepted_after(observed.end.at));

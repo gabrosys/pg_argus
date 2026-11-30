@@ -3,7 +3,10 @@
 //! container ([`super::plan`] skips it elsewhere), where the harness
 //! replaces `/etc/resolv.conf` with its own, which names only the name
 //! servers that it runs on [`FIRST`] and [`SECOND`] ([`super::nameserver`]),
-//! and puts the original back when the fault ends, however it ends.
+//! and puts the original back when the fault ends, however it ends. A copy
+//! of the original stays in [`backup_path`] while the fault runs, so that a
+//! run that could not put it back (a SIGKILL) leaves it for the next run,
+//! which puts it back first ([`restore_left`]).
 //!
 //! Each case has its own fault window and recovery. Before it, both servers
 //! answer, `/etc/resolv.conf` names the servers of the case, and the
@@ -29,8 +32,7 @@ use std::io::{self, Write as _};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use argus_core::clock::Mono;
 
@@ -55,7 +57,16 @@ const PORT: u16 = 53;
 pub const LATE: Duration = Duration::from_secs(10);
 
 /// The resolver configuration that the fault replaces.
-const RESOLV_CONF: &str = "/etc/resolv.conf";
+pub const RESOLV_CONF: &str = "/etc/resolv.conf";
+
+/// The first line of the resolver configuration of the fault.
+const MARK: &str = "# The name server fault of the stress harness.";
+
+/// Where the fault keeps the original resolver configuration while it
+/// runs.
+pub fn backup_path() -> PathBuf {
+    std::env::temp_dir().join("pg_argus-stress-resolv.conf")
+}
 
 /// The `RES_OPTIONS` that pg_argus gives a lookup when the server's
 /// environment has none (section 9.1).
@@ -95,8 +106,7 @@ impl Case {
 
     /// The `/etc/resolv.conf` of the case.
     pub fn resolv_conf(self) -> String {
-        let mut text =
-            format!("# The name server fault of the stress harness.\nnameserver {FIRST}\n");
+        let mut text = format!("{MARK}\nnameserver {FIRST}\n");
         if self.second.is_some() {
             text.push_str(&format!("nameserver {SECOND}\n"));
         }
@@ -139,6 +149,7 @@ pub fn case_dir(dir: &Path, case: Case) -> PathBuf {
 pub struct ResolvConf {
     path: PathBuf,
     original: Vec<u8>,
+    backup: PathBuf,
 }
 
 /// Writes `bytes` over `path` in place, as root through `sudo -n` when the
@@ -186,10 +197,17 @@ impl ResolvConf {
     /// Takes `path` over, with a copy of it in `backup`.
     pub fn take(path: &Path, backup: &Path) -> Result<Self, String> {
         let original = fs::read(path).map_err(|err| format!("{}: {err}", path.display()))?;
+        if original.starts_with(MARK.as_bytes()) {
+            return Err(format!(
+                "{}: already the fault's, from an earlier run",
+                path.display()
+            ));
+        }
         fs::write(backup, &original).map_err(|err| format!("{}: {err}", backup.display()))?;
         Ok(Self {
             path: path.to_owned(),
             original,
+            backup: backup.to_owned(),
         })
     }
 
@@ -201,10 +219,49 @@ impl ResolvConf {
 
 impl Drop for ResolvConf {
     fn drop(&mut self) {
-        if let Err(err) = overwrite(&self.path, &self.original) {
-            eprintln!("dns: {} not restored: {err}", self.path.display());
+        match overwrite(&self.path, &self.original) {
+            // Best effort: a copy left behind is removed by the next run.
+            Ok(()) => drop(fs::remove_file(&self.backup)),
+            Err(err) => eprintln!(
+                "dns: {} not restored: {err}; the original is in {}",
+                self.path.display(),
+                self.backup.display()
+            ),
         }
     }
+}
+
+/// Puts `path` back from `backup` when an earlier run left it replaced by
+/// the fault's configuration, and removes `backup`; whether it put it back.
+/// A replaced file without a copy is an error: the fault would take the
+/// replacement for the original.
+pub fn restore_left(path: &Path, backup: &Path) -> Result<bool, String> {
+    let shown = |p: &Path, err: io::Error| format!("{}: {err}", p.display());
+    let ours = match fs::read(path) {
+        Ok(current) => current.starts_with(MARK.as_bytes()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(err) => return Err(shown(path, err)),
+    };
+    let original = match fs::read(backup) {
+        Ok(original) => original,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return if ours {
+                Err(format!(
+                    "{}: replaced by the name server fault of an earlier run, and {} has no copy of the original",
+                    path.display(),
+                    backup.display()
+                ))
+            } else {
+                Ok(false)
+            };
+        }
+        Err(err) => return Err(shown(backup, err)),
+    };
+    if ours {
+        overwrite(path, &original)?;
+    }
+    fs::remove_file(backup).map_err(|err| shown(backup, err))?;
+    Ok(ours)
 }
 
 /// `getent ahosts host` with pg_argus's `RES_OPTIONS`: its output.
@@ -429,7 +486,7 @@ fn one_case(
             servers.second.set_mode(mode);
         }
         let switched = set_endpoint(env.server(), Some(&url));
-        thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        crate::interrupt::sleep_until(deadline);
         let queries = servers.first.queries().saturating_sub(before);
         servers.answer();
         Injected { queries, switched }
@@ -493,8 +550,7 @@ pub fn run(ctx: &mut Context<'_>) -> Result<Vec<Condition>, StressError> {
     let ctx: &Context<'_> = ctx;
     let dir = ctx.fault_dir(Name::Dns);
     fs::create_dir_all(&dir).map_err(|err| measure_err(format!("{}: {err}", dir.display())))?;
-    let resolv = ResolvConf::take(Path::new(RESOLV_CONF), &dir.join("resolv.conf.orig"))
-        .map_err(measure_err)?;
+    let resolv = ResolvConf::take(Path::new(RESOLV_CONF), &backup_path()).map_err(measure_err)?;
     let start = |ip: Ipv4Addr| {
         NameServer::start(IpAddr::V4(ip), PORT, Mode::Answer)
             .map_err(|err| measure_err(format!("a name server on {ip}:{PORT}: {err}")))
@@ -515,6 +571,7 @@ pub fn run(ctx: &mut Context<'_>) -> Result<Vec<Condition>, StressError> {
 #[cfg(test)]
 mod tests {
     #![allow(
+        clippy::unwrap_used,
         clippy::indexing_slicing,
         clippy::arithmetic_side_effects,
         reason = "a test reports a failure by panicking; its figures are small"
@@ -574,6 +631,33 @@ mod tests {
             (3, None),
         ];
         assert_eq!(left_before(&found, end), [1, 3]);
+    }
+
+    #[test]
+    fn restores_what_a_run_left() {
+        let dir = std::env::temp_dir().join(format!("xtask-resolv-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (path, backup) = (dir.join("resolv.conf"), dir.join("resolv.conf.orig"));
+        let original = "nameserver 10.0.0.2\n";
+        // A run that ended without putting the file back.
+        fs::write(&path, cases()[0].resolv_conf()).unwrap();
+        fs::write(&backup, original).unwrap();
+        assert_eq!(restore_left(&path, &backup), Ok(true));
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert!(!backup.exists());
+        // Nothing left: no change.
+        assert_eq!(restore_left(&path, &backup), Ok(false));
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        // A stale copy beside the original is removed.
+        fs::write(&backup, "nameserver 10.0.0.9\n").unwrap();
+        assert_eq!(restore_left(&path, &backup), Ok(false));
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert!(!backup.exists());
+        // Replaced without a copy: an error, and the fault refuses it.
+        fs::write(&path, cases()[2].resolv_conf()).unwrap();
+        assert!(restore_left(&path, &backup).is_err());
+        assert!(ResolvConf::take(&path, &backup).is_err());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

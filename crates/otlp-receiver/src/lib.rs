@@ -24,7 +24,8 @@
 //!   cumulative histogram by its count, lower than the last one with the
 //!   same start time;
 //! - a vanished point for each point, newer than the latest export when
-//!   [`Tracker::expect_gone`] was called, of a series matching its predicate;
+//!   [`Tracker::expect_gone`] was called, or than the time given to
+//!   [`Tracker::expect_gone_after`], of a series matching its predicate;
 //! - a schema error for each metric without a name or data, point with
 //!   `time_unix_nano = 0`, cumulative point that starts after its time, sum
 //!   or histogram without temporality, number point without value, histogram
@@ -298,6 +299,15 @@ impl Receiver {
     /// See [`Tracker::expect_gone`].
     pub fn expect_gone(&self, group: impl Fn(&Series) -> bool + Send + 'static) {
         lock(&self.shared.tracker).expect_gone(group);
+    }
+
+    /// See [`Tracker::expect_gone_after`].
+    pub fn expect_gone_after(
+        &self,
+        time_unix_nano: u64,
+        group: impl Fn(&Series) -> bool + Send + 'static,
+    ) {
+        lock(&self.shared.tracker).expect_gone_after(time_unix_nano, group);
     }
 }
 

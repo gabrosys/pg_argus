@@ -98,6 +98,21 @@ fn vanished_series_is_flagged() {
 }
 
 #[test]
+fn vanished_after_a_time() {
+    // Gone only from the exports after 3 s: a server that drops the series
+    // at a later round still exports them until then.
+    let mut tracker = Tracker::default();
+    tracker.expect_gone_after(3 * S, |s| s.attribute("database") == Some("gone"));
+    for n in 1..=4 {
+        tracker.observe(&request(vec![
+            gauge("x", &[("database", "gone")], n * S, 1.0),
+            gauge("x", &[("database", "kept")], n * S, 1.0),
+        ]));
+        assert_eq!(tracker.stats().vanished, n.saturating_sub(3), "export {n}");
+    }
+}
+
+#[test]
 fn schema_violations_counted() {
     let errors = |metric: Metric| {
         let mut tracker = Tracker::default();

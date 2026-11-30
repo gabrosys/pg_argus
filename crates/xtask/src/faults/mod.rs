@@ -27,7 +27,11 @@
 //!   cuts delivery by design (the endpoint, the delay, the name server, the
 //!   signals and the stops), over the exports after the first accepted
 //!   export that follows the fault window; for every other fault, over the
-//!   exports of the fault window and its recovery;
+//!   exports of the fault window and its recovery. The series of what a
+//!   fault removes, the databases that the churn drops and the queries that
+//!   a fault takes out of its query file, must be gone from the exports
+//!   after the round that removes them ([`gone_after`]); a point of one
+//!   after that fails the delivery;
 //! - unless the fault stops the server or restarts every backend: no
 //!   application transaction fails during the fault or its recovery, and
 //!   the fault window has at least 99 % of the transactions of the
@@ -62,6 +66,8 @@ use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
+use otlp_receiver::Series;
+
 use crate::load::{LoadResult, RATE_TOLERANCE};
 
 /// How long a fault is injected in the pull-request suite (section 13.5).
@@ -72,6 +78,42 @@ pub const RECOVER: Duration = Duration::from_secs(120);
 
 /// The faults that the pull-request draw picks.
 pub const DRAWN: usize = 2;
+
+/// `pg_argus.plan_interval` by default (design section 5).
+pub const PLAN_INTERVAL: Duration = Duration::from_secs(30);
+
+/// What the time after which a removed series must be gone allows besides
+/// the round that removes it: the run and the start of a collector, and the
+/// second check of a changed query file one second after a reload
+/// (section 6.5).
+pub const GONE_MARGIN: Duration = Duration::from_secs(5);
+
+/// The export time, in nanoseconds since the Unix epoch, after which a
+/// series removed at `removed_ns` must be gone, when the round that removes
+/// it comes within `round`.
+pub fn gone_after(removed_ns: u64, round: Duration) -> u64 {
+    let wait = round.saturating_add(GONE_MARGIN);
+    removed_ns.saturating_add(u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX))
+}
+
+/// Whether `series` belongs to the database `name`: by its `datname`
+/// attribute, a query's, or its `database` attribute, a self-metric's.
+pub fn of_database(series: &Series, name: &str) -> bool {
+    series.attribute("datname") == Some(name) || series.attribute("database") == Some(name)
+}
+
+/// Whether `series` belongs to the query `query` of a server whose
+/// `pg_argus.metric_prefix` is `prefix`: a metric `<prefix>_<query>_*`, or
+/// a self-metric with that `query` attribute.
+pub fn of_query(series: &Series, prefix: &str, query: &str) -> bool {
+    series.attribute("query") == Some(query)
+        || series
+            .name
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_prefix('_'))
+            .and_then(|rest| rest.strip_prefix(query))
+            .is_some_and(|rest| rest.starts_with('_'))
+}
 
 /// The file that Docker creates at the root of a container.
 const CONTAINER_MARK: &str = "/.dockerenv";
@@ -433,6 +475,60 @@ mod tests {
             tps: transactions as f64 / 60.0,
             p99_latency_s: None,
         })
+    }
+
+    #[test]
+    fn removed_series() {
+        let series = |name: &str, attributes: &[(&str, &str)]| Series {
+            name: name.to_owned(),
+            resource: Vec::new(),
+            attributes: attributes
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        };
+        assert!(of_database(
+            &series(
+                "argus_pg_database_size_bytes",
+                &[("datname", "fault_churn_3")]
+            ),
+            "fault_churn_3"
+        ));
+        assert!(of_database(
+            &series(
+                "argus_self_query_runs_total",
+                &[("database", "fault_churn_3")]
+            ),
+            "fault_churn_3"
+        ));
+        assert!(!of_database(
+            &series(
+                "argus_pg_database_size_bytes",
+                &[("datname", "fault_churn_31")]
+            ),
+            "fault_churn_3"
+        ));
+        assert!(of_query(
+            &series("argus_fault_lock_rows", &[]),
+            "argus",
+            "fault_lock"
+        ));
+        assert!(of_query(
+            &series("argus_self_query_runs_total", &[("query", "fault_lock")]),
+            "argus",
+            "fault_lock"
+        ));
+        assert!(!of_query(
+            &series("argus_fault_lock2_rows", &[]),
+            "argus",
+            "fault_lock"
+        ));
+        assert!(!of_query(
+            &series("argus_fault_lock", &[]),
+            "argus",
+            "fault_lock"
+        ));
+        assert_eq!(gone_after(1_000, Duration::from_secs(30)), 35_000_001_000);
     }
 
     #[test]

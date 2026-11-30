@@ -146,6 +146,18 @@ impl Tracker {
         self.gone.push((self.latest, Box::new(group)));
     }
 
+    /// The series matching `group` should be gone from the exports after
+    /// `time_unix_nano`: each of their points with a later time counts in
+    /// `vanished`. The time can lie ahead, for a series that a server drops
+    /// only at a later round.
+    pub fn expect_gone_after(
+        &mut self,
+        time_unix_nano: u64,
+        group: impl Fn(&Series) -> bool + Send + 'static,
+    ) {
+        self.gone.push((time_unix_nano, Box::new(group)));
+    }
+
     /// Each series with a gap and its gaps, by name and attributes.
     pub fn gapped(&self) -> Vec<(Series, u64)> {
         let mut gapped: Vec<(Series, u64)> = self

@@ -196,6 +196,24 @@ pub fn read_title(pid: u32) -> io::Result<String> {
     fs::read(format!("/proc/{pid}/cmdline")).map(|bytes| title(&bytes))
 }
 
+/// The state of `pid`, field 3 of `/proc/<pid>/stat`: `R`, `S`, `T` (stopped),
+/// `t` (stopped by its tracer), `Z` (zombie) and the others of proc(5).
+pub fn read_state(pid: u32) -> io::Result<char> {
+    let text = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    parse_state(&text).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("/proc/{pid}/stat: {text:?}"),
+        )
+    })
+}
+
+/// Field 3 of `/proc/<pid>/stat`, after the command name in parentheses.
+pub fn parse_state(text: &str) -> Option<char> {
+    let after = text.rfind(')')?.checked_add(1)?;
+    text.get(after..)?.split_whitespace().next()?.chars().next()
+}
+
 /// `/proc/<pid>/stat` of `pid`.
 pub fn read_stat(pid: u32) -> io::Result<Stat> {
     let text = fs::read_to_string(format!("/proc/{pid}/stat"))?;
@@ -239,6 +257,9 @@ mod tests {
             })
         );
         assert_eq!(parse_stat("1 (x) S"), None);
+        assert_eq!(parse_state(text), Some('S'));
+        assert_eq!(parse_state("7 (sh) t 1"), Some('t'));
+        assert_eq!(parse_state("7 (sh)"), None);
     }
 
     #[test]

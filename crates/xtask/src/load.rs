@@ -41,6 +41,7 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ExitStatus, Stdio};
+use std::time::Duration;
 
 use crate::env::conf;
 use crate::env::server::Server;
@@ -257,6 +258,14 @@ pub struct LoadResult {
     pub p99_latency_s: Option<f64>,
 }
 
+impl LoadResult {
+    /// The transactions that pgbench logged as failed, without the aborted
+    /// clients.
+    pub fn failed_transactions(&self) -> u64 {
+        self.failed.saturating_sub(self.aborted_clients)
+    }
+}
+
 /// The p99 of `values` by nearest rank: the value at rank `ceil(0.99 n)`.
 fn p99(values: &mut [u64]) -> Option<u64> {
     let rank = values.len().saturating_mul(99).div_ceil(100);
@@ -290,6 +299,8 @@ pub enum LoadError {
     Log(PathBuf, String),
     /// The run directory holds this many logs of an earlier load.
     Earlier(PathBuf, usize),
+    /// SIGINT or SIGTERM came: the pgbench processes are killed.
+    Interrupted,
 }
 
 impl fmt::Display for LoadError {
@@ -303,6 +314,7 @@ impl fmt::Display for LoadError {
                 "{}: {count} pgbench log of an earlier load; each load needs a directory of its own",
                 path.display()
             ),
+            Self::Interrupted => f.write_str("interrupted by a signal"),
         }
     }
 }
@@ -311,7 +323,7 @@ impl std::error::Error for LoadError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(_, err) => Some(err),
-            Self::Pgbench(_) | Self::Log(..) | Self::Earlier(..) => None,
+            Self::Pgbench(_) | Self::Log(..) | Self::Earlier(..) | Self::Interrupted => None,
         }
     }
 }
@@ -373,6 +385,9 @@ pub fn run(
     seconds: u32,
 ) -> Result<LoadResult, LoadError> {
     no_earlier_logs(run_dir, processes)?;
+    if crate::interrupt::requested() {
+        return Err(LoadError::Interrupted);
+    }
     let mut children = Vec::with_capacity(processes.len());
     for process in processes {
         match spawn(server, process, run_dir, seconds) {
@@ -387,11 +402,11 @@ pub fn run(
             }
         }
     }
+    let statuses = wait_all(children)?;
     let mut failures = Vec::new();
     let mut aborted = 0_u64;
-    for (process, mut child) in processes.iter().zip(children) {
+    for (process, status) in processes.iter().zip(statuses) {
         let (_, err_file) = output_files(process, run_dir);
-        let status = child.wait();
         let stderr =
             fs::read_to_string(&err_file).map_err(|e| LoadError::Io(err_file.clone(), e))?;
         match status {
@@ -420,6 +435,30 @@ pub fn run(
         counts.add(&text).map_err(|why| LoadError::Log(path, why))?;
     }
     Ok(summarize(counts, aborted, seconds))
+}
+
+/// Waits for every one of `children`, or kills them all at SIGINT or
+/// SIGTERM; their exit statuses, in order.
+fn wait_all(mut children: Vec<Child>) -> Result<Vec<io::Result<ExitStatus>>, LoadError> {
+    let mut statuses: Vec<Option<io::Result<ExitStatus>>> = children.iter().map(|_| None).collect();
+    loop {
+        for (child, status) in children.iter_mut().zip(statuses.iter_mut()) {
+            if status.is_none() {
+                *status = child.try_wait().transpose();
+            }
+        }
+        if statuses.iter().all(Option::is_some) {
+            return Ok(statuses.into_iter().flatten().collect());
+        }
+        if !crate::interrupt::sleep(Duration::from_millis(100)) {
+            for child in &mut children {
+                // Best effort: a process that ended already has no kill.
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            return Err(LoadError::Interrupted);
+        }
+    }
 }
 
 /// The per-transaction logs of `processes` in `run_dir`.

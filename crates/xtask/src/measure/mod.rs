@@ -87,10 +87,17 @@ pub struct Measured {
 }
 
 impl Measured {
-    /// The transaction IDs that pg_argus used, given the load of the window.
+    /// The transaction IDs that pg_argus used, given the load of the window:
+    /// the load's transactions and its failed ones are taken off. None when
+    /// pgbench aborted a client, whose transaction may or may not have
+    /// assigned an ID.
     pub fn xids(&self, load: Option<&LoadResult>) -> Option<i128> {
         let (before, after) = self.xmax?;
-        let (transactions, failed) = load.map_or((0, 0), |l| (l.transactions, l.failed));
+        let (transactions, failed) = match load {
+            Some(load) if load.aborted_clients > 0 => return None,
+            Some(load) => (load.transactions, load.failed_transactions()),
+            None => (0, 0),
+        };
         Some(xids::used(before, after, transactions, failed))
     }
 
@@ -111,7 +118,7 @@ impl Measured {
             figures.launcher_memory_bytes = peaks.of(Kind::Launcher);
             figures.collector_memory_bytes = peaks.of(Kind::Collector);
         }
-        if let Some(sampled) = self.longest {
+        if let Some(sampled) = &self.longest {
             // Samples that never saw an active pg_argus query: none lasted
             // a sample period, so the longest seen is 0 s.
             figures.longest_query_s = sampled.longest.or((sampled.samples > 0).then_some(0.0));
@@ -258,7 +265,7 @@ pub fn calibrate(
                 .map_err(|err| MeasureError(format!("postmaster {pm}: {err}")))
         };
         let (t0, c0) = (Mono::now(), read()?);
-        thread::sleep(Duration::from_secs(u64::from(seconds)));
+        crate::interrupt::sleep(Duration::from_secs(u64::from(seconds)));
         let (t1, c1) = (Mono::now(), read()?);
         Ok((t0, c0, t1, c1))
     })?;
@@ -336,7 +343,7 @@ mod tests {
             longest: Some(longest::Sampled {
                 longest: Some(1.5),
                 samples: 10,
-                overruns: 0,
+                ..longest::Sampled::default()
             }),
             xmax: Some((100, 160)),
         };
@@ -373,6 +380,18 @@ mod tests {
         };
         measured.apply(&mut short, Some(&fewer));
         assert_eq!(short.xids, None);
+        // Aborted clients count in `failed` but are no transaction of
+        // pgbench's log: 2 of the 7 failed are aborted clients, so the
+        // figure is not measured rather than 3 IDs short.
+        let aborted = LoadResult {
+            aborted_clients: 2,
+            ..load.clone()
+        };
+        let mut figures = Figures::default();
+        measured.apply(&mut figures, Some(&aborted));
+        assert_eq!(figures.xids, None);
+        // Without an aborted client, every failed transaction is taken off.
+        assert_eq!(measured.xids(Some(&load)), Some(3));
     }
 
     #[test]
@@ -383,7 +402,7 @@ mod tests {
             longest: Some(longest::Sampled {
                 longest: None,
                 samples,
-                overruns: 0,
+                ..longest::Sampled::default()
             }),
             ..Measured::default()
         };

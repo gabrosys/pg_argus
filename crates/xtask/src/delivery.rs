@@ -7,10 +7,39 @@
 //! state, not the history of the exports: the series of the export being
 //! received and of the one before it, to name the series that an export
 //! misses, and a few numbers per export.
+//!
+//! # Stopped entries
+//!
+//! An entry is a (query, database) pair of the run and skip counters. It
+//! stops being exported (section 6.9) when a run that does not end `ok`, or
+//! a skip of [`STOPPING_SKIPS`], follows an `ok` run of the same launcher:
+//! the export that carries the stopping rise also carries the entry's `ok`
+//! counter above 0. Each counter series has a start time of its own, its
+//! first observation (section 6.4), so the `ok` counter's start cannot be
+//! matched with the stopping counter's; a launcher started since exports
+//! no `ok` counter of the entry until its first `ok` run. An entry without
+//! such a run holds no samples, and nothing of it can be missing. Its next
+//! `ok` run exports it again.
+//!
+//! A stopped entry excuses at most the series that it carried in the last
+//! export where it was exported. A series belongs to the query whose
+//! metric it is: the metric names of each query come from the query files
+//! that the harness configures ([`query_metrics`]), and a metric of no
+//! configured query (the faults' own queries) belongs to the query seen in
+//! the counters whose `<prefix>_<query>_` is its longest prefix. A query
+//! that runs in more than one database is split by the series' `datname`
+//! attribute, which the queries of every database carry (CNPG's
+//! `pg_extensions` and the built-in `collector` take it from
+//! `current_database()`). The mapping is an approximation where it cannot
+//! be exact, always towards a larger bound: a metric that two queries
+//! define counts for both, and a series of such a query without `datname`
+//! counts for each of its databases.
 
-use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash as _, Hasher as _};
+
+use argus_core::definition::{CompileOptions, compile, parse_file};
 
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::{KeyValue, any_value};
@@ -37,6 +66,39 @@ const LAUNCHER_BUILTINS: [&str; 7] = [
     "_collector_collection_duration_seconds",
     "_last_error",
 ];
+
+/// The query file of the SQL built-ins of pg_argus (design section 6.10),
+/// which every server runs besides the configured files.
+pub const BUILTIN_QUERIES: &str = include_str!("../../pg_argus/src/builtin.yaml");
+
+/// The query keys of each metric name that the query files `files` define,
+/// for a server whose `pg_argus.metric_prefix` is `prefix`. A file that
+/// does not parse, and a query that does not compile, define none.
+pub fn query_metrics(prefix: &str, files: &[&[u8]]) -> HashMap<String, Vec<String>> {
+    let options = CompileOptions {
+        prefix: prefix.to_owned(),
+        exclude_metrics: Vec::new(),
+        max_labels: usize::MAX,
+    };
+    let mut metrics: HashMap<String, Vec<String>> = HashMap::new();
+    for file in files {
+        let Ok(parsed) = parse_file(file) else {
+            continue;
+        };
+        for (key, query) in &parsed.queries {
+            let Ok(compiled) = compile(key, query, &options) else {
+                continue;
+            };
+            for metric in compiled.metrics {
+                let keys = metrics.entry(metric.name).or_default();
+                if !keys.contains(key) {
+                    keys.push(key.clone());
+                }
+            }
+        }
+    }
+    metrics
+}
 
 /// Whether a series of the metric `name` is one that `argus_self_series`
 /// counts, with `prefix` the `pg_argus.metric_prefix` of the server.
@@ -180,6 +242,9 @@ pub struct Count {
     /// The entries stopped as of this export ([`Ledger`]), as `(query,
     /// database)`, sorted.
     pub stopped: Vec<(String, String)>,
+    /// The series that the stopped entries carried in the last export where
+    /// they were exported: the most that they can make this export miss.
+    pub stopped_series: u64,
 }
 
 /// The skip reasons after which an entry stops being exported (design
@@ -195,11 +260,12 @@ const STOPPING_SKIPS: [&str; 2] = ["no_slot", "superuser"];
 enum Event {
     /// A run that ended `ok`: the entry is exported (6.9, row `ok`).
     Ok,
-    /// A run that did not end `ok`, or a skip of [`STOPPING_SKIPS`]: the
-    /// entry stops being exported (6.9, rows `capped`, `error`, `timeout`,
-    /// `denied` and the first `skipped` row).
+    /// A run that ended `capped`, `error`, `timeout` or `denied`, or a skip
+    /// of [`STOPPING_SKIPS`]: the entry stops being exported (6.9, rows
+    /// `capped`, `error`, `timeout`, `denied` and the first `skipped` row).
     Stop,
-    /// Another skip: no change.
+    /// Another skip, and the run outcome `skipped`, whose skip counter
+    /// gives the reason that decides: no change.
     Keep,
 }
 
@@ -207,6 +273,7 @@ impl Event {
     fn of(metric: &str, label: &str) -> Self {
         match (metric, label) {
             (RUNS, "ok") => Self::Ok,
+            (RUNS, "skipped") => Self::Keep,
             (RUNS, _) => Self::Stop,
             (_, reason) if STOPPING_SKIPS.contains(&reason) => Self::Stop,
             _ => Self::Keep,
@@ -229,6 +296,8 @@ struct EntryState {
     counters: HashMap<Counter, (u64, f64)>,
     /// Whether its latest event stopped it.
     stopped: bool,
+    /// Its series in the last export where it was exported.
+    series: u64,
 }
 
 /// The missing series that a [`Count`] names at most.
@@ -239,6 +308,8 @@ pub const MISSING_SHOWN: usize = 10;
 struct Open {
     time_ns: u64,
     series: HashMap<u64, String>,
+    /// The metric name and `datname` attribute of each of `series`.
+    owners: Vec<(String, Option<String>)>,
     expected: Option<f64>,
     dropped: Dropped,
     /// The run and skip counters of the export: entry, counter, start time
@@ -259,6 +330,10 @@ pub struct Ledger {
     entries: HashMap<Entry, EntryState>,
     /// Points of an export older than the open one: late retries.
     late: u64,
+    /// The query keys of each metric name, from the query files.
+    metrics: HashMap<String, Vec<String>>,
+    /// The distinct series received that `argus_self_series` counts.
+    distinct: HashSet<u64>,
 }
 
 impl Ledger {
@@ -272,7 +347,20 @@ impl Ledger {
             counts: Vec::new(),
             entries: HashMap::new(),
             late: 0,
+            metrics: HashMap::new(),
+            distinct: HashSet::new(),
         }
+    }
+
+    /// Sets the query keys of each metric name ([`query_metrics`]), which
+    /// map the series to the entries.
+    pub fn set_query_metrics(&mut self, metrics: HashMap<String, Vec<String>>) {
+        self.metrics = metrics;
+    }
+
+    /// The distinct series received so far that `argus_self_series` counts.
+    pub fn distinct_series(&self) -> u64 {
+        u64::try_from(self.distinct.len()).unwrap_or(u64::MAX)
     }
 
     /// Adds the points of `request`.
@@ -290,8 +378,12 @@ impl Ledger {
             Some(open) if time == open.time_ns => {}
             _ => {
                 if let Some(done) = self.open.take() {
+                    let owners = Owners {
+                        prefix: &self.prefix,
+                        metrics: &self.metrics,
+                    };
                     self.counts
-                        .push(count(&done, &self.previous, &mut self.entries));
+                        .push(count(&done, &self.previous, &mut self.entries, &owners));
                     self.previous = done.series;
                 }
                 self.open = Some(Open {
@@ -306,9 +398,16 @@ impl Ledger {
         let name = point.metric.name.as_str();
         if counted(name, &self.prefix) {
             let pairs = string_pairs(point.attributes);
-            open.series
-                .entry(identity(name, point.resource, &pairs))
-                .or_insert_with(|| format!("{name} {pairs:?}"));
+            let id = identity(name, point.resource, &pairs);
+            self.distinct.insert(id);
+            if let std::collections::hash_map::Entry::Vacant(vacant) = open.series.entry(id) {
+                vacant.insert(format!("{name} {pairs:?}"));
+                let datname = pairs
+                    .iter()
+                    .find(|(k, _)| k == "datname")
+                    .map(|(_, v)| v.clone());
+                open.owners.push((name.to_owned(), datname));
+            }
         } else if name == SNAPSHOT_SERIES {
             open.expected = point.number.and_then(number);
         } else if name == DROPPED {
@@ -345,7 +444,11 @@ impl Ledger {
         let mut counts = self.counts.clone();
         if let Some(open) = &self.open {
             let mut entries = self.entries.clone();
-            counts.push(count(open, &self.previous, &mut entries));
+            let owners = Owners {
+                prefix: &self.prefix,
+                metrics: &self.metrics,
+            };
+            counts.push(count(open, &self.previous, &mut entries, &owners));
         }
         counts
     }
@@ -354,15 +457,23 @@ impl Ledger {
     pub fn late(&self) -> u64 {
         self.late
     }
+
+    /// The time of the export being received, the latest.
+    pub fn latest_time(&self) -> Option<u64> {
+        self.open.as_ref().map(|open| open.time_ns)
+    }
 }
 
 /// Applies the run and skip counters of `open` to `entries`: an entry whose
-/// counter of a stopping event rose in this export is stopped, one whose
-/// `ok` counter alone rose is not, and the others stay as they were. A
-/// counter with another start time than before belongs to a new process and
-/// rises from 0.
+/// counter of a stopping event rose in this export is stopped when this
+/// export carries its `ok` counter above 0 (see the module documentation),
+/// one whose `ok` counter alone rose is not, and the others stay as they
+/// were. A counter with another start time than before belongs to a new
+/// process and rises from 0.
 fn apply(open: &Open, entries: &mut HashMap<Entry, EntryState>) {
-    let mut rose: HashMap<&Entry, (bool, bool)> = HashMap::new();
+    // Per entry: whether its `ok` counter rose, whether a stopping counter
+    // rose, and whether this export has its `ok` counter above 0.
+    let mut rose: HashMap<&Entry, (bool, bool, bool)> = HashMap::new();
     for (entry, counter, start, value) in &open.counters {
         let state = entries.entry(entry.clone()).or_default();
         let before = state
@@ -370,18 +481,22 @@ fn apply(open: &Open, entries: &mut HashMap<Entry, EntryState>) {
             .insert(counter.clone(), (*start, *value))
             .filter(|(was, _)| was == start)
             .map_or(0.0, |(_, v)| v);
+        let event = Event::of(counter.0, &counter.1);
+        let (ok, stop, held) = rose.entry(entry).or_default();
+        if event == Event::Ok && *value > 0.0 {
+            *held = true;
+        }
         if *value > before {
-            let (ok, stop) = rose.entry(entry).or_insert((false, false));
-            match Event::of(counter.0, &counter.1) {
+            match event {
                 Event::Ok => *ok = true,
                 Event::Stop => *stop = true,
                 Event::Keep => {}
             }
         }
     }
-    for (entry, (ok, stop)) in rose {
+    for (entry, (ok, stop, held)) in rose {
         if let Some(state) = entries.get_mut(entry) {
-            if stop {
+            if stop && held {
                 state.stopped = true;
             } else if ok {
                 state.stopped = false;
@@ -390,19 +505,94 @@ fn apply(open: &Open, entries: &mut HashMap<Entry, EntryState>) {
     }
 }
 
+/// What maps a series to its entries.
+#[derive(Clone, Copy, Debug)]
+struct Owners<'a> {
+    prefix: &'a str,
+    metrics: &'a HashMap<String, Vec<String>>,
+}
+
+impl Owners<'_> {
+    /// The queries of the metric `name`: those of the query files, else the
+    /// query of `queries` whose `<prefix>_<query>_` is its longest prefix.
+    fn of<'q>(&self, name: &str, queries: &[&'q str]) -> Vec<&'q str> {
+        if let Some(keys) = self.metrics.get(name) {
+            return queries
+                .iter()
+                .copied()
+                .filter(|q| keys.iter().any(|k| k == q))
+                .collect();
+        }
+        queries
+            .iter()
+            .copied()
+            .filter(|q| {
+                name.strip_prefix(self.prefix)
+                    .and_then(|rest| rest.strip_prefix('_'))
+                    .and_then(|rest| rest.strip_prefix(q))
+                    .is_some_and(|rest| rest.starts_with('_'))
+            })
+            .max_by_key(|q| q.len())
+            .into_iter()
+            .collect()
+    }
+}
+
+/// Records the series of `open` in each entry that is exported: see the
+/// module documentation.
+fn record_series(open: &Open, entries: &mut HashMap<Entry, EntryState>, owners: &Owners<'_>) {
+    let mut databases: HashMap<&str, usize> = HashMap::new();
+    for (query, _) in entries.keys() {
+        let n = databases.entry(query.as_str()).or_default();
+        *n = n.saturating_add(1);
+    }
+    let queries: Vec<&str> = databases.keys().copied().collect();
+    // Series per query and `datname`.
+    let mut by_query: HashMap<(&str, Option<&str>), u64> = HashMap::new();
+    for (name, datname) in &open.owners {
+        for query in owners.of(name, &queries) {
+            let n = by_query.entry((query, datname.as_deref())).or_default();
+            *n = n.saturating_add(1);
+        }
+    }
+    let mut carried: Vec<(Entry, u64)> = Vec::new();
+    for ((query, database), state) in entries.iter() {
+        if state.stopped {
+            continue;
+        }
+        let split = databases.get(query.as_str()).is_some_and(|n| *n > 1);
+        let series = by_query
+            .iter()
+            .filter(|((q, datname), _)| {
+                *q == query.as_str() && (!split || datname.is_none_or(|d| d == database.as_str()))
+            })
+            .fold(0_u64, |sum, (_, n)| sum.saturating_add(*n));
+        carried.push(((query.clone(), database.clone()), series));
+    }
+    for (entry, series) in carried {
+        if let Some(state) = entries.get_mut(&entry) {
+            state.series = series;
+        }
+    }
+}
+
 /// The count of `open`, whose export follows the one of `previous`, after
-/// its counters are applied to `entries`.
+/// its counters are applied to `entries` and its series recorded in those
+/// exported.
 fn count(
     open: &Open,
     previous: &HashMap<u64, String>,
     entries: &mut HashMap<Entry, EntryState>,
+    owners: &Owners<'_>,
 ) -> Count {
     apply(open, entries);
-    let mut stopped: Vec<Entry> = entries
-        .iter()
-        .filter(|(_, state)| state.stopped)
-        .map(|(entry, _)| entry.clone())
-        .collect();
+    record_series(open, entries, owners);
+    let mut stopped: Vec<Entry> = Vec::new();
+    let mut stopped_series = 0_u64;
+    for (entry, state) in entries.iter().filter(|(_, state)| state.stopped) {
+        stopped.push(entry.clone());
+        stopped_series = stopped_series.saturating_add(state.series);
+    }
     stopped.sort();
     let received = u64::try_from(open.series.len()).unwrap_or(u64::MAX);
     let short = open
@@ -426,6 +616,7 @@ fn count(
         dropped: open.dropped,
         missing,
         stopped,
+        stopped_series,
     }
 }
 
@@ -524,5 +715,199 @@ mod tests {
         );
         assert_eq!(counts[1].missing, [r#"argus_q_v [("datname", "b")]"#]);
         assert_eq!(ledger.late(), 1);
+        assert_eq!(ledger.distinct_series(), 2);
+    }
+
+    const POSTGRES: &str = "postgres";
+
+    fn run(
+        query: &'static str,
+        database: &'static str,
+        outcome: &'static str,
+    ) -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("query", query),
+            ("database", database),
+            ("outcome", outcome),
+        ]
+    }
+
+    #[test]
+    fn stopped_only_after_an_ok_run() {
+        let (err_q, ok_r, ok_s) = (
+            run("q", POSTGRES, "error"),
+            run("r", POSTGRES, "ok"),
+            run("s", POSTGRES, "ok"),
+        );
+        let (err_r, skipped_s) = (run("r", POSTGRES, "error"), run("s", POSTGRES, "skipped"));
+        let busy_s = [
+            ("query", "s"),
+            ("database", POSTGRES),
+            ("reason", "in_progress"),
+        ];
+        let (one, two) = (&[("x", "1")][..], &[("x", "2")][..]);
+        let mut ledger = Ledger::new("argus");
+        // Export 10: q has only failed, r and s ran ok; r has two series.
+        ledger.record(&request(
+            10,
+            &[
+                (RUNS, err_q.as_slice(), 1.0),
+                (RUNS, ok_r.as_slice(), 1.0),
+                (RUNS, ok_s.as_slice(), 1.0),
+            ],
+            &[
+                ("argus_r_v", one, 1.0),
+                ("argus_r_v", two, 1.0),
+                ("argus_s_v", one, 1.0),
+                (SNAPSHOT_SERIES, &[], 3.0),
+            ],
+        ));
+        // Export 20: q fails again, r fails, s is skipped while in progress.
+        ledger.record(&request(
+            20,
+            &[
+                (RUNS, err_q.as_slice(), 2.0),
+                (RUNS, ok_r.as_slice(), 1.0),
+                (RUNS, err_r.as_slice(), 1.0),
+                (RUNS, ok_s.as_slice(), 1.0),
+                (RUNS, skipped_s.as_slice(), 1.0),
+                (SKIPS, busy_s.as_slice(), 1.0),
+            ],
+            &[("argus_s_v", one, 1.0), (SNAPSHOT_SERIES, &[], 3.0)],
+        ));
+        let counts = ledger.counts();
+        // q never held samples, s is not stopped by a skip in progress: only
+        // r, which carried two series in export 10.
+        assert_eq!(counts[1].stopped, [("r".to_owned(), POSTGRES.to_owned())]);
+        assert_eq!(counts[1].stopped_series, 2);
+        assert!(counts[0].stopped.is_empty());
+    }
+
+    /// `request`, with the start time of the run counter of `outcome` set
+    /// to `start`.
+    fn started(
+        mut request: ExportMetricsServiceRequest,
+        outcome: &str,
+        start: u64,
+    ) -> ExportMetricsServiceRequest {
+        for scope in request
+            .resource_metrics
+            .iter_mut()
+            .flat_map(|r| r.scope_metrics.iter_mut())
+        {
+            for metric in &mut scope.metrics {
+                if let Some(Data::Sum(sum)) = &mut metric.data {
+                    for point in &mut sum.data_points {
+                        if string_pairs(&point.attributes)
+                            .contains(&("outcome".to_owned(), outcome.to_owned()))
+                        {
+                            point.start_time_unix_nano = start;
+                        }
+                    }
+                }
+            }
+        }
+        request
+    }
+
+    #[test]
+    fn stopped_with_counters_of_their_own_start() {
+        // Each counter series starts at its first observation (design
+        // section 6.4): the ok counter at 10, the error counter at 20.
+        let (ok, err) = (run("r", POSTGRES, "ok"), run("r", POSTGRES, "error"));
+        let one = &[("x", "1")][..];
+        let mut ledger = Ledger::new("argus");
+        ledger.record(&started(
+            request(
+                10,
+                &[(RUNS, ok.as_slice(), 1.0)],
+                &[("argus_r_v", one, 1.0)],
+            ),
+            "ok",
+            10,
+        ));
+        let second = request(
+            20,
+            &[(RUNS, ok.as_slice(), 1.0), (RUNS, err.as_slice(), 1.0)],
+            &[],
+        );
+        ledger.record(&started(started(second, "ok", 10), "error", 20));
+        let counts = ledger.counts();
+        assert_eq!(counts[1].stopped, [("r".to_owned(), POSTGRES.to_owned())]);
+        assert_eq!(counts[1].stopped_series, 1);
+    }
+
+    #[test]
+    fn skipped_run_keeps_the_entry() {
+        // The run outcome `skipped` leaves the entry to its skip reason.
+        assert_eq!(Event::of(RUNS, "skipped"), Event::Keep);
+        assert_eq!(Event::of(SKIPS, "in_progress"), Event::Keep);
+        assert_eq!(Event::of(SKIPS, "no_slot"), Event::Stop);
+        assert_eq!(Event::of(RUNS, "timeout"), Event::Stop);
+    }
+
+    #[test]
+    fn stopped_series_split_by_database() {
+        let (ok_a, ok_b, err_b) = (
+            run("p", "a", "ok"),
+            run("p", "b", "ok"),
+            run("p", "b", "timeout"),
+        );
+        let (a, b, b2) = (
+            &[("datname", "a")][..],
+            &[("datname", "b"), ("x", "1")][..],
+            &[("datname", "b"), ("x", "2")][..],
+        );
+        let mut ledger = Ledger::new("argus");
+        // A query of two databases: its series split by datname.
+        ledger.set_query_metrics(query_metrics("argus", &[b"p:\n  query: \"SELECT 1\"\n  metrics:\n    - v:\n        usage: GAUGE\n        description: d\n"]));
+        ledger.record(&request(
+            10,
+            &[(RUNS, ok_a.as_slice(), 1.0), (RUNS, ok_b.as_slice(), 1.0)],
+            &[
+                ("argus_p_v", a, 1.0),
+                ("argus_p_v", b, 1.0),
+                ("argus_p_v", b2, 1.0),
+            ],
+        ));
+        ledger.record(&request(
+            20,
+            &[
+                (RUNS, ok_a.as_slice(), 2.0),
+                (RUNS, ok_b.as_slice(), 1.0),
+                (RUNS, err_b.as_slice(), 1.0),
+            ],
+            &[("argus_p_v", a, 1.0)],
+        ));
+        let counts = ledger.counts();
+        assert_eq!(counts[1].stopped, [("p".to_owned(), "b".to_owned())]);
+        assert_eq!(counts[1].stopped_series, 2);
+    }
+
+    #[test]
+    fn metrics_of_the_query_files() {
+        let named = b"pg_stat_bgwriter_17:\n  name: pg_stat_bgwriter\n  query: \"SELECT 1 AS buffers_clean\"\n  metrics:\n    - buffers_clean:\n        usage: COUNTER\n        description: d\n";
+        let metrics = query_metrics("argus", &[named, BUILTIN_QUERIES.as_bytes()]);
+        assert_eq!(
+            metrics.get("argus_pg_stat_bgwriter_buffers_clean"),
+            Some(&vec!["pg_stat_bgwriter_17".to_owned()])
+        );
+        assert_eq!(
+            metrics.get("argus_collector_lo_pages"),
+            Some(&vec!["collector".to_owned()])
+        );
+        // A metric of no file: the longest query name that prefixes it.
+        let owners = Owners {
+            prefix: "argus",
+            metrics: &metrics,
+        };
+        assert_eq!(
+            owners.of(
+                "argus_fault_swap_a_version",
+                &["fault", "fault_swap_a", "fault_swap_b"]
+            ),
+            ["fault_swap_a"]
+        );
+        assert!(owners.of("argus_other_v", &["fault"]).is_empty());
     }
 }

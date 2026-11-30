@@ -9,6 +9,7 @@ pub mod compare;
 pub mod delivery;
 pub mod env;
 pub mod faults;
+pub mod interrupt;
 pub mod load;
 pub mod measure;
 pub mod report;

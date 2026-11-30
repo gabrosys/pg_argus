@@ -632,6 +632,7 @@ fn delivery(c: &mut Context<'_>) -> Result<bool, MeasureError> {
     let log = c.env.server().log().to_owned();
     let log_from = std::fs::metadata(&log).map_or(0, |m| m.len());
     let before = c.env.receiver().stats();
+    let late_before = c.env.late_points();
     let from = crate::faults::history::unix_ns(std::time::SystemTime::now());
     c.env.reset_self_metrics();
     let dir = c.run_dir("delivery");
@@ -656,7 +657,8 @@ fn delivery(c: &mut Context<'_>) -> Result<bool, MeasureError> {
         vanished: after.vanished.saturating_sub(before.vanished),
         ..otlp_receiver::Stats::default()
     };
-    let delivered = crate::compare::delivery(&env.delivery_counts(), &[(from, to)], &delta);
+    let late = env.late_points().saturating_sub(late_before);
+    let delivered = crate::compare::delivery(&env.delivery_counts(), &[(from, to)], &delta, late);
     println!(
         "delivery: XS load {DELIVERY_WINDOW_S} s ({:.1} TPS), next export {}: {} exports checked, {} failed",
         load.tps,

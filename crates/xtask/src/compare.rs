@@ -43,7 +43,9 @@
 //! difference within the noise counts as no difference: it is taken as 0. Every other figure is the
 //! worst over the windows with pg_argus: the highest one, or the total for
 //! skipped ticks and transaction IDs. A figure that one of those windows did
-//! not take gives the verdict `not_measured`, never a pass.
+//! not take gives the verdict `not_measured`, never a pass: it fails the run
+//! ([`blocks`]), except for the event and server log lags, whose loads run
+//! only from the phases that build them (3 and 4).
 //!
 //! # Delivery
 //!
@@ -52,10 +54,15 @@
 //! and E that gauge: an export fails when R is above E, when it has no E,
 //! or when `argus_self_export_dropped_points_total` rises to the next
 //! export. R equal to E passes. R below E passes only while at least one
-//! entry is stopped ([`crate::delivery::Ledger`]), and those entries are
-//! named; otherwise it fails and names the series of the export before that
-//! it lacks. The receiver's counter decreases without a new start time,
-//! schema errors and series that should have disappeared fail it too.
+//! entry is stopped ([`crate::delivery::Ledger`]) and E minus R is at most
+//! the series that the stopped entries carried in the last export where
+//! they were exported; those entries are named. Otherwise it fails and
+//! names the series of the export before that it lacks. Each measured
+//! window must have at least one export. The receiver's counter decreases
+//! without a new start time, schema errors, series that should have
+//! disappeared and points of an export older than the one being received
+//! (late retries, which a receiver that always answers 200 never causes)
+//! fail it too.
 
 use otlp_receiver::Stats;
 
@@ -391,15 +398,33 @@ fn verdict(target: Target, limit: f64, measured: Option<f64>) -> Verdict {
     }
 }
 
+/// Whether `verdict` fails a run: a fail, or a figure not measured for a
+/// target that the run must meet. The event and server log lags are not
+/// measured before the phases that build their loads (3 and 4), and fail
+/// nothing then.
+pub fn blocks(verdict: &Verdict) -> bool {
+    match verdict.result {
+        Outcome::Pass => false,
+        Outcome::Fail => true,
+        Outcome::NotMeasured => !matches!(
+            verdict.target,
+            Target::EventLagP99 | Target::ServerLogLagP99
+        ),
+    }
+}
+
 /// The delivery of a set of exports: its verdict, the exports checked and
 /// what failed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Delivery {
-    /// The verdict: the number of failed exports plus the receiver's
-    /// problems, which must be 0, with at least one export checked.
+    /// The verdict: the number of failed exports and of windows without an
+    /// export, plus the receiver's problems, which must be 0, with at least
+    /// one export checked.
     pub verdict: Verdict,
     /// The exports checked.
     pub checked: usize,
+    /// Points of an export older than the one being received.
+    pub late: u64,
     /// Each failed export and each kind of problem of the receiver.
     pub failed: Vec<String>,
     /// Each export short of series that passed because entries were
@@ -409,17 +434,21 @@ pub struct Delivery {
 
 /// The delivery of the exports of `counts` whose time is in one of
 /// `ranges` (`from..to`, in nanoseconds since the Unix epoch), and the
-/// receiver's `stats` over the same time: see the module documentation.
-/// The export after each in `counts` gives the rise of its dropped points.
-pub fn delivery(counts: &[Count], ranges: &[(u64, u64)], stats: &Stats) -> Delivery {
+/// receiver's `stats` and the ledger's `late` points over the same time:
+/// see the module documentation. The export after each in `counts` gives
+/// the rise of its dropped points.
+pub fn delivery(counts: &[Count], ranges: &[(u64, u64)], stats: &Stats, late: u64) -> Delivery {
     let mut checked = 0_usize;
     let mut failed = Vec::new();
     let mut excused = Vec::new();
+    let in_range = |count: &Count, (from, to): (u64, u64)| (from..to).contains(&count.time_ns);
+    for range in ranges {
+        if !counts.iter().any(|count| in_range(count, *range)) {
+            failed.push(format!("no export in the window {}..{}", range.0, range.1));
+        }
+    }
     for (index, count) in counts.iter().enumerate() {
-        if !ranges
-            .iter()
-            .any(|(from, to)| (*from..*to).contains(&count.time_ns))
-        {
+        if !ranges.iter().any(|range| in_range(count, *range)) {
             continue;
         }
         checked = checked.saturating_add(1);
@@ -427,11 +456,12 @@ pub fn delivery(counts: &[Count], ranges: &[(u64, u64)], stats: &Stats) -> Deliv
         let rise = next.map_or(0.0, |next| dropped_rise(count.dropped, next.dropped));
         let received = count.received as f64;
         let short = count.expected.is_some_and(|e| received < e);
+        let shortfall = count.expected.map_or(0.0, |e| e - received);
         let pass = match count.expected {
             None => false,
             Some(e) if received > e => false,
             _ if rise > 0.0 => false,
-            _ if short => !count.stopped.is_empty(),
+            _ if short => !count.stopped.is_empty() && shortfall <= count.stopped_series as f64,
             Some(_) => true,
         };
         let shown = format!(
@@ -444,11 +474,14 @@ pub fn delivery(counts: &[Count], ranges: &[(u64, u64)], stats: &Stats) -> Deliv
         );
         if !pass {
             failed.push(format!(
-                "{shown}, dropped points +{rise}, stopped entries {:?}, missing {:?}",
-                count.stopped, count.missing
+                "{shown}, dropped points +{rise}, stopped entries {:?} with {} series, missing {:?}",
+                count.stopped, count.stopped_series, count.missing
             ));
         } else if short {
-            excused.push(format!("{shown}, stopped entries {:?}", count.stopped));
+            excused.push(format!(
+                "{shown}, stopped entries {:?} with {} series",
+                count.stopped, count.stopped_series
+            ));
         }
     }
     let exports = u64::try_from(failed.len()).unwrap_or(u64::MAX);
@@ -459,6 +492,10 @@ pub fn delivery(counts: &[Count], ranges: &[(u64, u64)], stats: &Stats) -> Deliv
         ),
         (stats.schema_errors, "schema errors"),
         (stats.vanished, "points of series that should be gone"),
+        (
+            late,
+            "points of an export older than the one being received",
+        ),
     ] {
         if problems > 0 {
             failed.push(format!("{problems} {what}"));
@@ -469,6 +506,7 @@ pub fn delivery(counts: &[Count], ranges: &[(u64, u64)], stats: &Stats) -> Deliv
         stats.decreases,
         stats.schema_errors,
         stats.vanished,
+        late,
     ]
     .into_iter()
     .fold(0_u64, u64::saturating_add);
@@ -485,6 +523,7 @@ pub fn delivery(counts: &[Count], ranges: &[(u64, u64)], stats: &Stats) -> Deliv
             result,
         },
         checked,
+        late,
         failed,
         excused,
     }
@@ -896,6 +935,7 @@ mod tests {
             result: Outcome::Pass,
         },
         checked: 4,
+        late: 0,
         failed: Vec::new(),
         excused: Vec::new(),
     };
@@ -1171,6 +1211,31 @@ mod tests {
         assert_eq!(lost.result, Outcome::Pass);
     }
 
+    #[test]
+    fn not_measured_blocks() {
+        let of = |target, result| Verdict {
+            target,
+            limit: Some(0.0),
+            measured: None,
+            result,
+        };
+        assert!(!blocks(&of(Target::SkippedTicks, Outcome::Pass)));
+        assert!(blocks(&of(Target::SkippedTicks, Outcome::Fail)));
+        // A target that the run must meet, not measured: never a pass.
+        for target in Target::ALL
+            .into_iter()
+            .chain([Target::Delivery])
+            .filter(|t| !matches!(t, Target::EventLagP99 | Target::ServerLogLagP99))
+        {
+            assert!(blocks(&of(target, Outcome::NotMeasured)), "{target:?}");
+        }
+        // The lags of the event and server log loads, built in phases 3
+        // and 4, stay not measured without failing.
+        assert!(!blocks(&of(Target::EventLagP99, Outcome::NotMeasured)));
+        assert!(!blocks(&of(Target::ServerLogLagP99, Outcome::NotMeasured)));
+        assert!(blocks(&of(Target::EventLagP99, Outcome::Fail)));
+    }
+
     fn count(time_ns: u64, received: u64, expected: f64, dropped: f64) -> Count {
         Count {
             time_ns,
@@ -1179,7 +1244,59 @@ mod tests {
             dropped: Some((1, dropped)),
             missing: Vec::new(),
             stopped: Vec::new(),
+            stopped_series: 0,
         }
+    }
+
+    fn three_exports() -> [Count; 3] {
+        [
+            count(10, 3, 3.0, 0.0),
+            count(20, 2, 2.0, 0.0),
+            count(30, 2, 2.0, 0.0),
+        ]
+    }
+
+    #[test]
+    fn delivery_short_by_more_than_the_stopped_entries() {
+        let mut counts = three_exports();
+        // 2 short of argus_self_series with a stopped entry that carried 1
+        // series: a fail; 1 short: a pass.
+        counts[1] = Count {
+            stopped: vec![("q".to_owned(), "d1".to_owned())],
+            stopped_series: 1,
+            ..count(20, 1, 3.0, 0.0)
+        };
+        let all = [(0, u64::MAX)];
+        let failed = delivery(&counts, &all, &Stats::default(), 0);
+        assert_eq!(failed.verdict.result, Outcome::Fail, "{failed:?}");
+        assert!(failed.failed[0].contains("with 1 series"), "{failed:?}");
+        counts[1].received = 2;
+        let passed = delivery(&counts, &all, &Stats::default(), 0);
+        assert_eq!(passed.verdict.result, Outcome::Pass, "{passed:?}");
+    }
+
+    #[test]
+    fn delivery_needs_an_export_in_each_window() {
+        // Two measured windows, the second without an export.
+        let delivered = delivery(
+            &three_exports(),
+            &[(0, 15), (100, 200)],
+            &Stats::default(),
+            0,
+        );
+        assert_eq!(delivered.verdict.result, Outcome::Fail, "{delivered:?}");
+        assert_eq!(delivered.checked, 1);
+        assert_eq!(delivered.failed, ["no export in the window 100..200"]);
+    }
+
+    #[test]
+    fn delivery_fails_on_late_points() {
+        // A late retry: the comparison's receiver always answers 200.
+        let late = delivery(&three_exports(), &[(0, u64::MAX)], &Stats::default(), 2);
+        assert_eq!(
+            (late.verdict.result, late.verdict.measured, late.late),
+            (Outcome::Fail, Some(2.0), 2)
+        );
     }
 
     #[test]
@@ -1194,7 +1311,7 @@ mod tests {
             count(20, 2, 2.0, 0.0),
             count(30, 2, 2.0, 0.0),
         ];
-        let passed = delivery(&counts, &all, &clean);
+        let passed = delivery(&counts, &all, &clean, 0);
         assert_eq!(passed.verdict.result, Outcome::Pass, "{passed:?}");
         assert_eq!(passed.verdict.measured, Some(0.0));
         assert_eq!(passed.checked, 3);
@@ -1207,7 +1324,7 @@ mod tests {
             missing: vec![r#"argus_q_v [("datname", "b")]"#.to_owned()],
             ..count(20, 2, 3.0, 0.0)
         };
-        let failed = delivery(&short, &all, &clean);
+        let failed = delivery(&short, &all, &clean, 0);
         assert_eq!(failed.verdict.result, Outcome::Fail);
         assert_eq!(failed.verdict.measured, Some(1.0));
         assert_eq!(failed.failed.len(), 1);
@@ -1220,29 +1337,35 @@ mod tests {
         // A rise of the dropped points to the next export fails the export.
         let mut dropped = counts.clone();
         dropped[2] = count(30, 2, 2.0, 4.0);
-        let failed = delivery(&dropped, &all, &clean);
+        let failed = delivery(&dropped, &all, &clean, 0);
         assert_eq!(failed.verdict.result, Outcome::Fail);
         assert!(failed.failed[0].starts_with("export 20:"), "{failed:?}");
         assert!(failed.failed[0].contains("dropped points +4"), "{failed:?}");
         // The counter of another start (a launcher started since) is no rise.
         dropped[2].dropped = Some((2, 4.0));
         assert_eq!(
-            delivery(&dropped, &all, &clean).verdict.result,
+            delivery(&dropped, &all, &clean, 0).verdict.result,
             Outcome::Pass
         );
 
         // More series than argus_self_series, or no argus_self_series: a fail.
         let mut more = counts.clone();
         more[0] = count(10, 4, 3.0, 0.0);
-        assert_eq!(delivery(&more, &all, &clean).verdict.result, Outcome::Fail);
+        assert_eq!(
+            delivery(&more, &all, &clean, 0).verdict.result,
+            Outcome::Fail
+        );
         more[0].expected = None;
-        assert_eq!(delivery(&more, &all, &clean).verdict.result, Outcome::Fail);
+        assert_eq!(
+            delivery(&more, &all, &clean, 0).verdict.result,
+            Outcome::Fail
+        );
 
         // Only the exports in the ranges count: export 10 is outside.
-        let only = delivery(&more, &[(15, 35)], &clean);
+        let only = delivery(&more, &[(15, 35)], &clean, 0);
         assert_eq!((only.verdict.result, only.checked), (Outcome::Pass, 2));
         // No export in the ranges: a fail.
-        let none = delivery(&counts, &[(40, 50)], &clean);
+        let none = delivery(&counts, &[(40, 50)], &clean, 0);
         assert_eq!((none.verdict.result, none.checked), (Outcome::Fail, 0));
 
         // The receiver's checks: each of a counter decrease, a schema error
@@ -1254,7 +1377,7 @@ mod tests {
         ] {
             let mut stats = clean;
             change(&mut stats);
-            let verdict = delivery(&counts, &all, &stats).verdict;
+            let verdict = delivery(&counts, &all, &stats, 0).verdict;
             assert_eq!(verdict.result, Outcome::Fail, "{stats:?}");
             assert_eq!(verdict.measured, Some(1.0), "{stats:?}");
         }
@@ -1264,30 +1387,35 @@ mod tests {
         let mut excused = counts.clone();
         excused[1] = Count {
             stopped: stopped.clone(),
+            stopped_series: 1,
             ..count(20, 2, 3.0, 0.0)
         };
-        let passed = delivery(&excused, &all, &clean);
+        let passed = delivery(&excused, &all, &clean, 0);
         assert_eq!(passed.verdict.result, Outcome::Pass, "{passed:?}");
         assert_eq!(
             passed.excused,
-            [r#"export 20: 2 series received, argus_self_series 3, stopped entries [("q", "d1")]"#]
+            [
+                r#"export 20: 2 series received, argus_self_series 3, stopped entries [("q", "d1")] with 1 series"#
+            ]
         );
         // A stopped entry excuses neither more series nor dropped points.
         excused[1] = Count {
             stopped: stopped.clone(),
+            stopped_series: 1,
             ..count(20, 4, 3.0, 0.0)
         };
         assert_eq!(
-            delivery(&excused, &all, &clean).verdict.result,
+            delivery(&excused, &all, &clean, 0).verdict.result,
             Outcome::Fail
         );
         excused[1] = Count {
             stopped,
+            stopped_series: 1,
             ..count(20, 2, 3.0, 0.0)
         };
         excused[2] = count(30, 2, 2.0, 1.0);
         assert_eq!(
-            delivery(&excused, &all, &clean).verdict.result,
+            delivery(&excused, &all, &clean, 0).verdict.result,
             Outcome::Fail
         );
 
@@ -1357,7 +1485,7 @@ mod tests {
             stopped,
             [false, true, true, false, false, true, true, false]
         );
-        let judged = delivery(&ledgered, &all, &clean);
+        let judged = delivery(&ledgered, &all, &clean, 0);
         assert_eq!(judged.verdict.result, Outcome::Fail);
         assert_eq!(judged.failed.len(), 1, "{judged:?}");
         assert!(judged.failed[0].starts_with("export 50: 1 series received, argus_self_series 2"));
@@ -1370,7 +1498,7 @@ mod tests {
         // Gaps of series are no failure by themselves.
         let gapped = Stats { gaps: 5, ..clean };
         assert_eq!(
-            delivery(&counts, &all, &gapped).verdict.result,
+            delivery(&counts, &all, &gapped, 0).verdict.result,
             Outcome::Pass
         );
     }

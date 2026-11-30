@@ -1,10 +1,14 @@
 //! The SIGTERM fault (section 13.5): every second, SIGTERM of a pg_argus
-//! process drawn from the run seed among those running. A collector lives
+//! process drawn from the run seed among those running, sorted by kind and
+//! PID so that the same children give the same draw. A collector lives
 //! tens of milliseconds, so the draws seldom find one: when fewer than
 //! [`COLLECTORS`] collectors have been signalled by half the window, the
 //! fault waits for the next collector that has its database open, reading
 //! the postmaster's children every [`COLLECTOR_POLL`], and signals it, until
-//! that many have been or the window ends.
+//! that many have been or the window ends. It waits at most [`COLLECTOR_WAIT`]
+//! of each one-second slot, then draws as in the others, so that every
+//! second has its SIGTERM. A signal goes through a pidfd of the process
+//! whose title was read, so that a PID reused meanwhile gets none.
 //!
 //! Pass conditions: every process is back within 11 s, the restart time of
 //! the launcher and the exporter (10 s, section 3.1) plus 1 s: for each
@@ -23,7 +27,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use argus_core::clock::Mono;
-use rustix::process::{Pid, Signal, kill_process};
+use rustix::process::{Pid, Signal};
 
 use super::driver::{self, Context};
 use super::{Condition, Name, s1};
@@ -37,6 +41,9 @@ pub const COLLECTORS: usize = 2;
 
 /// How often the wait for a collector reads the postmaster's children.
 pub const COLLECTOR_POLL: Duration = Duration::from_millis(2);
+
+/// The part of a one-second slot that the wait for a collector may take.
+pub const COLLECTOR_WAIT: Duration = Duration::from_millis(900);
 
 /// The restart time of the launcher and the exporter, plus 1 s.
 pub const BACK_WITHIN: Duration = Duration::from_secs(11);
@@ -52,11 +59,29 @@ pub struct Kill {
     pub kind: Kind,
 }
 
-/// Sends `signal` to `pid`, of `kind`.
+/// Sends `signal` to `pid`, of `kind`, through a pidfd: the process is
+/// still the one of that kind once the pidfd holds it, so a PID that a new
+/// process took meanwhile gets no signal.
+#[cfg(target_os = "linux")]
+fn send(pid: u32, kind: Kind, signal: Signal) -> Option<Kill> {
+    use rustix::process::{PidfdFlags, pidfd_open, pidfd_send_signal};
+    let target = Pid::from_raw(i32::try_from(pid).ok()?)?;
+    let pidfd = pidfd_open(target, PidfdFlags::empty()).ok()?;
+    if Kind::of(&procfs::read_title(pid).ok()?) != kind {
+        return None;
+    }
+    let at = Mono::now();
+    pidfd_send_signal(&pidfd, signal).ok()?;
+    Some(Kill { at, pid, kind })
+}
+
+/// Sends `signal` to `pid`, of `kind`: pidfds exist on Linux only, where
+/// the harness runs.
+#[cfg(not(target_os = "linux"))]
 fn send(pid: u32, kind: Kind, signal: Signal) -> Option<Kill> {
     let target = Pid::from_raw(i32::try_from(pid).ok()?)?;
     let at = Mono::now();
-    kill_process(target, signal).ok()?;
+    rustix::process::kill_process(target, signal).ok()?;
     Some(Kill { at, pid, kind })
 }
 
@@ -65,6 +90,14 @@ fn send(pid: u32, kind: Kind, signal: Signal) -> Option<Kill> {
 pub fn signal_one(pm: u32, rng: &mut fastrand::Rng, signal: Signal) -> Option<Kill> {
     let (pid, kind) = rng.choice(driver::argus_children(pm))?;
     send(pid, kind, signal)
+}
+
+/// The end of the wait for a collector in the slot that starts at `slot`,
+/// a window that ends at `deadline`.
+pub fn collector_wait_end(slot: Instant, deadline: Instant) -> Instant {
+    slot.checked_add(COLLECTOR_WAIT)
+        .unwrap_or(deadline)
+        .min(deadline)
 }
 
 /// What the next SIGTERM goes to.
@@ -100,14 +133,9 @@ fn signal_any(pm: u32, rng: &mut fastrand::Rng, base: &Path) -> Option<Signalled
 }
 
 /// SIGTERM of the next collector of `pm`, not in `done`, that has a
-/// database under `base` open, before `deadline`.
-fn signal_collector(
-    pm: u32,
-    base: &Path,
-    deadline: Instant,
-    done: &[Signalled],
-) -> Option<Signalled> {
-    while Instant::now() < deadline {
+/// database under `base` open, before `until`.
+fn signal_collector(pm: u32, base: &Path, until: Instant, done: &[Signalled]) -> Option<Signalled> {
+    while Instant::now() < until {
         let next = driver::argus_children(pm)
             .into_iter()
             .filter(|(pid, kind)| {
@@ -252,21 +280,25 @@ pub fn run(ctx: &mut Context<'_>) -> Result<Vec<Condition>, StressError> {
         let begin = Instant::now();
         let window = deadline.saturating_duration_since(begin);
         let mut next = begin;
-        while next < deadline {
+        while next < deadline && !crate::interrupt::requested() {
             let collectors = signalled
                 .iter()
                 .filter(|(k, _)| k.kind == Kind::Collector)
                 .count();
             let sent = match target(collectors, begin.elapsed(), window) {
                 Target::Any => signal_any(pm, &mut rng, &base),
-                Target::Collector => signal_collector(pm, &base, deadline, &signalled),
+                Target::Collector => {
+                    let until = collector_wait_end(next, deadline);
+                    signal_collector(pm, &base, until, &signalled)
+                        .or_else(|| signal_any(pm, &mut rng, &base))
+                }
             };
             signalled.extend(sent);
             next = next
                 .checked_add(Duration::from_secs(1))
                 .unwrap_or(deadline)
                 .max(Instant::now());
-            thread::sleep(next.min(deadline).saturating_duration_since(Instant::now()));
+            crate::interrupt::sleep_until(next.min(deadline));
         }
         signalled
     })?;
@@ -283,7 +315,7 @@ pub fn run(ctx: &mut Context<'_>) -> Result<Vec<Condition>, StressError> {
         &observed.injected,
         &Schedule {
             records,
-            interval: ctx.interval(),
+            interval: ctx.query_interval(),
         },
     ));
     all.extend(driver::common_of(
@@ -298,6 +330,7 @@ pub fn run(ctx: &mut Context<'_>) -> Result<Vec<Condition>, StressError> {
 #[cfg(test)]
 mod tests {
     #![allow(
+        clippy::panic,
         clippy::indexing_slicing,
         clippy::arithmetic_side_effects,
         reason = "a test reports a failure by panicking; its figures are small"
@@ -361,6 +394,37 @@ mod tests {
         assert!(!conditions(&kills[2..], &records, (3, 3))[0].pass);
         // A segment left.
         assert!(!conditions(&kills, &records, (3, 4))[1].pass);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn signal_only_to_the_kind_read() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap_or_else(|err| panic!("sleep: {err}"));
+        let pid = child.id();
+        // Its title is no pg_argus process: a PID taken by another process
+        // than the one drawn gets no signal.
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(send(pid, Kind::Collector, Signal::TERM), None);
+        assert_eq!(child.try_wait().ok().flatten(), None);
+        let sent = send(pid, Kind::Other, Signal::TERM);
+        assert_eq!(sent.map(|k| (k.pid, k.kind)), Some((pid, Kind::Other)));
+        let status = child.wait().ok();
+        assert_eq!(status.and_then(|s| s.signal()), Some(15));
+    }
+
+    #[test]
+    fn collector_wait_within_its_slot() {
+        let slot = Instant::now();
+        let later = |ms| slot.checked_add(Duration::from_millis(ms)).unwrap_or(slot);
+        // The wait ends before the next slot, so that it has its SIGTERM.
+        let end = collector_wait_end(slot, later(30_000));
+        assert!(end > slot && end < later(1_000), "{:?}", end - slot);
+        // And never after the window.
+        assert_eq!(collector_wait_end(slot, later(400)), later(400));
     }
 
     #[test]

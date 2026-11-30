@@ -6,13 +6,13 @@
 //! snapshot (`check_transaction_read_only`). (A `set_config` of the role
 //! fails with SQLSTATE 42501, which section 6.8 counts as `denied`.)
 //!
+//! The queries are removed at the end of the window, and their series must
+//! be gone from the exports after the round that removes them.
+//!
 //! Pass conditions, from the self-metrics of the window and the export after
 //! it: each hostile query runs and ends only as `capped`, `timeout` or
 //! `error`; no other query ends so (or `denied`); the collector's private
 //! memory stays under 64 MiB.
-
-use std::thread;
-use std::time::Instant;
 
 use super::driver::{self, Context};
 use super::history::{get, has};
@@ -135,8 +135,10 @@ pub fn run(ctx: &mut Context<'_>) -> Result<Vec<Condition>, StressError> {
                 })
         };
         let added = reload(FILE);
-        thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        crate::interrupt::sleep_until(deadline);
+        let at = super::history::unix_ns(std::time::SystemTime::now());
         let removed = reload("");
+        driver::expect_queries_gone(env, &QUERIES, at);
         added.and(removed)
     })?;
     // Best effort: the table is the fault's own.

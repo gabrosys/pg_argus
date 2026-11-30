@@ -16,6 +16,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use argus_core::clock::Mono;
+
 use crate::env::server::Server;
 
 /// The sampling period.
@@ -75,18 +77,18 @@ impl Schedule {
     }
 }
 
+/// A `count|age` line of a sample.
+fn row(line: &str) -> Option<(u64, f64)> {
+    let (count, age) = line.split_once('|')?;
+    Some((count.trim().parse().ok()?, age.trim().parse().ok()?))
+}
+
 /// The longest age in the `count|age` lines of `output`, none when no
 /// sample saw an active row; and the samples read.
 pub fn longest(output: &str) -> (Option<f64>, u64) {
     let mut samples = 0_u64;
     let mut longest: Option<f64> = None;
-    for line in output.lines() {
-        let Some((count, age)) = line.split_once('|') else {
-            continue;
-        };
-        let (Ok(count), Ok(age)) = (count.trim().parse::<u64>(), age.trim().parse::<f64>()) else {
-            continue;
-        };
+    for (count, age) in output.lines().filter_map(row) {
         samples = samples.saturating_add(1);
         if count > 0 {
             longest = Some(longest.map_or(age, |l| l.max(age)));
@@ -96,7 +98,7 @@ pub fn longest(output: &str) -> (Option<f64>, u64) {
 }
 
 /// What a sampler measured.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Sampled {
     /// The longest age, in seconds; none without an active row.
     pub longest: Option<f64>,
@@ -104,14 +106,28 @@ pub struct Sampled {
     pub samples: u64,
     /// Samples that ended after the next deadline.
     pub overruns: u64,
+    /// Each sample that saw an active pg_argus query: when its row was
+    /// read, and the age of the oldest `query_start` then, in seconds.
+    pub active: Vec<(Mono, f64)>,
 }
 
-/// A running sampler.
+impl Sampled {
+    /// Whether a sample from `from` to `to` saw an active pg_argus query
+    /// older than `age_s`.
+    pub fn older_than(&self, age_s: f64, from: Mono, to: Mono) -> bool {
+        self.active
+            .iter()
+            .any(|(at, age)| from <= *at && *at <= to && *age > age_s)
+    }
+}
+
+/// A running sampler. Dropping it stops the sampling and ends its `psql`.
 #[derive(Debug)]
 pub struct Sampler {
     child: Child,
     stop: Arc<AtomicBool>,
-    thread: JoinHandle<Result<Sampled, String>>,
+    /// The sampling thread, until [`Sampler::stop`] or the drop joins it.
+    thread: Option<JoinHandle<Result<Sampled, String>>>,
 }
 
 /// Sends a sample at each deadline and reads its row, until `stop`.
@@ -122,6 +138,7 @@ fn sample(
 ) -> Result<Sampled, String> {
     let mut reader = BufReader::new(stdout);
     let mut rows = String::new();
+    let mut active = Vec::new();
     let mut line = String::new();
     let mut schedule = Schedule::new(PERIOD);
     let query = format!("{SAMPLE};\n");
@@ -141,6 +158,11 @@ fn sample(
         {
             return Err("psql: ended".to_owned());
         }
+        if let Some((count, age)) = row(&line)
+            && count > 0
+        {
+            active.push((Mono::now(), age));
+        }
         rows.push_str(&line);
         schedule.next(start.elapsed());
     }
@@ -149,6 +171,7 @@ fn sample(
         longest,
         samples,
         overruns: schedule.overruns,
+        active,
     })
 }
 
@@ -178,7 +201,7 @@ impl Sampler {
             Ok(thread) => Ok(Self {
                 child,
                 stop,
-                thread,
+                thread: Some(thread),
             }),
             Err(err) => {
                 let _ = child.kill();
@@ -191,8 +214,11 @@ impl Sampler {
     /// Stops the sampler and returns what it measured.
     pub fn stop(mut self) -> Result<Sampled, String> {
         self.stop.store(true, Ordering::SeqCst);
-        let sampled = self
+        let thread = self
             .thread
+            .take()
+            .ok_or_else(|| "the pg_stat_activity sampler is stopped".to_owned())?;
+        let sampled = thread
             .join()
             .map_err(|_| "the pg_stat_activity sampler panicked".to_owned());
         // The thread dropped psql's input: psql ends on its own.
@@ -205,6 +231,20 @@ impl Sampler {
     }
 }
 
+impl Drop for Sampler {
+    fn drop(&mut self) {
+        // Stopped already, or never started its thread.
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        self.stop.store(true, Ordering::SeqCst);
+        // Best effort on the way out: psql's end ends the thread's read.
+        let _ = self.child.kill();
+        let _ = thread.join();
+        let _ = self.child.wait();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,6 +254,19 @@ mod tests {
         let output = "0|0\n1|0.012\n\n2|1.95\n1|0.4\nnot a row\n";
         assert_eq!(longest(output), (Some(1.95), 4));
         assert_eq!(longest("0|0\n0|0\n"), (None, 2));
+    }
+
+    #[test]
+    fn older_than_in_a_span() {
+        let s = |n: u64| Mono::from_nanos(n.saturating_mul(1_000_000_000));
+        let sampled = Sampled {
+            active: vec![(s(10), 0.5), (s(12), 4.5), (s(20), 6.0)],
+            ..Sampled::default()
+        };
+        assert!(sampled.older_than(4.0, s(11), s(15)));
+        assert!(sampled.older_than(4.0, s(12), s(12)));
+        assert!(!sampled.older_than(4.0, s(13), s(19)));
+        assert!(!sampled.older_than(4.5, s(11), s(15)));
     }
 
     #[test]

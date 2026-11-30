@@ -138,7 +138,7 @@ pub fn run(ctx: &mut Context<'_>) -> Result<Vec<Condition>, StressError> {
         let mut holders: Vec<Child> = Vec::new();
         let mut injected = Injected::default();
         let mut last: Option<Instant> = None;
-        while Instant::now() < deadline {
+        while Instant::now() < deadline && !crate::interrupt::requested() {
             injected.full.1 = injected.full.1.saturating_add(1);
             match free_slots(server) {
                 Some(0) => injected.full.0 = injected.full.0.saturating_add(1),

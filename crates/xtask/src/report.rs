@@ -43,6 +43,9 @@ pub struct Report {
     pub faults: Vec<Fault>,
     /// Whether the noise stayed above its limit after the repeats.
     pub noisy: bool,
+    /// The distinct series received over the comparison that
+    /// `argus_self_series` counts, beside the tier's expected count.
+    pub series_seen: u64,
 }
 
 /// The machine of a run.
@@ -172,9 +175,12 @@ pub enum Target {
     LongestQuery,
     /// Transaction IDs used by pg_argus.
     Xids,
-    /// Delivery of the metrics (section 13.5): no gap, no counter that
-    /// decreases without a new start time, no schema error, no series that
-    /// should have disappeared.
+    /// Delivery of the metrics (section 13.5), per export: the series
+    /// received equal `argus_self_series`, or fall short of it only by what
+    /// stopped entries carried, and `argus_self_export_dropped_points_total`
+    /// does not rise; no counter that decreases without a new start time,
+    /// no schema error, no series that should have disappeared, no late
+    /// point.
     Delivery,
 }
 
@@ -348,6 +354,7 @@ mod tests {
                 result: Outcome::Pass,
             }],
             noisy: false,
+            series_seen: 480,
         }
     }
 
@@ -377,6 +384,7 @@ mod tests {
                 "pg_argus_version",
                 "postgresql_version",
                 "seed",
+                "series_seen",
                 "tier",
                 "verdicts",
             ]

@@ -70,6 +70,8 @@ pub enum StressError {
     Failed(Vec<String>),
     /// The options do not fit the tier.
     Options(String),
+    /// SIGINT or SIGTERM came.
+    Interrupted,
 }
 
 impl fmt::Display for StressError {
@@ -84,6 +86,7 @@ impl fmt::Display for StressError {
             Self::Report(err) => write!(f, "report: {err}"),
             Self::Failed(what) => write!(f, "failed: {}", what.join(", ")),
             Self::Options(why) => f.write_str(why),
+            Self::Interrupted => f.write_str("interrupted by a signal"),
         }
     }
 }
@@ -96,13 +99,38 @@ impl std::error::Error for StressError {
             Self::Load(err) => Some(err),
             Self::Measure(err) => Some(err),
             Self::Report(err) => Some(err),
-            Self::Root | Self::NotBuilt(_) | Self::Failed(_) | Self::Options(_) => None,
+            Self::Root
+            | Self::NotBuilt(_)
+            | Self::Failed(_)
+            | Self::Options(_)
+            | Self::Interrupted => None,
         }
     }
 }
 
-/// Runs `options.tier` and writes its report.
+/// Stops the run when SIGINT or SIGTERM came.
+fn check_interrupt() -> Result<(), StressError> {
+    if crate::interrupt::requested() {
+        Err(StressError::Interrupted)
+    } else {
+        Ok(())
+    }
+}
+
+/// Runs `options.tier` and writes its report. SIGINT and SIGTERM end it by
+/// its error path, which stops the load and the server.
 pub fn run(options: &Options) -> Result<(), StressError> {
+    crate::interrupt::install()
+        .map_err(|err| StressError::Options(format!("SIGINT and SIGTERM: {err}")))?;
+    let resolv = std::path::Path::new(faults::dns::RESOLV_CONF);
+    let backup = faults::dns::backup_path();
+    if faults::dns::restore_left(resolv, &backup).map_err(StressError::Options)? {
+        println!(
+            "{}: put back from {}, which an earlier run left",
+            resolv.display(),
+            backup.display()
+        );
+    }
     let seed = options.seed.unwrap_or_else(|| fastrand::u64(..));
     println!("seed {seed}");
     let root = crate::workspace_root().ok_or(StressError::Root)?;
@@ -246,7 +274,17 @@ fn full_run(
     println!("cpu calibration error: {cpu_error_s:.4} s");
     // Over the measured windows with pg_argus of the last attempt; the
     // receiver's own checks over the whole run.
-    let delivery = compare::delivery(&env.delivery_counts(), &ranges, &env.receiver().stats());
+    let delivery = compare::delivery(
+        &env.delivery_counts(),
+        &ranges,
+        &env.receiver().stats(),
+        env.late_points(),
+    );
+    let series_seen = env.series_seen();
+    println!(
+        "series: {series_seen} distinct series received that argus_self_series counts; the tier expects {}",
+        tier.series
+    );
     let postgresql_version = env
         .server()
         .psql("postgres", &["SHOW server_version"])
@@ -288,13 +326,15 @@ fn full_run(
         verdicts,
         faults: fault_results,
         noisy,
+        series_seen,
     };
     let path = report.write(root, at).map_err(StressError::Report)?;
     println!(
-        "delivery: {} exports checked over the measured windows with pg_argus, {} failed, {} short while entries were stopped",
+        "delivery: {} exports checked over the measured windows with pg_argus, {} failed, {} short while entries were stopped, {} late points",
         delivery.checked,
         delivery.failed.len(),
-        delivery.excused.len()
+        delivery.excused.len(),
+        delivery.late
     );
     for line in delivery.failed.iter().chain(&delivery.excused) {
         println!("delivery: {line}");
@@ -312,13 +352,13 @@ fn full_run(
                 .limit
                 .map_or_else(|| "none".to_owned(), |v| v.to_string()),
         );
-        if verdict.result == Outcome::Fail {
+        if compare::blocks(verdict) {
             failed.push(name);
         }
     }
     for fault in &report.faults {
         println!("fault {}: {}", fault.name, outcome_name(fault.result));
-        if fault.result == Outcome::Fail {
+        if fault.result != Outcome::Pass {
             failed.push(format!("fault {}", fault.name));
         }
     }
@@ -366,6 +406,7 @@ fn comparison(
     let mut ranges = Vec::new();
     let now = || unix_ns(SystemTime::now());
     for (index, step) in steps.iter().copied().enumerate() {
+        check_interrupt()?;
         let label = match (step.window, step.load) {
             (Window::AaFirst, Load::Rate) => "aa-1".to_owned(),
             (Window::AaSecond, Load::Rate) => "aa-2".to_owned(),
@@ -513,23 +554,28 @@ fn window(
     };
     measured.apply(&mut figures, Some(&load));
     if with {
-        // The runs of the window's last interval come with the next export.
-        if !env.wait_for_next_export() {
+        // The runs of the window's last interval come with the next export;
+        // without it the self-metrics miss them, and their figures are not
+        // measured.
+        if env.wait_for_next_export() {
+            let (own, _) = env.self_metrics("");
+            figures.collector_run_p99_s = own.run_p99_s;
+            figures.skipped_ticks = (own.exports > 0).then_some(own.skips);
+            figures.snapshot_send_s = own.snapshot_send_s;
+        } else {
             println!(
-                "no export within 2 export intervals after the window: its self-metrics miss the last runs"
+                "no export within 2 export intervals after the window: its self-metric figures are not measured"
             );
         }
-        let (own, _) = env.self_metrics("");
-        figures.collector_run_p99_s = own.run_p99_s;
-        figures.skipped_ticks = (own.exports > 0).then_some(own.skips);
-        figures.snapshot_send_s = own.snapshot_send_s;
         figures.start_delay_p99_s = start_delay_p99(env, tier, measured.cpu.as_ref())?;
     }
     Ok((figures, end))
 }
 
 /// The p99 delay of the collector starts that `polled` saw; none without a
-/// poll or a delay.
+/// poll or a delay, or when a collector seen has no database
+/// ([`ticks::Delays::p99`]). Prints the collectors seen and those whose
+/// database was found.
 fn start_delay_p99(
     env: &Environment,
     tier: &Tier,
@@ -551,9 +597,38 @@ fn start_delay_p99(
     let offset = procfs::boot_minus_mono_ns()
         .ok_or_else(|| measure_err("CLOCK_BOOTTIME: unavailable".to_owned()))?;
     let interval = std::time::Duration::from_secs(u64::from(tier.interval_s));
-    let mut delays =
+    let delays =
         ticks::collector_delays(polled, &names, interval, offset, procfs::ticks_per_second());
-    Ok(measure::p99(&mut delays.delays_s))
+    // For each collector without a database, its delay after the tick of
+    // each database: the one it served is among the small ones.
+    let per_second = procfs::ticks_per_second();
+    let unmapped: Vec<String> = delays
+        .unmapped
+        .iter()
+        .map(|(pid, start_ticks)| {
+            let seen = polled
+                .records
+                .iter()
+                .find(|r| r.pid == *pid)
+                .map(|r| r.first_seen);
+            let start = procfs::start_on_mono(*start_ticks, per_second, offset);
+            let fits: Vec<String> = names
+                .iter()
+                .filter_map(|(_, name)| {
+                    let tick = ticks::tick_of(name, &[interval], seen?, &[])?;
+                    Some(format!("{name} {:+.3} s", ticks::delay_s(start?, tick)))
+                })
+                .collect();
+            format!("{pid}: {}", fits.join(", "))
+        })
+        .collect();
+    println!(
+        "start delay: {} collectors seen, {} with a database from /proc/<pid>/fd, {} with a delay; without a database {unmapped:?}",
+        delays.seen,
+        delays.found,
+        delays.delays_s.len()
+    );
+    Ok(delays.p99())
 }
 
 /// The noise of each load of the A/A windows of `windows`.

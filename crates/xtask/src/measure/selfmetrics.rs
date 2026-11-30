@@ -81,11 +81,14 @@ fn number(point: &NumberDataPoint) -> Option<f64> {
 }
 
 impl SelfMetrics {
-    /// Starts a window now.
+    /// Starts a window now. The export being received, the newest, keeps
+    /// the start of its first request, so that its send time counts whole.
     pub fn reset(&mut self) {
         self.baseline = self.last.clone();
         self.durations.clear();
+        let newest = self.exports.pop_last();
         self.exports.clear();
+        self.exports.extend(newest);
     }
 
     /// The server restarted: its counters start from 0 again.
@@ -278,25 +281,42 @@ mod tests {
         // Export 3 in one request of 30 ms.
         state.observe(&request(vec![skips(3, "a", 5.0)]), ms(1000), ms(1030));
         let figures = state.figures();
-        assert_eq!(figures.exports, 2);
+        // Export 1, the newest at the reset, stays in the window: 3.
+        assert_eq!(figures.exports, 3);
         assert_eq!(figures.durations, 100);
         // Nearest rank: the 99th of 100 values.
         assert_eq!(figures.run_p99_s, Some(0.099));
         // a: 3 to 5, b: new at 2.
         assert_eq!(figures.skips, 4);
         assert_eq!(figures.snapshot_send_s, Some(0.24));
-        // An empty window.
+        // A window without a new export: export 3, the newest, only.
         state.reset();
         let empty = state.figures();
-        assert_eq!(empty.exports, 0);
+        assert_eq!(empty.exports, 1);
         assert_eq!(empty.run_p99_s, None);
         assert_eq!(empty.skips, 0);
-        assert_eq!(empty.snapshot_send_s, None);
+        assert_eq!(empty.snapshot_send_s, Some(0.03));
         assert_eq!(
             state.rise(SKIPS, |attributes| attributes
                 .contains(&("query".to_owned(), "a".to_owned()))),
             0.0
         );
+    }
+
+    #[test]
+    fn reset_keeps_the_export_being_received() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut state = SelfMetrics::default();
+        state.observe(&request(vec![skips(4, "a", 1.0)]), ms(0), ms(20));
+        // Export 5 starts before the window and ends in it: its send time
+        // runs from its first request, 2000 ms, to its last, 2400 ms.
+        state.observe(&request(vec![skips(5, "a", 1.0)]), ms(2000), ms(2010));
+        state.reset();
+        state.observe(&request(vec![skips(5, "b", 1.0)]), ms(2300), ms(2400));
+        let figures = state.figures();
+        assert_eq!(figures.exports, 1);
+        assert_eq!(figures.snapshot_send_s, Some(0.4));
     }
 
     #[test]

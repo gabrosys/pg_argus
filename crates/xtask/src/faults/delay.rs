@@ -149,7 +149,7 @@ pub fn run(ctx: &mut Context<'_>) -> Result<Vec<Condition>, StressError> {
     let delay = delay(ctx.tier_name);
     let observed = driver::observe(ctx, Name::Delay, move |env, deadline| {
         env.set_reply(Reply::Delay(delay, 200));
-        std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
+        crate::interrupt::sleep_until(deadline);
         env.set_reply(Reply::Status(200));
     })?;
     let (from, to) = (observed.start.wall_ns, observed.end.wall_ns);

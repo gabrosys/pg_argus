@@ -8,19 +8,29 @@
 //! database "is being accessed by other users": only collectors connect to
 //! these databases) on PostgreSQL 19, and on 16 to 18 only while one query
 //! outlasts the run budget (`pg_argus.collector_run_budget`, 4 s by
-//! default), as the longest pg_argus query shows; every drop succeeds in
-//! the end; the DDL succeeds; every run ends within the deadlines of section
-//! 3.3: no collector lives longer than 10 s to connect plus the run budget,
-//! twice `pg_argus.query_timeout` (10 s) and 10 s, 44 s.
+//! default): a sample of `pg_stat_activity` taken while that drop ran saw
+//! an active pg_argus query older than the run budget; every drop succeeds
+//! in the end; the DDL succeeds; every run ends within the deadlines of
+//! section 3.3: no collector lives longer than 10 s to connect plus the run
+//! budget, twice `pg_argus.query_timeout` (10 s) and 10 s, 44 s.
+//!
+//! The series of each database dropped must be gone from the exports after
+//! the planning round that deletes its entries and the next run of the
+//! queries that list it ([`super::gone_after`]); the delivery check counts
+//! a point of one after that.
 
 use std::sync::Mutex;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
+
+use argus_core::clock::Mono;
 
 use super::driver::{self, Context};
-use super::{Condition, Name, s1};
-use crate::env::server::Server;
+use super::history::unix_ns;
+use super::{Condition, Name, PLAN_INTERVAL, s1};
+use crate::env::Environment;
 use crate::measure::cpu::Record;
+use crate::measure::longest::Sampled;
 use crate::measure::procfs::Kind;
 use crate::stress::StressError;
 
@@ -34,6 +44,17 @@ pub const DEADLINE: Duration = Duration::from_secs(44);
 /// The words of the error of a drop that another session holds up.
 const IN_USE: &str = "is being accessed by other users";
 
+/// A drop that failed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Failed {
+    /// When it was sent.
+    pub from: Mono,
+    /// When it failed.
+    pub to: Mono,
+    /// The error.
+    pub error: String,
+}
+
 /// What the injector did.
 #[derive(Clone, Debug, Default)]
 pub struct Injected {
@@ -41,8 +62,8 @@ pub struct Injected {
     pub created: u64,
     /// Drops that succeeded.
     pub dropped: u64,
-    /// Drops that failed, with the error.
-    pub failed: Vec<String>,
+    /// Drops that failed.
+    pub failed: Vec<Failed>,
     /// Databases of the fault left after the cleanup.
     pub left: Vec<String>,
     /// DDL statements in the hot databases that failed, with the error.
@@ -71,21 +92,26 @@ const CLEANUP: &str = "DO $$DECLARE r record; BEGIN \
     WHERE n.nspname = 'public' AND c.relname LIKE 'fault\\_churn\\_%' AND c.relkind IN ('r', 'p') AND NOT c.relispartition LOOP \
     EXECUTE pg_catalog.format('DROP TABLE IF EXISTS public.%I CASCADE', r.relname); END LOOP; END$$";
 
-/// The row's conditions.
+/// The row's conditions, with `sampled` the `pg_stat_activity` samples of
+/// the fault window.
 pub fn conditions(
     injected: &Injected,
     major: u32,
-    longest_s: Option<f64>,
+    sampled: Option<&Sampled>,
     records: &[Record],
 ) -> Vec<Condition> {
-    let ours: Vec<&String> = injected
+    let ours: Vec<&Failed> = injected
         .failed
         .iter()
-        .filter(|e| e.contains(IN_USE))
+        .filter(|f| f.error.contains(IN_USE))
         .collect();
     let others = injected.failed.len().saturating_sub(ours.len());
-    let outlasted = longest_s.is_some_and(|s| s > RUN_BUDGET_S);
-    let allowed = major < 19 && outlasted;
+    // Each drop held up while a pg_argus query older than the run budget
+    // was active, by a sample taken while the drop ran.
+    let outlasted = |f: &Failed| sampled.is_some_and(|s| s.older_than(RUN_BUDGET_S, f.from, f.to));
+    let unexcused = ours.iter().filter(|f| !outlasted(f)).count();
+    let allowed = major < 19 && unexcused == 0;
+    let longest_s = sampled.and_then(|s| s.longest);
     let longest_life = records
         .iter()
         .filter(|r| r.kind == Kind::Collector)
@@ -95,7 +121,7 @@ pub fn conditions(
         Condition::new(
             "S4: no DROP DATABASE fails because of pg_argus on 19; on 16 to 18 only while a query outlasts the run budget (4 s)",
             format!(
-                "{} created, {} dropped, {} drops held up by a session, {others} failed otherwise; longest pg_argus query {}; PostgreSQL {major}",
+                "{} created, {} dropped, {} drops held up by a session ({unexcused} without a pg_argus query older than 4 s while they ran), {others} failed otherwise; longest pg_argus query {}; PostgreSQL {major}",
                 injected.created,
                 injected.dropped,
                 ours.len(),
@@ -128,31 +154,46 @@ pub fn conditions(
     ]
 }
 
-/// Runs `step` every second until `deadline`.
+/// Runs `step` every second until `deadline`, or until the run is
+/// interrupted.
 fn every_second(deadline: Instant, mut step: impl FnMut()) {
     let mut next = Instant::now();
-    while Instant::now() < deadline {
+    while Instant::now() < deadline && !crate::interrupt::requested() {
         step();
         next = next.checked_add(Duration::from_secs(1)).unwrap_or(deadline);
-        thread::sleep(next.min(deadline).saturating_duration_since(Instant::now()));
+        crate::interrupt::sleep_until(next.min(deadline));
     }
 }
 
-/// The churn until `deadline`, in three loops of one second each, so that a
-/// slow statement of one does not hold up the others: the creation of a
-/// database, the drop of those created before, the DDL in the `hot`
-/// databases. Then the cleanup.
-fn churn(server: &Server, hot: &[String], deadline: Instant) -> Injected {
+/// The churn of `env`'s server until `deadline`, in three loops of one
+/// second each, so that a slow statement of one does not hold up the
+/// others: the creation of a database, the drop of those created before,
+/// the DDL in the `hot` databases. Then the cleanup. The series of each
+/// database dropped must be gone after `round`, the longer of the planning
+/// round and the query interval.
+fn churn(env: &Environment, hot: &[String], deadline: Instant, round: Duration) -> Injected {
+    let server = env.server();
     let created: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let lock = |m: &Mutex<Vec<String>>| m.lock().map(|g| g.clone()).unwrap_or_default();
     let mut injected = Injected::default();
     let drop_all = |names: &[String], injected: &mut Injected| -> Vec<String> {
         let mut left = Vec::new();
         for name in names {
+            let from = Mono::now();
             match server.psql("postgres", &[format!("DROP DATABASE {name}")]) {
-                Ok(_) => injected.dropped = injected.dropped.saturating_add(1),
-                Err(err) => {
-                    injected.failed.push(err);
+                Ok(_) => {
+                    injected.dropped = injected.dropped.saturating_add(1);
+                    let after = super::gone_after(unix_ns(SystemTime::now()), round);
+                    let gone = name.clone();
+                    env.receiver()
+                        .expect_gone_after(after, move |series| super::of_database(series, &gone));
+                }
+                Err(error) => {
+                    injected.failed.push(Failed {
+                        from,
+                        to: Mono::now(),
+                        error,
+                    });
                     left.push(name.clone());
                 }
             }
@@ -247,8 +288,9 @@ pub fn run(ctx: &mut Context<'_>) -> Result<Vec<Condition>, StressError> {
         .take(hot_count)
         .cloned()
         .collect();
+    let round = PLAN_INTERVAL.max(ctx.query_interval());
     let observed = driver::observe(ctx, Name::Churn, |env, deadline| {
-        churn(env.server(), &hot, deadline)
+        churn(env, &hot, deadline, round)
     })?;
     let records = observed
         .measured
@@ -256,8 +298,12 @@ pub fn run(ctx: &mut Context<'_>) -> Result<Vec<Condition>, StressError> {
         .as_ref()
         .map(|p| p.records.as_slice())
         .unwrap_or_default();
-    let longest = observed.measured.longest.and_then(|l| l.longest);
-    let mut all = conditions(&observed.injected, ctx.major, longest, records);
+    let mut all = conditions(
+        &observed.injected,
+        ctx.major,
+        observed.measured.longest.as_ref(),
+        records,
+    );
     all.extend(driver::common_of(
         ctx,
         Name::Churn,
@@ -273,8 +319,6 @@ mod tests {
         clippy::indexing_slicing,
         reason = "a test reports a failure by panicking"
     )]
-
-    use argus_core::clock::Mono;
 
     use super::*;
 
@@ -293,6 +337,20 @@ mod tests {
         }
     }
 
+    fn s(n: u64) -> Mono {
+        Mono::from_nanos(n.saturating_mul(1_000_000_000))
+    }
+
+    /// Samples whose oldest active pg_argus query is `age` at `at`.
+    fn sampled(samples: &[(u64, f64)]) -> Sampled {
+        Sampled {
+            longest: samples.iter().map(|(_, age)| *age).reduce(f64::max),
+            samples: 600,
+            active: samples.iter().map(|(at, age)| (s(*at), *age)).collect(),
+            ..Sampled::default()
+        }
+    }
+
     #[test]
     fn churn_conditions() {
         let clean = Injected {
@@ -301,21 +359,36 @@ mod tests {
             ..Injected::default()
         };
         let records = [collector(80)];
-        let all = conditions(&clean, 19, Some(0.05), &records);
+        let quick = sampled(&[(10, 0.05)]);
+        let all = conditions(&clean, 19, Some(&quick), &records);
         assert!(all.iter().all(|c| c.pass), "{all:?}");
+        // A drop sent at 10 s that failed at 15 s.
         let held = Injected {
-            failed: vec![format!("ERROR:  database \"fault_churn_3\" {IN_USE}")],
+            failed: vec![Failed {
+                from: s(10),
+                to: s(15),
+                error: format!("ERROR:  database \"fault_churn_3\" {IN_USE}"),
+            }],
             ..clean.clone()
         };
         // On 19 never; on 18 only while a query outlasts the run budget.
-        assert!(!conditions(&held, 19, Some(5.0), &records)[0].pass);
-        assert!(!conditions(&held, 18, Some(0.05), &records)[0].pass);
-        assert!(conditions(&held, 18, Some(4.5), &records)[0].pass);
+        let during = sampled(&[(12, 4.5)]);
+        assert!(!conditions(&held, 19, Some(&sampled(&[(12, 5.0)])), &records)[0].pass);
+        assert!(!conditions(&held, 18, Some(&quick), &records)[0].pass);
+        assert!(conditions(&held, 18, Some(&during), &records)[0].pass);
+        // A query older than the run budget at another time of the window
+        // does not excuse this drop.
+        let elsewhere = sampled(&[(12, 0.2), (30, 6.0)]);
+        let all = conditions(&held, 18, Some(&elsewhere), &records);
+        assert!(!all[0].pass, "{all:?}");
         let other = Injected {
-            failed: vec!["ERROR:  permission denied".to_owned()],
+            failed: vec![Failed {
+                error: "ERROR:  permission denied".to_owned(),
+                ..held.failed[0].clone()
+            }],
             ..clean.clone()
         };
-        assert!(!conditions(&other, 18, Some(4.5), &records)[0].pass);
+        assert!(!conditions(&other, 18, Some(&during), &records)[0].pass);
         let left = Injected {
             left: vec![database(60)],
             ..clean.clone()

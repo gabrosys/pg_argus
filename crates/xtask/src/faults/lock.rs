@@ -4,6 +4,9 @@
 //! file of the faults once the lock is held, so that every run of it in the
 //! window meets the lock.
 //!
+//! The query is removed at the end of the window, and its series must be
+//! gone from the exports after the round that removes it.
+//!
 //! Pass conditions, from the self-metrics of the exports in the window:
 //! the query ends as `timeout`, never otherwise, after `lock_timeout`: its
 //! last duration is at least `pg_argus.lock_timeout` (1 s) and below
@@ -117,12 +120,22 @@ pub fn run(ctx: &mut Context<'_>) -> Result<Vec<Condition>, StressError> {
                     .psql("postgres", &["SELECT pg_catalog.pg_reload_conf()"])
                     .map(drop)
             });
-        thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        crate::interrupt::sleep_until(deadline);
         let released = unix_ns(SystemTime::now());
         release(server, APP, holder.into_iter().collect());
-        (locked, released, added)
+        // Removed at the end of the window, so that the recovery shows its
+        // series gone.
+        let removed = unix_ns(SystemTime::now());
+        let removal = driver::replace(&file, "")
+            .map_err(|e| e.to_string())
+            .and_then(|()| {
+                server
+                    .psql("postgres", &["SELECT pg_catalog.pg_reload_conf()"])
+                    .map(drop)
+            });
+        driver::expect_queries_gone(env, &[QUERY], removed);
+        (locked, released, added.and(removal))
     })?;
-    ctx.write_fault_file("")?;
     let (locked, released, added) = observed.injected.clone();
     let seen = ctx.env.with_history(|h| {
         let ours = |a: &[(String, String)]| has(a, "query", QUERY);
@@ -154,7 +167,11 @@ pub fn run(ctx: &mut Context<'_>) -> Result<Vec<Condition>, StressError> {
     });
     let mut all = conditions(&seen);
     if let Err(err) = added {
-        all.push(Condition::new("the query was added", err, false));
+        all.push(Condition::new(
+            "the query was added and removed",
+            err,
+            false,
+        ));
     }
     all.extend(driver::common_of(
         ctx,

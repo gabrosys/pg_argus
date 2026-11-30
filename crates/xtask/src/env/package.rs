@@ -28,15 +28,34 @@ pub fn major(version: &str) -> Option<u32> {
     digits.parse().ok()
 }
 
-/// The output directory: `PG_ARGUS_PACKAGE` as the integration tests take
-/// it, else `package` in the target directory.
-pub fn out_dir(root: &Path) -> PathBuf {
-    if let Some(dir) = std::env::var_os("PG_ARGUS_PACKAGE") {
+/// The output directory for a server of `major`: `PG_ARGUS_PACKAGE` as the
+/// integration tests take it, else `package/pg<major>` in the target
+/// directory, so that the packages of two majors do not mix.
+pub fn out_dir(root: &Path, major: u32) -> PathBuf {
+    out_dir_from(
+        std::env::var_os("PG_ARGUS_PACKAGE"),
+        std::env::var_os("CARGO_TARGET_DIR"),
+        root,
+        major,
+    )
+}
+
+/// [`out_dir`], from the values of `PG_ARGUS_PACKAGE` and
+/// `CARGO_TARGET_DIR`.
+fn out_dir_from(
+    package: Option<OsString>,
+    target: Option<OsString>,
+    root: &Path,
+    major: u32,
+) -> PathBuf {
+    if let Some(dir) = package.filter(|dir| !dir.is_empty()) {
         return PathBuf::from(dir);
     }
-    std::env::var_os("CARGO_TARGET_DIR")
+    target
+        .filter(|dir| !dir.is_empty())
         .map_or_else(|| root.join("target"), PathBuf::from)
         .join("package")
+        .join(format!("pg{major}"))
 }
 
 /// Builds the release package for the server of `pg_config`, of major
@@ -125,6 +144,25 @@ mod tests {
         assert_eq!(major("PostgreSQL 19devel"), Some(19));
         assert_eq!(major("PostgreSQL 19beta1"), Some(19));
         assert_eq!(major("postgres 18"), None);
+    }
+
+    #[test]
+    fn package_dir_per_major() {
+        let root = Path::new("/r");
+        assert_eq!(
+            out_dir_from(None, None, root, 18),
+            Path::new("/r/target/package/pg18")
+        );
+        assert_eq!(
+            out_dir_from(None, Some("/t".into()), root, 19),
+            Path::new("/t/package/pg19")
+        );
+        // PG_ARGUS_PACKAGE names the directory itself, as for the
+        // integration tests.
+        assert_eq!(
+            out_dir_from(Some("/p".into()), Some("/t".into()), root, 19),
+            Path::new("/p")
+        );
     }
 
     #[test]

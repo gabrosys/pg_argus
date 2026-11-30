@@ -43,6 +43,57 @@ pub fn run(command: &mut Command) -> Result<String, String> {
     String::from_utf8(output.stdout).map_err(|err| format!("{line}: {err}"))
 }
 
+/// How long a SIGSTOP may take to stop a process.
+const STOP_BOUND: Duration = Duration::from_secs(1);
+
+/// Whether `pid` runs: it exists and is no zombie.
+fn alive(pid: u32) -> bool {
+    i32::try_from(pid)
+        .ok()
+        .and_then(Pid::from_raw)
+        .is_some_and(|target| test_kill_process(target).is_ok())
+        && procfs::read_state(pid).is_ok_and(|state| state != 'Z')
+}
+
+/// SIGKILL of the process `pm` and of every child it has, then waits at
+/// most `bound` until all are gone. `pm` is stopped with SIGSTOP before its
+/// children are listed, so that it forks none that the list misses; SIGKILL
+/// ends a stopped process.
+pub fn kill_tree(pm: u32, bound: Duration) -> Result<(), String> {
+    let target = i32::try_from(pm)
+        .ok()
+        .and_then(Pid::from_raw)
+        .ok_or_else(|| format!("PID {pm}"))?;
+    kill_process(target, Signal::STOP).map_err(|err| format!("SIGSTOP of {pm}: {err}"))?;
+    let started = Instant::now();
+    // Under strace the state is `t`.
+    while alive(pm) && !matches!(procfs::read_state(pm), Ok('T' | 't')) {
+        if started.elapsed() > STOP_BOUND {
+            return Err(format!("SIGSTOP of {pm}: not stopped"));
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    let children = fs::read_to_string(format!("/proc/{pm}/task/{pm}/children"))
+        .ok()
+        .and_then(|text| procfs::parse_children(&text))
+        .unwrap_or_default();
+    let all: Vec<u32> = children.into_iter().chain(std::iter::once(pm)).collect();
+    for pid in &all {
+        if let Some(pid) = i32::try_from(*pid).ok().and_then(Pid::from_raw) {
+            // A child that has exited meanwhile is no error.
+            let _ = kill_process(pid, Signal::KILL);
+        }
+    }
+    let started = Instant::now();
+    while all.iter().any(|pid| alive(*pid)) {
+        if started.elapsed() > bound {
+            return Err(format!("SIGKILL of {all:?}: still running"));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
 /// A server and its data directory. Dropping it stops the server.
 #[derive(Debug)]
 pub struct Server {
@@ -227,35 +278,9 @@ impl Server {
         }
     }
 
-    /// SIGKILL of the postmaster and of every child it has, then waits until
-    /// all are gone.
+    /// SIGKILL of the postmaster and of every child it has ([`kill_tree`]).
     fn kill_all(&self) -> Result<(), String> {
-        let pm = self.pid()?;
-        let children = fs::read_to_string(format!("/proc/{pm}/task/{pm}/children"))
-            .ok()
-            .and_then(|text| procfs::parse_children(&text))
-            .unwrap_or_default();
-        let all: Vec<u32> = std::iter::once(pm).chain(children).collect();
-        for pid in &all {
-            if let Some(pid) = i32::try_from(*pid).ok().and_then(Pid::from_raw) {
-                // A child that has exited meanwhile is no error.
-                let _ = kill_process(pid, Signal::KILL);
-            }
-        }
-        let started = Instant::now();
-        while all.iter().any(|pid| {
-            i32::try_from(*pid)
-                .ok()
-                .and_then(Pid::from_raw)
-                .is_some_and(|pid| test_kill_process(pid).is_ok())
-                && procfs::read_stat(*pid).is_ok()
-        }) {
-            if started.elapsed() > READY_BOUND {
-                return Err(format!("SIGKILL of {all:?}: still running"));
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        Ok(())
+        kill_tree(self.pid()?, READY_BOUND)
     }
 
     /// The server has stopped: reaps strace, which exits with the last of
@@ -308,5 +333,73 @@ impl Drop for Server {
             let _ = self.stop();
         }
         self.stopped();
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    #![allow(clippy::unwrap_used, reason = "a test reports a failure by panicking")]
+
+    use std::os::unix::process::CommandExt as _;
+
+    use super::*;
+
+    /// The processes of process group `group` that are not zombies.
+    fn in_group(group: u32) -> Vec<u32> {
+        let mut found = Vec::new();
+        for entry in fs::read_dir("/proc").unwrap().flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Ok(text) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                continue;
+            };
+            let Some(after) = text.rfind(')') else {
+                continue;
+            };
+            let fields: Vec<&str> = text
+                .get(after..)
+                .unwrap_or_default()
+                .split_whitespace()
+                .skip(1)
+                .collect();
+            // Fields 3 (state) and 5 (process group).
+            if fields.first() != Some(&"Z")
+                && fields.get(2).and_then(|g| g.parse().ok()) == Some(group)
+            {
+                found.push(pid);
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn kill_tree_leaves_no_child() {
+        // A parent that forks without pause: a child forked while the
+        // children are listed must not survive.
+        for attempt in 0..100 {
+            let mut parent = Command::new("sh")
+                .args(["-c", "while :; do sleep 30 & done"])
+                .process_group(0)
+                .stdin(Stdio::null())
+                .spawn()
+                .unwrap();
+            let pm = parent.id();
+            thread::sleep(Duration::from_millis(20));
+            let killed = kill_tree(pm, Duration::from_secs(10));
+            let _ = parent.wait();
+            let left = in_group(pm);
+            if !left.is_empty() {
+                let _ = Command::new("kill")
+                    .args(["-KILL", "--", &format!("-{pm}")])
+                    .status();
+            }
+            assert!(killed.is_ok(), "attempt {attempt}: {killed:?}");
+            assert!(left.is_empty(), "attempt {attempt}: left {left:?}");
+        }
     }
 }

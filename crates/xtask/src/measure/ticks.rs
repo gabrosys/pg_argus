@@ -121,6 +121,17 @@ pub fn collector_delays(
     delays
 }
 
+impl Delays {
+    /// The p99 of the delays; none without one, or when a collector seen
+    /// has no database, whose delay is unknown and could be the highest.
+    pub fn p99(&self) -> Option<f64> {
+        if self.found < self.seen {
+            return None;
+        }
+        super::p99(&mut self.delays_s.clone())
+    }
+}
+
 /// The `oid|datname` lines of `pg_database` as pairs.
 pub fn databases(text: &str) -> Option<Vec<(u32, String)>> {
     text.lines()
@@ -224,6 +235,22 @@ mod tests {
             super::tick_of(db, &[thirty], at(seen), &[at(change)]),
             Some(at(tick))
         );
+    }
+
+    #[test]
+    fn p99_needs_every_collector() {
+        let mut delays = Delays {
+            seen: 3,
+            found: 3,
+            delays_s: vec![0.01, 0.02, 0.5],
+            unmapped: Vec::new(),
+        };
+        assert_eq!(delays.p99(), Some(0.5));
+        // A collector without a database: its delay is unknown.
+        delays.found = 2;
+        delays.unmapped.push((7, 100));
+        assert_eq!(delays.p99(), None);
+        assert_eq!(Delays::default().p99(), None);
     }
 
     #[test]

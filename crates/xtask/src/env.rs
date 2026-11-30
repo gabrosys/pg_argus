@@ -19,12 +19,11 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use otlp_receiver::{Receiver, Reply, Stats};
 
-use crate::delivery::{Count, Ledger};
+use crate::delivery::{self, Count, Ledger};
 use crate::faults::history::{self, History};
 
 use crate::measure::selfmetrics::{self, SelfMetrics};
@@ -121,7 +120,8 @@ fn write_file(path: &Path, text: &str, mode: u32) -> Result<(), EnvError> {
 
 /// Reads `read` every `poll` until an export newer than the first read has
 /// arrived and no request came for `settle`, so that every request of that
-/// export is in; gives up after `bound`. Whether the export arrived.
+/// export is in; gives up after `bound`, or at SIGINT or SIGTERM. Whether
+/// the export arrived.
 pub fn wait_for_export(
     mut read: impl FnMut() -> Stats,
     bound: Duration,
@@ -133,7 +133,9 @@ pub fn wait_for_export(
     let mut last = first;
     let mut quiet_since: Option<Instant> = None;
     while started.elapsed() < bound {
-        thread::sleep(poll);
+        if !crate::interrupt::sleep(poll) {
+            break;
+        }
         let now = read();
         if now.exports > first.exports {
             match quiet_since {
@@ -210,7 +212,7 @@ impl Environment {
                 .map_err(EnvError::Server)?
                 .trim(),
         );
-        let package = package::build(root, &pg_config, major, &package::out_dir(root))
+        let package = package::build(root, &pg_config, major, &package::out_dir(root, major))
             .map_err(EnvError::Package)?;
 
         let stress = data_dir.join("stress");
@@ -228,7 +230,12 @@ impl Environment {
         let prefix = conf::METRIC_PREFIX;
         let history = Arc::new(Mutex::new(History::new(prefix)));
         let answered = Arc::clone(&history);
-        let ledger = Arc::new(Mutex::new(Ledger::new(prefix)));
+        let mut new_ledger = Ledger::new(prefix);
+        new_ledger.set_query_metrics(delivery::query_metrics(
+            prefix,
+            &[query_text.as_bytes(), delivery::BUILTIN_QUERIES.as_bytes()],
+        ));
+        let ledger = Arc::new(Mutex::new(new_ledger));
         let delivered = Arc::clone(&ledger);
         let self_metrics = Arc::new(Mutex::new(SelfMetrics::default()));
         let observed = Arc::clone(&self_metrics);
@@ -376,6 +383,32 @@ impl Environment {
             .counts()
     }
 
+    /// Points accepted so far of an export older than the one being
+    /// received.
+    pub fn late_points(&self) -> u64 {
+        self.ledger
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .late()
+    }
+
+    /// The time of the latest export accepted, in nanoseconds since the Unix
+    /// epoch.
+    pub fn latest_export_ns(&self) -> Option<u64> {
+        self.ledger
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .latest_time()
+    }
+
+    /// The distinct series accepted so far that `argus_self_series` counts.
+    pub fn series_seen(&self) -> u64 {
+        self.ledger
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .distinct_series()
+    }
+
     /// From the next start, runs the server under strace with its files in
     /// `dir` (S2); `None` starts it without.
     pub fn set_trace(&mut self, dir: Option<PathBuf>) {
@@ -500,6 +533,12 @@ impl Environment {
         Duration::from_secs(u64::from(self.settings.interval_s))
     }
 
+    /// `pg_argus.default_interval`, the interval of every query: the tier's,
+    /// which the export interval shares.
+    pub fn query_interval(&self) -> Duration {
+        Duration::from_secs(u64::from(self.settings.interval_s))
+    }
+
     /// Tables of the public schema of each database, and how many of them are
     /// `pgbench_*`.
     pub fn tables(&self) -> Result<Vec<(String, u64, u64)>, EnvError> {
@@ -541,7 +580,9 @@ impl Environment {
             if first_after.is_none() && self.receiver.stats().exports > 0 {
                 first_after = Some(started.elapsed());
             }
-            thread::sleep(poll.min(window.saturating_sub(started.elapsed())));
+            if !crate::interrupt::sleep(poll.min(window.saturating_sub(started.elapsed()))) {
+                break;
+            }
         }
         let stats = self.receiver.stats();
         if first_after.is_none() && stats.exports > 0 {

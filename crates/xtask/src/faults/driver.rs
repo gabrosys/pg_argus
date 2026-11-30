@@ -38,6 +38,9 @@ pub const COLLECTOR_MEMORY_BYTES: u64 = 64 << 20;
 /// XS lives 15 to 80 ms (section 13.3).
 const ACTIVITY_PERIOD: Duration = Duration::from_millis(50);
 
+/// How long the requests of one export take to arrive after its first.
+const EXPORT_SETTLE: Duration = Duration::from_secs(2);
+
 /// What the faults of a run share.
 pub struct Context<'a> {
     /// The environment, running with pg_argus under strace.
@@ -96,10 +99,68 @@ impl Context<'_> {
         self.env.export_interval()
     }
 
+    /// The interval of every query, `pg_argus.default_interval`.
+    pub fn query_interval(&self) -> Duration {
+        self.env.query_interval()
+    }
+
+    /// Removes every query of the query file of the faults, as at the end of
+    /// a fault, and declares their series, `queries`, gone from the exports
+    /// after the round that removes them; returns the time after which they
+    /// must be gone, in nanoseconds since the Unix epoch.
+    pub fn remove_queries(&self, queries: &[&str]) -> Result<u64, StressError> {
+        let removed = unix_ns(SystemTime::now());
+        self.write_fault_file("")?;
+        Ok(expect_queries_gone(self.env, queries, removed))
+    }
+
     /// The files of `name` under the faults' directory.
     pub fn fault_dir(&self, name: Name) -> PathBuf {
         self.dir.join(name.as_str())
     }
+}
+
+/// Declares the series of `queries`, removed from the query file of the
+/// faults at `removed_ns`, gone from the exports after the round that
+/// removes them: the reload's, with the second check of the file one second
+/// later (section 6.5). Returns the time after which they must be gone.
+pub fn expect_queries_gone(env: &Environment, queries: &[&str], removed_ns: u64) -> u64 {
+    let after = super::gone_after(removed_ns, Duration::ZERO);
+    let prefix = env.settings().metric_prefix.clone();
+    let queries: Vec<String> = queries.iter().map(|q| (*q).to_owned()).collect();
+    env.receiver().expect_gone_after(after, move |series| {
+        queries
+            .iter()
+            .any(|query| super::of_query(series, &prefix, query))
+    });
+    after
+}
+
+/// Waits until an accepted export newer than `after_ns` (nanoseconds since
+/// the Unix epoch) has arrived whole, at most three export intervals past
+/// that time; whether it came.
+pub fn wait_for_export_after(env: &Environment, after_ns: u64) -> bool {
+    let interval = env.export_interval();
+    let bound = Instant::now()
+        .checked_add(interval.saturating_mul(3))
+        .and_then(|bound| {
+            let ahead = after_ns.saturating_sub(unix_ns(SystemTime::now()));
+            bound.checked_add(Duration::from_nanos(ahead))
+        })
+        .unwrap_or_else(Instant::now);
+    while Instant::now() < bound {
+        if env
+            .latest_export_ns()
+            .is_some_and(|latest| latest > after_ns)
+        {
+            // The other requests of that export.
+            return crate::interrupt::sleep(EXPORT_SETTLE);
+        }
+        if !crate::interrupt::sleep(Duration::from_millis(200)) {
+            return false;
+        }
+    }
+    false
 }
 
 /// Writes `text` to `path` through a new file renamed over it, mode 0644,
@@ -123,6 +184,8 @@ pub struct Marks {
     pub traces: Vec<(PathBuf, u64)>,
     /// The receiver's counts.
     pub stats: Stats,
+    /// The ledger's points of an export older than the one being received.
+    pub late: u64,
     /// The moment.
     pub at: Instant,
     /// The same on `CLOCK_MONOTONIC`.
@@ -143,6 +206,7 @@ pub fn mark(env: &Environment) -> Marks {
             .map(|path| (path.clone(), size(path)))
             .collect(),
         stats: env.receiver().stats(),
+        late: env.late_points(),
         at: Instant::now(),
         mono: Mono::now(),
         wall_ns: unix_ns(SystemTime::now()),
@@ -284,18 +348,29 @@ pub fn release(server: &Server, app: &str, holders: Vec<Child>) {
     }
 }
 
-/// The pg_argus children of the postmaster `pm`, by their process title.
+/// The pg_argus children of the postmaster `pm`, by their process title,
+/// in the order of [`candidates`].
 pub fn argus_children(pm: u32) -> Vec<(u32, Kind)> {
-    fs::read_to_string(format!("/proc/{pm}/task/{pm}/children"))
-        .ok()
-        .and_then(|text| procfs::parse_children(&text))
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|pid| {
-            let kind = Kind::of(&procfs::read_title(pid).ok()?);
-            kind.is_argus().then_some((pid, kind))
-        })
-        .collect()
+    candidates(
+        fs::read_to_string(format!("/proc/{pm}/task/{pm}/children"))
+            .ok()
+            .and_then(|text| procfs::parse_children(&text))
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|pid| {
+                let kind = Kind::of(&procfs::read_title(pid).ok()?);
+                kind.is_argus().then_some((pid, kind))
+            })
+            .collect(),
+    )
+}
+
+/// `children` sorted by kind, then PID: the children file lists them in no
+/// fixed order, and a draw from the seed must find the same children in
+/// the same places.
+pub fn candidates(mut children: Vec<(u32, Kind)>) -> Vec<(u32, Kind)> {
+    children.sort_by_key(|(pid, kind)| (*kind, *pid));
+    children
 }
 
 /// The DSM segments of PostgreSQL in `/dev/shm`: the lowest count of five
@@ -595,9 +670,15 @@ pub fn checked(cuts: bool, start_ns: u64, first_accepted: impl FnOnce() -> Optio
 
 /// The delivery condition: the per-export rule of the comparison over the
 /// exports of `checked`, and the receiver's counts from `before` to
-/// `after`.
-pub fn delivery(counts: &[Count], checked: &Checked, before: &Stats, after: &Stats) -> Condition {
-    let what = "delivery: each export's series equal its argus_self_series, no dropped point, no counter decrease, schema error or vanished series";
+/// `after`, with `late` the late points over the same time.
+pub fn delivery(
+    counts: &[Count],
+    checked: &Checked,
+    before: &Stats,
+    after: &Stats,
+    late: u64,
+) -> Condition {
+    let what = "delivery: each export's series equal its argus_self_series, no dropped point, no counter decrease, schema error, vanished series or late point";
     let Some((range, words)) = checked else {
         return Condition::new(
             what,
@@ -611,12 +692,13 @@ pub fn delivery(counts: &[Count], checked: &Checked, before: &Stats, after: &Sta
         schema_errors: after.schema_errors.saturating_sub(before.schema_errors),
         ..Stats::default()
     };
-    let delivered = compare::delivery(counts, &[*range], &delta);
+    let delivered = compare::delivery(counts, &[*range], &delta, late);
     let mut measured = format!(
-        "over {words}: {} exports, {} failed, {} short while entries were stopped",
+        "over {words}: {} exports, {} failed, {} short while entries were stopped; {} points of series that should be gone, {late} late points",
         delivered.checked,
         delivered.failed.len(),
-        delivered.excused.len()
+        delivered.excused.len(),
+        delta.vanished
     );
     for line in delivered.failed.iter().chain(&delivered.excused).take(5) {
         measured.push_str("; ");
@@ -637,6 +719,40 @@ pub struct Window<'a> {
     pub end: Instant,
 }
 
+/// The loads that the TPS rule of a fault reads.
+#[derive(Clone, Copy, Debug)]
+pub enum Loads<'a> {
+    /// A fault that keeps the server: the loads of the fault window and of
+    /// the recovery.
+    Fault(&'a LoadOutcome, &'a LoadOutcome),
+    /// A fault that stops the server or restarts every backend: the load of
+    /// the recovery, which runs after the server is back.
+    Recovery(&'a LoadOutcome),
+}
+
+/// The TPS rule of section 13.5 for `loads`: [`super::tps_rule`] for a
+/// fault that keeps the server; for one that stops it, no transaction of the
+/// recovery fails.
+pub fn load_rule(reference: u64, loads: Loads<'_>) -> Condition {
+    match loads {
+        Loads::Fault(window, recovery) => super::tps_rule(reference, window, recovery),
+        Loads::Recovery(recovery) => {
+            let what = "no application transaction fails in the recovery, after the server is back (the fault itself stops the server or restarts every backend)";
+            match recovery {
+                Ok(load) => Condition::new(
+                    what,
+                    format!(
+                        "{} transactions, {} failed in the recovery",
+                        load.transactions, load.failed
+                    ),
+                    load.failed == 0,
+                ),
+                Err(err) => Condition::new(what, format!("load: {err}"), false),
+            }
+        }
+    }
+}
+
 /// The checks that every fault shares (see [`super`]), over the time from
 /// the start of `window` to now.
 pub fn common(
@@ -645,7 +761,7 @@ pub fn common(
     window: Window<'_>,
     memory: Option<&Peaks>,
     activity: &Activity,
-    loads: Option<(&LoadOutcome, &LoadOutcome)>,
+    loads: Loads<'_>,
     expected: &s1::Expected,
 ) -> Result<Vec<Condition>, StressError> {
     let observed = Shared {
@@ -666,9 +782,8 @@ pub struct Shared<'a> {
     pub memory: Option<&'a Peaks>,
     /// The S7 sampler over the same time.
     pub activity: &'a Activity,
-    /// The loads of the window and the recovery, unless the fault stops the
-    /// server.
-    pub loads: Option<(&'a LoadOutcome, &'a LoadOutcome)>,
+    /// The loads of the TPS rule.
+    pub loads: Loads<'a>,
 }
 
 /// [`common`], with delivery checked as for a fault that cuts it when
@@ -689,6 +804,13 @@ pub fn common_cutting(
     let env: &Environment = ctx.env;
     let start = window.start;
     let log = log_since(env, start)?;
+    // A receiver that always answers 200 causes no late retry; a fault that
+    // cuts delivery does.
+    let late = if cuts {
+        0
+    } else {
+        env.late_points().saturating_sub(start.late)
+    };
     let mut conditions = vec![
         s1_condition(&log, expected),
         s2_condition(env, start)?,
@@ -701,19 +823,16 @@ pub fn common_cutting(
             }),
             &start.stats,
             &env.receiver().stats(),
+            late,
         ),
+        load_rule(ctx.reference, loads),
     ];
-    match loads {
-        Some((fault, recovery)) => {
-            conditions.push(super::tps_rule(ctx.reference, fault, recovery));
-        }
-        None => conditions.push(Condition::new(
-            "TPS rule",
-            format!(
-                "not applied: {name} stops the server or restarts every backend (section 13.5)"
-            ),
-            true,
-        )),
+    if name.stops_server() != matches!(loads, Loads::Recovery(_)) {
+        conditions.push(Condition::new(
+            "the TPS rule fits the fault",
+            format!("{name}: stops the server {}", name.stops_server()),
+            false,
+        ));
     }
     Ok(conditions)
 }
@@ -738,7 +857,11 @@ pub fn common_of_cutting<R>(
     expected: &s1::Expected,
     cuts: bool,
 ) -> Result<Vec<Condition>, StressError> {
-    let loads = (!name.stops_server()).then_some((&observed.window, &observed.recovery));
+    let loads = if name.stops_server() {
+        Loads::Recovery(&observed.recovery)
+    } else {
+        Loads::Fault(&observed.window, &observed.recovery)
+    };
     let shared = Shared {
         window: Window {
             start: &observed.start,
@@ -836,6 +959,9 @@ pub fn run(
     };
     let mut results = Vec::new();
     for name in faults {
+        if crate::interrupt::requested() {
+            return Err(StressError::Interrupted);
+        }
         println!("== fault {name}");
         let conditions = match one(&mut ctx, *name) {
             Ok(conditions) => conditions,
@@ -906,6 +1032,48 @@ mod tests {
     }
 
     #[test]
+    fn recovery_rule_after_a_stop() {
+        let load = |failed| -> LoadOutcome {
+            Ok(LoadResult {
+                transactions: 12_000,
+                failed,
+                aborted_clients: 0,
+                seconds: 120,
+                tps: 100.0,
+                p99_latency_s: None,
+            })
+        };
+        // A fault that stops the server: its recovery, after the server is
+        // back, has no failed transaction.
+        assert!(load_rule(6000, Loads::Recovery(&load(0))).pass);
+        let failed = load_rule(6000, Loads::Recovery(&load(1)));
+        assert!(!failed.pass, "{failed:?}");
+        assert!(!load_rule(6000, Loads::Recovery(&Err("pgbench".to_owned()))).pass);
+        // Any other fault: the whole TPS rule.
+        assert!(load_rule(6000, Loads::Fault(&load(0), &load(0))).pass);
+        assert!(!load_rule(6000, Loads::Fault(&load(0), &load(1))).pass);
+    }
+
+    #[test]
+    fn candidates_in_a_fixed_order() {
+        let listed = vec![
+            (40, Kind::Collector),
+            (12, Kind::Exporter),
+            (30, Kind::Launcher),
+            (21, Kind::Collector),
+        ];
+        assert_eq!(
+            candidates(listed),
+            [
+                (30, Kind::Launcher),
+                (21, Kind::Collector),
+                (40, Kind::Collector),
+                (12, Kind::Exporter),
+            ]
+        );
+    }
+
+    #[test]
     fn no_session_sampler_across_a_crash_restart() {
         assert!(!samples_longest(Name::Sigkill));
         assert!(!samples_longest(Name::Stop));
@@ -928,7 +1096,7 @@ mod tests {
         };
         // Lock: the window and the recovery, from the fault's start.
         let window = checked(Name::Lock.cuts_delivery(), 15, || None);
-        let condition = delivery(&counts, &window, &before, &before);
+        let condition = delivery(&counts, &window, &before, &before, 0);
         assert!(!condition.pass, "{condition:?}");
         assert!(
             condition.measured.starts_with(
@@ -941,7 +1109,8 @@ mod tests {
                 &counts,
                 &checked(Name::Lock.cuts_delivery(), 25, || None),
                 &before,
-                &before
+                &before,
+                0
             )
             .pass
         );
@@ -952,7 +1121,7 @@ mod tests {
             after.as_ref().map(|(range, _)| *range),
             Some((21, u64::MAX))
         );
-        let condition = delivery(&counts, &after, &before, &before);
+        let condition = delivery(&counts, &after, &before, &before, 0);
         assert!(condition.pass, "{condition:?}");
         assert!(
             condition
@@ -965,7 +1134,8 @@ mod tests {
                 &counts,
                 &checked(Name::Sigterm.cuts_delivery(), 0, || None),
                 &before,
-                &before
+                &before,
+                0
             )
             .pass
         );
@@ -974,14 +1144,17 @@ mod tests {
             decreases: 2,
             ..Stats::default()
         };
-        assert!(!delivery(&counts, &after, &before, &decreased).pass);
+        assert!(!delivery(&counts, &after, &before, &decreased, 0).pass);
+        // A late point, for a fault that keeps delivery.
+        assert!(!delivery(&counts, &window, &before, &before, 1).pass);
         // No export in the range.
         assert!(
             !delivery(
                 &counts,
                 &checked(Name::Lock.cuts_delivery(), 31, || None),
                 &before,
-                &before
+                &before,
+                0
             )
             .pass
         );

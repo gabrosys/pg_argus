@@ -2,11 +2,12 @@
 //! from the run seed among those running, at the start of the fault window.
 //!
 //! The postmaster treats the kill as a crash and restarts every backend, the
-//! application's included, so the TPS rule does not apply. S1 excludes the
-//! kill and the one crash restart it causes. Pass conditions: PostgreSQL
-//! restarts all backends (its log has the crash restart and the server is
-//! ready again), and pg_argus exports again after it, within the fault
-//! window and the recovery.
+//! application's included, so the TPS rule applies to the recovery only,
+//! which runs after the server is back: no transaction of it fails. S1
+//! excludes the kill and the one crash restart it causes. Pass conditions:
+//! PostgreSQL restarts all backends (its log has the crash restart and the
+//! server is ready again), and pg_argus exports again after it, within the
+//! fault window and the recovery.
 
 use std::thread;
 use std::time::{Duration, Instant};
@@ -87,14 +88,18 @@ pub fn run(ctx: &mut Context<'_>) -> Result<Vec<Condition>, StressError> {
             env.backends_restarted();
         }
         let mut ready = None;
-        while kill.is_some() && ready.is_none() && Instant::now() < deadline {
+        while kill.is_some()
+            && ready.is_none()
+            && Instant::now() < deadline
+            && !crate::interrupt::requested()
+        {
             thread::sleep(Duration::from_millis(200));
             // The first session that succeeds after the restart.
             if env.server().psql("postgres", &["SELECT 1"]).is_ok() {
                 ready = Some(Instant::now());
             }
         }
-        thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        crate::interrupt::sleep_until(deadline);
         Injected { kill, ready }
     })?;
     let Injected { kill, ready } = observed.injected;

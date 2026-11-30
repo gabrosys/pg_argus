@@ -5,10 +5,12 @@
 //! Each stop comes a sixth of the fault window after the start before it,
 //! while the load of that start runs, so that the three stops and starts
 //! fill about the window. The stops end the load's sessions, so the TPS
-//! rule does not apply. Pass conditions:
-//! - S3 for the fast stop, as the plan checks it: the last pg_argus exit
-//!   comes at most `pg_argus.shutdown_flush_timeout` (1 s by default) plus
-//!   1 s after the shutdown request, from the `%m` times of the log;
+//! rule applies to the recovery only, which runs after the last start: no
+//! transaction of it fails. Pass conditions:
+//! - S3 for the fast stop, as section 13.2 measures it for one stop: the
+//!   last pg_argus exit comes at most `pg_argus.shutdown_flush_timeout` (1 s
+//!   by default) plus 1 s after the shutdown request, from the `%m` times of
+//!   the log;
 //! - the server starts after each stop;
 //! - after the last start, pg_argus exports again within the recovery.
 //!
@@ -143,7 +145,7 @@ pub fn run(ctx: &mut Context<'_>) -> Result<Vec<Condition>, StressError> {
                     Some(tier.rate_tps),
                 )
             });
-            thread::sleep(gap);
+            crate::interrupt::sleep(gap);
             let stopped = env.server().stop_by(mode);
             // The load ends with the server: its result is not used.
             let _ = load.join();
@@ -179,12 +181,9 @@ pub fn run(ctx: &mut Context<'_>) -> Result<Vec<Condition>, StressError> {
         },
         measured.memory.as_ref(),
         &activity,
-        None,
+        driver::Loads::Recovery(&recovery),
         &s1::Expected::default(),
     )?);
-    if let Err(err) = recovery {
-        all.push(Condition::new("the recovery load ran", err, false));
-    }
     Ok(all)
 }
 
