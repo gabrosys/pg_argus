@@ -1,0 +1,4 @@
+a:
+  query: q
+  ? .nan
+  : 1

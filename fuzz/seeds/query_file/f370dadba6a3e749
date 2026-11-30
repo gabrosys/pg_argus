@@ -1,0 +1,2 @@
+a: {name: &x n}
+*x : {query: q}

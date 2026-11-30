@@ -1,3 +1,0 @@
-a:
-  target_databases:
-  - !!bool x

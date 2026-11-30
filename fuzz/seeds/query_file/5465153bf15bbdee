@@ -1,6 +1,0 @@
-a:
-  metrics:
-  - c:
-      metric_mapping:
-        ? 18446744073709551616
-        : 1

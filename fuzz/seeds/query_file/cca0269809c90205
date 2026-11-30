@@ -1,0 +1,5 @@
+a:
+  metrics:
+  - c:
+      metric_mapping:
+        x: 1
