@@ -1,8 +1,29 @@
 //! One server from `PG_ARGUS_PG_CONFIG`, run with `pg_ctl`.
 
 use std::ffi::OsStr;
+use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rustix::process::{Pid, Signal, kill_process, test_kill_process};
+
+use crate::measure::procfs;
+
+/// How long a start under strace may take before the server is ready.
+const READY_BOUND: Duration = Duration::from_secs(60);
+
+/// How a server is stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopMode {
+    /// `pg_ctl stop -m fast`.
+    Fast,
+    /// `pg_ctl stop -m immediate`.
+    Immediate,
+    /// SIGKILL of the postmaster and of each of its children at once.
+    Kill,
+}
 
 /// The bootstrap superuser, which the load and the harness connect as.
 pub const SUPERUSER: &str = "postgres";
@@ -30,6 +51,12 @@ pub struct Server {
     log: PathBuf,
     port: u16,
     running: bool,
+    /// The directory of the strace files when the server runs under strace.
+    trace_dir: Option<PathBuf>,
+    /// The strace files, one per start, in order.
+    traces: Vec<PathBuf>,
+    /// strace, which runs the postmaster.
+    tracer: Option<Child>,
 }
 
 impl Server {
@@ -46,7 +73,22 @@ impl Server {
             log: log.to_owned(),
             port,
             running: false,
+            trace_dir: None,
+            traces: Vec::new(),
+            tracer: None,
         })
+    }
+
+    /// From the next start, runs the server under
+    /// `strace -f -e trace=clone,clone3` with one file per start in `dir`;
+    /// `None` starts it with `pg_ctl` again.
+    pub fn set_trace(&mut self, dir: Option<PathBuf>) {
+        self.trace_dir = dir;
+    }
+
+    /// The strace files of the starts under strace so far.
+    pub fn traces(&self) -> &[PathBuf] {
+        &self.traces
     }
 
     /// The data directory.
@@ -93,16 +135,137 @@ impl Server {
 
     /// Starts the server and waits until it accepts connections.
     pub fn start(&mut self) -> Result<(), String> {
-        run(self.pg_ctl("start").arg("-l").arg(&self.log))?;
+        match self.trace_dir.clone() {
+            None => {
+                run(self.pg_ctl("start").arg("-l").arg(&self.log))?;
+            }
+            Some(dir) => self.start_traced(&dir)?,
+        }
         self.running = true;
         Ok(())
     }
 
+    /// Starts the postmaster as the child of strace, its output appended to
+    /// the log as `pg_ctl -l` does, and waits as `pg_ctl -w` does: until
+    /// `postmaster.pid` names a child of strace and says `ready`. (pg_ctl
+    /// itself would refuse a postmaster that is not the process it started.)
+    fn start_traced(&mut self, dir: &Path) -> Result<(), String> {
+        let number = self.traces.len().saturating_add(1);
+        let file = dir.join(format!("strace-{number}.txt"));
+        let open = |path: &Path| {
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .map_err(|err| format!("{}: {err}", path.display()))
+        };
+        let out = open(&self.log)?;
+        let err = out
+            .try_clone()
+            .map_err(|err| format!("{}: {err}", self.log.display()))?;
+        let mut command = Command::new("strace");
+        command
+            .args(["-f", "-e", "trace=clone,clone3", "-o"])
+            .arg(&file)
+            .arg(self.bin.join("postgres"))
+            .arg("-D")
+            .arg(&self.data)
+            .stdin(Stdio::null())
+            .stdout(out)
+            .stderr(err);
+        let mut child = command
+            .spawn()
+            .map_err(|err| format!("{command:?}: {err}"))?;
+        self.traces.push(file);
+        let tracer = child.id();
+        let started = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().map_err(|err| format!("strace: {err}"))? {
+                return Err(format!("{command:?}: {status} before the server was ready"));
+            }
+            let ready = fs::read_to_string(self.data.join("postmaster.pid"))
+                .ok()
+                .and_then(|text| {
+                    let lines: Vec<&str> = text.lines().collect();
+                    let pid: u32 = lines.first()?.trim().parse().ok()?;
+                    let ppid = procfs::read_stat(pid).ok()?.ppid;
+                    Some(ppid == tracer && lines.get(7)?.trim() == "ready")
+                })
+                .unwrap_or(false);
+            if ready {
+                self.tracer = Some(child);
+                return Ok(());
+            }
+            if started.elapsed() > READY_BOUND {
+                // Best effort: the error returned is the start's.
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "{command:?}: not ready after {} s",
+                    READY_BOUND.as_secs()
+                ));
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     /// Stops the server with a fast shutdown and waits for it.
     pub fn stop(&mut self) -> Result<(), String> {
-        run(self.pg_ctl("stop").args(["-m", "fast"]))?;
-        self.running = false;
+        let stopped = self.stop_by(StopMode::Fast);
+        self.stopped();
+        stopped
+    }
+
+    /// Stops the server by `mode` and waits until its processes are gone,
+    /// without marking it stopped: [`Self::stopped`] does, so that a fault
+    /// can stop the server while the load runs.
+    pub fn stop_by(&self, mode: StopMode) -> Result<(), String> {
+        match mode {
+            StopMode::Fast => run(self.pg_ctl("stop").args(["-m", "fast"])).map(drop),
+            StopMode::Immediate => run(self.pg_ctl("stop").args(["-m", "immediate"])).map(drop),
+            StopMode::Kill => self.kill_all(),
+        }
+    }
+
+    /// SIGKILL of the postmaster and of every child it has, then waits until
+    /// all are gone.
+    fn kill_all(&self) -> Result<(), String> {
+        let pm = self.pid()?;
+        let children = fs::read_to_string(format!("/proc/{pm}/task/{pm}/children"))
+            .ok()
+            .and_then(|text| procfs::parse_children(&text))
+            .unwrap_or_default();
+        let all: Vec<u32> = std::iter::once(pm).chain(children).collect();
+        for pid in &all {
+            if let Some(pid) = i32::try_from(*pid).ok().and_then(Pid::from_raw) {
+                // A child that has exited meanwhile is no error.
+                let _ = kill_process(pid, Signal::KILL);
+            }
+        }
+        let started = Instant::now();
+        while all.iter().any(|pid| {
+            i32::try_from(*pid)
+                .ok()
+                .and_then(Pid::from_raw)
+                .is_some_and(|pid| test_kill_process(pid).is_ok())
+                && procfs::read_stat(*pid).is_ok()
+        }) {
+            if started.elapsed() > READY_BOUND {
+                return Err(format!("SIGKILL of {all:?}: still running"));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
         Ok(())
+    }
+
+    /// The server has stopped: reaps strace, which exits with the last of
+    /// its tracees.
+    pub fn stopped(&mut self) {
+        if let Some(mut tracer) = self.tracer.take() {
+            // strace exits once every process it traces has.
+            let _ = tracer.wait();
+        }
+        self.running = false;
     }
 
     fn pg_ctl(&self, action: &str) -> Command {
@@ -144,5 +307,6 @@ impl Drop for Server {
             // returned already.
             let _ = self.stop();
         }
+        self.stopped();
     }
 }

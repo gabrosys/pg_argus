@@ -9,9 +9,10 @@ use crate::report::Arm;
 use crate::tier::{Limits, Share, Tier};
 
 /// Sessions of the harness itself, besides the application load: the setup
-/// and check sessions, the `pg_stat_activity` sampler, the transaction ID
-/// snapshots and a session of a fault.
-const HARNESS_SESSIONS: u32 = 5;
+/// and check sessions, the `pg_stat_activity` samplers, the transaction ID
+/// snapshots and the sessions of a fault (the holders of the worker slots,
+/// of a lock, the DDL of the churn).
+const HARNESS_SESSIONS: u32 = 12;
 
 /// `max_connections` for `tier`: its clients, plus once more each client that
 /// reconnects for every transaction (its old backend can still hold its slot
@@ -251,10 +252,10 @@ mod tests {
     fn connections_of_tiers() {
         let root = crate::workspace_root().unwrap();
         let load = |name| tier::Tier::load(&tier::path(&root, name)).unwrap();
-        // 20 clients, 5 of them reconnecting, 5 harness sessions.
-        assert_eq!(max_connections(&load(TierName::Xs)), 30);
+        // 20 clients, 5 of them reconnecting, 12 harness sessions.
+        assert_eq!(max_connections(&load(TierName::Xs)), 37);
         // 200 clients, 50 of them reconnecting.
-        assert_eq!(max_connections(&load(TierName::S)), 255);
+        assert_eq!(max_connections(&load(TierName::S)), 262);
         let third = Share {
             numerator: 1,
             denominator: 3,

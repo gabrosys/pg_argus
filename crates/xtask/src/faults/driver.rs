@@ -1,0 +1,843 @@
+//! The run of the faults (see the documentation of [`super`]): the server
+//! under strace, the reference window, each fault and its recovery, and the
+//! checks that every fault shares.
+
+use std::fs;
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+use argus_core::clock::Mono;
+use otlp_receiver::Stats;
+
+use super::history::unix_ns;
+use super::{Condition, INJECT, Name, RECOVER, s1, s2};
+use crate::compare;
+use crate::env::server::Server;
+use crate::env::{Environment, conf};
+use crate::load::LoadResult;
+use crate::measure::memory::Peaks;
+use crate::measure::procfs::{self, Kind, Selector};
+use crate::measure::{self, MeasureError, Measured, Probes};
+use crate::report::{Arm, Fault, Outcome};
+use crate::stress::{self, StressError};
+use crate::tier::{Tier, TierName};
+
+/// S5: the launcher's private memory stays under 96 MiB.
+pub const LAUNCHER_MEMORY_BYTES: u64 = 96 << 20;
+
+/// The collector memory limit of section 13.4.
+pub const COLLECTOR_MEMORY_BYTES: u64 = 64 << 20;
+
+/// How often the S7 sampler reads `pg_stat_activity`: a collector of tier
+/// XS lives 15 to 80 ms (section 13.3).
+const ACTIVITY_PERIOD: Duration = Duration::from_millis(50);
+
+/// What the faults of a run share.
+pub struct Context<'a> {
+    /// The environment, running with pg_argus under strace.
+    pub env: &'a mut Environment,
+    /// The tier.
+    pub tier: &'a Tier,
+    /// Its name.
+    pub tier_name: TierName,
+    /// The run seed.
+    pub seed: u64,
+    /// The directory of the faults' files.
+    pub dir: PathBuf,
+    /// Transactions of the reference window.
+    pub reference: u64,
+    /// The PostgreSQL major.
+    pub major: u32,
+}
+
+fn measure_err(err: impl std::fmt::Display) -> StressError {
+    StressError::Measure(MeasureError(err.to_string()))
+}
+
+fn server_err(err: String) -> StressError {
+    StressError::Env(crate::env::EnvError::Server(err))
+}
+
+impl Context<'_> {
+    /// The query file of the faults.
+    pub fn fault_file(&self) -> Result<PathBuf, StressError> {
+        self.env
+            .settings()
+            .control_file
+            .clone()
+            .ok_or_else(|| measure_err("the query file of the faults is not listed"))
+    }
+
+    /// Replaces the query file of the faults with `text`, by a rename, and
+    /// reloads the configuration, so that the launcher reads it at once
+    /// (section 6.5).
+    pub fn write_fault_file(&self, text: &str) -> Result<(), StressError> {
+        replace(&self.fault_file()?, text)?;
+        self.psql("postgres", &["SELECT pg_catalog.pg_reload_conf()"])
+            .map(drop)
+    }
+
+    /// `psql` of the bootstrap superuser in `database`.
+    pub fn psql(&self, database: &str, statements: &[&str]) -> Result<String, StressError> {
+        self.env
+            .server()
+            .psql(database, statements)
+            .map_err(server_err)
+    }
+
+    /// The export interval.
+    pub fn interval(&self) -> Duration {
+        self.env.export_interval()
+    }
+
+    /// The files of `name` under the faults' directory.
+    pub fn fault_dir(&self, name: Name) -> PathBuf {
+        self.dir.join(name.as_str())
+    }
+}
+
+/// Writes `text` to `path` through a new file renamed over it, mode 0644,
+/// as section 6.5 asks of editors and scripts.
+pub fn replace(path: &Path, text: &str) -> Result<(), StressError> {
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".new");
+    let temporary = PathBuf::from(temporary);
+    fs::write(&temporary, text)
+        .and_then(|()| fs::set_permissions(&temporary, fs::Permissions::from_mode(0o644)))
+        .and_then(|()| fs::rename(&temporary, path))
+        .map_err(|err| measure_err(format!("{}: {err}", path.display())))
+}
+
+/// Where the logs and counts stood at a moment.
+#[derive(Clone, Debug)]
+pub struct Marks {
+    /// The size of the server log.
+    pub log: u64,
+    /// The size of each strace file.
+    pub traces: Vec<(PathBuf, u64)>,
+    /// The receiver's counts.
+    pub stats: Stats,
+    /// The gaps of each series that has one.
+    pub gapped: Vec<(otlp_receiver::Series, u64)>,
+    /// The moment.
+    pub at: Instant,
+    /// The same on `CLOCK_MONOTONIC`.
+    pub mono: Mono,
+    /// The same on the wall clock, in nanoseconds since the Unix epoch.
+    pub wall_ns: u64,
+}
+
+/// The marks of `env` now.
+pub fn mark(env: &Environment) -> Marks {
+    let size = |path: &Path| fs::metadata(path).map_or(0, |m| m.len());
+    Marks {
+        log: size(env.server().log()),
+        traces: env
+            .server()
+            .traces()
+            .iter()
+            .map(|path| (path.clone(), size(path)))
+            .collect(),
+        stats: env.receiver().stats(),
+        gapped: env.receiver().gapped(),
+        at: Instant::now(),
+        mono: Mono::now(),
+        wall_ns: unix_ns(SystemTime::now()),
+    }
+}
+
+/// The part of `path` from `offset` on, as text.
+fn tail(path: &Path, offset: u64) -> Result<String, StressError> {
+    let bytes = fs::read(path).map_err(|err| measure_err(format!("{}: {err}", path.display())))?;
+    let start = usize::try_from(offset)
+        .unwrap_or(usize::MAX)
+        .min(bytes.len());
+    Ok(String::from_utf8_lossy(bytes.get(start..).unwrap_or_default()).into_owned())
+}
+
+/// The server log since `marks`.
+pub fn log_since(env: &Environment, marks: &Marks) -> Result<String, StressError> {
+    tail(env.server().log(), marks.log)
+}
+
+/// What the S7 sampler saw.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Activity {
+    /// Samples read.
+    pub samples: u64,
+    /// Collector rows with a session role, over every sample.
+    pub collectors: u64,
+    /// Those whose role is not the configured one.
+    pub others: u64,
+    /// Their roles.
+    pub roles: Vec<String>,
+    /// Sessions of the sampler that ended, when the server stopped.
+    pub reconnects: u64,
+}
+
+/// One sample: the collector rows with a session role, those with another
+/// role than pg_argus's, and their roles.
+fn activity_sample() -> String {
+    format!(
+        "SELECT count(*), count(*) FILTER (WHERE usename <> '{role}'), \
+         coalesce(string_agg(DISTINCT usename::text, ',') FILTER (WHERE usename <> '{role}'), '') \
+         FROM pg_catalog.pg_stat_activity \
+         WHERE backend_type = 'pg_argus collector' AND usename IS NOT NULL;\n",
+        role = conf::ROLE
+    )
+}
+
+/// Adds a sample line `count|others|roles` to `activity`; whether it was
+/// one.
+pub fn add_activity(activity: &mut Activity, line: &str) -> bool {
+    let mut fields = line.trim_end().splitn(3, '|');
+    let (Some(Ok(count)), Some(Ok(others))) = (
+        fields.next().map(str::parse::<u64>),
+        fields.next().map(str::parse::<u64>),
+    ) else {
+        return false;
+    };
+    activity.samples = activity.samples.saturating_add(1);
+    activity.collectors = activity.collectors.saturating_add(count);
+    activity.others = activity.others.saturating_add(others);
+    for role in fields.next().unwrap_or_default().split(',') {
+        if !role.is_empty() && !activity.roles.iter().any(|r| r == role) {
+            activity.roles.push(role.to_owned());
+        }
+    }
+    true
+}
+
+/// Samples `pg_stat_activity` of `server` every [`ACTIVITY_PERIOD`] in one
+/// session until `stop`; opens a new session when the server ended one.
+pub fn sample_activity(server: &Server, stop: &AtomicBool) -> Activity {
+    let mut activity = Activity::default();
+    let sample = activity_sample();
+    while !stop.load(Ordering::SeqCst) {
+        let child = server
+            .client("psql")
+            .args(["-X", "-q", "-A", "-t", "-d", "postgres"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+        let Ok(mut child) = child else {
+            thread::sleep(Duration::from_millis(500));
+            continue;
+        };
+        if let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            while !stop.load(Ordering::SeqCst) {
+                line.clear();
+                let read = stdin
+                    .write_all(sample.as_bytes())
+                    .and_then(|()| stdin.flush())
+                    .and_then(|()| reader.read_line(&mut line));
+                if !matches!(read, Ok(n) if n > 0) || !add_activity(&mut activity, &line) {
+                    break;
+                }
+                thread::sleep(ACTIVITY_PERIOD);
+            }
+        }
+        // Best effort: a session that the server ended is gone already.
+        let _ = child.kill();
+        let _ = child.wait();
+        if !stop.load(Ordering::SeqCst) {
+            activity.reconnects = activity.reconnects.saturating_add(1);
+            thread::sleep(Duration::from_millis(500));
+        }
+    }
+    activity
+}
+
+/// A session of the bootstrap superuser in `database` that runs `sql`
+/// with `application_name` `app`, until [`release`].
+pub fn hold(server: &Server, database: &str, app: &str, sql: &str) -> Result<Child, StressError> {
+    let mut command = server.client("psql");
+    command
+        .env("PGAPPNAME", app)
+        .args(["-X", "-q", "-d", database, "-c", sql])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command
+        .spawn()
+        .map_err(|err| measure_err(format!("{command:?}: {err}")))
+}
+
+/// Ends the sessions with `application_name` `app` and the `holders`.
+pub fn release(server: &Server, app: &str, holders: Vec<Child>) {
+    // Best effort: a holder that ended already has no session.
+    let _ = server.psql(
+        "postgres",
+        &[format!(
+            "SELECT count(pg_catalog.pg_terminate_backend(pid)) FROM pg_catalog.pg_stat_activity WHERE application_name = '{app}'"
+        )],
+    );
+    for mut holder in holders {
+        let _ = holder.kill();
+        let _ = holder.wait();
+    }
+}
+
+/// The pg_argus children of the postmaster `pm`, by their process title.
+pub fn argus_children(pm: u32) -> Vec<(u32, Kind)> {
+    fs::read_to_string(format!("/proc/{pm}/task/{pm}/children"))
+        .ok()
+        .and_then(|text| procfs::parse_children(&text))
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|pid| {
+            let kind = Kind::of(&procfs::read_title(pid).ok()?);
+            kind.is_argus().then_some((pid, kind))
+        })
+        .collect()
+}
+
+/// The DSM segments of PostgreSQL in `/dev/shm`: the lowest count of five
+/// reads 100 ms apart, so that the segments of a collector run in progress
+/// do not count.
+pub fn shm_segments() -> usize {
+    let count = || {
+        fs::read_dir("/dev/shm").map_or(0, |dir| {
+            dir.flatten()
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("PostgreSQL.")
+                })
+                .count()
+        })
+    };
+    let mut lowest = count();
+    for _ in 0..4 {
+        thread::sleep(Duration::from_millis(100));
+        lowest = lowest.min(count());
+    }
+    lowest
+}
+
+/// A fault window and its recovery.
+pub struct Observed<R> {
+    /// What the injector returned.
+    pub injected: R,
+    /// The load of the fault window.
+    pub window: Result<LoadResult, String>,
+    /// The load of the recovery.
+    pub recovery: Result<LoadResult, String>,
+    /// The CPU poller, memory and longest query over both.
+    pub measured: Measured,
+    /// The S7 sampler over both.
+    pub activity: Activity,
+    /// When the fault started.
+    pub start: Marks,
+    /// When the fault ended.
+    pub end: Marks,
+}
+
+/// Whether the window of `name` samples the longest pg_argus query: not
+/// when the fault restarts every backend, which ends the sampler's session
+/// and with it the measurement.
+pub fn samples_longest(name: Name) -> bool {
+    !name.stops_server()
+}
+
+/// `duration` in whole seconds, for `pgbench -T`.
+fn seconds(duration: Duration) -> u32 {
+    u32::try_from(duration.as_secs()).unwrap_or(u32::MAX)
+}
+
+/// Runs `inject` from the start of a fault window of [`INJECT`], given its
+/// end, alongside the application load, then [`RECOVER`] of recovery under
+/// the load, with the CPU poller, memory sampler, longest-query and S7
+/// samplers over both.
+pub fn observe<R: Send>(
+    ctx: &Context<'_>,
+    name: Name,
+    inject: impl FnOnce(&Environment, Instant) -> R + Send,
+) -> Result<Observed<R>, StressError> {
+    let env: &Environment = ctx.env;
+    let server = env.server();
+    let dir = ctx.fault_dir(name);
+    let probes = Probes {
+        cpu: Some(
+            measure::cpu_options(server, Selector::PgArgus, false).map_err(StressError::Measure)?,
+        ),
+        memory: Some(Selector::PgArgus),
+        longest: samples_longest(name),
+        xids: false,
+    };
+    let rate = Some(ctx.tier.rate_tps);
+    let stop = AtomicBool::new(false);
+    let ((injected, window, recovery, activity, start, end), measured) =
+        measure::during(server, &dir, &probes, || {
+            thread::scope(|scope| {
+                let stop = &stop;
+                let sampler = scope.spawn(|| sample_activity(server, stop));
+                let start = mark(env);
+                let deadline = start.at.checked_add(INJECT).unwrap_or(start.at);
+                let injector = scope.spawn(move || inject(env, deadline));
+                let window = stress::load_phase(
+                    env,
+                    ctx.tier,
+                    ctx.seed,
+                    &dir.join("window"),
+                    seconds(INJECT),
+                    rate,
+                )
+                .map_err(|err| err.to_string());
+                let injected = injector
+                    .join()
+                    .map_err(|_| MeasureError(format!("{name}: the injector panicked")))?;
+                let end = mark(env);
+                let recovery = stress::load_phase(
+                    env,
+                    ctx.tier,
+                    ctx.seed,
+                    &dir.join("recovery"),
+                    seconds(RECOVER),
+                    rate,
+                )
+                .map_err(|err| err.to_string());
+                stop.store(true, Ordering::SeqCst);
+                let activity = sampler
+                    .join()
+                    .map_err(|_| MeasureError("the S7 sampler panicked".to_owned()))?;
+                Ok((injected, window, recovery, activity, start, end))
+            })
+        })
+        .map_err(StressError::Measure)?;
+    Ok(Observed {
+        injected,
+        window,
+        recovery,
+        measured,
+        activity,
+        start,
+        end,
+    })
+}
+
+/// The recovery alone, after a fault that stopped the server: [`RECOVER`]
+/// of load with the probes of [`observe`].
+pub fn recover(
+    ctx: &Context<'_>,
+    name: Name,
+) -> Result<(Result<LoadResult, String>, Measured, Activity), StressError> {
+    let env: &Environment = ctx.env;
+    let server = env.server();
+    let dir = ctx.fault_dir(name).join("recovery");
+    let probes = Probes {
+        cpu: Some(
+            measure::cpu_options(server, Selector::PgArgus, false).map_err(StressError::Measure)?,
+        ),
+        memory: Some(Selector::PgArgus),
+        longest: true,
+        xids: false,
+    };
+    let stop = AtomicBool::new(false);
+    let ((recovery, activity), measured) = measure::during(server, &dir, &probes, || {
+        thread::scope(|scope| {
+            let stop = &stop;
+            let sampler = scope.spawn(|| sample_activity(server, stop));
+            let recovery = stress::load_phase(
+                env,
+                ctx.tier,
+                ctx.seed,
+                &dir.join("load"),
+                seconds(RECOVER),
+                Some(ctx.tier.rate_tps),
+            )
+            .map_err(|err| err.to_string());
+            stop.store(true, Ordering::SeqCst);
+            let activity = sampler
+                .join()
+                .map_err(|_| MeasureError("the S7 sampler panicked".to_owned()))?;
+            Ok((recovery, activity))
+        })
+    })
+    .map_err(StressError::Measure)?;
+    Ok((recovery, measured, activity))
+}
+
+fn mib(bytes: u64) -> String {
+    format!("{:.1} MiB", bytes as f64 / f64::from(1_u32 << 20))
+}
+
+/// The S5 condition from the memory `peaks`.
+pub fn s5(peaks: Option<&Peaks>) -> Condition {
+    let what = "S5: launcher private memory under 96 MiB";
+    match peaks.and_then(|p| p.of(Kind::Launcher)) {
+        Some(bytes) => Condition::new(
+            what,
+            format!("peak {}", mib(bytes)),
+            bytes < LAUNCHER_MEMORY_BYTES,
+        ),
+        None => Condition::new(what, "no sample of the launcher", false),
+    }
+}
+
+/// The collector memory condition from the memory `peaks`.
+pub fn collector_memory(peaks: Option<&Peaks>) -> Condition {
+    let what = "collector private memory under 64 MiB";
+    match peaks.and_then(|p| p.of(Kind::Collector)) {
+        Some(bytes) => Condition::new(
+            what,
+            format!("peak {}", mib(bytes)),
+            bytes < COLLECTOR_MEMORY_BYTES,
+        ),
+        None => Condition::new(what, "no sample of a collector", false),
+    }
+}
+
+/// The S7 condition from `activity`.
+pub fn s7(activity: &Activity) -> Condition {
+    Condition::new(
+        format!(
+            "S7: pg_argus collector sessions in pg_stat_activity run as {}, at least one seen",
+            conf::ROLE
+        ),
+        format!(
+            "{} collector rows in {} samples, {} with another role {:?}",
+            activity.collectors, activity.samples, activity.others, activity.roles
+        ),
+        activity.collectors > 0 && activity.others == 0,
+    )
+}
+
+/// The S1 condition from the server log `log`.
+pub fn s1_condition(log: &str, expected: &s1::Expected) -> Condition {
+    let found = s1::scan(log, expected);
+    let mut measured = format!("{} lines breaking S1", found.len());
+    if !expected.killed.is_empty() {
+        measured.push_str(&format!(
+            ", the harness's SIGKILL of {:?} and {} crash restart excluded",
+            expected.killed, expected.crash_restarts
+        ));
+    }
+    for line in found.iter().take(5) {
+        measured.push_str("; ");
+        measured.push_str(line);
+    }
+    Condition::new(
+        "S1: no crash restart, signal or exit code other than 0 or 1 of a pg_argus process in the postmaster log",
+        measured,
+        found.is_empty(),
+    )
+}
+
+/// The S2 condition from the traces written since `marks`.
+pub fn s2_condition(env: &Environment, marks: &Marks) -> Result<Condition, StressError> {
+    let mut trace = s2::Trace::default();
+    for path in env.server().traces() {
+        let from = marks
+            .traces
+            .iter()
+            .find(|(p, _)| p == path)
+            .map_or(0, |(_, size)| *size);
+        trace.add(&tail(path, from)?);
+    }
+    let mut measured = format!(
+        "{} clone calls, {} with CLONE_THREAD",
+        trace.clones,
+        trace.threads.len()
+    );
+    for line in trace.threads.iter().take(3) {
+        measured.push_str("; ");
+        measured.push_str(line);
+    }
+    Ok(Condition::new(
+        "S2: under strace -f -e trace=clone,clone3, no clone call with CLONE_THREAD (and at least one clone call traced)",
+        measured,
+        trace.clones > 0 && trace.threads.is_empty(),
+    ))
+}
+
+/// The delivery condition: the verdict of the comparison over the
+/// receiver's counts from `before` to `after`.
+pub fn delivery(before: &Stats, after: &Stats, gapped: &[String]) -> Condition {
+    let delta = Stats {
+        requests: after.requests.saturating_sub(before.requests),
+        points: after.points.saturating_sub(before.points),
+        exports: after.exports.saturating_sub(before.exports),
+        series: after.series,
+        gaps: after.gaps.saturating_sub(before.gaps),
+        decreases: after.decreases.saturating_sub(before.decreases),
+        vanished: after.vanished.saturating_sub(before.vanished),
+        schema_errors: after.schema_errors.saturating_sub(before.schema_errors),
+    };
+    let verdict = compare::delivery(&delta);
+    Condition::new(
+        "delivery: no gap, counter decrease, schema error or vanished series, at least one export",
+        format!(
+            "{} exports, {} gaps, {} decreases, {} schema errors, {} vanished; gapped {gapped:?}",
+            delta.exports, delta.gaps, delta.decreases, delta.schema_errors, delta.vanished
+        ),
+        verdict.result == Outcome::Pass,
+    )
+}
+
+/// The series that gained gaps since `start`, by name and point attributes,
+/// at most five.
+fn new_gaps(env: &Environment, start: &Marks) -> Vec<String> {
+    env.receiver()
+        .gapped()
+        .into_iter()
+        .filter(|(series, gaps)| {
+            start
+                .gapped
+                .iter()
+                .find(|(s, _)| s == series)
+                .is_none_or(|(_, before)| gaps > before)
+        })
+        .take(5)
+        .map(|(series, gaps)| format!("{gaps} in {} {:?}", series.name, series.attributes))
+        .collect()
+}
+
+/// A load's result, or why it did not run.
+pub type LoadOutcome = Result<LoadResult, String>;
+
+/// The checks that every fault shares (see [`super`]), over the time from
+/// `start` to now.
+pub fn common(
+    ctx: &Context<'_>,
+    name: Name,
+    start: &Marks,
+    memory: Option<&Peaks>,
+    activity: &Activity,
+    loads: Option<(&LoadOutcome, &LoadOutcome)>,
+    expected: &s1::Expected,
+) -> Result<Vec<Condition>, StressError> {
+    let env: &Environment = ctx.env;
+    let log = log_since(env, start)?;
+    let mut conditions = vec![
+        s1_condition(&log, expected),
+        s2_condition(env, start)?,
+        s5(memory),
+        s7(activity),
+        delivery(&start.stats, &env.receiver().stats(), &new_gaps(env, start)),
+    ];
+    match loads {
+        Some((window, recovery)) => {
+            conditions.push(super::tps_rule(ctx.reference, window, recovery));
+        }
+        None => conditions.push(Condition::new(
+            "TPS rule",
+            format!(
+                "not applied: {name} stops the server or restarts every backend (section 13.5)"
+            ),
+            true,
+        )),
+    }
+    Ok(conditions)
+}
+
+/// The conditions of the observed fault `observed` that every fault
+/// shares.
+pub fn common_of<R>(
+    ctx: &Context<'_>,
+    name: Name,
+    observed: &Observed<R>,
+    expected: &s1::Expected,
+) -> Result<Vec<Condition>, StressError> {
+    let loads = (!name.stops_server()).then_some((&observed.window, &observed.recovery));
+    common(
+        ctx,
+        name,
+        &observed.start,
+        observed.measured.memory.as_ref(),
+        &observed.activity,
+        loads,
+        expected,
+    )
+}
+
+/// The report's entry for `name` with `conditions`.
+pub fn fault(name: Name, conditions: &[Condition]) -> Fault {
+    let pass = !conditions.is_empty() && conditions.iter().all(|c| c.pass);
+    Fault {
+        name: name.as_str().to_owned(),
+        pass_conditions: conditions.iter().map(ToString::to_string).collect(),
+        result: if pass { Outcome::Pass } else { Outcome::Fail },
+    }
+}
+
+/// The PostgreSQL major of the running server.
+fn major(env: &Environment) -> Result<u32, StressError> {
+    let out = env
+        .server()
+        .psql("postgres", &["SHOW server_version_num"])
+        .map_err(server_err)?;
+    out.trim()
+        .parse::<u32>()
+        .map(|number| number / 10_000)
+        .map_err(|_| measure_err(format!("server_version_num: {out:?}")))
+}
+
+/// Starts the server with pg_argus under strace and the empty query file
+/// of the faults, after a stop if it runs.
+fn start_traced(env: &mut Environment, dir: &Path) -> Result<(), StressError> {
+    if env.arm().is_some() {
+        env.stop().map_err(StressError::Env)?;
+    }
+    env.set_trace(Some(dir.to_owned()));
+    env.set_controls(Some(
+        "# The queries of the faults, written by each fault.\n",
+    ))
+    .map_err(StressError::Env)?;
+    env.start(Arm::With).map_err(StressError::Env)
+}
+
+/// Runs `faults` in `env`, which runs in any arm or none: starts it with
+/// pg_argus under strace, warms up, records the reference window, then
+/// injects each fault. Returns each fault's entry; stops nothing.
+pub fn run(
+    env: &mut Environment,
+    tier: &Tier,
+    tier_name: TierName,
+    seed: u64,
+    dir: &Path,
+    faults: &[Name],
+) -> Result<Vec<Fault>, StressError> {
+    if faults.is_empty() {
+        return Ok(Vec::new());
+    }
+    fs::create_dir_all(dir).map_err(|err| measure_err(format!("{}: {err}", dir.display())))?;
+    start_traced(env, dir)?;
+    env.enable_history();
+    let rate = Some(tier.rate_tps);
+    println!(
+        "faults: warm-up {} s with pg_argus under strace",
+        tier.warm_up_s
+    );
+    stress::load_phase(env, tier, seed, &dir.join("warm-up"), tier.warm_up_s, rate)?;
+    let reference = stress::load_phase(
+        env,
+        tier,
+        seed,
+        &dir.join("reference"),
+        seconds(INJECT),
+        rate,
+    )?;
+    println!(
+        "faults: reference window {} s, same seed: {} transactions, {} failed",
+        INJECT.as_secs(),
+        reference.transactions,
+        reference.failed
+    );
+    let major = major(env)?;
+    let mut ctx = Context {
+        env,
+        tier,
+        tier_name,
+        seed,
+        dir: dir.to_owned(),
+        reference: reference.transactions,
+        major,
+    };
+    let mut results = Vec::new();
+    for name in faults {
+        println!("== fault {name}");
+        let conditions = match one(&mut ctx, *name) {
+            Ok(conditions) => conditions,
+            Err(err) => vec![Condition::new(
+                "the fault ran",
+                format!("error: {err}"),
+                false,
+            )],
+        };
+        for condition in &conditions {
+            println!("fault {name}: {condition}");
+        }
+        results.push(fault(*name, &conditions));
+        // A fault that left the server stopped: the next one needs it.
+        if ctx.env.arm().is_none() {
+            start_traced(ctx.env, dir)?;
+        }
+    }
+    Ok(results)
+}
+
+/// Injects `name` and returns its conditions.
+fn one(ctx: &mut Context<'_>, name: Name) -> Result<Vec<Condition>, StressError> {
+    match name {
+        Name::Endpoint => super::endpoint::run(ctx),
+        Name::Delay => super::delay::run(ctx),
+        Name::Dns => super::dns::run(ctx),
+        Name::Sigterm => super::sigterm::run(ctx),
+        Name::Sigkill => super::sigkill::run(ctx),
+        Name::Stop => super::stop::run(ctx),
+        Name::NoSlots => super::no_slots::run(ctx),
+        Name::Churn => super::churn::run(ctx),
+        Name::Lock => super::lock::run(ctx),
+        Name::HostileQueries => super::hostile::run(ctx),
+        Name::QueryFileSwap => super::swap::run(ctx),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::measure::memory::Peak;
+
+    #[test]
+    fn s5_s7_from_samples() {
+        let peaks = |bytes| Peaks {
+            processes: vec![Peak {
+                pid: 1,
+                kind: Kind::Launcher,
+                bytes,
+                samples: 3,
+            }],
+        };
+        assert!(s5(Some(&peaks((96 << 20) - 1))).pass);
+        assert!(!s5(Some(&peaks(96 << 20))).pass);
+        assert!(!s5(None).pass);
+
+        let mut activity = Activity::default();
+        assert!(add_activity(&mut activity, "0|0|\n"));
+        assert!(!s7(&activity).pass, "no collector seen");
+        assert!(add_activity(&mut activity, "2|0|\n"));
+        assert!(s7(&activity).pass);
+        assert!(add_activity(&mut activity, "1|1|postgres\n"));
+        assert!(!add_activity(&mut activity, "ERROR: x\n"));
+        assert_eq!(activity.samples, 3);
+        assert_eq!(activity.roles, ["postgres"]);
+        assert!(!s7(&activity).pass);
+    }
+
+    #[test]
+    fn no_session_sampler_across_a_crash_restart() {
+        assert!(!samples_longest(Name::Sigkill));
+        assert!(!samples_longest(Name::Stop));
+        assert!(samples_longest(Name::Churn));
+        assert!(samples_longest(Name::Lock));
+    }
+
+    #[test]
+    fn delivery_over_the_fault() {
+        let before = Stats {
+            exports: 10,
+            gaps: 6,
+            ..Stats::default()
+        };
+        let clean = Stats {
+            exports: 14,
+            gaps: 6,
+            ..Stats::default()
+        };
+        assert!(delivery(&before, &clean, &[]).pass);
+        let gapped = Stats { gaps: 7, ..clean };
+        assert!(!delivery(&before, &gapped, &[]).pass);
+        // No export during the fault and its recovery.
+        assert!(!delivery(&before, &before, &[]).pass);
+    }
+}

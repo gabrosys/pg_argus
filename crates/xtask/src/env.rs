@@ -20,9 +20,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use otlp_receiver::{Receiver, Reply, Stats};
+
+use crate::faults::history::History;
 
 use crate::measure::selfmetrics::{self, SelfMetrics};
 use crate::report::Arm;
@@ -164,6 +166,7 @@ pub struct Environment {
     receiver: Receiver,
     reply: Arc<Mutex<Reply>>,
     self_metrics: Arc<Mutex<SelfMetrics>>,
+    history: Arc<Mutex<History>>,
     base_conf: String,
     settings: Settings,
     databases: Vec<String>,
@@ -220,11 +223,20 @@ impl Environment {
 
         let reply = Arc::new(Mutex::new(Reply::Status(200)));
         let answer = Arc::clone(&reply);
+        let history = Arc::new(Mutex::new(History::default()));
+        let answered = Arc::clone(&history);
         let self_metrics = Arc::new(Mutex::new(SelfMetrics::default()));
         let observed = Arc::clone(&self_metrics);
         let receiver = Receiver::start_on(
             IpAddr::V4(Ipv4Addr::LOCALHOST),
-            move |_, _| *answer.lock().unwrap_or_else(PoisonError::into_inner),
+            move |_, request| {
+                let reply = *answer.lock().unwrap_or_else(PoisonError::into_inner);
+                answered
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .record(request, reply, Instant::now(), SystemTime::now());
+                reply
+            },
             move |arrival| {
                 let arrived = Instant::now();
                 observed
@@ -257,6 +269,7 @@ impl Environment {
             receiver,
             reply,
             self_metrics,
+            history,
             base_conf,
             settings,
             databases,
@@ -318,6 +331,50 @@ impl Environment {
         self.arm = Some(arm);
         self.started = Some(Instant::now());
         Ok(())
+    }
+
+    /// Starts the history of the exports, for the faults.
+    pub fn enable_history(&self) {
+        self.history
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .enable();
+    }
+
+    /// `read` of the history of the exports so far, under its lock.
+    pub fn with_history<T>(&self, read: impl FnOnce(&History) -> T) -> T {
+        read(&self.history.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// A copy of the history of the exports so far.
+    pub fn history(&self) -> History {
+        self.history
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// From the next start, runs the server under strace with its files in
+    /// `dir` (S2); `None` starts it without.
+    pub fn set_trace(&mut self, dir: Option<PathBuf>) {
+        self.server.set_trace(dir);
+    }
+
+    /// Every backend of the server restarted, after a crash: its series and
+    /// self-metrics counters start again.
+    pub fn backends_restarted(&self) {
+        self.receiver.restart();
+        self.self_metrics
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .restart();
+    }
+
+    /// A fault stopped the server ([`server::Server::stop_by`]).
+    pub fn stopped_by_fault(&mut self) {
+        self.server.stopped();
+        self.arm = None;
+        self.started = None;
     }
 
     /// When the running arm started.

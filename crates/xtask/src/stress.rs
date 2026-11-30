@@ -3,13 +3,13 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::str::FromStr;
 use std::time::Instant;
 
 use time::OffsetDateTime;
 
 use crate::compare::{self, Step, Window};
 use crate::env::{EnvError, Environment};
+use crate::faults::{self, driver};
 use crate::load::{self, LoadError, LoadResult};
 use crate::measure::procfs;
 use crate::measure::procfs::Selector;
@@ -20,38 +20,7 @@ use crate::report::{
 use crate::tier::{self, Tier, TierError, TierName};
 
 /// The faults of section 13.5 that a run injects.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum FaultSelection {
-    /// No fault.
-    None,
-    /// The faults marked for pull requests, drawn from the seed.
-    Pr,
-    /// Every fault that the machine can inject.
-    All,
-    /// The faults named.
-    Named(Vec<String>),
-}
-
-impl FromStr for FaultSelection {
-    type Err = String;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        match text {
-            "none" => Ok(Self::None),
-            "pr" => Ok(Self::Pr),
-            "all" => Ok(Self::All),
-            _ => {
-                let names: Vec<String> = text.split(',').map(str::to_owned).collect();
-                if names.iter().any(String::is_empty) {
-                    return Err(
-                        "expected none, pr, all or NAME,...: a fault name is empty".to_owned()
-                    );
-                }
-                Ok(Self::Named(names))
-            }
-        }
-    }
-}
+pub use crate::faults::Selection as FaultSelection;
 
 /// What a run is asked to do.
 #[derive(Clone, Debug)]
@@ -74,6 +43,9 @@ pub struct Options {
     /// Run only the pairs at saturation, on a machine that cannot sustain
     /// the tier's rate (design section 13.3).
     pub saturation_only: bool,
+    /// Run the faults without the comparison, and write no report: a short
+    /// run of the faults alone.
+    pub fault_only: bool,
 }
 
 /// A run that cannot go on.
@@ -148,10 +120,15 @@ pub fn run(options: &Options) -> Result<(), StressError> {
     // Checked before the environment is built, so that a fault that cannot
     // run stops the run at once.
     let faults = if full {
-        fault_plan(&options.faults)?
+        fault_plan(&options.faults, seed)?
     } else {
         Vec::new()
     };
+    if options.fault_only && faults.is_empty() {
+        return Err(StressError::Options(
+            "--fault-only: no fault to inject".to_owned(),
+        ));
+    }
     let env = Environment::build(&root, &tier, &options.data_dir).map_err(StressError::Env)?;
     if options.setup_only {
         return setup_only(env, &tier, &options.data_dir).map_err(StressError::Env);
@@ -164,31 +141,61 @@ pub fn run(options: &Options) -> Result<(), StressError> {
         return measure::checks::run(&mut env, &tier, seed, &options.data_dir, &options.checks)
             .map_err(StressError::Measure);
     }
+    if options.fault_only {
+        return fault_only(env, &tier, options, seed, &faults);
+    }
     full_run(env, &root, &tier, options, seed, &faults)
 }
 
-/// The faults of `selection` to inject. No fault is built yet, so only
-/// `none` runs.
-fn fault_plan(selection: &FaultSelection) -> Result<Vec<String>, StressError> {
-    match selection {
-        FaultSelection::None => Ok(Vec::new()),
-        FaultSelection::Pr | FaultSelection::All | FaultSelection::Named(_) => {
-            Err(StressError::NotBuilt("fault injection"))
-        }
+/// The faults of `selection` to inject, drawn from `seed` for `pr`; prints
+/// the draw and the faults that this machine cannot inject.
+fn fault_plan(selection: &FaultSelection, seed: u64) -> Result<Vec<faults::Name>, StressError> {
+    let plan =
+        faults::plan(selection, seed, faults::in_container()).map_err(StressError::Options)?;
+    if *selection == FaultSelection::Pr {
+        println!("{}", faults::draw_line(seed, &plan.run));
     }
+    for (_, why) in &plan.skipped {
+        println!("fault {why}");
+    }
+    Ok(plan.run)
 }
 
-/// Injects each of `faults` into `env`, after the comparison, and returns
-/// their results.
+/// Injects each of `faults` into `env` and returns their results.
 fn inject(
-    _env: &mut Environment,
-    _tier: &Tier,
-    faults: &[String],
+    env: &mut Environment,
+    tier: &Tier,
+    options: &Options,
+    seed: u64,
+    faults: &[faults::Name],
 ) -> Result<Vec<Fault>, StressError> {
-    faults
-        .iter()
-        .map(|_| Err(StressError::NotBuilt("fault injection")))
-        .collect()
+    let dir = options.data_dir.join("stress").join("faults");
+    driver::run(env, tier, options.tier, seed, &dir, faults)
+}
+
+/// The faults alone, without the comparison: prints each fault's result,
+/// writes no report, stops the server.
+fn fault_only(
+    mut env: Environment,
+    tier: &Tier,
+    options: &Options,
+    seed: u64,
+    faults: &[faults::Name],
+) -> Result<(), StressError> {
+    let results = inject(&mut env, tier, options, seed, faults);
+    env.stop().map_err(StressError::Env)?;
+    let mut failed = Vec::new();
+    for fault in &results? {
+        println!("fault {}: {}", fault.name, outcome_name(fault.result));
+        if fault.result != Outcome::Pass {
+            failed.push(format!("fault {}", fault.name));
+        }
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(StressError::Failed(failed))
+    }
 }
 
 /// A comparison of `tier` in `env`, started without pg_argus as
@@ -200,7 +207,7 @@ fn full_run(
     tier: &Tier,
     options: &Options,
     seed: u64,
-    faults: &[String],
+    faults: &[faults::Name],
 ) -> Result<(), StressError> {
     let at = OffsetDateTime::now_utc();
     let runs = options.data_dir.join("stress");
@@ -229,12 +236,13 @@ fn full_run(
     println!("cpu calibration error: {cpu_error_s:.4} s");
     // Over every window with pg_argus of the run, warm-ups included.
     let delivery = env.receiver().stats();
+    let gapped = env.receiver().gapped();
     let postgresql_version = env
         .server()
         .psql("postgres", &["SHOW server_version"])
         .map(|out| out.trim().to_owned())
         .map_err(|err| StressError::Env(EnvError::Server(err)))?;
-    let fault_results = inject(&mut env, tier, faults)?;
+    let fault_results = inject(&mut env, tier, options, seed, faults)?;
     env.stop().map_err(StressError::Env)?;
 
     let mut pairs = pairs(&windows);
@@ -271,7 +279,7 @@ fn full_run(
         delivery.schema_errors,
         delivery.vanished
     );
-    for (series, gaps) in env.receiver().gapped() {
+    for (series, gaps) in gapped {
         println!(
             "gap: {gaps} in {} {:?} {:?}",
             series.name, series.resource, series.attributes

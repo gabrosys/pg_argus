@@ -55,6 +55,11 @@ enum Command {
         /// limit, on a machine that cannot sustain the tier's rate.
         #[arg(long, conflicts_with_all = ["setup_only", "load_only", "check"])]
         saturation_only: bool,
+        /// Inject the faults of --faults without the comparison: start with
+        /// pg_argus under strace, warm up, record the reference window, then
+        /// each fault and its recovery; print each result, write no report.
+        #[arg(long, conflicts_with_all = ["setup_only", "load_only", "check", "saturation_only"])]
+        fault_only: bool,
     },
 }
 
@@ -68,6 +73,7 @@ fn main() -> ExitCode {
         load_only,
         check,
         saturation_only,
+        fault_only,
     } = Cli::parse().command;
     let options = Options {
         tier,
@@ -78,6 +84,7 @@ fn main() -> ExitCode {
         load_only,
         checks: check,
         saturation_only,
+        fault_only,
     };
     match stress::run(&options) {
         Ok(()) => ExitCode::SUCCESS,

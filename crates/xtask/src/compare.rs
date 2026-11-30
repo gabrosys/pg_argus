@@ -340,7 +340,7 @@ fn verdict(target: Target, limit: f64, measured: Option<f64>) -> Verdict {
 
 /// Delivery: no gap, counter decrease, schema error or vanished series, in
 /// at least one export.
-fn delivery(stats: &Stats) -> Verdict {
+pub fn delivery(stats: &Stats) -> Verdict {
     let problems = [
         stats.gaps,
         stats.decreases,
