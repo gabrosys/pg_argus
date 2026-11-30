@@ -22,6 +22,7 @@ use argus_core::definition::Compiled;
 use argus_core::otlp::split::{Halves, halve_logs, halve_metrics};
 use argus_core::otlp::{
     Cursor, EncodedRequest, Encoder, Resource, ResourceInput, parse_resource_attributes,
+    resource_attributes_valid,
 };
 use argus_core::result::RunResult;
 use argus_core::snapshot::{Position, QueryDef, Snapshot};
@@ -1559,6 +1560,20 @@ fn parse_attributes() {
         parse_resource_attributes("a=b=c").unwrap(),
         [pair("a", "b=c")]
     );
+    // A two-byte character cut by the chunks of the check.
+    let long = format!("a=x{}", "%C3%A9".repeat(40));
+    for good in [
+        "",
+        "  ",
+        "a=1,b=two",
+        " a = 1 , b= x y ",
+        "a=%2C%3D%20%C3%A9,b=",
+        "a=b=c",
+        &long,
+    ] {
+        assert!(parse_resource_attributes(good).is_ok(), "{good:?}");
+        assert!(resource_attributes_valid(good), "{good:?}");
+    }
 }
 
 #[test]
@@ -1567,7 +1582,11 @@ fn an_invalid_element_refuses_the_list() {
         "a", "a=1,b", "=1", " =1", "a=%", "a=%4", "a=%zz", "a=%ff", "a=1,,b=2", "a=1,", ",",
     ] {
         assert!(parse_resource_attributes(bad).is_err(), "{bad:?}");
+        assert!(!resource_attributes_valid(bad), "{bad:?}");
     }
+    let cut = format!("a={}%C3", "x".repeat(70));
+    assert!(parse_resource_attributes(&cut).is_err());
+    assert!(!resource_attributes_valid(&cut));
     let e = parse_resource_attributes("a=1,b").unwrap_err();
     assert!(!e.to_string().is_empty());
 }

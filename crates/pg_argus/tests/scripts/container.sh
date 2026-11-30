@@ -12,6 +12,27 @@ step=${1:?} bin=${2:?} dir=${3:?}
 data=$dir/data
 export RES_OPTIONS="timeout:30 attempts:3"
 
+# Runs CONDITION every 10 ms until it holds, up to TRIES times: by default
+# 60000, the tests' hang guard of 600 s, which only a failure reaches.
+wait_for() {
+    i=0
+    while ! eval "$1"; do
+        i=$((i + 1))
+        [ "$i" -lt "${2:-60000}" ] || return 1
+        sleep 0.01
+    done
+}
+
+parent_of() {
+    awk '/^PPid:/ { print $2 }' "/proc/$1/status"
+}
+
+# The server that is the container's command accepts connections.
+server_ready() {
+    wait_for "'$bin/pg_isready' -q -h /tmp"
+}
+
+# The name server: bound once /proc/net/udp lists 127.0.0.1:53.
 sink() {
     /usr/bin/python3 -c '
 import socket
@@ -20,7 +41,7 @@ s.bind(("127.0.0.1", 53))
 while True:
     s.recv(512)
 ' &
-    sleep 0.3
+    wait_for "grep -q ' 0100007F:0035 ' /proc/net/udp"
 }
 
 psql() {
@@ -33,19 +54,19 @@ functions() {
           CREATE FUNCTION request(text, bigint) RETURNS bool LANGUAGE c STRICT
               AS 'pg_argus', 'pg_argus_test_handoff_request_wrapper';" >/dev/null 2>&1 || true
     psql "SELECT start_handoff('pg_argus_test_launcher_main', 'pg_argus test launcher', 0)" >/dev/null
-    sleep 0.5
+    wait_for "pgrep -f 'pg_argus test launcher' >/dev/null"
 }
 
-now() { date +%s%N; }
+# Milliseconds on CLOCK_BOOTTIME, which no clock step moves, at 10 ms
+# resolution: the wall clock of a virtual machine can step back mid-stop.
+now() {
+    read -r up _ </proc/uptime
+    echo "${up%.*}${up#*.}0"
+}
 
 # Waits up to 20 s for a process named getent.
 getent_runs() {
-    i=0
-    while ! pgrep -x getent >/dev/null; do
-        i=$((i + 1))
-        [ "$i" -lt 200 ] || return 1
-        sleep 0.1
-    done
+    wait_for "pgrep -x getent >/dev/null"
 }
 
 # The times of a stop, in ms, from the times of the log lines (%m) and the
@@ -53,10 +74,12 @@ getent_runs() {
 # LAST LAUNCHER", the exporter's receipt of SIGTERM to its exit (S3), the
 # postmaster's request to that receipt, the request to the exit of the last
 # pg_argus process, and the launcher's receipt to its exit. A field is "-"
-# when a line is missing.
+# when a line is missing. The times are of the day: a stop across midnight
+# adds a day to a span that would be negative.
 stop_times() {
     awk '
         function ms(t) { split(t, a, ":"); return ((a[1] * 60 + a[2]) * 60 + a[3]) * 1000 }
+        function span(from, to) { return sprintf("%d", to >= from ? to - from : to - from + 86400000) }
         /received (fast|smart) shutdown request/ { start = ms($2) }
         /pg_argus test: exporter SIGTERM at / { term = ms($NF) }
         /pg_argus test: launcher SIGTERM at / { lterm = ms($NF) }
@@ -64,10 +87,10 @@ stop_times() {
         /"pg_argus metrics exporter" \(PID [0-9]+\) exited with exit code 1/ { exit_ = ms($2) }
         /"pg_argus (metrics exporter|launcher)" \(PID [0-9]+\) exited/ { last = ms($2) }
         END {
-            e = (term != "" && exit_ != "") ? sprintf("%d", exit_ - term) : "-"
-            p = (start != "" && term != "") ? sprintf("%d", term - start) : "-"
-            l = (start != "" && last != "") ? sprintf("%d", last - start) : "-"
-            k = (lterm != "" && lexit != "") ? sprintf("%d", lexit - lterm) : "-"
+            e = (term != "" && exit_ != "") ? span(term, exit_) : "-"
+            p = (start != "" && term != "") ? span(start, term) : "-"
+            l = (start != "" && last != "") ? span(start, last) : "-"
+            k = (lterm != "" && lexit != "") ? span(lterm, lexit) : "-"
             printf "%s %s %s %s", e, p, l, k
         }
     ' "$1"
@@ -98,26 +121,32 @@ stops)
         for run in 1 2 3; do
             log=$dir/log.$mode.$run
             # The same stop without pg_argus, for the time of the server.
+            # Each stop follows a checkpoint, so that the shutdown checkpoints of both
+            # write about as much.
             "$bin/pg_ctl" -D "$data" -l "$log.idle" -o "-c shared_preload_libraries=" -w start >/dev/null
-            sleep 0.5
+            psql "CHECKPOINT" >/dev/null
             t0=$(now)
             "$bin/pg_ctl" -D "$data" -m "$mode" -w stop >/dev/null
-            idle=$((($(now) - t0) / 1000000))
+            idle=$(($(now) - t0))
             "$bin/pg_ctl" -D "$data" -l "$log" -w start >/dev/null
             functions
             psql "SELECT request('', 0)" >/dev/null
             if getent_runs; then running=1; else running=0; fi
             child=$(pgrep -x getent | head -n 1)
             core=$(awk '/Max core/ { print $5 }' "/proc/$child/limits")
+            psql "CHECKPOINT" >/dev/null
             t0=$(now)
             "$bin/pg_ctl" -D "$data" -m "$mode" -w stop >/dev/null
             t1=$(now)
-            sleep 0.3
+            # An immediate stop leaves the killed getent to be reaped by PID 1. A getent
+            # that is left runs for its 90 s of retries (RES_OPTIONS), past this wait
+            # of 20 s.
+            wait_for "! pgrep -x getent >/dev/null" 2000 || true
             left=$(pgrep -cx getent || true)
             exits=$(grep -c 'pg_argus metrics exporter" (PID [0-9]*) exited with exit code 1' "$log" || true)
             # shellcheck disable=SC2046 # four numbers, split on purpose
             set -- $(stop_times "$log")
-            echo "RESULT stop mode=$mode run=$run getent_ran=$running child_core=$core stop_ms=$(((t1 - t0) / 1000000)) idle_ms=$idle exporter_ms=${1:-} postmaster_ms=${2:-} last_exit_ms=${3:-} launcher_ms=${4:-} getent_left=$left exits=$exits load=$(cut -d' ' -f1 /proc/loadavg)"
+            echo "RESULT stop mode=$mode run=$run getent_ran=$running child_core=$core stop_ms=$((t1 - t0)) idle_ms=$idle exporter_ms=${1:-} postmaster_ms=${2:-} last_exit_ms=${3:-} launcher_ms=${4:-} getent_left=$left exits=$exits load=$(cut -d' ' -f1 /proc/loadavg)"
         done
     done
     ;;
@@ -126,10 +155,11 @@ pid1-lookup)
     # the official image without an init process.
     sink
     log=$dir/log.server
+    server_ready
     functions
     psql "SELECT request('', 5000)" >/dev/null
     # The request ends at its deadline, and its failure is logged then.
-    sleep 7
+    wait_for "grep -q 'the postmaster is PID 1' '$log'"
     echo "RESULT pid1 postmaster=$(head -n 1 "$data/postmaster.pid") getent_runs=$(pgrep -cx getent || true) refused=$(grep -c 'the postmaster is PID 1' "$log" || true)"
     ;;
 orphan)
@@ -137,6 +167,7 @@ orphan)
     # an orphaned getent goes to docker-init.
     sink
     log=$dir/log.server
+    server_ready
     postmaster=$(head -n 1 "$data/postmaster.pid")
     functions
     psql "SELECT request('', 0)" >/dev/null
@@ -145,8 +176,8 @@ orphan)
     exporter=$(awk '/^PPid:/ { print $2 }' "/proc/$child/status")
     before=$(grep -c 'untracked child' "$log" || true)
     kill -9 "$exporter"
-    sleep 1
-    adopted=$(awk '/^PPid:/ { print $2 }' "/proc/$child/status")
+    wait_for "[ \"\$(parent_of $child)\" != $exporter ]"
+    adopted=$(parent_of "$child")
     kill -9 "$child"
     sleep 1.5
     after=$(grep -c 'untracked child' "$log" || true)

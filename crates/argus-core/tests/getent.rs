@@ -1300,7 +1300,7 @@ fn kill_and_reap_signals_no_group_and_not_init() {
         b.slot.store(value, Ordering::SeqCst);
         let t = Instant::now();
         kill_and_reap(b.slot, limit);
-        assert!(t.elapsed() < limit / 2);
+        assert!(t.elapsed() < within(SECOND / 2));
         assert_eq!(b.slot(), 0);
         thread::sleep(Duration::from_millis(20));
         assert!(child.try_wait().unwrap().is_none(), "{value}");

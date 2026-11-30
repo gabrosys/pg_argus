@@ -29,6 +29,9 @@ struct Request {
     run_ms: u32,
     hold_ms: u32,
     txn_timeout_ms: u32,
+    /// Seconds that the collector moves the wall clock by at the start of its
+    /// hold, 0 for none.
+    hold_shift: i64,
     script_len: u32,
     script: [u8; SCRIPT_BYTES],
     connected: u64,
@@ -44,6 +47,7 @@ impl Request {
         run_ms: 0,
         hold_ms: 0,
         txn_timeout_ms: 0,
+        hold_shift: 0,
         script_len: 0,
         script: [0; SCRIPT_BYTES],
         connected: 0,
@@ -74,6 +78,8 @@ struct WireRequest {
     max_bytes: u64,
     max_label: u64,
     query_ms: u32,
+    run_budget_ms: u32,
+    application_name: [u8; NAME_BYTES],
     exit_before_attach: u32,
     yaml_len: u32,
     yaml: [u8; SCRIPT_BYTES],
@@ -88,6 +94,8 @@ impl WireRequest {
         max_bytes: 0,
         max_label: 0,
         query_ms: 0,
+        run_budget_ms: 0,
+        application_name: [0; NAME_BYTES],
         exit_before_attach: 0,
         yaml_len: 0,
         yaml: [0; SCRIPT_BYTES],
@@ -153,6 +161,12 @@ struct Times {
     rows_after_die: AtomicU64,
     /// When the real collector ended itself before attaching its queue.
     exit_at: AtomicU64,
+    /// When the test launcher saw the collector start, 0 before.
+    started_at: AtomicU64,
+    /// When the collector moved the wall clock, 0 before.
+    shifted_at: AtomicU64,
+    /// The bits of the `i64` seconds of the next request's `hold_shift`.
+    hold_shift: AtomicU64,
 }
 
 // SAFETY: atomics only, which work across processes that map the same memory.
@@ -240,9 +254,24 @@ static FAIL_AT_COMMIT: AtomicBool = AtomicBool::new(false);
 
 static SLOW_START: AtomicBool = AtomicBool::new(false);
 
+static COLLIDE: AtomicBool = AtomicBool::new(false);
+
+static BARRIER: AtomicBool = AtomicBool::new(false);
+
 /// For `slow_start`: no interrupt check until the transaction timer has fired,
 /// so that it fires before the job resets it, every time.
 pub(crate) fn after_start() {
+    if BARRIER.swap(false, Relaxed) {
+        let name = SLOW_START_JOB.with_borrow(Clone::clone);
+        log!(
+            "pg_argus test: run {} job {name}: barrier pending {}",
+            RUN.get(),
+            crate::signals::barrier_pending()
+        );
+    }
+    if COLLIDE.swap(false, Relaxed) {
+        collide();
+    }
     if !SLOW_START.swap(false, Relaxed) {
         return;
     }
@@ -251,7 +280,9 @@ pub(crate) fn after_start() {
     // a volatile read sees its last store.
     let fired = || unsafe { (&raw const pg_sys::TransactionTimeoutPending).read_volatile() != 0 };
     while !fired() {
-        if start.elapsed() > Duration::from_secs(10) {
+        // A hang guard, as long as that of the tests: a loaded machine can hold
+        // the timer's signal for seconds.
+        if start.elapsed() > Duration::from_secs(600) {
             error!("pg_argus test: the transaction timer did not fire");
         }
         std::hint::spin_loop();
@@ -261,6 +292,18 @@ pub(crate) fn after_start() {
         "pg_argus test: run {} job {name}: the transaction timer fired",
         RUN.get()
     );
+}
+
+/// For `collide`: the job's statement cancel and a barrier pending at one
+/// interrupt check (`super::meet_barrier`); the check raises the cancel.
+fn collide() {
+    let run = RUN.get();
+    let name = SLOW_START_JOB.with_borrow(Clone::clone);
+    super::meet_barrier(
+        || log!("pg_argus test: run {run} job {name}: interrupts held"),
+        |met| log!("pg_argus test: run {run} job {name}: barrier pending {met}"),
+    );
+    pgrx::check_for_interrupts();
 }
 
 thread_local! {
@@ -311,6 +354,7 @@ fn pg_argus_test_collect(
     request.run_ms = millis(run_ms);
     request.hold_ms = millis(hold_ms);
     request.txn_timeout_ms = millis(txn_timeout_ms);
+    request.hold_shift = TIMES.get().hold_shift.swap(0, Relaxed).cast_signed();
     let Some(target) = request.script.get_mut(..script.len()) else {
         error!("script longer than {SCRIPT_BYTES} bytes");
     };
@@ -323,6 +367,8 @@ fn pg_argus_test_collect(
         &times.die_seen_at,
         &times.die_seen_row,
         &times.rows_after_die,
+        &times.started_at,
+        &times.shifted_at,
     ] {
         cell.store(0, Relaxed);
     }
@@ -390,6 +436,12 @@ pub extern "C-unwind" fn pg_argus_test_collector_launcher_main(_arg: pg_sys::Dat
         let now = Mono::now();
         if status == pg_sys::BgwHandleStatus::BGWH_STARTED && started.is_none() {
             started = Some(now);
+            TIMES.get().started_at.store(now.as_nanos(), Relaxed);
+            if request.hold_shift != 0 {
+                // The start is taken: a deadline of the wall clock would move
+                // with the shift, one of `Mono` does not.
+                wait_for_times("the clock shift", |times| &times.shifted_at);
+            }
         }
         if status == pg_sys::BgwHandleStatus::BGWH_STOPPED
             || status == pg_sys::BgwHandleStatus::BGWH_POSTMASTER_DIED
@@ -551,6 +603,8 @@ impl TestSink {
         let number = |flag: &str| job.flag(flag).and_then(|value| value.parse::<u64>().ok());
         FAIL_AT_COMMIT.store(job.flag("fail6").is_some(), Relaxed);
         SLOW_START.store(job.flag("slow_start").is_some(), Relaxed);
+        COLLIDE.store(job.flag("collide").is_some(), Relaxed);
+        BARRIER.store(job.flag("barrier").is_some(), Relaxed);
         RUN.set(run);
         SINK_ROWS.store(0, Relaxed);
         SLOW_START_JOB.with_borrow_mut(|name| *name = job.name.to_string_lossy().into_owned());
@@ -696,8 +750,64 @@ unsafe extern "C-unwind" fn fail_at_commit(event: pg_sys::XactEvent::Type, _arg:
     }
 }
 
+/// Writes `seconds` to the clock file of `tests/clockshim.c`, in place: a
+/// truncated file would make the shim's mapping fault.
+fn shift_clock(seconds: i64) {
+    use std::os::unix::fs::FileExt as _;
+    let Some(path) = std::env::var_os("PG_ARGUS_TEST_CLOCK_FILE") else {
+        error!("pg_argus test: no clock file");
+    };
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .and_then(|file| file.write_all_at(&seconds.to_ne_bytes(), 0));
+    if let Err(failure) = written {
+        error!("pg_argus test: the clock file: {failure}");
+    }
+}
+
+/// Sets the wall clock of the server `seconds` away from the system's, at once:
+/// a query of a job that calls it moves the clock after the job's timers are set.
+#[pg_extern(sql = false)]
+fn pg_argus_test_shift_clock(seconds: i64) -> bool {
+    shift_clock(seconds);
+    true
+}
+
+/// Sets the wall clock `seconds` away when the collector of the next request
+/// starts its hold, after the test launcher has taken the start and before it
+/// looks at its deadlines again.
+#[pg_extern(sql = false)]
+fn pg_argus_test_shift_clock_at_hold(seconds: i64) -> bool {
+    TIMES
+        .get()
+        .hold_shift
+        .store(seconds.cast_unsigned(), Relaxed);
+    true
+}
+
+/// Waits until the time that `cell` gives is set; a hang guard as long as that
+/// of the tests ends a wait for an event that never comes.
+fn wait_for_times(what: &str, cell: impl Fn(&Times) -> &AtomicU64) {
+    let start = Instant::now();
+    while cell(TIMES.get()).load(Relaxed) == 0 {
+        if start.elapsed() > Duration::from_secs(600) {
+            error!("pg_argus test: no {what}");
+        }
+        latch_wait(Some(Duration::from_millis(10)), pg_sys::PG_WAIT_EXTENSION);
+        pgrx::check_for_interrupts();
+    }
+}
+
 /// As a collector that hangs before it is connected.
-fn hold(ms: u32) {
+fn hold(request: &Request) {
+    if request.hold_ms > 0 && request.hold_shift != 0 {
+        wait_for_times("start seen by the launcher", |times| &times.started_at);
+        shift_clock(request.hold_shift);
+        TIMES.get().shifted_at.store(monotonic_ns(), Relaxed);
+        log!("pg_argus test: run {} clock shifted", request.run);
+    }
+    let ms = request.hold_ms;
     let start = Instant::now();
     while start.elapsed() < duration_ms(ms) {
         latch_wait(Some(Duration::from_millis(100)), pg_sys::PG_WAIT_EXTENSION);
@@ -715,7 +825,7 @@ pub extern "C-unwind" fn pg_argus_test_collector_main(_arg: pg_sys::Datum) {
     log!("pg_argus test: run {run} collector pid {}", unsafe {
         pg_sys::MyProcPid
     });
-    hold(request.hold_ms);
+    hold(&request);
     collector::connect(&name(&request.database), &name(&request.role));
     locked::connected(Mono::now().as_nanos());
     // SAFETY: BackendPidGetProc returns null or the PGPROC of a live
@@ -763,6 +873,21 @@ pub(crate) fn before_attach() {
     }
 }
 
+/// Holds each end marker while `../pg_argus_test_hold_end_<database>` exists
+/// beside the data directory, and writes `../pg_argus_test_at_end_<database>`
+/// first, so that a test knows that the result is in the queue without its end.
+pub(crate) fn before_end(database: &str) {
+    let gate = format!("../pg_argus_test_hold_end_{database}");
+    if !std::path::Path::new(&gate).exists() {
+        return;
+    }
+    let _ = std::fs::write(format!("../pg_argus_test_at_end_{database}"), b"");
+    while std::path::Path::new(&gate).exists() {
+        latch_wait(Some(Duration::from_millis(10)), pg_sys::PG_WAIT_EXTENSION);
+        pgrx::check_for_interrupts();
+    }
+}
+
 pub(crate) fn label_rejected_raw() {
     log!("pg_argus test: label rejected before detoast");
 }
@@ -777,6 +902,8 @@ fn pg_argus_test_wire(
     max_bytes: i64,
     max_label: i64,
     query_ms: i32,
+    run_budget_ms: i32,
+    application_name: &str,
     exit_before_attach: bool,
 ) -> i32 {
     let mut request = WireRequest::EMPTY;
@@ -787,6 +914,8 @@ fn pg_argus_test_wire(
     request.max_bytes = count(max_bytes);
     request.max_label = count(max_label);
     request.query_ms = u32::try_from(query_ms).unwrap_or(0);
+    request.run_budget_ms = u32::try_from(run_budget_ms).unwrap_or(0);
+    request.application_name = fixed(application_name);
     request.exit_before_attach = u32::from(exit_before_attach);
     let Some(target) = request.yaml.get_mut(..yaml.len()) else {
         error!("query file longer than {SCRIPT_BYTES} bytes");
@@ -832,11 +961,13 @@ fn wire_def(request: &WireRequest) -> argus_core::wire::RunDef {
     argus_core::wire::RunDef {
         database: name(&request.database).to_string_lossy().into_owned(),
         role: name(&request.role).to_string_lossy().into_owned(),
-        application_name: "pg_argus".to_owned(),
+        application_name: name(&request.application_name)
+            .to_string_lossy()
+            .into_owned(),
         limits: argus_core::wire::RunLimits {
             query_timeout: duration_ms(request.query_ms),
             lock_timeout: Duration::from_secs(1),
-            run_budget: Duration::from_secs(60),
+            run_budget: duration_ms(request.run_budget_ms),
             max_rows: request.max_rows,
             max_bytes: request.max_bytes,
             max_series: 10_000,
@@ -893,12 +1024,21 @@ pub extern "C-unwind" fn pg_argus_test_wire_launcher_main(_arg: pg_sys::Datum) {
     let mut connected = false;
     let mut pending: u64 = 0;
     let mut longest = Duration::ZERO;
-    let results = loop {
+    let mut results = Vec::new();
+    loop {
         let before = Instant::now();
         let poll = run.poll();
         longest = longest.max(before.elapsed());
         match poll {
-            Poll::Done(results) => break results,
+            Poll::Done(missing) => {
+                results.extend(missing);
+                results.sort_by_key(|r| r.job);
+                break;
+            }
+            Poll::Result(result) => {
+                results.push(result);
+                continue;
+            }
             Poll::Pending => pending = pending.saturating_add(1),
         }
         if !connected && run.connected().is_some() {
@@ -910,11 +1050,12 @@ pub extern "C-unwind" fn pg_argus_test_wire_launcher_main(_arg: pg_sys::Datum) {
         }
         if started.elapsed() > Duration::from_secs(100) {
             log!("{prefix} gave up");
-            break Vec::new();
+            results.clear();
+            break;
         }
         latch_wait(Some(Duration::from_millis(100)), pg_sys::PG_WAIT_EXTENSION);
         pgrx::check_for_interrupts();
-    };
+    }
     let done = Mono::now();
     let exit_at = TIMES.get().exit_at.load(Relaxed);
     if exit_at != 0 {

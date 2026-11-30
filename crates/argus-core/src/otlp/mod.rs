@@ -6,4 +6,7 @@ pub mod split;
 mod winners;
 
 pub use metrics::{Cursor, EncodedRequest, Encoder};
-pub use resource::{Resource, ResourceAttributeError, ResourceInput, parse_resource_attributes};
+pub use resource::{
+    Resource, ResourceAttributeError, ResourceInput, parse_resource_attributes,
+    resource_attributes_valid,
+};

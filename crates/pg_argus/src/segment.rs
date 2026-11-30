@@ -6,11 +6,11 @@
 )]
 #![expect(unsafe_code, reason = "DSM segments and shm_mq through pg_sys")]
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use argus_core::clock::Mono;
 use argus_core::wire::VERSION;
-use pgrx::pg_sys;
+use pgrx::{PgTryBuilder, pg_sys};
 
 /// Room for the results of a run in flight (appendix B.6).
 const QUEUE_BYTES: usize = 256 * 1024;
@@ -34,6 +34,129 @@ fn queue_at(jobs_len: usize) -> usize {
     maxalign(JOBS_AT.saturating_add(jobs_len))
 }
 
+/// What a new segment is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    /// The segment of a collector run.
+    Run,
+    /// The segment of an OTLP request handed to an exporter.
+    Request,
+}
+
+/// `dsm_create`, with `None` at the limit of segments and in place of the
+/// ERROR it raises when a segment does not fit (ENOSPC, dsm_impl.c:309 and
+/// 911 on 18.7, also with `DSM_CREATE_NULL_IF_MAXSEGMENTS`): one collector
+/// start or one export fails, and the launcher goes on. The mapping has no
+/// resource owner. The failures of each purpose are logged when they start
+/// and when they clear (design section 10.2).
+pub(crate) fn create(size: usize, purpose: Purpose) -> Option<*mut pg_sys::dsm_segment> {
+    let flags = i32::try_from(pg_sys::DSM_CREATE_NULL_IF_MAXSEGMENTS).unwrap_or(0);
+    let size = crate::hooks::launcher::dsm_size(purpose, size);
+    let owner = Owner::new();
+    let created = PgTryBuilder::new(|| {
+        // SAFETY: on the process's only thread, not in the postmaster; the
+        // flag is a valid one, and the caller checks the result. pgrx puts
+        // back the current memory context before it turns an ERROR into a
+        // panic (pgrx-pg-sys 0.20.1 ffi.rs:205), and the catch flushes the
+        // error state.
+        Ok(unsafe { pg_sys::dsm_create(size, flags) })
+    })
+    // The message is copied to the Rust heap; the ERROR left no memory of
+    // PostgreSQL that the copy needs.
+    .catch_others(|caught| Err(crate::caught_report(&caught).message().to_owned()))
+    .execute();
+    let (seg, failure) = match created {
+        Ok(seg) if seg.is_null() => (seg, Some(AT_LIMIT.to_owned())),
+        Ok(seg) => (seg, None),
+        Err(message) => {
+            crate::shmem::release_after_caught_error();
+            (std::ptr::null_mut(), Some(message))
+        }
+    };
+    if !seg.is_null() {
+        // SAFETY: a mapping that `owner` holds and has not released yet.
+        unsafe { pg_sys::dsm_pin_mapping(seg) };
+    }
+    owner.release();
+    report(purpose, failure.as_deref());
+    (!seg.is_null()).then_some(seg)
+}
+
+/// The message of the ERROR that `dsm_create` raises at the limit without
+/// `DSM_CREATE_NULL_IF_MAXSEGMENTS` (dsm.c:626 on 18.7).
+const AT_LIMIT: &str = "too many dynamic shared memory segments";
+
+/// Whether the last `create` of this process for each purpose failed, by
+/// [`Purpose::Run`] and [`Purpose::Request`]: a request segment that fails at
+/// every export is one condition, which the collector segments created in
+/// between do not clear. Only the process's thread uses it.
+static FAILING: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+
+/// Logs the first failure of a run of them for `purpose`, with its message,
+/// and the first success for `purpose` after it.
+fn report(purpose: Purpose, failure: Option<&str>) {
+    let [run, request] = &FAILING;
+    let failing = match purpose {
+        Purpose::Run => run,
+        Purpose::Request => request,
+    };
+    match failure {
+        Some(message) if !failing.swap(true, Ordering::Relaxed) => {
+            crate::launcher::logged(|| {
+                pgrx::log!("pg_argus: could not create a shared memory segment: {message}");
+            });
+        }
+        None if failing.swap(false, Ordering::Relaxed) => {
+            crate::launcher::logged(|| {
+                pgrx::log!("pg_argus: shared memory segments can be created again");
+            });
+        }
+        _ => {}
+    }
+}
+
+/// The resource owner of one `dsm_create`: dsm_create allocates its descriptor
+/// in TopMemoryContext and lists it before it can raise (dsm.c:537 and 576 on
+/// 18.7), and only the release of an owner frees it then.
+struct Owner {
+    previous: pg_sys::ResourceOwner,
+    owner: pg_sys::ResourceOwner,
+}
+
+impl Owner {
+    fn new() -> Owner {
+        // SAFETY: on the process's only thread; an owner without a parent,
+        // which `release` deletes.
+        unsafe {
+            let previous = pg_sys::CurrentResourceOwner;
+            let owner =
+                pg_sys::ResourceOwnerCreate(std::ptr::null_mut(), c"pg_argus dsm_create".as_ptr());
+            pg_sys::CurrentResourceOwner = owner;
+            Owner { previous, owner }
+        }
+    }
+
+    /// Detaches and frees what the owner still holds: the descriptor of a
+    /// create that raised.
+    fn release(self) {
+        // SAFETY: the owner that `new` made, which is not current when it is
+        // deleted (resowner.c ResourceOwnerDelete on 18.7). With `isTopLevel`
+        // the lock phase does nothing for an owner without a parent, as for
+        // the owner of an auxiliary process (ReleaseAuxProcessResources).
+        unsafe {
+            pg_sys::CurrentResourceOwner = self.previous;
+            for phase in [
+                pg_sys::ResourceReleasePhase::RESOURCE_RELEASE_BEFORE_LOCKS,
+                pg_sys::ResourceReleasePhase::RESOURCE_RELEASE_LOCKS,
+                pg_sys::ResourceReleasePhase::RESOURCE_RELEASE_AFTER_LOCKS,
+            ] {
+                pg_sys::ResourceOwnerRelease(self.owner, phase, false, true);
+            }
+            pg_sys::ResourceOwnerDelete(self.owner);
+        }
+    }
+}
+
 /// Mapped without a resource owner: the mapping lasts until `detach` or the
 /// exit, not until the end of a transaction.
 pub(crate) struct Segment {
@@ -46,8 +169,8 @@ struct NoOwner(pg_sys::ResourceOwner);
 impl NoOwner {
     fn new() -> NoOwner {
         // SAFETY: a pointer of this process that only its thread writes;
-        // with it NULL, dsm_create and dsm_attach pin the mapping (dsm.c
-        // 508-513 on 18.7).
+        // with it NULL, dsm_attach makes a mapping without an owner
+        // (dsm_create_descriptor, dsm.c 1201-1219 on 18.7).
         unsafe {
             let owner = pg_sys::CurrentResourceOwner;
             pg_sys::CurrentResourceOwner = std::ptr::null_mut();
@@ -68,18 +191,7 @@ impl Segment {
     pub(crate) fn create(jobs: &[u8]) -> Option<Segment> {
         let queue = queue_at(jobs.len());
         let size = queue.saturating_add(QUEUE_BYTES);
-        let owner = NoOwner::new();
-        // SAFETY: the flag is a valid one; the result is checked.
-        let seg = unsafe {
-            pg_sys::dsm_create(
-                size,
-                i32::try_from(pg_sys::DSM_CREATE_NULL_IF_MAXSEGMENTS).unwrap_or(0),
-            )
-        };
-        drop(owner);
-        if seg.is_null() {
-            return None;
-        }
+        let seg = create(size, Purpose::Run)?;
         // SAFETY: the segment is `size` bytes, mapped at an address aligned
         // for any type; the header, the jobs and the queue fit at their
         // offsets. No other process has it yet.

@@ -1,0 +1,55 @@
+# The Cluster of design 11.2. The tests replace each @NAME@; @PARAMETERS@ is
+# extra `key: value` lines of spec.postgresql.parameters, already indented.
+# Each key of the custom-queries ConfigMap ends in .metrics.yaml.
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: @NAME@
+spec:
+  instances: @INSTANCES@
+  imageName: @OPERAND_IMAGE@
+  storage:
+    size: 1Gi
+  bootstrap:
+    initdb:
+      database: app
+  env:
+    - name: POD_UID
+      valueFrom:
+        fieldRef:
+          fieldPath: metadata.uid
+    - name: NODE_NAME
+      valueFrom:
+        fieldRef:
+          fieldPath: spec.nodeName
+  managed:
+    roles:
+      - name: argus_monitor
+        ensure: present
+        login: false
+        inRoles: [pg_monitor]
+  postgresql:
+    shared_preload_libraries: [pg_argus]
+    extensions:
+      - name: pg-argus
+        image:
+          reference: @EXTENSION_IMAGE@
+          pullPolicy: Never
+    parameters:
+      pg_argus.default_database: app
+      pg_argus.metric_prefix: cnpg
+      pg_argus.role: argus_monitor
+      pg_argus.metrics_files: /projected/argus/default.yaml,/projected/*.metrics.yaml
+      pg_argus.otlp_endpoint: @OTLP_ENDPOINT@
+      pg_argus.otlp_headers_file: /projected/argus/headers
+@PARAMETERS@
+  projectedVolumeTemplate:
+    sources:
+      - configMap:
+          name: cnpg-default-monitoring
+          items: [{key: queries, path: argus/default.yaml}]
+      - configMap:
+          name: custom-queries
+      - secret:
+          name: otlp-auth
+          items: [{key: headers, path: argus/headers}]

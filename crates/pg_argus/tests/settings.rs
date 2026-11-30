@@ -166,3 +166,55 @@ fn a_malformed_list_is_refused_and_the_server_lives() {
     assert!(server.postmaster_alive());
     server.assert_no_crash_restart();
 }
+
+/// An invalid element refuses its whole list (design section 9.6).
+#[test]
+fn an_invalid_resource_attribute_refuses_the_list() {
+    let server = Server::start(&Options::conf(&[
+        "pg_argus.resource_attributes = 'team=db'",
+    ]));
+    for value in ["a=1,b", "=1"] {
+        let refused = server
+            .psql(&format!(
+                "\\set VERBOSITY verbose\nALTER SYSTEM SET pg_argus.resource_attributes = '{value}';"
+            ))
+            .expect_err(value);
+        let want = format!(
+            "ERROR:  22023: invalid value for parameter \"pg_argus.resource_attributes\": \"{value}\""
+        );
+        assert!(
+            refused.lines().any(|line| line.ends_with(&want)),
+            "{refused}"
+        );
+    }
+    let auto = std::fs::read_to_string(server.data().join("postgresql.auto.conf")).unwrap();
+    assert!(!auto.contains("pg_argus.resource_attributes"), "{auto}");
+    assert_eq!(
+        server.psql("SHOW pg_argus.resource_attributes").as_deref(),
+        Ok("team=db")
+    );
+    assert!(server.postmaster_alive());
+    server.assert_no_crash_restart();
+}
+
+#[test]
+fn a_role_starting_with_pg_is_refused() {
+    let server = Server::start(&Options::conf(&["pg_argus.role = 'collector'"]));
+    let refused = server
+        .psql("\\set VERBOSITY verbose\nALTER SYSTEM SET pg_argus.role = 'pg_monitor';")
+        .expect_err("a reserved role name");
+    assert!(
+        refused.lines().any(|line| line.ends_with(
+            "ERROR:  22023: invalid value for parameter \"pg_argus.role\": \"pg_monitor\""
+        )),
+        "{refused}"
+    );
+    let auto = std::fs::read_to_string(server.data().join("postgresql.auto.conf")).unwrap();
+    assert!(!auto.contains("pg_argus.role"), "{auto}");
+    assert_eq!(
+        server.psql("SHOW pg_argus.role").as_deref(),
+        Ok("collector")
+    );
+    assert!(server.postmaster_alive());
+    server.assert_no_crash_restart();
+}

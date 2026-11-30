@@ -248,8 +248,8 @@ jobs:
             exit 1
           fi
 
-  # "timing" enforces the upper time limits of the tests, which bound for
-  # example a shutdown; its wide factor absorbs the noise of a hosted runner. The
+  # Shared runners check behaviour only: the upper time limits of the tests
+  # (ARGUS_TEST_TIMING=1) are enforced on the dedicated machine, not here. The
   # arm64 entry runs on a push and on a manual run only, to spare the minutes
   # of pull requests (a called workflow has the event of its caller).
   test:
@@ -263,8 +263,8 @@ jobs:
       matrix:
         include: >-
           ${{ fromJSON((github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-          && '[{"name":"amd64","os":"ubuntu-24.04","timing":"","factor":"5"},{"name":"timing","os":"ubuntu-24.04","timing":"1","factor":"10"},{"name":"arm64","os":"ubuntu-24.04-arm","timing":"","factor":"5"}]'
-          || '[{"name":"amd64","os":"ubuntu-24.04","timing":"","factor":"5"},{"name":"timing","os":"ubuntu-24.04","timing":"1","factor":"10"}]') }}
+          && '[{"name":"amd64","os":"ubuntu-24.04","factor":"5"},{"name":"arm64","os":"ubuntu-24.04-arm","factor":"5"}]'
+          || '[{"name":"amd64","os":"ubuntu-24.04","factor":"5"}]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -280,11 +280,9 @@ jobs:
           restore-keys: cargo-registry-${{ runner.os }}-${{ runner.arch }}-
       - name: Install the toolchain
         run: rustup toolchain install --profile minimal
-      # The factor multiplies the timeouts and delays that the tests use. The
-      # upper time limits are enforced only when ARGUS_TEST_TIMING is 1.
+      # The factor multiplies the timeouts and delays that the tests use.
       - name: Test
         env:
-          ARGUS_TEST_TIMING: ${{ matrix.timing }}
           ARGUS_TEST_TIME_FACTOR: ${{ matrix.factor }}
         run: cargo test --workspace --exclude pg_argus --locked --features test-support --no-fail-fast
 
@@ -545,9 +543,14 @@ jobs:
           # io_uring, so the test of the io_uring descriptors, which fails
           # without PG_ARGUS_IO_URING, is skipped for them by name.
           # The package tests need the packages of tools/package in
-          # PG_ARGUS_PACKAGES_DIR, which this job does not build.
-          skip=(--skip the_deb_installs_and_loads --skip the_rpm_installs_and_loads
-            --skip the_oci_image_has_the_layout)
+          # PG_ARGUS_PACKAGES_DIR, which this job does not build, and the
+          # CNPG tests a kind cluster as well.
+          skip=(--skip the_deb_installs_and_loads --skip the_deb_depends_on_its_libraries
+            --skip the_rpm_installs_and_loads --skip oci_keeps_the_deb
+            --skip the_oci_image_has_the_layout
+            --skip the_extension_image_loads_in_a_cnpg_cluster --skip exports_from_cnpg
+            --skip default_queries_have_the_same_series --skip the_page_examples_have_the_same_series
+            --skip primary_only_queries_follow_the_failover)
           if [[ $MAJOR == 19 && $ARCH == amd64 ]]; then
             export PG_ARGUS_IO_URING=1
           else

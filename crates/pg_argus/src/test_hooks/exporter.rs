@@ -13,6 +13,7 @@ use argus_core::handoff::Outcome;
 use argus_core::http::endpoint::Endpoint;
 use argus_core::http::retry::SendOutcome;
 use argus_core::http::tls::TlsSettings;
+use argus_core::result::SampleValue;
 use argus_core::settings::{HeaderSource, Source, Target};
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
 use opentelemetry_proto::tonic::metrics::v1::{
@@ -24,6 +25,7 @@ use pgrx::{PGRXSharedMemory, PgAtomic, pg_shmem_init};
 use prost::Message as _;
 
 use crate::exporter::{self, Settings};
+use crate::selfmetrics::{Endpoints, Inputs, self_points};
 
 static TEST_EXPORTER: GucSetting<bool> = GucSetting::<bool>::new(false);
 static URL: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
@@ -95,6 +97,10 @@ pub(crate) struct Control {
     accepted: AtomicU64,
     stray_fd: AtomicI32,
     reloads: AtomicU64,
+    /// Wakes of a wait with a reload pending: the SIGHUP has reached the exporter.
+    reload_wakes: AtomicU64,
+    /// A starting exporter waits while it is set, before it publishes itself.
+    hold_start: AtomicBool,
 }
 
 // SAFETY: atomics only, which work across processes that map the same memory.
@@ -207,8 +213,14 @@ unsafe extern "C-unwind" fn timed_shutdown_request(
 }
 
 /// Records the time first, so that a test can tell the time of the postmaster's
-/// signal from the exporter's exit.
+/// signal from the exporter's exit. Called first at the start of an exporter,
+/// before it publishes itself and fails the request that its predecessor took: a
+/// test that sets `hold_start` keeps it there until the test has read who failed
+/// that request. Signals are still blocked; the wait ends with the postmaster.
 pub(crate) fn sigterm_handler() -> pg_sys::pqsigfunc {
+    while control().hold_start.load(SeqCst) {
+        crate::wait::latch_wait(Some(Duration::from_millis(10)), pg_sys::PG_WAIT_EXTENSION);
+    }
     Some(timed_shutdown_request)
 }
 
@@ -297,6 +309,11 @@ pub(crate) fn wait_counts() -> (u64, u64) {
 
 pub(crate) fn latch_reset() {
     WAIT_RESETS.fetch_add(1, SeqCst);
+    // SAFETY: a sig_atomic_t of this process that its SIGHUP handler sets; a
+    // plain load.
+    if unsafe { (&raw const pg_sys::ConfigReloadPending).read_volatile() != 0 } {
+        control().reload_wakes.fetch_add(1, SeqCst);
+    }
 }
 
 pub(crate) fn reloaded() {
@@ -430,6 +447,7 @@ fn pg_argus_test_exporter_set(name: &str, value: i64) -> bool {
             .body_bytes
             .store(u64::try_from(value).unwrap_or(0), SeqCst),
         "points" => c.points.store(u64::try_from(value).unwrap_or(0), SeqCst),
+        "hold_start" => c.hold_start.store(value != 0, SeqCst),
         _ => return false,
     }
     crate::shmem::wake_exporter(crate::shmem::Exporter::Metrics);
@@ -439,8 +457,9 @@ fn pg_argus_test_exporter_set(name: &str, value: i64) -> bool {
 #[pg_extern(sql = false)]
 fn pg_argus_test_exporter_state() -> String {
     let c = control();
-    let values: [(&str, i64); 9] = [
+    let values: [(&str, i64); 10] = [
         ("reloads", i(c.reloads.load(SeqCst))),
+        ("reload_wakes", i(c.reload_wakes.load(SeqCst))),
         (
             "undelivered",
             i(crate::shmem::Counters::get(
@@ -465,4 +484,36 @@ fn pg_argus_test_exporter_state() -> String {
 
 fn i(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+/// Observes `pairs` failed operations of the metrics exporter, each with its
+/// own status, then `successes` successful ones, then gives its duration
+/// series, one line each: the series, its count and its attribute values.
+#[pg_extern(sql = false)]
+fn pg_argus_test_exporter_durations(pairs: i32, successes: i32) -> String {
+    let [metrics, _] = &crate::shmem::COUNTERS.get().durations;
+    for n in 0..u16::try_from(pairs).unwrap_or(0) {
+        let key = crate::shmem::DurationKey {
+            status: n.saturating_add(100),
+            error: Some(1),
+        };
+        key.observe(metrics, Duration::from_millis(1));
+    }
+    let success = crate::shmem::DurationKey {
+        status: 200,
+        error: None,
+    };
+    for _ in 0..successes {
+        success.observe(metrics, Duration::from_millis(1));
+    }
+    let endpoints = Endpoints::of(&exporter::resolve());
+    let mut text = String::new();
+    for point in self_points(&Inputs::default(), &endpoints) {
+        if let SampleValue::Histogram(h) = &point.value
+            && point.id.starts_with("otel.sdk.exporter.operation.duration")
+        {
+            let _ = writeln!(text, "{} {} {}", point.id, h.count, point.values.join(","));
+        }
+    }
+    text
 }

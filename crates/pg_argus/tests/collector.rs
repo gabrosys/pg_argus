@@ -26,7 +26,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use harness::{Options, Server, kill, runs_in, wait_log, wait_until};
+use harness::{Options, Release, Server, kill, runs_in, wait_log, wait_until};
 
 const SIGTERM: i32 = 15;
 
@@ -170,25 +170,26 @@ fn finished(server: &Server, run: u32) -> Run {
         .iter()
         .find_map(|line| line.split_once("collector pid "))
         .map(|(_, pid)| pid.trim().to_owned());
-    // The launcher learns of the exit before the postmaster logs it: read the
-    // line only once the collector is reaped.
+    // The launcher learns of the exit before the postmaster logs it. The postmaster
+    // writes the line in the same pass as the reap (`process_pm_child_exit`), and
+    // takes a SIGHUP sent after the reap in a later pass: once its reload line is
+    // there, so is the exit line, if the exit has one.
     let exit = pid.and_then(|pid| {
         let pattern = format!("background worker \"pg_argus collector\" (PID {pid}) exited");
-        harness::wait_until_within(Duration::from_secs(60), "the collector is reaped", || {
+        wait_until("the collector is reaped", || {
             !Path::new(&format!("/proc/{pid}")).exists()
         });
-        let logged = Instant::now();
-        loop {
-            let line = server
-                .log()
-                .lines()
-                .find(|line| line.contains(&pattern))
-                .map(str::to_owned);
-            if line.is_some() || logged.elapsed() > Duration::from_secs(1) {
-                break line;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        let reload = "received SIGHUP, reloading configuration files";
+        let before = server.log().matches(reload).count();
+        server.psql("SELECT pg_reload_conf()").unwrap();
+        wait_until("the postmaster's reload", || {
+            server.log().matches(reload).count() > before
+        });
+        server
+            .log()
+            .lines()
+            .find(|line| line.contains(&pattern))
+            .map(str::to_owned)
     });
     Run { lines, exit }
 }
@@ -297,7 +298,7 @@ CREATE FUNCTION public.become() RETURNS text LANGUAGE plpgsql
 CREATE DATABASE hang;
 CREATE FUNCTION collect(text, text, text, int, int, int, int) RETURNS int
     LANGUAGE c STRICT AS 'pg_argus', 'pg_argus_test_collect_wrapper';
-CREATE FUNCTION wire_run(text, text, text, bigint, bigint, bigint, int, bool) RETURNS int
+CREATE FUNCTION wire_run(text, text, text, bigint, bigint, bigint, int, int, text, bool) RETURNS int
     LANGUAGE c STRICT AS 'pg_argus', 'pg_argus_test_wire_wrapper';
 CREATE FUNCTION collector_times() RETURNS text
     LANGUAGE c STRICT AS 'pg_argus', 'pg_argus_test_collector_times_wrapper';
@@ -494,17 +495,19 @@ fn jobs_read_and_refuse_on_a_primary_and_a_standby() {
     run.assert_ran("xid", "error 25006");
 }
 
+/// The lock is held until the release is dropped.
 fn hold_table_lock<'s>(
     scope: &'s std::thread::Scope<'s, '_>,
     primary: &'s Server,
     seen_on: &Server,
-    seconds: u32,
-) {
+) -> Release {
+    let release = Release::new();
+    let wait = release.wait_sql();
     scope.spawn(move || {
         primary
             .psql(&format!(
                 "SET transaction_timeout = 0; BEGIN; LOCK TABLE public.t IN ACCESS EXCLUSIVE MODE;
-                 SELECT pg_sleep({seconds}); COMMIT;"
+                 {wait} COMMIT;"
             ))
             .unwrap();
     });
@@ -522,6 +525,7 @@ fn hold_table_lock<'s>(
     // switch does.
     primary.psql("SELECT pg_switch_wal()").unwrap();
     wait_until("the lock is seen", || held(seen_on));
+    release
 }
 
 /// Design 6.8.
@@ -530,7 +534,7 @@ fn timeouts_end_a_job_and_the_next_one_runs() {
     let (primary, standby) = servers(&options(&["transaction_timeout = '1s'"]));
     for server in [&primary, &standby] {
         let run = std::thread::scope(|scope| {
-            hold_table_lock(scope, &primary, server, 8);
+            let release = hold_table_lock(scope, &primary, server);
             let jobs = vec![
                 job("statement", "SELECT pg_sleep(30)").timeouts(500, 1_000),
                 job("after_statement", "SELECT 'next'"),
@@ -549,13 +553,19 @@ fn timeouts_end_a_job_and_the_next_one_runs() {
                 .settings(),
                 job("never", "SELECT 'never'"),
             ];
-            finished(server, collect(server, &Request::jobs(jobs)))
+            let run = finished(server, collect(server, &Request::jobs(jobs)));
+            drop(release);
+            run
         });
         let context = run.lines.join("\n");
         let statement = run.assert_ran("statement", "timeout 57014");
-        assert!((450..5_000).contains(&statement.ms), "{context}");
+        assert!(statement.ms >= 450, "{context}");
         let lock = run.assert_ran("lock", "timeout 55P03");
-        assert!((250..5_000).contains(&lock.ms), "{context}");
+        assert!(lock.ms >= 250, "{context}");
+        if harness::timing() {
+            assert!((450..5_000).contains(&statement.ms), "{context}");
+            assert!((250..5_000).contains(&lock.ms), "{context}");
+        }
         run.assert_ran("long", "ok");
         for name in ["after_statement", "after_lock", "after_long"] {
             run.assert_ran(name, "ok");
@@ -637,6 +647,38 @@ fn rows_are_converted_in_bounded_memory() {
     server.assert_no_crash_restart();
 }
 
+/// Design S3: a text value converted to UTF-8 has an interrupt check per
+/// 64 KiB piece of its conversion, on top of those of its raw size.
+#[test]
+fn conversion_checks_interrupts() {
+    let server = &primary(&options(&[]));
+    server
+        .psql("CREATE DATABASE latin ENCODING 'LATIN1' LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0;")
+        .unwrap();
+    // The same raw size: chr(233) is one byte in LATIN1, and only it converts.
+    let jobs = vec![
+        job("ascii", "SELECT repeat('x', 1048576)").flags("keep=0"),
+        job("latin", "SELECT repeat(chr(233), 1048576)").flags("keep=0"),
+    ];
+    let request = Request {
+        db: "latin",
+        ..Request::jobs(jobs)
+    };
+    let run = finished(server, collect(server, &request));
+    let context = run.lines.join("\n");
+    let ascii = run.assert_ran("ascii", "ok");
+    let latin = run.assert_ran("latin", "ok");
+    assert_eq!((ascii.rows, latin.rows), (1, 1), "{context}");
+    assert!(
+        latin.checks >= ascii.checks + 1_048_576 / 65_536,
+        "{} checks converted, {} not: {context}",
+        latin.checks,
+        ascii.checks
+    );
+    assert_eq!(run.exit_code(), 0, "{context}");
+    server.assert_no_crash_restart();
+}
+
 /// Design 3.3 and S3: the bound runs from the signal to the interrupt check that sees
 /// it; the exit writes the FATAL line, which a stalled disk holds (3.1).
 #[test]
@@ -664,7 +706,9 @@ fn sigterm_in_the_row_loop_ends_the_collector() {
     assert!(seen != 0, "no check saw the signal: {times:?}\n{context}");
     assert!(times.n("die_seen_row") >= 1, "{times:?}");
     let took = Duration::from_nanos(seen.saturating_sub(sent));
-    assert!(took < Duration::from_millis(500), "{took:?}\n{context}");
+    if harness::timing() {
+        assert!(took < Duration::from_millis(500), "{took:?}\n{context}");
+    }
     assert_eq!(times.n("rows_after_die"), 0, "{times:?}");
     assert!(!run.ran("never"), "{context}");
     assert_eq!(run.exit_code(), 1, "{context}");
@@ -687,10 +731,13 @@ fn assert_ended_at(run: &Run, phase: &str, limit_ms: u64) {
     let context = run.lines.join("\n");
     let (found, ms) = deadline(run);
     assert_eq!(found, phase, "{context}");
-    assert!(
-        (limit_ms..limit_ms + 1_000).contains(&ms),
-        "{ms} ms\n{context}"
-    );
+    assert!(ms >= limit_ms, "{ms} ms\n{context}");
+    if harness::timing() {
+        assert!(
+            (limit_ms..limit_ms + 1_000).contains(&ms),
+            "{ms} ms\n{context}"
+        );
+    }
     assert!(run.has("collector stopped"), "{context}");
     assert_eq!(run.exit_code(), 1, "{context}");
     // S3: from the collector's receipt of SIGTERM to its exit; the postmaster's share
@@ -701,7 +748,10 @@ fn assert_ended_at(run: &Run, phase: &str, limit_ms: u64) {
         .find_map(|line| line.split_once(" ms after it"))
         .and_then(|(head, _)| head.rsplit(' ').next()?.parse().ok())
         .unwrap_or_else(|| panic!("no receipt time:\n{context}"));
-    assert!((0..1_000).contains(&exit_ms), "{exit_ms} ms\n{context}");
+    assert!(exit_ms >= 0, "{exit_ms} ms\n{context}");
+    if harness::timing() {
+        assert!((0..1_000).contains(&exit_ms), "{exit_ms} ms\n{context}");
+    }
 }
 
 fn sleeping_job() -> Vec<Job> {
@@ -716,9 +766,14 @@ fn the_deadlines_end_the_collector() {
     // A standby replays no lock on a database object (lock.c logs relation locks only),
     // so it waits before the connection there.
     let run = std::thread::scope(|scope| {
-        scope.spawn(|| {
-            primary
-                .psql("BEGIN; ALTER DATABASE hang RENAME TO hang2; SELECT pg_sleep(6); ROLLBACK;")
+        let release = Release::new();
+        let wait = release.wait_sql();
+        let holder = &primary;
+        scope.spawn(move || {
+            holder
+                .psql(&format!(
+                    "BEGIN; ALTER DATABASE hang RENAME TO hang2; {wait} ROLLBACK;"
+                ))
                 .unwrap();
         });
         wait_until("the database is locked", || {
@@ -736,34 +791,20 @@ fn the_deadlines_end_the_collector() {
             connect_ms: 1_500,
             ..Request::jobs(vec![job("never", "SELECT 'never'")])
         };
-        finished(&primary, collect(&primary, &request))
+        let run = finished(&primary, collect(&primary, &request));
+        drop(release);
+        run
     });
     assert_ended_at(&run, "connect", 1_500);
     assert!(!run.ran("never"));
     // Control: without the lock the same request connects, so the end above came from
-    // the lock. A first connection on a loaded machine can pass 1.5 s: up to three tries.
+    // the lock. A deadline far away leaves room for a slow first connection.
     let request = Request {
         db: "hang",
-        connect_ms: 1_500,
+        connect_ms: 60_000,
         ..Request::jobs(vec![job("after", "SELECT current_database()")])
     };
-    let mut connected = None;
-    for attempt in 1..=3 {
-        let run = finished(&primary, collect(&primary, &request));
-        let ran = run.ran("after");
-        eprintln!(
-            "connect control, try {attempt}: ran {ran}, load {}",
-            fs::read_to_string("/proc/loadavg")
-                .unwrap_or_default()
-                .trim()
-        );
-        if ran {
-            connected = Some(run);
-            break;
-        }
-        assert_ended_at(&run, "connect", 1_500);
-    }
-    let run = connected.expect("the control connects within 1.5 s in one of three tries");
+    let run = finished(&primary, collect(&primary, &request));
     assert_eq!(run.assert_ran("after", "ok").values, "hang");
 
     for server in [&primary, &standby] {
@@ -838,6 +879,14 @@ fn a_wall_clock_set_back_moves_no_deadline() {
     };
     let primary = Server::start(&with_clock(&primary_clock));
     primary.psql(SETUP).unwrap();
+    primary
+        .psql(
+            "CREATE FUNCTION public.shift_clock(bigint) RETURNS bool LANGUAGE c STRICT
+                 AS 'pg_argus', 'pg_argus_test_shift_clock_wrapper';
+             CREATE FUNCTION shift_clock_at_hold(bigint) RETURNS bool LANGUAGE c STRICT
+                 AS 'pg_argus', 'pg_argus_test_shift_clock_at_hold_wrapper';",
+        )
+        .unwrap();
     let standby = primary.standby(&with_clock(&standby_clock));
     wait_until("the standby has the role", || {
         standby
@@ -847,50 +896,37 @@ fn a_wall_clock_set_back_moves_no_deadline() {
     });
 
     for (server, clock) in [(&primary, &primary_clock), (&standby, &standby_clock)] {
-        let timed = |run_ms| Request {
+        let timed = |run_ms, query: &str| Request {
             run_ms,
-            ..Request::jobs(vec![
-                job("sleep", "SELECT pg_sleep(60)").timeouts(5_000, 1_000),
-            ])
+            ..Request::jobs(vec![job("sleep", query).timeouts(5_000, 1_000)])
         };
         // Control: with the shim but no shift, the statement timer fires.
-        let run = finished(server, collect(server, &timed(12_000)));
+        let request = timed(12_000, "SELECT pg_sleep(60) FROM public.shift_clock(0)");
+        let run = finished(server, collect(server, &request));
         let sleep_job = run.assert_ran("sleep", "timeout 57014");
-        assert!((4_900..7_000).contains(&sleep_job.ms), "{sleep_job:?}");
+        assert!(sleep_job.ms >= 4_900, "{sleep_job:?}");
+        if harness::timing() {
+            assert!((4_900..7_000).contains(&sleep_job.ms), "{sleep_job:?}");
+        }
 
-        // The shift must come before the timer would fire, 5 s after the start of the job;
-        // the test sees the connection late on a loaded machine, so it shifts at once.
-        let run = collect(server, &timed(8_000));
-        let asked = Instant::now();
-        wait_log(server, &format!("{}connected", prefix(run)));
-        shift_clock(clock, -3_600);
-        assert!(
-            asked.elapsed() < Duration::from_secs(4),
-            "the shift came {:?} after the start of the run",
-            asked.elapsed()
-        );
-        let run = finished(server, run);
+        // The job's query sets the clock back after the statement timer is set, so
+        // that the timer, which PostgreSQL takes from the wall clock, does not fire.
+        let request = timed(8_000, "SELECT pg_sleep(60) FROM public.shift_clock(-3600)");
+        let run = finished(server, collect(server, &request));
         assert!(!run.ran("sleep"), "{}", run.lines.join("\n"));
         assert_ended_at(&run, "run", 8_000);
         shift_clock(clock, 0);
 
-        // During the held connection: a deadline taken from the wall clock would then be an
-        // hour away.
+        // During the held connection, after the launcher took the start: a deadline
+        // taken from the wall clock would then be an hour away.
         let held = Request {
             connect_ms: 3_000,
             hold_ms: 60_000,
             ..Request::jobs(vec![job("never", "SELECT 'never'")])
         };
-        let run = collect(server, &held);
-        let asked = Instant::now();
-        wait_log(server, &format!("{}collector pid", prefix(run)));
-        shift_clock(clock, -3_600);
-        assert!(
-            asked.elapsed() < Duration::from_secs(3),
-            "the shift came {:?} after the start",
-            asked.elapsed()
-        );
-        let run = finished(server, run);
+        server.psql("SELECT shift_clock_at_hold(-3600)").unwrap();
+        let run = finished(server, collect(server, &held));
+        assert!(run.has("clock shifted"), "{}", run.lines.join("\n"));
         assert_ended_at(&run, "connect", 3_000);
         shift_clock(clock, 0);
         server.assert_no_crash_restart();
@@ -999,24 +1035,13 @@ fn a_transaction_timeout_of_one_millisecond_ends_no_job() {
 #[test]
 fn a_server_transaction_timeout_ends_a_connection_waiting_for_its_database() {
     let server = &primary(&options(&["transaction_timeout = '1s'"]));
-    let release = server.data().parent().unwrap().join("release");
     let run = std::thread::scope(|scope| {
-        let holder = scope.spawn(|| {
+        let release = Release::new();
+        let wait = release.wait_sql();
+        let holder = scope.spawn(move || {
             // Bounded, so that a missing FATAL fails the test at its wait.
             server.psql(&format!(
-                "BEGIN; ALTER DATABASE hang RENAME TO hang2;
-                 DO $do$ DECLARE stop timestamptz := clock_timestamp() + interval '{} s';
-                 BEGIN
-                   WHILE pg_stat_file('{}', true) IS NULL LOOP
-                     IF clock_timestamp() > stop THEN
-                       RAISE EXCEPTION 'the release file was never written';
-                     END IF;
-                     PERFORM pg_sleep(0.01);
-                   END LOOP;
-                 END $do$;
-                 ROLLBACK;",
-                2 * harness::LIMIT.as_secs(),
-                release.display()
+                "BEGIN; ALTER DATABASE hang RENAME TO hang2; {wait} ROLLBACK;"
             ))
         });
         wait_until("the database is locked", || {
@@ -1047,7 +1072,7 @@ fn a_server_transaction_timeout_ends_a_connection_waiting_for_its_database() {
             server,
             &format!("[{pid}] FATAL:  terminating connection due to transaction timeout"),
         );
-        fs::write(&release, "").unwrap();
+        drop(release);
         holder.join().unwrap().unwrap();
         finished(server, number)
     });
@@ -1061,35 +1086,44 @@ fn a_server_transaction_timeout_ends_a_connection_waiting_for_its_database() {
 /// A run of the real collector over its segment and queue (design 3.3).
 struct Wire<'a> {
     db: &'a str,
+    role: &'a str,
     yaml: String,
     max_rows: i64,
     max_bytes: i64,
     max_label: i64,
     query_ms: i32,
+    run_budget_ms: i32,
+    application_name: &'a str,
     exit_before_attach: bool,
 }
 
 fn wire<'a>(db: &'a str, yaml: &str) -> Wire<'a> {
     Wire {
         db,
+        role: "argus",
         yaml: yaml.to_owned(),
         max_rows: 10_000,
         max_bytes: 16 << 20,
         max_label: 1024,
         query_ms: 10_000,
+        run_budget_ms: 60_000,
+        application_name: "pg_argus",
         exit_before_attach: false,
     }
 }
 
 fn wire_start(server: &Server, wire: &Wire<'_>) -> u32 {
     let run = server.psql(&format!(
-        "SELECT wire_run('{}', 'argus', $yaml${}$yaml$, {}, {}, {}, {}, {})",
+        "SELECT wire_run('{}', '{}', $yaml${}$yaml$, {}, {}, {}, {}, {}, '{}', {})",
         wire.db,
+        wire.role,
         wire.yaml,
         wire.max_rows,
         wire.max_bytes,
         wire.max_label,
         wire.query_ms,
+        wire.run_budget_ms,
+        wire.application_name,
         wire.exit_before_attach
     ));
     run.unwrap().parse().unwrap()
@@ -1202,7 +1236,9 @@ fn a_run_streams_results_over_the_queue() {
     );
     // The launcher polled while the first job slept, and no poll waited.
     assert!(run.received("pending_polls") >= 1, "{context}");
-    assert!(run.received("longest_poll_ms") < 100, "{context}");
+    if harness::timing() {
+        assert!(run.received("longest_poll_ms") < 100, "{context}");
+    }
     wait_until("the collector has exited", || {
         server
             .psql("SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'pg_argus collector'")
@@ -1238,7 +1274,9 @@ fn a_collector_that_dies_before_attaching_is_seen_at_once() {
         .unwrap()
         .parse()
         .unwrap();
-    assert!(detached < 1_000, "{context}");
+    if harness::timing() {
+        assert!(detached < 1_000, "{context}");
+    }
     assert_eq!(
         (run.received("results"), run.received("ends")),
         (0, 0),
@@ -1246,6 +1284,98 @@ fn a_collector_that_dies_before_attaching_is_seen_at_once() {
     );
     assert_eq!(run.job("a").outcome, "error", "{context}");
     assert_eq!(run.job("b").outcome, "error", "{context}");
+    server.assert_no_crash_restart();
+}
+
+/// Design 3.3 step 5: the first job outlasts the budget, so no further job starts.
+#[test]
+fn jobs_past_the_run_budget_are_skipped() {
+    let server = &primary(&options(&[]));
+    let yaml = gauges(&[
+        ("a_first", "SELECT 'x' AS l, 1 AS v FROM pg_sleep(2)"),
+        ("b_second", "SELECT 'y' AS l, 2 AS v"),
+        ("c_third", "SELECT 'z' AS l, 3 AS v"),
+    ]);
+    let request = Wire {
+        run_budget_ms: 2_000,
+        ..wire("postgres", &yaml)
+    };
+    let run = wire_finished(server, wire_start(server, &request));
+    let context = run.context();
+    assert_eq!(
+        (run.received("results"), run.received("ends")),
+        (3, 3),
+        "{context}"
+    );
+    let first = run.job("a_first");
+    assert_eq!(
+        (first.outcome.as_str(), first.series),
+        ("ok", 1),
+        "{context}"
+    );
+    for name in ["b_second", "c_third"] {
+        let job = run.job(name);
+        assert_eq!(
+            (job.outcome.as_str(), job.series),
+            ("skipped run_budget", 0),
+            "{name}: {context}"
+        );
+    }
+    server.assert_no_crash_restart();
+}
+
+/// Design 3.3 step 4 and S7: the real collector of a superuser session role runs no job.
+#[test]
+fn the_collector_of_a_superuser_role_skips_every_job() {
+    let server = &primary(&options(&[]));
+    let yaml = gauges(&[
+        ("a", "SELECT 'x' AS l, 1 AS v"),
+        ("b", "SELECT 'y' AS l, 2 AS v"),
+    ]);
+    let request = Wire {
+        role: "postgres",
+        ..wire("postgres", &yaml)
+    };
+    let run = wire_finished(server, wire_start(server, &request));
+    let context = run.context();
+    assert_eq!(
+        (run.received("results"), run.received("ends")),
+        (2, 2),
+        "{context}"
+    );
+    for name in ["a", "b"] {
+        let job = run.job(name);
+        assert_eq!(
+            (job.outcome.as_str(), job.series),
+            ("skipped superuser", 0),
+            "{name}: {context}"
+        );
+    }
+    server.assert_no_crash_restart();
+}
+
+/// Design 3.3 step 3: `pg_stat_activity` shows the collector with its name.
+#[test]
+fn the_collector_session_has_the_application_name() {
+    let server = &primary(&options(&[]));
+    let yaml = gauges(&[(
+        "a",
+        "SELECT application_name AS l, 1 AS v FROM pg_stat_activity \
+         WHERE pid = pg_backend_pid() AND backend_type = 'pg_argus collector'",
+    )]);
+    let request = Wire {
+        application_name: "argus test name",
+        ..wire("postgres", &yaml)
+    };
+    let run = wire_finished(server, wire_start(server, &request));
+    let context = run.context();
+    let job = run.job("a");
+    assert_eq!((job.outcome.as_str(), job.series), ("ok", 1), "{context}");
+    let hex: String = "argus test name"
+        .bytes()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(job.labels, hex, "{context}");
     server.assert_no_crash_restart();
 }
 
@@ -1372,6 +1502,44 @@ fn text_is_converted_to_utf8() {
     server.assert_no_crash_restart();
 }
 
+/// Design 6.3: `MULE_INTERNAL` has no conversion to UTF-8, and the EUC_JP
+/// user-defined area no mapping to Unicode. 19 has no `MULE_INTERNAL`.
+#[test]
+fn an_unconvertible_label_drops_the_row() {
+    let server = &primary(&options(&[]));
+    let version: u32 = server
+        .psql("SHOW server_version_num")
+        .unwrap()
+        .parse()
+        .unwrap();
+    // 0x81 0xe9 is the LATIN1 e acute in MULE_INTERNAL.
+    let mut cases = vec![("eucjp", "EUC_JP", "f5a1")];
+    if version < 190_000 {
+        cases.push(("mule", "MULE_INTERNAL", "81e9"));
+    }
+    for (db, encoding, hex) in cases {
+        server
+            .psql(&format!(
+                "CREATE DATABASE {db} ENCODING '{encoding}' LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0;"
+            ))
+            .unwrap();
+        let sql = format!(
+            "SELECT convert_from(decode('{hex}', 'hex'), '{encoding}') AS l, 1 AS v UNION ALL SELECT 'a', 2"
+        );
+        let yaml = gauges(&[(db, sql.as_str())]);
+        let run = wire_finished(server, wire_start(server, &wire(db, &yaml)));
+        let context = run.context();
+        let job = run.job(db);
+        assert_eq!(job.outcome, "ok", "{context}");
+        assert_eq!(
+            (job.series, job.labels.as_str(), job.dropped.as_str()),
+            (1, "61", "1,0,0,0"),
+            "{context}"
+        );
+    }
+    server.assert_no_crash_restart();
+}
+
 /// Design S4.
 #[test]
 fn drop_database_ends_a_collector_on_19() {
@@ -1389,7 +1557,9 @@ fn drop_database_ends_a_collector_on_19() {
     let took = start.elapsed();
     if cfg!(feature = "pg19") {
         assert!(dropped.is_ok(), "{dropped:?}");
-        assert!(took < Duration::from_secs(5), "{took:?}");
+        if harness::timing() {
+            assert!(took < Duration::from_secs(5), "{took:?}");
+        }
         let finished = wire_finished(server, run);
         assert_eq!(
             finished.job("sleep").outcome,
@@ -1409,5 +1579,71 @@ fn drop_database_ends_a_collector_on_19() {
         );
         server.psql("DROP DATABASE doomed").unwrap();
     }
+    server.assert_no_crash_restart();
+}
+
+/// A barrier pending when a job's cancel is checked: `ProcessInterrupts` raises the
+/// cancel first and clears `InterruptPending`, so no later check of the run sees
+/// the barrier. The collector absorbs it after the job's abort, before the next job
+/// (3.1); the hook makes the two meet at one check, and the next job's hook logs
+/// whether a barrier is still pending when it starts. That job waits for an advisory
+/// lock that the dropping session releases only after its DROP, so the DROP must end
+/// while the collector still runs.
+#[test]
+fn a_barrier_pending_at_the_cancel_of_a_job_is_absorbed() {
+    let server = &primary(&options(&[]));
+    server.psql("CREATE DATABASE victim").unwrap();
+    let go = server.data().parent().unwrap().join("go");
+    let jobs = vec![
+        job("collide", "SELECT 1").flags("collide"),
+        job("after", "SELECT pg_advisory_lock_shared(42)")
+            .timeouts(300_000, 300_000)
+            .flags("barrier"),
+    ];
+    let request = Request::jobs(jobs);
+    let dropper = std::thread::scope(|scope| {
+        let dropper = scope.spawn(|| {
+            server.psql(&format!(
+                "SELECT pg_advisory_lock(42);
+                 SELECT collect('{}', '{}', $jobs${}$jobs$, {}, {}, {}, {});
+                 DO $do$ DECLARE n int := 0; BEGIN
+                   WHILE pg_stat_file('{}', true) IS NULL LOOP
+                     PERFORM pg_sleep(0.01);
+                     n := n + 1;
+                     IF n > {} THEN RAISE EXCEPTION 'no go'; END IF;
+                   END LOOP;
+                 END $do$;
+                 SET statement_timeout = '{}s';
+                 DROP DATABASE victim;
+                 SELECT pg_advisory_unlock(42);",
+                request.db,
+                request.role,
+                script(&request.jobs),
+                request.connect_ms,
+                request.run_ms,
+                request.hold_ms,
+                request.txn_timeout_ms,
+                go.display(),
+                harness::LIMIT.as_millis() / 10,
+                harness::LIMIT.as_secs()
+            ))
+        });
+        wait_log(server, "job collide: interrupts held");
+        fs::write(&go, "").unwrap();
+        dropper.join().unwrap()
+    });
+    // Without the absorption the DROP waits for the collector, and the collector
+    // for the DROP's session, until a deadline ends one of them: the hook's lines
+    // decide, whichever ends first.
+    let log = server.log();
+    assert!(log.contains("job collide: barrier pending true"), "{log}");
+    assert!(log.contains("job after: barrier pending false"), "{log}");
+    let output = dropper.unwrap_or_else(|error| panic!("{error}"));
+    let run: u32 = output.lines().nth(1).unwrap().parse().unwrap();
+    let run = finished(server, run);
+    let context = run.lines.join("\n");
+    assert!(output.contains("DROP DATABASE"), "{output}");
+    assert!(run.job("collide").kind.ends_with("57014"), "{context}");
+    run.assert_ran("after", "ok");
     server.assert_no_crash_restart();
 }

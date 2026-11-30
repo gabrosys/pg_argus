@@ -102,7 +102,12 @@ pub(crate) fn register() {
         GucContext::Sighup,
         plain,
     );
-    define_text(c"pg_argus.role", c"Role that collectors run as.", &ROLE);
+    define_checked(
+        c"pg_argus.role",
+        c"Role that collectors run as.",
+        &ROLE,
+        Some(check_role),
+    );
     define_text(
         c"pg_argus.default_database",
         c"Database of the queries without target_databases.",
@@ -135,7 +140,7 @@ pub(crate) fn register() {
         s,
     );
 
-    define_list(
+    define_checked(
         c"pg_argus.metrics_files",
         c"Query files, comma separated.",
         &METRICS_FILES,
@@ -158,25 +163,25 @@ pub(crate) fn register() {
         SECONDS,
         s,
     );
-    define_list(
+    define_checked(
         c"pg_argus.query_intervals",
         c"pattern=interval rules, first match wins.",
         &QUERY_INTERVALS,
         Some(check_intervals),
     );
-    define_list(
+    define_checked(
         c"pg_argus.exclude_queries",
         c"Query-name patterns never run.",
         &EXCLUDE_QUERIES,
         Some(check_patterns),
     );
-    define_list(
+    define_checked(
         c"pg_argus.exclude_metrics",
         c"Metric-name patterns never exported.",
         &EXCLUDE_METRICS,
         Some(check_patterns),
     );
-    define_list(
+    define_checked(
         c"pg_argus.exclude_databases",
         c"Database-name patterns never targeted.",
         &EXCLUDE_DATABASES,
@@ -339,10 +344,11 @@ pub(crate) fn register() {
         c"service.name of the resource.",
         &SERVICE_NAME,
     );
-    define_text(
+    define_checked(
         c"pg_argus.resource_attributes",
         c"Extra resource attributes, key=value comma separated.",
         &RESOURCE_ATTRIBUTES,
+        Some(check_resource_attributes),
     );
 
     crate::hooks::register_gucs();
@@ -375,7 +381,7 @@ fn define_int(
     GucRegistry::define_int_guc(name, about, c"", setting, min, max, context, unit);
 }
 
-fn define_list(
+fn define_checked(
     name: &'static CStr,
     about: &'static CStr,
     setting: &'static Text,
@@ -415,6 +421,21 @@ unsafe fn new_value<'a>(newval: *mut *mut c_char) -> Option<&'a str> {
     }
 }
 
+/// A role name that PostgreSQL reserves (`IsReservedName`) is refused.
+unsafe extern "C-unwind" fn check_role(
+    newval: *mut *mut c_char,
+    _extra: *mut *mut c_void,
+    _source: pg_sys::GucSource::Type,
+) -> bool {
+    // SAFETY: PostgreSQL passes a pointer to the candidate value, which is
+    // NULL or a NUL-terminated string that outlives the hook.
+    unsafe {
+        newval.as_ref().is_some_and(|value| {
+            value.is_null() || !CStr::from_ptr(*value).to_bytes().starts_with(b"pg_")
+        })
+    }
+}
+
 unsafe extern "C-unwind" fn check_patterns(
     newval: *mut *mut c_char,
     _extra: *mut *mut c_void,
@@ -440,6 +461,16 @@ unsafe extern "C-unwind" fn check_intervals(
 ) -> bool {
     // SAFETY: called by PostgreSQL as a string check hook.
     unsafe { new_value(newval) }.is_some_and(check::intervals)
+}
+
+/// An invalid element refuses the whole list (design section 9.6).
+unsafe extern "C-unwind" fn check_resource_attributes(
+    newval: *mut *mut c_char,
+    _extra: *mut *mut c_void,
+    _source: pg_sys::GucSource::Type,
+) -> bool {
+    // SAFETY: called by PostgreSQL as a string check hook.
+    unsafe { new_value(newval) }.is_some_and(argus_core::otlp::resource_attributes_valid)
 }
 
 // Accessors for the workers. Reading a string allocates: no hook calls them.

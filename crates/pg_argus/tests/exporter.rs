@@ -29,7 +29,7 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
@@ -228,12 +228,6 @@ impl Bench {
         self.wait_state("the exporter reloads", |s| s.i("reloads") > reloads);
     }
 
-    fn reload_unchanged(&self) {
-        let reloads = self.state().i("reloads");
-        self.server.psql("SELECT pg_reload_conf()").unwrap();
-        self.wait_state("the exporter reloads", |s| s.i("reloads") > reloads);
-    }
-
     fn fault(&self, fault: &str, skip: i32) {
         self.sql_true(&format!("SELECT fault('{fault}', {skip})"));
     }
@@ -258,7 +252,9 @@ impl Bench {
                 && self.server.worker_pid(EXPORTER) == Some(s.pid("exporter_pid"))
         });
         let took = start.elapsed();
-        assert!(took < Duration::from_secs(30), "restart after {took:?}");
+        if harness::timing() {
+            assert!(took < Duration::from_secs(30), "restart after {took:?}");
+        }
         state.pid("exporter_pid")
     }
 
@@ -290,11 +286,13 @@ fn signal(pid: i32, signal: i32) {
     assert_eq!(unsafe { libc::kill(pid, signal) }, 0, "kill {pid}");
 }
 
+/// The time from `start` to the end of `pid`; fails once `limit` has passed.
 fn ended_within(pid: i32, start: Instant, limit: Duration) -> Duration {
     while alive(pid) {
         assert!(
-            start.elapsed() < limit.max(Duration::from_secs(30)),
-            "{pid} still runs"
+            start.elapsed() < limit,
+            "{pid} still runs {limit:?} after the start, load {}",
+            load()
         );
         sleep(Duration::from_millis(1));
     }
@@ -307,13 +305,17 @@ enum Mode {
     ReadAndHang,
     Hold,
     Garbage,
-    Delayed(u64, u16),
+    /// This status once the test opens the endpoint's gate.
+    Gated(u16),
+    /// 503 with `Retry-After` of this many seconds.
+    RetryAfter(u64),
 }
 
 struct Endpoint {
     port: u16,
     accepted: Arc<AtomicU64>,
     requests: Arc<AtomicU64>,
+    gate: Arc<AtomicBool>,
 }
 
 impl Endpoint {
@@ -322,20 +324,31 @@ impl Endpoint {
         let port = listener.local_addr().unwrap().port();
         let accepted = Arc::new(AtomicU64::new(0));
         let requests = Arc::new(AtomicU64::new(0));
-        let (a, r) = (Arc::clone(&accepted), Arc::clone(&requests));
+        let gate = Arc::new(AtomicBool::new(false));
+        let (a, r, g) = (
+            Arc::clone(&accepted),
+            Arc::clone(&requests),
+            Arc::clone(&gate),
+        );
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { continue };
                 a.fetch_add(1, Ordering::SeqCst);
-                let r = Arc::clone(&r);
-                thread::spawn(move || serve(stream, mode, &r));
+                let (r, g) = (Arc::clone(&r), Arc::clone(&g));
+                thread::spawn(move || serve(stream, mode, &r, &g));
             }
         });
         Endpoint {
             port,
             accepted,
             requests,
+            gate,
         }
+    }
+
+    /// A `Gated` endpoint answers from now on.
+    fn open(&self) {
+        self.gate.store(true, Ordering::SeqCst);
     }
 
     fn url(&self, host: &str, scheme: &str) -> String {
@@ -379,27 +392,35 @@ fn hold(stream: TcpStream) {
 fn answer(
     stream: &mut TcpStream,
     requests: &AtomicU64,
-    delay: Duration,
+    before: impl Fn(),
     status: impl Fn(usize, u64) -> u16,
+    headers: &str,
 ) {
     while let Some(length) = read_request(stream) {
         let number = requests.fetch_add(1, Ordering::SeqCst) + 1;
-        sleep(delay);
+        before();
         let code = status(length, number);
-        let reply = format!("HTTP/1.1 {code} X\r\nContent-Length: 0\r\n\r\n");
+        let reply = format!("HTTP/1.1 {code} X\r\n{headers}Content-Length: 0\r\n\r\n");
         if stream.write_all(reply.as_bytes()).is_err() {
             return;
         }
     }
 }
 
-fn serve(mut stream: TcpStream, mode: Mode, requests: &AtomicU64) {
+fn serve(mut stream: TcpStream, mode: Mode, requests: &AtomicU64, gate: &AtomicBool) {
     match mode {
-        Mode::Answer(status) => answer(&mut stream, requests, Duration::ZERO, |_, _| status),
-        Mode::Delayed(ms, status) => {
-            answer(&mut stream, requests, Duration::from_millis(ms), |_, _| {
-                status
-            });
+        Mode::Answer(status) => answer(&mut stream, requests, || (), |_, _| status, ""),
+        Mode::Gated(status) => {
+            let wait = || {
+                while !gate.load(Ordering::SeqCst) {
+                    sleep(Duration::from_millis(5));
+                }
+            };
+            answer(&mut stream, requests, wait, |_, _| status, "");
+        }
+        Mode::RetryAfter(seconds) => {
+            let header = format!("Retry-After: {seconds}\r\n");
+            answer(&mut stream, requests, || (), |_, _| 503, &header);
         }
         Mode::ReadAndHang => {
             if read_request(&mut stream).is_some() {
@@ -529,7 +550,9 @@ fn a_reload_during_a_send_moves_the_request_to_the_new_endpoint() {
     assert_eq!(after.i("last_outcome"), 1, "accepted: {after:?}");
     assert_eq!(ok.requests.load(Ordering::SeqCst), 1);
     // One attempt of 1 s and a backoff of at most 1 s, far from the 60 s deadline.
-    assert!(took < Duration::from_secs(20), "{took:?}");
+    if harness::timing() {
+        assert!(took < Duration::from_secs(20), "{took:?}");
+    }
 }
 
 /// A bug fixed in 7529be5: an outage is logged when it starts (design 10.2).
@@ -543,31 +566,60 @@ fn an_outage_is_logged_while_the_request_runs() {
     );
     let before = bench.request(0);
     let text = format!("{FAILED}request timed out");
-    harness::wait_until_within(Duration::from_secs(20), &text, || {
-        bench.server.log().contains(&text)
-    });
+    wait_until(&text, || bench.server.log().contains(&text));
     let now = bench.handoff();
     assert_eq!(now.i("last_id"), before.i("last_id") + 1, "{now:?}");
     assert_eq!(now.i("last_outcome"), 0, "the request still runs: {now:?}");
     assert_eq!(bench.server.log().matches(FAILED).count(), 1);
 }
 
+/// A deadline that only a hang reaches.
+fn far_deadline() -> u64 {
+    u64::try_from(harness::LIMIT.as_millis()).unwrap()
+}
+
+/// A reload while the exporter waits for the answer of `gated`, which has its
+/// request: `line`, if any, is written, the SIGHUP sent, and the endpoint answers
+/// only once the exporter has woken with the reload pending. Returns once the
+/// exporter has applied it.
+fn reload_during_the_post(bench: &Bench, gated: &Endpoint, line: Option<&str>) {
+    wait_until("the endpoint has the request", || {
+        gated.requests.load(Ordering::SeqCst) > 0
+    });
+    let before = bench.state();
+    if let Some(line) = line {
+        harness::append(
+            &bench.server.data().join("postgresql.conf"),
+            &format!("{line}\n"),
+        );
+    }
+    bench.server.psql("SELECT pg_reload_conf()").unwrap();
+    bench.wait_state("the reload reaches the wait of the post", |s| {
+        s.i("reload_wakes") > before.i("reload_wakes")
+    });
+    gated.open();
+    bench.wait_state("the exporter reloads", |s| {
+        s.i("reloads") > before.i("reloads")
+    });
+}
+
 /// A bug fixed in 6e40e02: a reload taken during the last post applies when that post
 /// ends the request, whatever the answer.
 fn reload_during_the_last_post(status: u16) {
-    let old = Endpoint::start(Mode::Delayed(2_000, status));
+    let old = Endpoint::start(Mode::Gated(status));
     let new = Endpoint::start(Mode::Answer(200));
     let bench = Bench::start(
         &format!("last-post-{status}"),
         &old.url("127.0.0.1", "http"),
         &[],
     );
-    let before = bench.request(30_000);
-    wait_until("the old endpoint has the request", || {
-        old.accepted.load(Ordering::SeqCst) > 0
-    });
+    let before = bench.request(far_deadline());
     let url = new.url("127.0.0.1", "http");
-    bench.reload(&format!("pg_argus.test_exporter_url = '{url}'"));
+    reload_during_the_post(
+        &bench,
+        &old,
+        Some(&format!("pg_argus.test_exporter_url = '{url}'")),
+    );
     let after = bench.outcome(&before);
     let expected = if status == 200 { 1 } else { 3 };
     assert_eq!(after.i("last_outcome"), expected, "{after:?}");
@@ -592,14 +644,11 @@ fn a_reload_during_a_last_post_that_is_dropped_is_applied() {
 /// changes no setting.
 #[test]
 fn a_point_refused_alone_is_kept_when_a_reload_is_pending() {
-    let refusing = Endpoint::start(Mode::Delayed(2_000, 413));
+    let refusing = Endpoint::start(Mode::Gated(413));
     let bench = Bench::start("kept", &refusing.url("127.0.0.1", "http"), &[]);
     bench.set("points", 1);
-    let before = bench.request(30_000);
-    wait_until("the endpoint has the request", || {
-        refusing.accepted.load(Ordering::SeqCst) > 0
-    });
-    bench.reload_unchanged();
+    let before = bench.request(far_deadline());
+    reload_during_the_post(&bench, &refusing, None);
     let after = bench.outcome(&before);
     assert_eq!(after.i("last_outcome"), 3, "{after:?}");
     assert_eq!(
@@ -634,8 +683,10 @@ fn sigterm_during(phase: &str) {
             let e = Endpoint::start(Mode::ReadAndHang);
             (e.url("127.0.0.1", "http"), Some(e))
         }
+        // The wait between two attempts, held long by `Retry-After` so that the
+        // signal lands in it whenever the test sends it.
         "backoff" => {
-            let e = Endpoint::start(Mode::Answer(503));
+            let e = Endpoint::start(Mode::RetryAfter(3_600));
             (e.url("127.0.0.1", "http"), Some(e))
         }
         _ => unreachable!(),
@@ -685,26 +736,23 @@ fn sigterm_during(phase: &str) {
         let reached = offered.elapsed();
         let posts = || endpoint.as_ref().map(|e| e.requests.load(Ordering::SeqCst));
         let at_phase = posts();
-        if phase == "backoff" {
-            // The first backoff is 0.5 s to 1 s.
-            sleep(Duration::from_millis(100));
-        } else {
-            sleep(Duration::from_millis(50));
-        }
+        sleep(Duration::from_millis(50));
         let start = Instant::now();
         let at_signal = posts();
         signal(pid, SIGTERM);
-        let took = ended_within(pid, start, Duration::from_millis(500));
+        let took = ended_within(pid, start, harness::bound(Duration::from_millis(500)));
         let load = load();
         times.push(format!(
             "{} ms, phase reached {} ms after the offer (load {load})",
             took.as_millis(),
             reached.as_millis()
         ));
-        assert!(
-            took < Duration::from_millis(500),
-            "{phase}: {took:?}, load {load}"
-        );
+        if harness::timing() {
+            assert!(
+                took < Duration::from_millis(500),
+                "{phase}: {took:?}, load {load}"
+            );
+        }
         if phase == "backoff" {
             // No attempt was made between the phase and the signal: it landed
             // in the backoff.
@@ -781,17 +829,20 @@ fn postmaster_killed(lookup: bool) {
         let child = children(&bench.dir).first().copied();
         let start = Instant::now();
         bench.server.kill_postmaster(SIGKILL);
-        let worker = ended_within(pid, start, Duration::from_secs(1));
-        let child_took = child.map(|c| ended_within(c, start, Duration::from_secs(1)));
+        let limit = harness::bound(Duration::from_secs(1));
+        let worker = ended_within(pid, start, limit);
+        let child_took = child.map(|c| ended_within(c, start, limit));
         let load = load();
         times.push(format!(
             "exporter {} ms, child {:?} (load {load})",
             worker.as_millis(),
             child_took
         ));
-        assert!(worker < Duration::from_secs(1), "{worker:?}, load {load}");
-        if let Some(took) = child_took {
-            assert!(took < Duration::from_secs(1), "child {took:?}, load {load}");
+        if harness::timing() {
+            assert!(worker < Duration::from_secs(1), "{worker:?}, load {load}");
+            if let Some(took) = child_took {
+                assert!(took < Duration::from_secs(1), "child {took:?}, load {load}");
+            }
         }
     }
     eprintln!("postmaster killed, lookup {lookup}: {}", times.join("; "));
@@ -877,7 +928,6 @@ fn an_exporter_that_dies_with_a_request_loses_that_request_only() {
         assert_eq!(after.i("last_outcome"), 1, "accepted: {after:?}");
     };
     deliver(&bench);
-    let baseline = bench.server.segments();
     let cases = [
         ("sigterm", 0, "take"),
         ("sigterm", 1, "attach"),
@@ -893,7 +943,15 @@ fn an_exporter_that_dies_with_a_request_loses_that_request_only() {
         bench.wait_state("the exporter pauses", |s| {
             s.i("paused_at") == index as i64 + 1
         });
-        assert_eq!(bench.server.segments(), baseline + 1, "{kind} at {stage}");
+        // The request's own segment: another can come and stay, for the statistics.
+        let segment = PathBuf::from(format!(
+            "/dev/shm/PostgreSQL.{}",
+            bench.handoff().i("last_handle")
+        ));
+        assert!(segment.exists(), "{kind} at {stage}");
+        // The next exporter waits at its start until the outcome is read: only the
+        // launcher can fail the request then.
+        bench.set("hold_start", 1);
         if kind == "sigterm" {
             kill(pid, SIGTERM);
         } else {
@@ -902,10 +960,9 @@ fn an_exporter_that_dies_with_a_request_loses_that_request_only() {
         }
         let after = bench.outcome(&before);
         check_death(&before_handoff, &after, kind, stage);
+        bench.set("hold_start", 0);
         wait_until("the exit is logged", || bench.exits() == exits + 1);
-        wait_until("the segment is gone", || {
-            bench.server.segments() == baseline
-        });
+        wait_until("the segment is gone", || !segment.exists());
         pid = bench.restarted(pid);
         assert_eq!(
             bench.handoff().i("failed_by_new_exporter"),
@@ -947,12 +1004,18 @@ struct StrayRun {
 
 fn stray_bench(name: &str, extra: &[&str]) -> StrayRun {
     let dir = directory(name);
+    stray_bench_in(dir, extra, None)
+}
+
+/// With `gate`, the server starts only once that file exists.
+fn stray_bench_in(dir: PathBuf, extra: &[&str], gate: Option<PathBuf>) -> StrayRun {
     let file = dir.join("stray.txt");
     let mut lines = exporter_conf(&dir, "http://collector.test:4318/v1/metrics");
     lines.extend(extra.iter().map(|l| (*l).to_owned()));
     let opts = Options {
         conf: lines,
         stray: Some(file.clone()),
+        start_gate: gate,
         ..Options::default()
     };
     let bench = Bench::with(Server::start(&opts), dir);
@@ -1017,10 +1080,18 @@ fn control_without_close_on_exec_the_child_gets_the_stray_descriptor() {
 /// A server started while a stray test starts its own does not inherit its file.
 #[test]
 fn a_server_started_beside_a_stray_test_inherits_nothing() {
-    let stray = thread::spawn(|| stray_bench("beside", &[]));
-    // Its supervisor starts after its initdb, inside the start of the stray server.
+    let dir = directory("beside");
+    let (file, gate) = (dir.join("stray.txt"), dir.join("gate"));
+    let stray = {
+        let gate = gate.clone();
+        thread::spawn(move || stray_bench_in(dir, &[], Some(gate)))
+    };
+    // The file exists once the stray server's supervisor runs, and that server's start
+    // waits for the gate: the whole start of this server is inside it.
+    wait_until("the stray supervisor runs", || file.exists());
     let server = Server::start(&Options::default());
     let fds = descriptors(server.postmaster());
+    fs::write(&gate, "").unwrap();
     let run = stray.join().unwrap();
     assert!(
         run.exporter.iter().any(|(_, t)| *t == run.target),
@@ -1204,7 +1275,8 @@ fn no_process_of_the_server_starts_a_thread() {
         s.i("exporter_pid") != 0 && s.i("launcher_pid") != 0
     });
     let exporter = i32::try_from(bench.handoff().i("exporter_pid")).unwrap();
-    let before = bench.request(1_500);
+    // The first attempt logs the failure; the deadline leaves it room under strace.
+    let before = bench.request(30_000);
     let after = bench.outcome(&before);
     assert_eq!(after.i("last_outcome"), 2, "{after:?}");
     wait_log(&bench.server, "TLS failure");
@@ -1329,11 +1401,13 @@ fn an_immediate_stop_during_a_lookup_writes_no_core_file() {
     assert_eq!(soft(&child_limits), "0", "{child_limits}");
     bench.server.stop("immediate");
     let start = Instant::now();
-    let took = ended_within(child, start, Duration::from_secs(5));
-    assert!(
-        took < Duration::from_secs(5),
-        "the lookup child ended {took:?} after the stop"
-    );
+    let took = ended_within(child, start, harness::bound(Duration::from_secs(5)));
+    if harness::timing() {
+        assert!(
+            took < Duration::from_secs(5),
+            "the lookup child ended {took:?} after the stop"
+        );
+    }
     sleep(Duration::from_secs(1));
     let found: Vec<String> = core_files(&cores)
         .into_iter()
@@ -1472,8 +1546,8 @@ impl Container {
             "log_filename=log.server",
         ]);
         let args = self.args(&extra);
+        // The step waits for the server to accept connections.
         Container::docker(&args);
-        sleep(Duration::from_secs(3));
         let exec: Vec<String> = [
             "exec",
             &name,
@@ -1562,7 +1636,7 @@ fn a_stop_during_a_lookup_with_a_dead_name_server_leaves_no_getent() {
         }
         // S3: each process is timed from its own receipt of the signal to its exit line. On a
         // loaded disk the stop of the server itself varies by seconds, in its checkpoint.
-        if row["mode"] != "immediate" {
+        if harness::timing() && row["mode"] != "immediate" {
             let ms: u64 = row["exporter_ms"]
                 .parse()
                 .unwrap_or_else(|_| panic!("{row:?}"));
@@ -1638,4 +1712,171 @@ fn under_docker_init_an_orphaned_lookup_goes_to_init() {
     assert_eq!(row["adopted_by"], "1", "{row:?}");
     assert_eq!(row["untracked"], "0", "{row:?}");
     assert_eq!(row["child_left"], "0", "{row:?}");
+}
+
+/// A `getent` that records its environment and answers 127.0.0.1, or hangs while
+/// the file `hang` exists.
+fn answer_script(dir: &Path) -> PathBuf {
+    let path = dir.join("getent");
+    let d = dir.display();
+    fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\n/usr/bin/tr '\\0' '\\n' < /proc/$$/environ > '{d}/env'\n\
+             echo $$ >> '{d}/spawned'\n\
+             if [ -e '{d}/hang' ]; then exec /bin/sleep 60; fi\n\
+             echo '127.0.0.1 STREAM collector.test'\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+fn spawned(dir: &Path) -> Vec<i32> {
+    fs::read_to_string(dir.join("spawned"))
+        .unwrap_or_default()
+        .lines()
+        .map(|line| line.parse().unwrap())
+        .collect()
+}
+
+/// Design 9.1: the child gets `RES_OPTIONS` and `LOCALDOMAIN` and no other variable.
+/// With previous addresses a lookup that hangs ends at a quarter of the 8 s timeout,
+/// the previous addresses are used, and no lookup starts in the next 10 s.
+#[test]
+fn the_lookup_passes_res_options_and_keeps_its_cap() {
+    let endpoint = Endpoint::start(Mode::Answer(200));
+    let dir = directory("resolver");
+    let getent = answer_script(&dir);
+    let opts = Options {
+        conf: vec![
+            "pg_argus.test_exporter = on".to_owned(),
+            format!(
+                "pg_argus.test_exporter_url = '{}'",
+                endpoint.url("collector.test", "http")
+            ),
+            format!("pg_argus.test_exporter_getent = '{}'", getent.display()),
+            "pg_argus.test_exporter_timeout = 8000".to_owned(),
+        ],
+        env: vec![
+            ("RES_OPTIONS".to_owned(), "timeout:3 attempts:4".to_owned()),
+            ("LOCALDOMAIN".to_owned(), "example.test".to_owned()),
+            ("ARGUS_NOT_PASSED".to_owned(), "1".to_owned()),
+        ],
+        ..Options::default()
+    };
+    let bench = Bench::with(Server::start(&opts), dir);
+    let deliver = |bench: &Bench| {
+        let before = bench.request(30_000);
+        let after = bench.outcome(&before);
+        assert_eq!(after.i("last_outcome"), 1, "accepted: {after:?}");
+    };
+    deliver(&bench);
+    let found = Instant::now();
+    let mut env: Vec<String> = fs::read_to_string(bench.dir.join("env"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    env.sort();
+    assert_eq!(
+        env,
+        [
+            "LOCALDOMAIN=example.test",
+            "RES_OPTIONS=timeout:3 attempts:4"
+        ]
+    );
+    assert_eq!(spawned(&bench.dir).len(), 1);
+
+    // The addresses are cached for 60 s.
+    let left = Duration::from_secs(61).saturating_sub(found.elapsed());
+    sleep(left);
+    fs::write(bench.dir.join("hang"), "").unwrap();
+    let start = Instant::now();
+    deliver(&bench);
+    let took = start.elapsed();
+    let children = spawned(&bench.dir);
+    assert_eq!(children.len(), 2, "{children:?}");
+    assert!(!alive(children[1]), "the lookup child is left");
+    eprintln!("request with a hanging lookup: {took:?}, load {}", load());
+    assert!(took >= Duration::from_secs(2), "a quarter of 8 s: {took:?}");
+    if harness::timing() {
+        assert!(took < Duration::from_secs(3), "a quarter of 8 s: {took:?}");
+    }
+
+    // The failure, at 2 s or later, is remembered for 10 s: no lookup, the previous
+    // addresses, right after it and 9 s after it at most.
+    deliver(&bench);
+    sleep(Duration::from_secs(11).saturating_sub(start.elapsed()));
+    deliver(&bench);
+    // The test's own delivery must come within the 10 s.
+    if harness::timing() {
+        assert_eq!(
+            spawned(&bench.dir).len(),
+            2,
+            "a lookup within 10 s of the failure"
+        );
+    }
+    fs::remove_file(bench.dir.join("hang")).unwrap();
+    let after = took + Duration::from_millis(10_500);
+    sleep(after.saturating_sub(start.elapsed()));
+    deliver(&bench);
+    assert_eq!(spawned(&bench.dir).len(), 3, "a lookup after 10 s");
+    assert_eq!(endpoint.requests.load(Ordering::SeqCst), 5);
+    bench.server.assert_no_crash_restart();
+}
+
+const EXPORT_LAUNCHER: &str = "pg_argus test export launcher";
+
+/// Design 10.1: a request whose sender cannot be set up, here for a CA file
+/// without PEM, is dropped with its points. The test export launcher sends one
+/// request of 5 gauges per export.
+#[test]
+fn setup_failure_drops_points() {
+    let ca = harness::new_directory().join("ca.txt");
+    fs::write(&ca, "not a certificate\n").unwrap();
+    let server = Server::start(&Options {
+        conf: vec![
+            "pg_argus.test_exporter = on".to_owned(),
+            "pg_argus.otlp_metrics_endpoint = 'https://127.0.0.1:9/v1/metrics'".to_owned(),
+            format!("pg_argus.otlp_ca_file = '{}'", ca.display()),
+            "pg_argus.export_interval = '5s'".to_owned(),
+        ],
+        ..Options::default()
+    });
+    let functions = "
+CREATE FUNCTION export_series(bigint) RETURNS bool LANGUAGE c STRICT
+    AS 'pg_argus', 'pg_argus_test_export_series_wrapper';
+CREATE FUNCTION export_state() RETURNS text LANGUAGE c STRICT
+    AS 'pg_argus', 'pg_argus_test_export_state_wrapper';
+SELECT export_series(5);
+";
+    server
+        .psql(&format!("{}{functions}", harness::HANDOFF_SQL))
+        .expect("create the functions");
+    harness::start_test_launcher(
+        &server,
+        EXPORT_LAUNCHER,
+        || Ok(harness::handoff_state(&server)?.pid("launcher_pid")),
+        || {
+            let started = server.psql(&format!(
+                "SELECT start_handoff('pg_argus_test_export_launcher_main', '{EXPORT_LAUNCHER}', 0)"
+            ));
+            assert_eq!(started.as_deref(), Ok("t"));
+        },
+    );
+    let s = harness::wait_state(
+        "one export failed",
+        || Ok(State::parse(&server.psql("SELECT export_state()")?)),
+        |s: &State| s.n("error") >= 1,
+    );
+    assert_eq!(
+        (s.n("error"), s.n("undelivered"), s.n("not_exported")),
+        (1, 5, 5),
+        "{s:?}"
+    );
+    let log = server.log();
+    assert!(log.contains("could not set up the client"), "{log}");
+    server.assert_no_crash_restart();
 }

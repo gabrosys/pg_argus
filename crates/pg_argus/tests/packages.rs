@@ -11,7 +11,8 @@
     reason = "a test reports a failure by panicking"
 )]
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -136,6 +137,41 @@ run='runuser -u postgres --' bin=/usr/lib/postgresql/{major}/bin settings=''
     assert_loads(&outputs, true);
 }
 
+/// The shared libraries of `pg_argus.so` as `dpkg-shlibdeps` gives them in
+/// Debian trixie, then the server.
+#[test]
+#[ignore = "needs docker, the network and PG_ARGUS_PACKAGES_DIR"]
+fn the_deb_depends_on_its_libraries() {
+    for major in MAJORS {
+        let file = format!("pg-argus-{major}_{VERSION}_amd64.deb");
+        let script = format!(
+            r#"apt-get update -qq
+apt-get install -qq -y --no-install-recommends dpkg-dev >/dev/null
+echo "depends: $(dpkg-deb -f /pkgs/{file} Depends)"
+mkdir -p /tmp/x/debian && cd /tmp/x
+printf 'Source: pg-argus\n\nPackage: pg-argus-{major}\nArchitecture: amd64\n' >debian/control
+dpkg-deb -x /pkgs/{file} /tmp/x/root
+vars=$(dpkg-shlibdeps -O -e/tmp/x/root/usr/lib/postgresql/{major}/lib/pg_argus.so)
+echo "$vars" | sed -n 's/^shlibs:Depends=/shlibs: /p'"#
+        );
+        let out = install_and_load("debian:trixie-slim", &file, &script);
+        let line = |name: &str| {
+            out.lines()
+                .find_map(|line| line.strip_prefix(&format!("{name}: ")))
+                .unwrap_or_else(|| panic!("{file}: no {name} line in:\n{out}"))
+                .trim()
+                .to_owned()
+        };
+        let shlibs = line("shlibs");
+        assert!(shlibs.contains("libc6"), "{file}:\n{out}");
+        assert_eq!(
+            line("depends"),
+            format!("{shlibs}, postgresql-{major}"),
+            "{file}:\n{out}"
+        );
+    }
+}
+
 #[test]
 #[ignore = "needs docker, the network and PG_ARGUS_PACKAGES_DIR"]
 fn the_rpm_installs_and_loads() {
@@ -199,4 +235,62 @@ dynamic_library_path = '\\$libdir:/extensions/pg_argus/lib'\"
         outputs.push((tag, out));
     }
     assert_loads(&outputs, false);
+}
+
+/// The lines `key=value` of a build record that `deb.sh` writes next to its deb.
+fn build_record(path: &Path) -> HashMap<String, String> {
+    let text = std::fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("no build record {}: {e}", path.display()));
+    text.lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect()
+}
+
+fn sha256(path: &Path) -> String {
+    let out = Command::new("sha256sum")
+        .arg(path)
+        .output()
+        .expect("sha256sum");
+    assert!(out.status.success(), "sha256sum {}", path.display());
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .next()
+        .expect("a hash")
+        .to_owned()
+}
+
+/// `oci.sh` builds its deb against the operand's PostgreSQL version in its
+/// own directory: the deb of `deb.sh` is the one its record names, built with
+/// no version pinned, and the record of `oci.sh`'s build names the operand's
+/// version.
+#[test]
+#[ignore = "needs docker, the network and PG_ARGUS_PACKAGES_DIR"]
+fn oci_keeps_the_deb() {
+    for (major, operand) in CNPG_IMAGES {
+        let name = format!("pg-argus-{major}_{VERSION}_amd64");
+        let deb = package(&format!("{name}.deb"));
+        let release = build_record(&packages_dir().join(format!("{name}.build")));
+        assert_eq!(
+            release.get("pinned").map(String::as_str),
+            Some(""),
+            "{release:?}"
+        );
+        assert_eq!(release.get("sha256"), Some(&sha256(&deb)), "{release:?}");
+        let staged = packages_dir().join(format!("stage/oci-deb-{major}/{name}.build"));
+        let staged = build_record(&staged);
+        let pg_version = docker(&[
+            "run",
+            "--rm",
+            "--entrypoint",
+            "dpkg-query",
+            operand,
+            "-W",
+            "-f",
+            "${Version}",
+            &format!("postgresql-{major}"),
+        ]);
+        assert_eq!(staged.get("pinned"), Some(&pg_version), "{staged:?}");
+        assert_eq!(staged.get("built_against"), Some(&pg_version), "{staged:?}");
+    }
 }

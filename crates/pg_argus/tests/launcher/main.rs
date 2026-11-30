@@ -16,6 +16,8 @@
 
 #[path = "../harness/mod.rs"]
 mod harness;
+#[path = "../harness/receiver.rs"]
+mod receiver;
 
 use std::collections::HashMap;
 use std::fs;
@@ -24,6 +26,7 @@ use std::thread::{scope, sleep};
 use std::time::{Duration, Instant, SystemTime};
 
 use harness::{Options, Server, State, kill, runs_in, wait_log, wait_until};
+use receiver::{Receiver, Reply};
 
 const NAME: &str = harness::LAUNCHER;
 const SIGHUP: i32 = 1;
@@ -148,6 +151,7 @@ macro_rules! both {
 // A lock on pg_database, or on an index of pg_authid, makes every new connection
 // wait: each test observes from a session that was open before the lock.
 
+/// Polls every 10 ms; the count of polls is the hang guard.
 fn until(condition: &str) -> String {
     format!(
         "DO $do$ DECLARE n int := 0; BEGIN
@@ -155,9 +159,11 @@ fn until(condition: &str) -> String {
              PERFORM pg_stat_clear_snapshot();
              PERFORM pg_sleep(0.01);
              n := n + 1;
-             IF n > 12000 THEN RAISE EXCEPTION 'not in 120 s: %', $c${condition}$c$; END IF;
+             IF n > {polls} THEN RAISE EXCEPTION 'not in {limit:?}: %', $c${condition}$c$; END IF;
            END LOOP;
-         END $do$;\n"
+         END $do$;\n",
+        polls = harness::LIMIT.as_millis() / 10,
+        limit = harness::LIMIT,
     )
 }
 
@@ -203,14 +209,18 @@ fn parse_state(lines: &[String]) -> State {
 }
 
 /// On a primary one session takes the lock and observes; on a standby the observer
-/// starts first and waits for the replayed lock.
-fn under_lock(cluster: &Cluster, lock: &str, oid: u32, seconds: u32, observe: &str) -> String {
+/// starts first and waits for the replayed lock, and the holder keeps it until the
+/// observer has ended.
+fn under_lock(cluster: &Cluster, lock: &str, oid: u32, observe: &str) -> String {
     let Some(standby) = &cluster.standby else {
         return sql(
             &cluster.primary,
             &format!("BEGIN; {lock}; {observe} COMMIT;"),
         );
     };
+    let release = cluster.primary.data().parent().unwrap().join("release");
+    // Left by an earlier call, it would release the holder at once.
+    let _ = fs::remove_file(&release);
     scope(|s| {
         let observer = s.spawn(|| {
             standby.psql(&format!(
@@ -231,12 +241,15 @@ fn under_lock(cluster: &Cluster, lock: &str, oid: u32, seconds: u32, observe: &s
                 .psql(&format!(
                     "BEGIN; {lock};
                      SELECT 1 FROM pg_switch_wal();
-                     SELECT pg_sleep({seconds}); COMMIT;"
+                     {}COMMIT;",
+                    until(&file_exists(&release))
                 ))
         });
         // A holder that failed leaves the observer waiting until its own limit; both
-        // results are reported.
+        // results are reported. The observer's end, also by an error, releases the
+        // holder.
         let observed = observer.join().unwrap();
+        fs::write(&release, "").unwrap();
         let held = holder.join().unwrap();
         let (Ok(output), Ok(_)) = (&observed, &held) else {
             panic!("observer: {observed:?}; holder: {held:?}");
@@ -267,10 +280,11 @@ fn sample(pid: i32, seconds: u32) -> String {
          {}SELECT current_setting('argus_test.waits');
          {}SELECT launcher_value('now');
          SELECT launcher_value('max_gap_us');
-         SELECT (launcher_value('now') - launcher_value('last_wake')) / 1000;
+         SELECT launcher_value('open_gap_us');
          SELECT launcher_value('max_gap_less_log_us');
-         SELECT greatest((launcher_value('now') - launcher_value('last_wake')) / 1000
-                         - launcher_value('log_since_wake'), 0);\n",
+         SELECT launcher_value('open_gap_less_log_us');
+         SELECT launcher_value('encoded');
+         SELECT launcher_value('reloads');\n",
         mark("waits"),
         mark("released"),
     )
@@ -351,8 +365,8 @@ fn cancel(standby: bool) {
             "t"
         );
     }
+    // An ignored signal is discarded when it is sent: nothing stays pending.
     kill(pid, SIGINT);
-    sleep(Duration::from_secs(1));
     let after = state(server);
     assert_eq!(after.pid("pid"), pid, "{after:?}");
     assert_eq!(after.n("starts"), before.n("starts"), "{after:?}");
@@ -384,7 +398,7 @@ fn terminate(standby: bool) {
     let (signalled, gone_at, cleared) = scope(|s| {
         let watch = s.spawn(|| {
             let start = Instant::now();
-            while runs_in(pid, &data) && start.elapsed() < Duration::from_secs(150) {
+            while runs_in(pid, &data) && start.elapsed() < harness::LIMIT {
                 sleep(Duration::from_millis(1));
             }
             (SystemTime::now(), Instant::now())
@@ -417,10 +431,20 @@ fn terminate(standby: bool) {
         "terminate: gone after {gone:?}, restarted after {restart:?}, load {}",
         load()
     );
-    assert!(gone < Duration::from_secs(1), "{gone:?}");
+    assert!(!runs_in(pid, &server.data()), "the old launcher still runs");
+    if harness::timing() {
+        assert!(gone < Duration::from_secs(1), "{gone:?}");
+        assert!(
+            restart >= Duration::from_secs(9) && restart <= Duration::from_secs(13),
+            "{restart:?}"
+        );
+    }
+    // The postmaster reaps the old launcher after its exit callbacks, and starts
+    // the new one at least `bgw_restart_time` after the reap.
+    let restarted = Duration::from_nanos(after.n("spawn_at").saturating_sub(after.n("exit_at")));
     assert!(
-        restart >= Duration::from_secs(9) && restart <= Duration::from_secs(13),
-        "{restart:?}"
+        after.n("exit_at") != 0 && restarted >= Duration::from_secs(10),
+        "{restarted:?} {after:?}"
     );
     assert_eq!(after.n("epoch"), before.n("epoch") + 1, "{after:?}");
     assert_eq!(after.n("block_epoch"), after.n("epoch"), "{after:?}");
@@ -478,7 +502,9 @@ fn shutdown(standby: bool, mode: &str) {
     assert_eq!(exit_lines(&log, pid), 1, "{log}");
     let took = receipt_to_exit(&log, pid);
     eprintln!("{mode} stop: the launcher exited {took} ms after its SIGTERM");
-    assert!(took < 1_000, "{took} ms\n{log}");
+    if harness::timing() {
+        assert!(took < 1_000, "{took} ms\n{log}");
+    }
 }
 
 mod a_shutdown_restarts_nothing {
@@ -502,7 +528,7 @@ fn sigterm_in_lock_wait(standby: bool) {
     let (output, gone) = scope(|s| {
         let watch = s.spawn(|| {
             let start = Instant::now();
-            while runs_in(pid, &data) && start.elapsed() < Duration::from_secs(150) {
+            while runs_in(pid, &data) && start.elapsed() < harness::LIMIT {
                 sleep(Duration::from_millis(1));
             }
             SystemTime::now()
@@ -511,7 +537,6 @@ fn sigterm_in_lock_wait(standby: bool) {
             &cluster,
             LOCK_PG_DATABASE,
             PG_DATABASE,
-            15,
             &format!(
                 "SELECT launcher_set('probe', 1);
                  {}{}SELECT extract(epoch FROM clock_timestamp());
@@ -536,7 +561,10 @@ fn sigterm_in_lock_wait(standby: bool) {
         "SIGTERM in a lock wait: gone after {gone:.4} s, load {}",
         load()
     );
-    assert!((0.0..0.5).contains(&gone), "{gone}");
+    assert!(!runs_in(pid, &server.data()), "the launcher still runs");
+    if harness::timing() {
+        assert!((0.0..0.5).contains(&gone), "{gone}");
+    }
     wait_until("the exit line", || exit_lines(&server.log(), pid) >= 1);
     let log = server.log();
     assert_eq!(exit_lines(&log, pid), 1, "{log}");
@@ -550,32 +578,52 @@ fn sigterm_in_lock_wait(standby: bool) {
 
 both!(a_wake_consumed_by_a_lock_wait_is_not_lost, consumed_wake);
 
-/// Design 3.2: a lock wait resets the latch at each wake (proc.c). On a primary the
-/// release may set the latch once more; `inner_wake` is the deterministic version.
-fn consumed_wake(standby: bool) {
-    let cluster = Cluster::new(standby, &[]);
-    let server = cluster.target();
+/// No round, collector run or export tick wakes the launcher within the hang guard:
+/// a wake that a wait inside PostgreSQL consumed is recovered by the launcher
+/// itself, or never.
+const QUIET: [&str; 2] = [
+    "pg_argus.builtin_metrics = off",
+    "pg_argus.export_interval = 3600s",
+];
+const QUIET_ROUND_MS: i64 = 3_600_000;
+
+/// After a reload and the round that it runs at once, the next round is an hour
+/// away.
+fn quiet(server: &Server) -> State {
     let pid = running(server).pid("pid");
-    set(server, "round_ms", 60_000);
+    set(server, "round_ms", QUIET_ROUND_MS);
     let before = state(server);
     kill(pid, SIGHUP);
-    wait_state(server, "the reload", |s| {
-        s.n("reloads") == before.n("reloads") + 1 && s.n("rounds_ok") > before.n("rounds_ok")
-    });
-    let before = state(server);
+    wait_state(server, "the reload and its round", |s| {
+        s.n("reloads") == before.n("reloads") + 1 && s.n("last_ok_round") > s.n("reload_round")
+    })
+}
+
+/// Design 3.2: a lock wait resets the latch at each wake (proc.c). The signal is
+/// counted as it arrives, while the probe waits for the lock that the observer
+/// holds, and the probe is still waiting after it. The release of the lock can set
+/// the latch once more: a launcher whose `pending()` leaves out the reload passes
+/// here too, and `inner_wake` is the version that fails for it.
+fn consumed_wake(standby: bool) {
+    let cluster = Cluster::new(standby, &QUIET);
+    let server = cluster.target();
+    let before = quiet(server);
+    let pid = before.pid("pid");
     let output = under_lock(
         &cluster,
         LOCK_PG_DATABASE,
         PG_DATABASE,
-        10,
         &format!(
             "SELECT launcher_set('probe', 1);
-             {}SELECT pg_reload_conf(); SELECT pg_sleep(0.3);
-             {}SELECT launcher_value('reloads');
-             {}SELECT wait_event FROM pg_stat_get_activity({pid});",
+             {}SELECT pg_reload_conf();
+             {}{}{}SELECT launcher_value('reloads');",
+            until(&waits_on_lock(pid)),
+            until(&format!(
+                "launcher_value('sighups') > {}",
+                before.n("sighups")
+            )),
             until(&waits_on_lock(pid)),
             mark("reloads"),
-            mark("wait"),
         ),
     );
     let found = marks(&output);
@@ -584,41 +632,37 @@ fn consumed_wake(standby: bool) {
         before.n("reloads").to_string(),
         "not yet"
     );
-    assert_eq!(found["wait"][0], "relation");
     let after = wait_state(server, "the reload after the lock", |s| {
         s.n("reloads") == before.n("reloads") + 1
     });
-    let late = Duration::from_nanos(after.n("reload_at") - after.n("probe_end"));
+    let late = Duration::from_nanos(after.n("reload_at").saturating_sub(after.n("probe_end")));
     eprintln!(
         "consumed wake: reload {late:?} after the lock, load {}",
         load()
     );
     assert_eq!(after.n("probes_done"), before.n("probes_done") + 1);
     assert!(after.n("reload_at") >= after.n("probe_end"), "{after:?}");
-    assert!(late < Duration::from_secs(1), "{late:?}");
+    if harness::timing() {
+        assert!(late < Duration::from_secs(1), "{late:?}");
+    }
     assert_eq!(after.pid("pid"), pid);
 }
 
 primary!(a_wake_consumed_by_an_inner_wait_is_not_lost, inner_wake);
 
-/// Design 3.2: the inner wait ends at its own timeout only, so no later wake rescues
-/// the consumed one. A read right after the signal proves it came during the wait.
+/// Design 3.2: the inner wait ends when the test releases it, which sets no latch,
+/// so no later wake rescues the consumed one. A read right after the signal proves
+/// it came during the wait.
 fn inner_wake(standby: bool) {
-    let cluster = Cluster::new(standby, &[]);
+    let cluster = Cluster::new(standby, &QUIET);
     let server = cluster.target();
-    let pid = running(server).pid("pid");
-    set(server, "round_ms", 60_000);
-    let before = state(server);
-    kill(pid, SIGHUP);
-    wait_state(server, "the reload", |s| {
-        s.n("reloads") == before.n("reloads") + 1 && s.n("rounds_ok") > before.n("rounds_ok")
-    });
-    let before = state(server);
-    set(server, "inner_ms", 10_000);
+    let before = quiet(server);
+    let pid = before.pid("pid");
+    set(server, "inner", 1);
     wait_state(server, "the inner wait", |s| s.n("inner_active") == 1);
     kill(pid, SIGHUP);
     // Still inside: a signal sent before this read was taken during the wait,
-    // whose loop runs until it clears `inner_active`.
+    // whose loop runs until the release below.
     let during = state(server);
     assert_eq!(during.n("inner_active"), 1, "inside the wait: {during:?}");
     assert_eq!(during.n("inner_end"), before.n("inner_end"), "{during:?}");
@@ -627,6 +671,7 @@ fn inner_wake(standby: bool) {
         before.n("reloads"),
         "not yet: {during:?}"
     );
+    set(server, "inner", 0);
     let after = wait_state(server, "the reload after the inner wait", |s| {
         s.n("reloads") == before.n("reloads") + 1
     });
@@ -637,7 +682,9 @@ fn inner_wake(standby: bool) {
         after.n("reload_at") >= after.n("inner_end"),
         "consumed: {after:?}"
     );
-    assert!(late < Duration::from_secs(1), "{late:?}");
+    if harness::timing() {
+        assert!(late < Duration::from_secs(1), "{late:?}");
+    }
     assert_eq!(after.pid("pid"), pid);
 }
 
@@ -776,4 +823,119 @@ fn no_round_while_disabled() {
         "ALTER SYSTEM SET pg_argus.enabled = on; SELECT pg_reload_conf()",
     );
     wait_state(server, "rounds", |s| s.n("rounds_ok") >= 2);
+}
+
+/// The value of a self-metric in the text that the launcher's hook writes;
+/// `labels` as the hook writes them, `{k=v,...}`.
+fn self_value(text: &str, metric: &str, labels: &str) -> Option<f64> {
+    let middle = format!(" {metric} {labels} ");
+    text.lines()
+        .filter(|l| l.starts_with("series argus_self_"))
+        .find_map(|l| {
+            l.split_once(middle.as_str())?
+                .1
+                .split(' ')
+                .next()?
+                .parse()
+                .ok()
+        })
+}
+
+/// `argus.status()` of the library under test, which has no extension script.
+const STATUS: &str = "CREATE SCHEMA argus;
+CREATE FUNCTION argus.status() RETURNS TABLE (
+    launcher_pid int, launcher_state text, metrics_exporter_pid int,
+    metrics_exporter_state text, logs_exporter_pid int, logs_exporter_state text,
+    configuration_generation bigint, last_plan timestamptz, last_plan_age_seconds float8,
+    last_plan_outcome text, metrics_last_export timestamptz, metrics_last_export_outcome text,
+    logs_last_export timestamptz, logs_last_export_outcome text, last_error text,
+    last_error_time timestamptz)
+    LANGUAGE c VOLATILE AS 'pg_argus', 'status_wrapper';";
+
+fn reloaded(server: &Server, settings: &str) {
+    let before = state(server).n("reloads");
+    plan::reload(server, settings);
+    wait_state(server, "the reload", |s| s.n("reloads") > before);
+}
+
+/// Design 4.1.
+#[test]
+fn disabled_stops_collectors_and_export() {
+    let receiver = Receiver::start(|_, _| Reply::Status(200));
+    let dir = plan::query_dir();
+    plan::write(&dir.join("a.yaml"), &plan::gauge("q", "SELECT 1 AS v", ""));
+    let endpoint = format!("pg_argus.otlp_metrics_endpoint = '{}'", receiver.url());
+    let plan_interval = Duration::from_secs(5);
+    let cluster = plan::cluster(
+        false,
+        &dir,
+        &[
+            endpoint.as_str(),
+            "pg_argus.test_exporter = on",
+            "pg_argus.export_interval = 1s",
+            "pg_argus.plan_interval = 5s",
+        ],
+    );
+    let server = &cluster.primary;
+    sql(server, STATUS);
+    let started = |t: &str| {
+        self_value(t, "argus_self_collector_starts_total", "{outcome=started}").unwrap_or(0.0)
+    };
+    plan::wait_observed(server, "a collector start", |t| started(t) >= 1.0);
+    wait_until("an export", || receiver.count() >= 1);
+
+    reloaded(server, "ALTER SYSTEM SET pg_argus.enabled = off;");
+    // A request handed over before the reload may still be on its way.
+    harness::wait_for("the exporter is idle", || {
+        Ok(try_sql(server, "SELECT metrics_exporter_state FROM argus.status()")? == "idle")
+    });
+    let (requests, starts) = (receiver.count(), started(&plan::observed(server)));
+    sleep(Duration::from_secs(2));
+    assert_eq!(receiver.count(), requests, "no request while disabled");
+    let text = plan::observed(server);
+    assert_eq!(
+        started(&text),
+        starts,
+        "no collector start while disabled\n{text}"
+    );
+
+    let enabled = Instant::now();
+    plan::reload(server, "ALTER SYSTEM SET pg_argus.enabled = on;");
+    harness::wait_until_within(harness::bound(plan_interval), "a request after on", || {
+        receiver.count() > requests
+    });
+    harness::wait_until_within(
+        harness::bound(plan_interval.saturating_sub(enabled.elapsed())),
+        "a collector start after on",
+        || started(&plan::observed(server)) > starts,
+    );
+    server.assert_no_crash_restart();
+}
+
+/// Design 3.4 and 10.1.
+#[test]
+fn the_generation_survives_a_launcher_restart() {
+    let cluster = Cluster::new(false, &[]);
+    let server = cluster.target();
+    sql(server, STATUS);
+    reloaded(server, "");
+    reloaded(server, "");
+    // Frequent rounds of the new launcher rewrite the file: the text read is
+    // its own.
+    set(server, "round_ms", 200);
+    restart_launcher(server);
+    let _ = fs::remove_file(harness::observed_file(server));
+    let text = plan::wait_observed(server, "the new launcher's self-metrics", |t| {
+        t.contains(" argus_self_config_info {")
+    });
+    let status = sql(
+        server,
+        "SELECT configuration_generation FROM argus.status()",
+    );
+    assert_eq!(status, "2");
+    let info = text
+        .lines()
+        .find(|l| l.contains(" argus_self_config_info {"))
+        .unwrap();
+    assert!(info.contains(&format!("{{generation={status},")), "{info}");
 }

@@ -28,6 +28,53 @@ pub(crate) fn decode(value: &str) -> Result<String, PercentError> {
     String::from_utf8(out).map_err(|_| PercentError::NotUtf8)
 }
 
+/// Whether [`decode`] takes `value`, without allocating: for a check hook.
+pub(crate) fn decodes(value: &str) -> bool {
+    // The decoded bytes are checked as UTF-8 a chunk at a time; a sequence
+    // that the end of a chunk cuts is carried over to the next one.
+    let mut chunk = [0_u8; 64];
+    let mut len = 0_usize;
+    let mut bytes = value.bytes();
+    loop {
+        let byte = match bytes.next() {
+            Some(b'%') => {
+                let high = bytes.next().and_then(hex);
+                let low = bytes.next().and_then(hex);
+                let (Some(high), Some(low)) = (high, low) else {
+                    return false;
+                };
+                Some(high.saturating_mul(16).saturating_add(low))
+            }
+            other => other,
+        };
+        if let Some(b) = byte {
+            // `len` is below the chunk size here: a full chunk is emptied below.
+            let Some(slot) = chunk.get_mut(len) else {
+                return false;
+            };
+            *slot = b;
+            len = len.saturating_add(1);
+            if len < chunk.len() {
+                continue;
+            }
+        }
+        let Some(filled) = chunk.get(..len) else {
+            return false;
+        };
+        let kept = match std::str::from_utf8(filled) {
+            Ok(_) if byte.is_none() => return true,
+            Ok(_) => 0,
+            Err(e) if e.error_len().is_none() && byte.is_some() => {
+                len.saturating_sub(e.valid_up_to())
+            }
+            Err(_) => return false,
+        };
+        // The last `kept` bytes, at most 3, of the `len` in the chunk.
+        chunk.copy_within(len.saturating_sub(kept)..len, 0);
+        len = kept;
+    }
+}
+
 const fn hex(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b.saturating_sub(b'0')),
@@ -75,4 +122,15 @@ pub(crate) fn parse_pairs<E>(
         out.push((k.to_owned(), v));
     }
     Ok(out)
+}
+
+/// Whether [`parse_pairs`] takes `list` when keys and values have no other
+/// check, without allocating: for a check hook.
+pub(crate) fn pairs_valid(list: &str) -> bool {
+    list.trim().is_empty()
+        || list.split(',').all(|element| {
+            element
+                .split_once('=')
+                .is_some_and(|(k, v)| !k.trim().is_empty() && decodes(v.trim()))
+        })
 }

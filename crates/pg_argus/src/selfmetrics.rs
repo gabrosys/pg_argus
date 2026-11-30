@@ -5,11 +5,12 @@ use std::collections::BTreeMap;
 use std::sync::atomic::Ordering::Relaxed;
 
 use argus_core::convert::histogram::HistogramValue;
+use argus_core::export::ERROR_TYPES;
 use argus_core::result::{Dropped, SampleValue};
 use argus_core::selfmetrics::Point;
 use argus_core::settings::Export;
 
-use crate::shmem::{self, COUNTERS, Counters, Exporter};
+use crate::shmem::{self, COUNTERS, Counters, DurationKey, Exporter};
 
 /// What the launcher counts of one job.
 #[derive(Debug, Default, Clone)]
@@ -239,34 +240,31 @@ fn otel_points(p: &mut Vec<Point>, endpoints: &Endpoints) {
             &["rejected", kind, name, address, port],
             n(refused),
         ));
-        let [ok, failed] = match exporter {
-            Exporter::Metrics => &c.durations[0],
-            Exporter::Logs => &c.durations[1],
+        let [metrics, logs] = &c.durations;
+        let series = match exporter {
+            Exporter::Metrics => metrics,
+            Exporter::Logs => logs,
         };
-        if ok.count.load(Relaxed) > 0 {
-            let status = ok.status.load(Relaxed).to_string();
-            let mut values: Vec<String> = base.iter().map(|v| (*v).to_owned()).collect();
-            values.push(status);
-            p.push(histogram(
-                "otel.sdk.exporter.operation.duration",
-                values,
-                ok,
-            ));
-        }
-        if failed.count.load(Relaxed) > 0 {
-            let status = failed.status.load(Relaxed);
-            let error = if status == 0 {
-                "_OTHER".to_owned()
-            } else {
-                status.to_string()
+        for d in series {
+            let Some(key) = DurationKey::decode(d.key.load(Relaxed)) else {
+                continue;
             };
-            let mut values = vec![error];
+            if d.count.load(Relaxed) == 0 {
+                continue;
+            }
+            let error = key
+                .error
+                .map(|e| ERROR_TYPES.get(usize::from(e)).copied().unwrap_or("_OTHER"));
+            let status = (key.status != 0).then(|| key.status.to_string());
+            let mut values: Vec<String> = error.iter().map(|e| (*e).to_owned()).collect();
             values.extend(base.iter().map(|v| (*v).to_owned()));
-            p.push(histogram(
-                "otel.sdk.exporter.operation.duration:error",
-                values,
-                failed,
-            ));
+            values.extend(status.clone());
+            let id = match (error, status) {
+                (None, _) => "otel.sdk.exporter.operation.duration",
+                (Some(_), Some(_)) => "otel.sdk.exporter.operation.duration:error",
+                (Some(_), None) => "otel.sdk.exporter.operation.duration:error_no_status",
+            };
+            p.push(histogram(id, values, d));
         }
     }
 }

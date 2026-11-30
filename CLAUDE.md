@@ -19,4 +19,4 @@ pgrx PostgreSQL extension. Spec: `docs/design.md`; read only the sections a task
 - Plan: tasks with acceptance criteria that pass or fail, with exact expected results. Frozen once approved.
 - Build: for each task, implement, run the tests of its criteria, commit.
 - Done: full run and CI, one review, one fix round. Exit: every criterion passes and nothing is blocking.
-- Blocking: fails a criterion or a hard rule. Anything else is a backlog line.
+- Blocking: fails a criterion or a hard rule, or the code contradicts `docs/design.md` (with or without a criterion). Anything else is a backlog line.

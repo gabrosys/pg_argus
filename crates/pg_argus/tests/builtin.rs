@@ -23,14 +23,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::thread::sleep;
-use std::time::{Duration, Instant};
 
-use harness::{Options, Server};
+use harness::{Options, Server, observed, wait_observed};
 use receiver::{Receiver, Reply};
-
-/// N2: a test waits at most 10 s for one event.
-const EVENT: Duration = Duration::from_secs(10);
 
 const FUNCTIONS: &str = "
 CREATE FUNCTION launcher_set(text, bigint) RETURNS bool LANGUAGE c STRICT
@@ -41,23 +36,6 @@ fn sql(server: &Server, text: &str) -> String {
     server
         .psql(text)
         .unwrap_or_else(|error| panic!("{text}: {error}"))
-}
-
-fn observed(server: &Server) -> String {
-    fs::read_to_string(server.data().join("../pg_argus_test_launcher.txt")).unwrap_or_default()
-}
-
-fn wait_observed(server: &Server, what: &str, condition: impl Fn(&str) -> bool) -> String {
-    let start = Instant::now();
-    let mut last = String::new();
-    while start.elapsed() < EVENT {
-        last = observed(server);
-        if condition(&last) {
-            return last;
-        }
-        sleep(Duration::from_millis(50));
-    }
-    panic!("{what} within {EVENT:?}; observed:\n{last}");
 }
 
 /// A series line as `(metric, {labels}, value)`.
@@ -176,20 +154,49 @@ fn sql_builtins() {
     ] {
         fs::write(status.join(name), b"").unwrap();
     }
+    let segments = || {
+        fs::read_dir(&wal)
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.len() == 24 && n.bytes().all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'F')))
+            .count()
+    };
+    // Only a run that started after the files above were written. The text read
+    // now counts run n of a job; run n + 1 may have been running during the
+    // writes, and the launcher may also have started run n + 2 before it wrote
+    // the text for run n + 1. Run n + 3 starts only after run n + 2 is applied,
+    // in a later launcher wake than that text, so after this read.
+    let before = observed(&server);
+    let ok_runs = |t: &str, query: &str| -> u64 {
+        value(
+            t,
+            "argus_self_query_runs_total",
+            &format!("{{query={query},database=postgres,outcome=ok}}"),
+        )
+        .map_or(0, |v| v.parse().unwrap())
+    };
+    let fresh = |t: &str| {
+        ["builtin_pg_wal", "builtin_pg_wal_archive_status"]
+            .into_iter()
+            .all(|query| ok_runs(t, query) >= ok_runs(&before, query) + 3)
+    };
+    // A segment can be added or recycled between a run and the read of the
+    // directory here: the count of a run that matches a read is the one checked.
     let text = wait_observed(&server, "every SQL built-in", |t| {
         let lo = values(t, "cnpg_collector_lo_pages");
-        lo.contains_key("{datname=postgres}")
+        let wal = values(t, "cnpg_collector_pg_wal");
+        fresh(t)
+            && lo.contains_key("{datname=postgres}")
             && lo.contains_key("{datname=b1}")
-            && values(t, "cnpg_collector_pg_wal").len() == 6
+            && wal.len() == 6
+            && wal.get("{value=count}") == Some(&segments().to_string())
             && values(t, "cnpg_collector_pg_wal_archive_status").len() == 2
             && !values(t, "cnpg_collector_wal_records").is_empty()
             && !values(t, "cnpg_collector_sync_replicas").is_empty()
     });
-    let segments = fs::read_dir(&wal)
-        .unwrap()
-        .filter_map(|e| e.unwrap().file_name().into_string().ok())
-        .filter(|n| n.len() == 24 && n.bytes().all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'F')))
-        .count();
+    let segments: usize = values(&text, "cnpg_collector_pg_wal")["{value=count}"]
+        .parse()
+        .unwrap();
     let lo: BTreeSet<String> = values(&text, "cnpg_collector_lo_pages")
         .into_keys()
         .collect();
@@ -298,8 +305,11 @@ fn launcher_builtins() {
     };
     let first = total(&text);
     wait_observed(&server, "collections_total grows", |t| total(t) > first);
-    sql(&server, "SELECT launcher_set('fail_rounds', 1)");
+    // Every round fails until the test has seen 0: one failed round would show 0
+    // for one round only, which a slow reader can miss.
+    sql(&server, "SELECT launcher_set('fail_rounds', 1000000000)");
     wait_observed(&server, "collector_up 0", |t| up(t).as_deref() == Some("0"));
+    sql(&server, "SELECT launcher_set('fail_rounds', 0)");
     wait_observed(&server, "collector_up 1 again", |t| {
         up(t).as_deref() == Some("1")
     });
@@ -313,6 +323,44 @@ fn launcher_builtins() {
     wait_observed(&server, "last_error 0", |t| {
         last_error(t).as_deref() == Some("0") && t.contains("outcome good postgres ok")
     });
+    server.assert_no_crash_restart();
+}
+
+/// The started planning rounds as of `text`, from the hook's `round` line.
+fn rounds(text: &str) -> u64 {
+    text.lines()
+        .find_map(|l| l.strip_prefix("round "))
+        .and_then(|l| l.split(' ').next())
+        .unwrap_or_else(|| panic!("no round: {text}"))
+        .parse()
+        .unwrap()
+}
+
+/// Design 6.10: `collections_total` counts the planning rounds, failed ones too.
+#[test]
+fn collections_total_counts_every_round() {
+    let dir = query_dir();
+    let (server, _) = start(&dir, &[]);
+    let total = |t: &str| -> Option<u64> {
+        value(t, "argus_collector_collections_total", "{}").map(|v| v.parse().unwrap())
+    };
+    let before = wait_observed(&server, "collections_total", |t| total(t).is_some());
+    sql(&server, "SELECT launcher_set('fail_rounds', 2)");
+    let errors = |t: &str| {
+        value(
+            t,
+            "argus_collector_collection_errors_total",
+            "{collector=Collect.up}",
+        )
+    };
+    let after = wait_observed(&server, "two failed rounds and one more", |t| {
+        errors(t).as_deref() == Some("2") && rounds(t) >= rounds(&before) + 3
+    });
+    assert_eq!(
+        total(&after).unwrap() - total(&before).unwrap(),
+        rounds(&after) - rounds(&before),
+        "before:\n{before}\nafter:\n{after}"
+    );
     server.assert_no_crash_restart();
 }
 
@@ -437,6 +485,62 @@ fn self_metrics_of_phase_2() {
     server.assert_no_crash_restart();
 }
 
+/// The label maps of the series of `metric`.
+fn label_maps(text: &str, metric: &str) -> Vec<BTreeMap<String, String>> {
+    values(text, metric)
+        .into_keys()
+        .map(|labels| {
+            labels
+                .trim_start_matches('{')
+                .trim_end_matches('}')
+                .split(',')
+                .filter_map(|kv| kv.split_once('='))
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect()
+        })
+        .collect()
+}
+
+/// Design 10.1: the duration histogram has one series per status code, and a
+/// failed one has the class of its status (section 9.3) as `error.type`.
+#[test]
+fn one_series_per_status_code() {
+    const DURATION: &str = "otel.sdk.exporter.operation.duration";
+    let receiver = Receiver::start(|n, _| {
+        if n == 1 {
+            Reply::Status(200)
+        } else {
+            Reply::Status(503)
+        }
+    });
+    let dir = query_dir();
+    write(&dir.join("a.yaml"), &gauge("q", "SELECT 1 AS v", ""));
+    let endpoint = format!("pg_argus.otlp_metrics_endpoint = '{}'", receiver.url());
+    let (server, _) = start(&dir, &[endpoint.as_str(), "pg_argus.test_exporter = on"]);
+    let of = |maps: &[BTreeMap<String, String>], code: &str| -> Vec<BTreeMap<String, String>> {
+        maps.iter()
+            .filter(|m| m.get("http.response.status_code").map(String::as_str) == Some(code))
+            .cloned()
+            .collect()
+    };
+    let text = wait_observed(&server, "a series for 200 and one for 503", |t| {
+        let maps = label_maps(t, DURATION);
+        !of(&maps, "200").is_empty() && !of(&maps, "503").is_empty()
+    });
+    let maps = label_maps(&text, DURATION);
+    let ok = of(&maps, "200");
+    let failed = of(&maps, "503");
+    assert_eq!((ok.len(), failed.len()), (1, 1), "{maps:?}");
+    assert_eq!(ok[0].get("error.type"), None, "{maps:?}");
+    assert_eq!(
+        failed[0].get("error.type").map(String::as_str),
+        Some("unavailable"),
+        "{maps:?}"
+    );
+    assert!(receiver.count() >= 2, "{text}");
+    server.assert_no_crash_restart();
+}
+
 fn status(server: &Server) -> BTreeMap<String, String> {
     let row = sql(server, "SELECT row_to_json(s) FROM argus.status() s");
     let mut map = BTreeMap::new();
@@ -459,15 +563,12 @@ fn wait_status(
     what: &str,
     condition: impl Fn(&BTreeMap<String, String>) -> bool,
 ) -> BTreeMap<String, String> {
-    let start = Instant::now();
-    loop {
-        let now = status(server);
-        if condition(&now) {
-            return now;
-        }
-        assert!(start.elapsed() < EVENT, "{what} within {EVENT:?}: {now:?}");
-        sleep(Duration::from_millis(50));
-    }
+    let mut last = BTreeMap::new();
+    harness::wait_until(what, || {
+        last = status(server);
+        condition(&last)
+    });
+    last
 }
 
 #[test]
@@ -515,7 +616,10 @@ fn status_reads_the_block() {
         "{s:?}"
     );
     let age: f64 = s["last_plan_age_seconds"].parse().unwrap();
-    assert!((0.0..2.0).contains(&age), "one-second rounds: {s:?}");
+    assert!(age >= 0.0, "{s:?}");
+    if harness::timing() {
+        assert!((0.0..2.0).contains(&age), "one-second rounds: {s:?}");
+    }
     assert_ne!(s["last_plan"], "null", "{s:?}");
     let generation: u64 = s["configuration_generation"].parse().unwrap();
     sql(&server, "SELECT pg_reload_conf()");

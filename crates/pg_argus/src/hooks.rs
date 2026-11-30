@@ -21,6 +21,16 @@ pub(crate) mod launcher {
         Some(crate::signals::die)
     }
     #[inline]
+    pub(crate) fn sighup_handler() -> pgrx::pg_sys::pqsigfunc {
+        Some(crate::signals::on_config_reload)
+    }
+    #[inline]
+    pub(crate) fn round_timeout(timeout: Duration) -> Duration {
+        timeout
+    }
+    #[inline]
+    pub(crate) fn round_scheduled(_interval: Duration) {}
+    #[inline]
     pub(crate) fn keep_timeouts() -> bool {
         false
     }
@@ -41,6 +51,10 @@ pub(crate) mod launcher {
     #[inline]
     pub(crate) fn pending() -> bool {
         false
+    }
+    #[inline]
+    pub(crate) fn exports_start() -> bool {
+        true
     }
     #[inline]
     pub(crate) fn plan_interval() -> Option<Duration> {
@@ -72,11 +86,38 @@ pub(crate) mod launcher {
     ) {
     }
     #[inline]
+    pub(crate) fn result_decoded() {}
+    #[inline]
+    pub(crate) fn result_released() {}
+    #[inline]
+    pub(crate) fn reads_queues() -> bool {
+        true
+    }
+    #[inline]
     pub(crate) fn observe(_launcher: &Launcher) {}
     #[inline]
     pub(crate) fn on_wake() {}
     #[inline]
+    pub(crate) fn checked() {}
+    #[inline]
+    pub(crate) fn wait_begins() {}
+    #[inline]
+    pub(crate) fn wait_ends() {}
+    #[inline]
+    pub(crate) fn request_encoded() {}
+    #[inline]
     pub(crate) fn logged(_took: Duration) {}
+    #[inline]
+    pub(crate) fn dsm_size(_purpose: crate::segment::Purpose, size: usize) -> usize {
+        size
+    }
+}
+
+pub(crate) mod export {
+    #[inline]
+    pub(crate) fn offer_refused(_id: u64, _body: &[u8]) -> bool {
+        false
+    }
 }
 
 pub(crate) mod exporter {
@@ -145,6 +186,8 @@ pub(crate) mod collector {
     pub(crate) fn before_attach() {}
     #[inline]
     pub(crate) fn label_rejected_raw() {}
+    #[inline]
+    pub(crate) fn before_end(_database: &str) {}
 }
 
 pub(crate) mod handoff {

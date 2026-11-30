@@ -103,7 +103,7 @@ impl ExportState {
     /// its deadline.
     pub(crate) fn configure(&mut self) {
         let export = exporter::resolve();
-        self.enabled = export.metrics.is_some();
+        self.enabled = guc::ENABLED.get() && export.metrics.is_some();
         self.interval = guc::seconds(&guc::EXPORT_INTERVAL).max(Duration::from_secs(1));
         self.encoder.max_points = export.max_points;
         self.encoder.max_bytes = export.max_request_bytes;
@@ -134,7 +134,7 @@ impl ExportState {
             self.next_tick = tick.saturating_add(self.interval);
             if self.in_flight.is_some() || self.current.is_some() {
                 self.counts.skipped = self.counts.skipped.saturating_add(1);
-            } else if self.enabled {
+            } else if self.enabled && crate::hooks::launcher::exports_start() {
                 self.current = Some(Current {
                     tick,
                     deadline: tick.saturating_add(deadline_after(self.interval)),
@@ -195,6 +195,7 @@ impl ExportState {
             let Some(current) = self.current.as_mut() else {
                 return;
             };
+            let before = current.cursor.position();
             let Some(request) = self.encoder.next_request(
                 snapshot,
                 &self.resource,
@@ -205,6 +206,7 @@ impl ExportState {
                 self.end();
                 return;
             };
+            crate::hooks::launcher::request_encoded();
             let dropped = u64::try_from(request.dropped).unwrap_or(0);
             self.counts.dropped_points = self.counts.dropped_points.saturating_add(dropped);
             current.complete &= dropped == 0;
@@ -221,7 +223,8 @@ impl ExportState {
             let segment = Created::new(key, &request.body, points);
             match segment {
                 Some(segment)
-                    if shmem::offer(Exporter::Metrics, key, segment.handle(), deadline) =>
+                    if !crate::hooks::export::offer_refused(key.id, &request.body)
+                        && shmem::offer(Exporter::Metrics, key, segment.handle(), deadline) =>
                 {
                     current.requests = current.requests.saturating_add(1);
                     self.in_flight = Some(InFlight { key, segment });
@@ -238,12 +241,17 @@ impl ExportState {
                         .saturating_add(points);
                     if first {
                         self.counts.skipped = self.counts.skipped.saturating_add(1);
+                        // The next export starts after this request, so that
+                        // one that always fails keeps no other series from
+                        // being sent (design section 9.3).
+                        self.resume = current.cursor.position();
                         self.current = None;
                     } else {
                         self.counts.dropped_points =
                             self.counts.dropped_points.saturating_add(left);
                         current.complete = false;
-                        self.resume = current.cursor.position();
+                        // Not handed over: the next export starts with it.
+                        self.resume = before;
                         self.end();
                     }
                 }

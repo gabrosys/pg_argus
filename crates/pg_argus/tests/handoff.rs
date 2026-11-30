@@ -19,12 +19,15 @@
 )]
 
 mod harness;
+#[path = "harness/receiver.rs"]
+mod receiver;
 
 use std::path::Path;
 use std::thread::sleep;
 use std::time::Duration;
 
 use harness::{Options, Server, State, kill, start_worker, wait_until};
+use receiver::{Receiver, Reply};
 
 const TEST_LAUNCHER: &str = "pg_argus test launcher";
 const EXPORTER: &str = "pg_argus test exporter";
@@ -97,13 +100,13 @@ fn start_launcher(server: &Server, restart: i32) {
 }
 
 fn start_exporter(server: &Server) -> State {
+    start_exporter_with(server, EXPORTER_RESTART)
+}
+
+/// With `restart` 0 the exporter is not started again after it ends.
+fn start_exporter_with(server: &Server, restart: i32) -> State {
     let before = state(server).n("exporter_starts");
-    start(
-        server,
-        "pg_argus_test_exporter_main",
-        EXPORTER,
-        EXPORTER_RESTART,
-    );
+    start(server, "pg_argus_test_exporter_main", EXPORTER, restart);
     wait_state(server, "the exporter runs", |s| {
         s.n("exporter_starts") == before + 1 && s.n("exporter_pid") != 0
     })
@@ -265,13 +268,16 @@ fn a_ready_request_fails_at_its_deadline_without_an_exporter() {
     let ready = wait_state(&server, "the request is ready", |s| {
         s.text("state") == "ready"
     });
-    sleep(Duration::from_millis(300));
-    let early = state(&server);
-    assert_eq!(
-        early.text("state"),
-        "ready",
-        "not before the deadline: {early:?}"
-    );
+    // A window of the 1500 ms deadline.
+    if harness::timing() {
+        sleep(Duration::from_millis(300));
+        let early = state(&server);
+        assert_eq!(
+            early.text("state"),
+            "ready",
+            "not before the deadline: {early:?}"
+        );
+    }
     let after = outcome(&server, &before);
     assert_eq!(after.n("last_outcome"), 2, "{after:?}");
     assert_eq!(after.n("last_failed_by_launcher"), 1, "ready: {after:?}");
@@ -359,7 +365,8 @@ fn an_error_with_the_lock_held_leaves_it_free() {
 fn a_new_launcher_fails_an_older_taken_request_when_its_exporter_dies() {
     let server = server();
     start_launcher(&server, 1);
-    start_exporter(&server);
+    // Not started again: only the launcher can fail the request.
+    start_exporter_with(&server, 0);
     deliver(&server);
     request(&server, "take:pause", 0);
     let taken = wait_state(&server, "the exporter pauses", |s| s.n("paused_at") == 1);
@@ -369,8 +376,7 @@ fn a_new_launcher_fails_an_older_taken_request_when_its_exporter_dies() {
     });
     assert_eq!(new.text("state"), "taken", "{new:?}");
     assert!(new.n("slot_epoch") < new.n("epoch"), "{new:?}");
-    // Restarted only after 10 s, so the counters show the launcher failed it. The hooks'
-    // own times: the reads of the test can stall on a loaded disk.
+    // The hooks' own times: the reads of the test can stall on a loaded disk.
     let exporter = taken.pid("exporter_pid");
     let killed = monotonic_ns();
     kill(exporter, SIGTERM);
@@ -406,7 +412,9 @@ fn a_new_launcher_fails_an_older_taken_request_when_its_exporter_dies() {
         "{freed:?}"
     );
     let took = Duration::from_nanos(failed - exited);
-    assert!(took < Duration::from_secs(5), "{took:?} {freed:?}");
+    if harness::timing() {
+        assert!(took < Duration::from_secs(5), "{took:?} {freed:?}");
+    }
     assert_eq!(
         freed.n("failed_by_launcher"),
         taken.n("failed_by_launcher") + 1,
@@ -431,7 +439,8 @@ fn a_new_launcher_fails_an_older_taken_request_when_its_exporter_dies() {
 fn an_exporter_whose_fatal_write_stalls_is_failed_after_its_exit() {
     let server = server();
     start_launcher(&server, 1);
-    start_exporter(&server);
+    // Not started again: only the launcher can fail the request.
+    start_exporter_with(&server, 0);
     deliver(&server);
     request(&server, "take:pause", 0);
     let taken = wait_state(&server, "the exporter pauses", |s| s.n("paused_at") == 1);
@@ -469,6 +478,107 @@ fn an_exporter_whose_fatal_write_stalls_is_failed_after_its_exit() {
         "{freed:?}"
     );
     let took = Duration::from_nanos(failed - exited);
-    assert!(took < Duration::from_secs(5), "{took:?} {freed:?}");
+    if harness::timing() {
+        assert!(took < Duration::from_secs(5), "{took:?} {freed:?}");
+    }
+    server.assert_no_crash_restart();
+}
+
+const METRICS_EXPORTER: &str = "pg_argus metrics exporter";
+
+const EXPORTER_FUNCTIONS: &str = "
+CREATE FUNCTION fault(text, int) RETURNS bool LANGUAGE c STRICT
+    AS 'pg_argus', 'pg_argus_test_exporter_fault_wrapper';
+CREATE FUNCTION exporter_set(text, bigint) RETURNS bool LANGUAGE c STRICT
+    AS 'pg_argus', 'pg_argus_test_exporter_set_wrapper';
+CREATE FUNCTION exporter_state() RETURNS text LANGUAGE c STRICT
+    AS 'pg_argus', 'pg_argus_test_exporter_state_wrapper';
+CREATE FUNCTION launcher_set(text, bigint) RETURNS bool LANGUAGE c STRICT
+    AS 'pg_argus', 'pg_argus_test_launcher_set_wrapper';
+";
+
+/// The highest `argus_self_exports_total{outcome}` that reached the receiver.
+fn exports(receiver: &Receiver, outcome: &str) -> f64 {
+    receiver
+        .received()
+        .iter()
+        .flat_map(|r| r.numbers("argus_self_exports_total"))
+        .filter(|(labels, _)| labels.iter().any(|(k, v)| k == "outcome" && v == outcome))
+        .map(|(_, value)| value)
+        .fold(0.0, f64::max)
+}
+
+/// Design 3.4 with the extension's launcher and metrics exporter: an exporter that
+/// dies while it holds the request of an export, by SIGTERM and by FATAL, fails
+/// that request only, and the next export goes through the new exporter. No
+/// export starts from before the death until the new exporter has published
+/// itself, so no other request waits in the slot with no exporter to end it.
+#[test]
+fn exporter_death_against_the_real_launcher() {
+    let receiver = Receiver::start(|_, _| Reply::Status(200));
+    let server = Server::start(&Options::conf(&[
+        "pg_argus.test_exporter = on",
+        &format!("pg_argus.otlp_metrics_endpoint = '{}'", receiver.url()),
+        "pg_argus.export_interval = '30s'",
+    ]));
+    server
+        .psql(&format!("{}{EXPORTER_FUNCTIONS}", harness::HANDOFF_SQL))
+        .expect("create the functions");
+    let exporter_state =
+        || -> Result<State, String> { Ok(State::parse(&server.psql("SELECT exporter_state()")?)) };
+    let launcher = server.titled_pid(harness::LAUNCHER).unwrap();
+    let mut pid = wait_state(&server, "the exporter publishes its PID", |s| {
+        s.pid("launcher_pid") == launcher && s.pid("exporter_pid") != 0
+    })
+    .pid("exporter_pid");
+    for (round, (kind, stage, paused_at)) in [("sigterm", "take", 1), ("fatal", "send", 3)]
+        .into_iter()
+        .enumerate()
+    {
+        let case = format!("{kind} after {stage}");
+        let before = state(&server);
+        let accepted = exporter_state().unwrap().n("accepted");
+        sql_true(&server, &format!("SELECT fault('{stage}:pause', 0)"));
+        harness::wait_state(&case, exporter_state, |s| s.n("paused_at") == paused_at);
+        let sent = receiver.count();
+        // The paused request keeps any export from starting until the launcher
+        // reads its outcome, after the death: from here to the release, no
+        // export starts.
+        sql_true(&server, "SELECT launcher_set('hold_exports', 1)");
+        if kind == "sigterm" {
+            kill(pid, SIGTERM);
+        } else {
+            sql_true(&server, &format!("SELECT fault('{stage}:{kind}', 0)"));
+            sql_true(&server, "SELECT exporter_set('resume', 1)");
+        }
+        let failed = |s: &State| s.n("failed_by_launcher") + s.n("failed_by_new_exporter");
+        wait_state(&server, "the request fails", |s| {
+            failed(s) > failed(&before)
+        });
+        assert_eq!(receiver.count(), sent, "{case}: the request was sent");
+        let new = wait_state(&server, "a new exporter", |s| {
+            s.pid("exporter_pid") != 0
+                && s.pid("exporter_pid") != pid
+                && server.worker_pid(METRICS_EXPORTER) == Some(s.pid("exporter_pid"))
+        });
+        pid = new.pid("exporter_pid");
+        sql_true(&server, "SELECT launcher_set('hold_exports', 0)");
+        let after = harness::wait_state(&case, exporter_state, |s| s.n("accepted") > accepted);
+        let errors = (round + 1) as f64;
+        wait_until(&format!("{case}: the error is exported"), || {
+            exports(&receiver, "error") >= errors
+        });
+        let now = state(&server);
+        assert_eq!(
+            failed(&now),
+            failed(&before) + 1,
+            "{case}: {now:?} {after:?}"
+        );
+        assert_eq!(exports(&receiver, "error"), errors, "{case}");
+    }
+    // Every export since the second death is accepted.
+    let ok = exports(&receiver, "ok");
+    wait_until("one more export", || exports(&receiver, "ok") > ok);
+    assert_eq!(exports(&receiver, "error"), 2.0);
     server.assert_no_crash_restart();
 }

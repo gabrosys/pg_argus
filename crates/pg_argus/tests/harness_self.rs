@@ -4,6 +4,7 @@
     clippy::expect_used,
     clippy::panic,
     clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
     clippy::disallowed_methods,
     clippy::disallowed_macros,
     clippy::disallowed_types,
@@ -11,9 +12,17 @@
 )]
 
 mod harness;
+#[path = "harness/parity.rs"]
+mod parity;
+#[path = "harness/points.rs"]
+mod points;
+#[path = "harness/prom.rs"]
+mod prom;
+#[path = "harness/receiver.rs"]
+mod receiver;
 
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader};
 use std::os::unix::process::CommandExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -22,8 +31,8 @@ use std::thread;
 use std::time::Duration;
 
 use harness::{
-    MAJOR, Options, SIGKILL, Server, State, any_runs_in, check_library, crash_lines, kill, library,
-    wait_until,
+    MAJOR, Options, Release, SIGKILL, Server, State, any_runs_in, check_library, crash_lines, kill,
+    library, wait_until,
 };
 
 const SIGINT: i32 = 2;
@@ -66,13 +75,29 @@ fn a_normal_exit_is_no_crash() {
     }
 }
 
+/// The launcher's hook ends its file with `end`: a text read in part is not used.
+#[test]
+fn a_launcher_state_without_its_end_line_is_not_used() {
+    let full = "job q postgres\nround 1 ended=2\nend\n";
+    assert_eq!(harness::complete(full), "job q postgres\nround 1 ended=2\n");
+    for part in [
+        "",
+        "job q postgres\n",
+        "job q postgres\nround 1 ended=2\nen",
+        "job q postgres\nround 1 ended=2\nend",
+        "outcome q postgres weekend\n",
+    ] {
+        assert_eq!(harness::complete(part), "", "{part:?}");
+    }
+}
+
 #[test]
 fn a_clean_server_has_no_crash() {
     let mut server = Server::start(&Options::default());
     assert_eq!(server.psql("SELECT 1").as_deref(), Ok("1"));
     server.assert_no_crash_restart();
     let elapsed = server.stop("fast");
-    assert!(elapsed > Duration::ZERO && elapsed < Duration::from_secs(60));
+    assert!(elapsed > Duration::ZERO && elapsed < harness::LIMIT);
     assert!(!server.postmaster_alive());
     assert!(server.log().contains("received fast shutdown request"));
     server.assert_no_crash_restart();
@@ -131,15 +156,46 @@ fn a_postmaster_that_ends_by_itself_is_a_failure() {
     );
 }
 
+/// A parallel query, so with a segment, that runs until `release` exists.
+fn held_query(server: &Server, release: &Path) -> Result<String, String> {
+    server.psql(&format!(
+        "CREATE OR REPLACE FUNCTION held(path text) RETURNS bool LANGUAGE plpgsql PARALLEL SAFE
+             AS $$DECLARE n int := 0; BEGIN
+                 WHILE pg_stat_file(path, true) IS NULL LOOP
+                     PERFORM pg_sleep(0.01);
+                     n := n + 1;
+                     IF n > {} THEN RAISE EXCEPTION 'never released'; END IF;
+                 END LOOP;
+                 RETURN true;
+             END$$;
+         SET debug_parallel_query = on;
+         SELECT held('{}')::text IS NULL",
+        harness::LIMIT.as_millis() / 10,
+        release.display()
+    ))
+}
+
+const HELD: &str = "CREATE FUNCTION\nSET\nf";
+
 fn with_segment(server: &Server, other: &Server) {
-    let (before, beside) = (server.segments(), other.segments());
+    let before = server.segments();
+    let named = server.known_segments();
+    let release = Release::new();
+    let path = release.path().to_owned();
     thread::scope(|scope| {
-        let query = scope.spawn(|| {
-            server.psql("SET debug_parallel_query = on; SELECT pg_sleep(3)::text IS NULL")
-        });
+        let query = scope.spawn(|| held_query(server, &path));
         wait_until("a segment", || server.segments() > before);
-        assert_eq!(other.segments(), beside);
-        assert_eq!(query.join().unwrap().as_deref(), Ok("SET\nf"));
+        let new: Vec<PathBuf> = server
+            .known_segments()
+            .into_iter()
+            .filter(|path| !named.contains(path))
+            .collect();
+        assert!(!new.is_empty());
+        other.segments();
+        let theirs = other.known_segments();
+        assert!(new.iter().all(|path| !theirs.contains(path)), "{new:?}");
+        drop(release);
+        assert_eq!(query.join().unwrap().as_deref(), Ok(HELD));
     });
     wait_until("the segment is gone", || server.segments() == before);
 }
@@ -166,22 +222,41 @@ struct Leftovers {
 impl Leftovers {
     fn remove(&self) -> Result<(), String> {
         let mut failed = Vec::new();
-        for file in self.files.iter().filter(|file| file.exists()) {
-            if let Err(error) = fs::remove_file(file) {
-                failed.push(format!("{}: {error}", file.display()));
+        for file in &self.files {
+            if let Err(error) = remove_file(file) {
+                failed.push(error);
             }
         }
-        if let Some(shmid) = self.shmid.as_deref().filter(|id| sysv_segment_exists(id)) {
-            let status = Command::new("ipcrm").args(["-m", shmid]).status();
-            if !status.as_ref().is_ok_and(|status| status.success()) {
-                failed.push(format!("ipcrm -m {shmid}: {status:?}"));
-            }
+        if let Some(shmid) = self.shmid.as_deref().filter(|id| sysv_segment_exists(id))
+            && let Err(error) = remove_segment(shmid)
+        {
+            failed.push(error);
         }
         if failed.is_empty() {
             Ok(())
         } else {
             Err(failed.join("; "))
         }
+    }
+}
+
+/// Gone already is removed: another cluster's start can remove what this one left.
+fn remove_file(file: &Path) -> Result<(), String> {
+    match fs::remove_file(file) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            Err(format!("{}: {error}", file.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The segment can go between the check of the caller and `ipcrm`, for the same reason.
+fn remove_segment(shmid: &str) -> Result<(), String> {
+    let status = Command::new("ipcrm").args(["-m", shmid]).status();
+    if status.as_ref().is_ok_and(|status| status.success()) || !sysv_segment_exists(shmid) {
+        Ok(())
+    } else {
+        Err(format!("ipcrm -m {shmid}: {status:?}"))
     }
 }
 
@@ -202,10 +277,11 @@ fn a_segment_that_stays_is_counted() {
     let server = Server::start(&Options::default());
     let before = server.segments();
     let mut left = PathBuf::new();
+    let mut kept = PathBuf::new();
+    let release = Release::new();
+    let path = release.path().to_owned();
     thread::scope(|scope| {
-        let query = scope.spawn(|| {
-            server.psql("SET debug_parallel_query = on; SELECT pg_sleep(3)::text IS NULL")
-        });
+        let query = scope.spawn(|| held_query(&server, &path));
         let named = server.known_segments();
         wait_until("a segment", || server.segments() > before);
         left = server
@@ -213,18 +289,54 @@ fn a_segment_that_stays_is_counted() {
             .into_iter()
             .find(|path| !named.contains(path) && path.exists())
             .expect("a new segment");
-        assert_eq!(query.join().unwrap().as_deref(), Ok("SET\nf"));
+        // A second name keeps the file once the server removes the first.
+        kept = PathBuf::from(format!("{}.kept", left.display()));
+        fs::hard_link(&left, &kept).unwrap();
+        drop(release);
+        assert_eq!(query.join().unwrap().as_deref(), Ok(HELD));
     });
+    // What a process that does not remove its segment leaves: the same file under
+    // its name.
+    let leftovers = Leftovers {
+        files: vec![left.clone(), kept.clone()],
+        shmid: None,
+    };
     wait_until("the segment is gone", || server.segments() == before);
-    // What a process that does not remove its segment leaves.
+    fs::rename(&kept, &left).unwrap();
+    assert_eq!(server.segments(), before + 1);
+    drop(leftovers);
+    assert_eq!(server.segments(), before);
+}
+
+/// Another cluster can take a freed name for a segment of its own, which is not
+/// counted here.
+#[test]
+fn a_name_taken_again_by_another_file_is_not_counted() {
+    let server = Server::start(&Options::default());
+    let before = server.segments();
+    let mut left = PathBuf::new();
+    let release = Release::new();
+    let path = release.path().to_owned();
+    thread::scope(|scope| {
+        let query = scope.spawn(|| held_query(&server, &path));
+        let named = server.known_segments();
+        wait_until("a segment", || server.segments() > before);
+        left = server
+            .known_segments()
+            .into_iter()
+            .find(|path| !named.contains(path) && path.exists())
+            .expect("a new segment");
+        drop(release);
+        assert_eq!(query.join().unwrap().as_deref(), Ok(HELD));
+    });
     let leftovers = Leftovers {
         files: vec![left.clone()],
         shmid: None,
     };
-    fs::write(&left, "left").unwrap();
-    assert_eq!(server.segments(), before + 1);
-    drop(leftovers);
+    wait_until("the segment is gone", || server.segments() == before);
+    fs::write(&left, "another cluster's").unwrap();
     assert_eq!(server.segments(), before);
+    drop(leftovers);
 }
 
 fn sysv_segment_exists(shmid: &str) -> bool {
@@ -232,6 +344,34 @@ fn sysv_segment_exists(shmid: &str) -> bool {
         .unwrap()
         .lines()
         .any(|line| line.split_whitespace().nth(1) == Some(shmid))
+}
+
+/// Another cluster's start can remove it first: PostgreSQL removes an unattached
+/// segment whose header names its data directory, and a new directory can reuse the
+/// inode of a removed one.
+#[test]
+fn a_segment_gone_before_its_removal_is_removed() {
+    let output = Command::new("ipcmk").args(["-M", "1"]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let shmid = stdout
+        .trim()
+        .strip_prefix("Shared memory id: ")
+        .unwrap_or_else(|| panic!("{stdout}"))
+        .to_owned();
+    let status = Command::new("ipcrm").args(["-m", &shmid]).status().unwrap();
+    assert!(status.success());
+    assert!(!sysv_segment_exists(&shmid));
+    assert_eq!(remove_segment(&shmid), Ok(()));
+}
+
+#[test]
+fn a_file_gone_before_its_removal_is_removed() {
+    let dir = harness::new_directory();
+    let file = dir.join("gone");
+    assert!(!file.exists());
+    assert_eq!(remove_file(&file), Ok(()));
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -842,10 +982,14 @@ fn a_held_standby_stream_is_not_cut() {
         } else {
             assert_eq!(now, receiver, "the same walreceiver streams");
         }
-        assert_eq!(
-            standby.log().matches(cut).count(),
-            usize::from(timeout.is_some())
-        );
+        // The control's next walreceiver keeps the short timeout, which a loaded
+        // machine can meet again.
+        let cuts = standby.log().matches(cut).count();
+        if timeout.is_some() {
+            assert!(cuts >= 1, "the control is cut");
+        } else {
+            assert_eq!(cuts, 0, "not cut");
+        }
     }
 }
 
@@ -863,4 +1007,85 @@ fn streaming_sender(server: &Server) -> i32 {
 
 fn port_of(server: &Server) -> String {
     server.psql("SHOW port").unwrap()
+}
+
+#[test]
+fn a_request_without_content_length_is_recorded() {
+    use std::io::{Read as _, Write as _};
+    let receiver = receiver::Receiver::start(|_, _| receiver::Reply::Status(200));
+    let url = receiver.url();
+    let address = url
+        .trim_start_matches("http://")
+        .trim_end_matches("/v1/metrics");
+    let mut stream = std::net::TcpStream::connect(address).unwrap();
+    stream.set_read_timeout(Some(harness::LIMIT)).unwrap();
+    stream
+        .write_all(b"POST /v1/logs HTTP/1.1\r\nUser-Agent: pg_argus/0\r\n\r\n")
+        .unwrap();
+    let mut answer = [0_u8; 12];
+    let read = stream.read(&mut answer).unwrap_or(0);
+    assert_eq!(
+        String::from_utf8_lossy(&answer[..read]),
+        "HTTP/1.1 200",
+        "the answer to a request without Content-Length"
+    );
+    assert_eq!(
+        receiver.others(),
+        [(String::from("/v1/logs"), String::from("pg_argus/0"))]
+    );
+}
+
+fn point(name: &str, kind: points::Kind, request: u64, time: u64) -> points::Point {
+    points::Point {
+        name: name.to_owned(),
+        kind,
+        attributes: vec![(String::from("a"), String::from("1"))],
+        start: 1,
+        time,
+        value: 1.0,
+        arrived: time,
+        request,
+    }
+}
+
+#[test]
+fn from_points_refuses_a_series_sent_twice_or_under_two_kinds() {
+    use points::Kind::{Counter, Gauge};
+    let control = [point("m", Gauge, 1, 10), point("m", Gauge, 2, 20)];
+    let series = parity::from_points(&control, 0, u64::MAX).unwrap();
+    assert_eq!(series.len(), 1, "{series:?}");
+    let twice = [point("m", Gauge, 1, 10), point("m", Gauge, 1, 10)];
+    let error = parity::from_points(&twice, 0, u64::MAX).unwrap_err();
+    assert!(error.contains("twice"), "{error}");
+    let kinds = [point("m", Gauge, 1, 10), point("m", Counter, 2, 20)];
+    let error = parity::from_points(&kinds, 0, u64::MAX).unwrap_err();
+    assert!(
+        error.contains("Gauge") && error.contains("Counter"),
+        "{error}"
+    );
+}
+
+#[test]
+fn plugin_series_are_excluded_from_parity() {
+    let plugin = parity::key(
+        "barman_cloud_cloudnative_pg_io_first_recoverability_point",
+        &[],
+    );
+    assert!(parity::excluded(&plugin));
+    assert!(!parity::excluded(&parity::key(
+        "cnpg_pg_database_size_bytes",
+        &[(String::from("datname"), String::from("app"))]
+    )));
+}
+
+#[test]
+fn a_sample_with_a_timestamp_parses() {
+    let scrape = prom::parse("# TYPE m gauge\nm{a=\"b\"} 1.5 1700000000000\nn 2\n").unwrap();
+    let values: Vec<(&str, f64)> = scrape
+        .samples
+        .iter()
+        .map(|s| (s.name.as_str(), s.value))
+        .collect();
+    assert_eq!(values, [("m", 1.5), ("n", 2.0)]);
+    assert!(prom::parse("m 1 x\n").is_err());
 }

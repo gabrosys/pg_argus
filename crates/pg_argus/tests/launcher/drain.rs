@@ -2,8 +2,9 @@
 
 use super::*;
 
-/// The wake stands for the drain.
+/// The wake stands for the drain. These tests are about the round timer.
 fn drain_ticks(server: &Server) {
+    set(server, "round_timer", 1);
     set(server, "round_ms", 200);
     set(server, "tick_ms", 20);
     let before = state(server);
@@ -12,82 +13,181 @@ fn drain_ticks(server: &Server) {
     });
 }
 
+/// A catalog lock on the primary holds the walsender's login: a standby that falls
+/// behind the recycled segments cannot reconnect until the lock ends.
+const KEEP_WAL: &str = "wal_keep_size = '64MB'";
+
+/// The window holds a drain, a reload and an encode; the receiver takes the requests.
+fn cluster(standby: bool) -> (Cluster, Receiver) {
+    let receiver = Receiver::start(|_, _| Reply::Status(200));
+    let endpoint = format!("pg_argus.otlp_metrics_endpoint = '{}'", receiver.url());
+    let conf = [KEEP_WAL, endpoint.as_str(), "pg_argus.export_interval = 1s"];
+    (Cluster::new(standby, &conf), receiver)
+}
+
+/// Under the lock: a reload, then waits until three rounds timed out, a request was
+/// encoded and the reload was taken, all while the lock is held.
 fn window() -> String {
+    let base = |n: u32| format!("split_part(current_setting('argus_test.base'), ' ', {n})::bigint");
     format!(
-        "SELECT launcher_set('gap_reset', 1); {}SELECT launcher_state();\n",
-        mark("before")
+        "SELECT launcher_set('gap_reset', 1); {}SELECT launcher_state();\n\
+         SELECT set_config('argus_test.base', launcher_value('rounds_timed_out') || ' ' \
+           || launcher_value('encoded') || ' ' || launcher_value('reloads'), false);\n\
+         SELECT pg_reload_conf();\n{}{}SELECT launcher_value('last_code');\n",
+        mark("before"),
+        until(&format!(
+            "launcher_value('rounds_timed_out') >= {} + 3 AND launcher_value('encoded') > {} \
+             AND launcher_value('reloads') > {}",
+            base(1),
+            base(2),
+            base(3)
+        )),
+        mark("drained"),
     )
 }
 
 /// A log write can wait for the storage, which no timeout bounds (3.1): its time is
-/// taken out of the gaps. The rounds after the lock are not lock waits.
+/// taken out of the gaps, and so is the run-queue wait, which is the scheduler's and
+/// no work of the launcher. The rounds after the lock are not lock waits.
 fn check_drain(server: &Server, output: &str) {
     let found = marks(output);
     let before = parse_state(&found["before"]);
+    // The last round that failed under the lock ended by its timer (3.2).
+    assert_eq!(
+        found["drained"][0],
+        before.n("query_canceled").to_string(),
+        "{output}"
+    );
     // Command tags such as COMMIT follow the values.
     let released: Vec<u64> = found["released"]
         .iter()
         .filter_map(|v| v.parse().ok())
         .collect();
-    let (gap, open, gap_less_log, open_less_log) =
-        (released[1], released[2], released[3], released[4]);
+    let (gap, open, gap_less_log, open_less_log, encoded, reloads) = (
+        released[1],
+        released[2],
+        released[3],
+        released[4],
+        released[5],
+        released[6],
+    );
     let after = wait_state(server, "a round after the lock", |s| {
         s.n("last_ok_round") > before.n("rounds_started")
             && s.n("rounds_timed_out") > before.n("rounds_timed_out")
     });
     let timed_out = after.n("rounds_timed_out") - before.n("rounds_timed_out");
     eprintln!(
-        "drain gap {gap} us under the lock, {gap_less_log} us without log writes \
+        "drain gap {gap} us under the lock, {gap_less_log} us without log writes and \
+         run-queue wait \
          (open {open}, {open_less_log}), {timed_out} rounds timed out, waits {:?}; \
-         up to the first round after it: gap {} us, longest round less its log writes {} us \
-         ({} us of log writes, {} major faults), load {}",
+         up to the first round after it: gap {} us ({} us without log writes and run-queue \
+         wait, at most {} us of which), longest round less its log writes {} us ({} us of \
+         log writes, {} us of run-queue wait, {} major faults), load {}",
         found["waits"],
         after.n("max_gap_us"),
+        after.n("max_gap_less_log_us"),
+        after.n("max_gap_queue_us"),
         after.n("max_round_less_log_us"),
         after.n("max_round_log_us"),
+        after.n("max_round_queue_us"),
         after.n("max_round_faults"),
         load()
     );
+    // Rounds ended by their timer, a request was encoded and the reload taken while
+    // the lock was held: the window waited for all three.
     assert!(timed_out >= 3, "{after:?}");
-    assert_eq!(after.n("last_code"), after.n("query_canceled"), "{after:?}");
+    assert!(encoded > before.n("encoded"), "{encoded} {before:?}");
+    assert!(reloads > before.n("reloads"), "{reloads} {before:?}");
+    assert_eq!(after.n("starts"), before.n("starts"), "{after:?}");
+    if !harness::timing() {
+        return;
+    }
+    // Section 3.1: at least every 100 ms, the log writes being the storage's.
     assert!(
-        gap_less_log < 250_000 && open_less_log < 250_000,
+        gap_less_log <= 100_000 && open_less_log <= 100_000,
         "{gap_less_log} {open_less_log} (with log writes {gap} {open})"
     );
-    assert!(gap >= 100_000, "a round waited: {gap}");
     // The 100 ms timer bounds the whole round (3.2); the log writes in it are the
     // storage's (3.1).
+    assert!(
+        after.n("max_round_less_log_us") >= 100_000,
+        "a round waited: {after:?}"
+    );
     assert!(after.n("max_round_less_log_us") < 250_000, "{after:?}");
-    assert_eq!(after.n("starts"), before.n("starts"), "{after:?}");
 }
 
 both!(a_lock_on_pg_database_bounds_the_round, lock_round);
 
 fn lock_round(standby: bool) {
-    let cluster = Cluster::new(standby, &[]);
+    let (cluster, _receiver) = cluster(standby);
     let server = cluster.target();
     running(server);
     drain_ticks(server);
     let pid = running(server).pid("pid");
+    // No condition is open: the last round started succeeded.
+    wait_state(server, "a round that succeeded last", |s| {
+        s.n("last_ok_round") == s.n("rounds_started")
+    });
+    let start = server.log().len();
     let observe = format!("{}{}", window(), sample(pid, 2));
-    let output = under_lock(&cluster, LOCK_PG_DATABASE, PG_DATABASE, 6, &observe);
+    let output = under_lock(&cluster, LOCK_PG_DATABASE, PG_DATABASE, &observe);
     check_drain(server, &output);
-    // Logged once when it starts and once when it ends (3.2, 10.2).
-    let log = server.log();
-    let started = format!("[{pid}] LOG:  pg_argus: planning round timed out");
-    let lines = log.lines().filter(|line| line.ends_with(&started)).count();
-    assert_eq!(lines, 1, "{log}");
-    assert_eq!(
-        log.matches("planning round succeeded after").count(),
-        1,
-        "{log}"
+    // Logged once when it starts and once when it ends (3.2, 10.2). The timer can
+    // also end a round before or after the lock: each condition has its own pair.
+    let prefix = format!("[{pid}] LOG:  pg_argus: planning round ");
+    let mut lines: Vec<String> = Vec::new();
+    let mut found = None;
+    wait_until("the end of the condition under the lock", || {
+        let log = server.log();
+        lines = log
+            .get(start..)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.contains(&prefix))
+            .map(str::to_owned)
+            .collect();
+        found = lock_condition(&lines, &prefix);
+        found.is_some()
+    });
+    let (first, last) = found.unwrap();
+    let pairs = &lines[first..=last];
+    for (i, line) in pairs.iter().enumerate() {
+        assert_eq!(
+            failed_rounds(line, &prefix).is_some(),
+            i % 2 == 1,
+            "{pairs:#?}"
+        );
+    }
+    assert!(
+        lines[last - 1].ends_with("pg_argus: planning round timed out"),
+        "{pairs:#?}"
     );
+}
+
+/// The count of failed rounds that a line ending a condition names.
+fn failed_rounds(line: &str, prefix: &str) -> Option<u64> {
+    line.split_once(&format!("{prefix}succeeded after "))
+        .and_then(|(_, rest)| rest.split(' ').next()?.parse().ok())
+}
+
+/// The lines from the first start of a condition to the end of the one under the
+/// lock, in which every round failed, at least three. A first line that ends a
+/// condition was written before the window.
+fn lock_condition(lines: &[String], prefix: &str) -> Option<(usize, usize)> {
+    let first = usize::from(
+        lines
+            .first()
+            .is_some_and(|l| failed_rounds(l, prefix).is_some()),
+    );
+    let last = (first + 1..lines.len())
+        .find(|&i| failed_rounds(&lines[i], prefix).is_some_and(|n| n >= 3))?;
+    Some((first, last))
 }
 
 both!(a_reindex_bounds_the_round, reindex_round);
 
 fn reindex_round(standby: bool) {
-    let cluster = Cluster::new(standby, &[]);
+    let (cluster, _receiver) = cluster(standby);
     let server = cluster.target();
     assert_eq!(
         sql(
@@ -106,7 +206,6 @@ fn reindex_round(standby: bool) {
         &cluster,
         "REINDEX INDEX pg_authid_rolname_index",
         ROLNAME_INDEX,
-        6,
         &observe,
     );
     check_drain(server, &output);
@@ -131,47 +230,58 @@ fn sleeping(server: &Server, application_name: &str) {
 /// snapshot (`max_standby_streaming_delay = 0` cancels at once).
 #[test]
 fn a_recovery_conflict_in_the_scan_fails_one_round() {
-    let cluster = Cluster::new(true, &["max_standby_streaming_delay = 0"]);
+    // No collector holds a snapshot on the primary.
+    let cluster = Cluster::new(
+        true,
+        &[
+            "max_standby_streaming_delay = 0",
+            "pg_argus.builtin_metrics = off",
+        ],
+    );
     let primary = &cluster.primary;
     let standby = cluster.target();
     sql(primary, "CREATE DATABASE victim");
     cluster.replayed();
     let before = running(standby);
     let pid = before.pid("pid");
-    // Each round holds its snapshot of pg_database for 60 ms: one taken before the
-    // update is replayed is still held when its prune is.
+    // A round holds its snapshot of pg_database, and the buffer pin, until the
+    // release below: it was taken before the update.
     set(standby, "round_ms", 20);
-    set(standby, "scan_ms", 60);
-    wait_state(standby, "rounds wait in the scan", |s| {
-        s.n("scans_held") >= before.n("scans_held") + 3
+    set(standby, "scan_hold", 1);
+    wait_state(standby, "a round holds its scan", |s| {
+        s.n("scans_held") > before.n("scans_held")
     });
-    let mut attempts = 0;
-    let conflicted = loop {
-        attempts += 1;
-        // The update leaves a dead version, the vacuum prunes it, and the
-        // switch sends both at once.
-        sql(
-            primary,
-            &format!(
-                "ALTER DATABASE victim CONNECTION LIMIT {attempts};
-                 VACUUM pg_database;
-                 SELECT 1 FROM pg_switch_wal();"
-            ),
-        );
-        cluster.replayed();
-        let now = state(standby);
-        if now.n("conflicts") > before.n("conflicts") {
-            break now;
-        }
-        assert!(attempts < 40, "no conflict in {attempts} attempts: {now:?}");
-    };
-    set(standby, "scan_ms", 0);
+    // The update leaves a dead version, which the vacuum prunes once no snapshot
+    // of the primary can see it; the switch sends both at once.
+    let xid = sql(
+        primary,
+        "BEGIN; ALTER DATABASE victim CONNECTION LIMIT 1; SELECT pg_current_xact_id(); COMMIT;",
+    )
+    .lines()
+    .find_map(|line| line.parse::<u64>().ok())
+    .unwrap();
+    sql(
+        primary,
+        &format!(
+            "{}VACUUM pg_database;
+             SELECT 1 FROM pg_switch_wal();",
+            until(&format!(
+                "NOT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid <> pg_backend_pid()
+                   AND (age(backend_xmin) >= age('{xid}'::xid) OR age(backend_xid) >= age('{xid}'::xid)))"
+            ))
+        ),
+    );
+    cluster.replayed();
+    let conflicted = wait_state(standby, "the conflict", |s| {
+        s.n("conflicts") > before.n("conflicts")
+    });
+    set(standby, "scan_hold", 0);
     let after = wait_state(standby, "a round after the conflict", |s| {
         s.n("rounds_ok") > conflicted.n("rounds_ok")
             && s.n("last_ok_round") > conflicted.n("rounds_started")
     });
     eprintln!(
-        "conflict after {attempts} attempts; conflicts on the standby, snapshot {} buffer pin {}, load {}",
+        "conflicts on the standby, snapshot {} buffer pin {}, load {}",
         sql(standby, "SELECT pg_stat_get_db_conflict_snapshot(0)"),
         sql(standby, "SELECT pg_stat_get_db_conflict_bufferpin(0)"),
         load()
@@ -193,7 +303,7 @@ fn a_recovery_conflict_in_the_scan_fails_one_round() {
 /// its rounds wait on the replayed lock on `pg_authid`.
 #[test]
 fn a_barrier_is_absorbed_while_a_round_waits_on_a_lock() {
-    let cluster = Cluster::new(true, &[]);
+    let cluster = Cluster::new(true, &[KEEP_WAL]);
     let primary = &cluster.primary;
     let standby = cluster.target();
     sql(primary, "CREATE DATABASE victim");
@@ -277,12 +387,15 @@ fn a_barrier_is_absorbed_while_a_round_waits_on_a_lock() {
     });
     assert_eq!(after.pid("pid"), pid, "{after:?}");
     let log = standby.log();
-    assert!(
-        !log.contains(&format!(
-            "still waiting for backend with PID {pid} to accept ProcSignalBarrier"
-        )),
-        "{log}"
-    );
+    // procsignal.c logs a wait of 5 s.
+    if harness::timing() {
+        assert!(
+            !log.contains(&format!(
+                "still waiting for backend with PID {pid} to accept ProcSignalBarrier"
+            )),
+            "{log}"
+        );
+    }
     assert_eq!(exit_lines(&log, pid), 0, "{log}");
 }
 
@@ -291,7 +404,7 @@ both!(a_long_vacuum_full_bounds_the_round, long_vacuum_round);
 /// Section 3.2 names it: VACUUM FULL holds its lock on `pg_database` while it waits
 /// for the toast table (cluster.c on 18, repack.c on 19).
 fn long_vacuum_round(standby: bool) {
-    let cluster = Cluster::new(standby, &[]);
+    let (cluster, _receiver) = cluster(standby);
     let server = cluster.target();
     let pid = running(server).pid("pid");
     drain_ticks(server);
@@ -334,4 +447,26 @@ fn long_vacuum_round(standby: bool) {
         output.clone()
     });
     check_drain(server, &output);
+}
+
+fn reset_gaps(server: &Server) {
+    set(server, "gap_reset", 1);
+    wait_state(server, "the reset is seen", |s| {
+        s.n("gap_resets_seen") == s.n("gap_resets")
+    });
+}
+
+/// The gaps of the drain tests count the launcher's work: 400 ms of CPU between two
+/// checks shows in full, whatever is left out of them as storage or run-queue time.
+#[test]
+fn a_gap_counts_work() {
+    let cluster = Cluster::new(false, &[]);
+    let server = &cluster.primary;
+    running(server);
+    reset_gaps(server);
+    set(server, "busy_ms", 400);
+    let busy = wait_state(server, "the check after the busy wake", |s| {
+        s.n("busy_done") == 1 && s.n("checks") > s.n("checks_at_busy")
+    });
+    assert!(busy.n("max_gap_less_log_us") >= 400_000, "{busy:?}");
 }
