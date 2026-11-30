@@ -13,7 +13,7 @@
 mod harness;
 
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader};
 use std::os::unix::process::CommandExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -166,22 +166,41 @@ struct Leftovers {
 impl Leftovers {
     fn remove(&self) -> Result<(), String> {
         let mut failed = Vec::new();
-        for file in self.files.iter().filter(|file| file.exists()) {
-            if let Err(error) = fs::remove_file(file) {
-                failed.push(format!("{}: {error}", file.display()));
+        for file in &self.files {
+            if let Err(error) = remove_file(file) {
+                failed.push(error);
             }
         }
-        if let Some(shmid) = self.shmid.as_deref().filter(|id| sysv_segment_exists(id)) {
-            let status = Command::new("ipcrm").args(["-m", shmid]).status();
-            if !status.as_ref().is_ok_and(|status| status.success()) {
-                failed.push(format!("ipcrm -m {shmid}: {status:?}"));
-            }
+        if let Some(shmid) = self.shmid.as_deref().filter(|id| sysv_segment_exists(id))
+            && let Err(error) = remove_segment(shmid)
+        {
+            failed.push(error);
         }
         if failed.is_empty() {
             Ok(())
         } else {
             Err(failed.join("; "))
         }
+    }
+}
+
+/// Gone already is removed: another cluster's start can remove what this one left.
+fn remove_file(file: &Path) -> Result<(), String> {
+    match fs::remove_file(file) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            Err(format!("{}: {error}", file.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The segment can go between the check of the caller and `ipcrm`, for the same reason.
+fn remove_segment(shmid: &str) -> Result<(), String> {
+    let status = Command::new("ipcrm").args(["-m", shmid]).status();
+    if status.as_ref().is_ok_and(|status| status.success()) || !sysv_segment_exists(shmid) {
+        Ok(())
+    } else {
+        Err(format!("ipcrm -m {shmid}: {status:?}"))
     }
 }
 
@@ -232,6 +251,34 @@ fn sysv_segment_exists(shmid: &str) -> bool {
         .unwrap()
         .lines()
         .any(|line| line.split_whitespace().nth(1) == Some(shmid))
+}
+
+/// Another cluster's start can remove it first: PostgreSQL removes an unattached
+/// segment whose header names its data directory, and a new directory can reuse the
+/// inode of a removed one.
+#[test]
+fn a_segment_gone_before_its_removal_is_removed() {
+    let output = Command::new("ipcmk").args(["-M", "1"]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let shmid = stdout
+        .trim()
+        .strip_prefix("Shared memory id: ")
+        .unwrap_or_else(|| panic!("{stdout}"))
+        .to_owned();
+    let status = Command::new("ipcrm").args(["-m", &shmid]).status().unwrap();
+    assert!(status.success());
+    assert!(!sysv_segment_exists(&shmid));
+    assert_eq!(remove_segment(&shmid), Ok(()));
+}
+
+#[test]
+fn a_file_gone_before_its_removal_is_removed() {
+    let dir = harness::new_directory();
+    let file = dir.join("gone");
+    assert!(!file.exists());
+    assert_eq!(remove_file(&file), Ok(()));
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
