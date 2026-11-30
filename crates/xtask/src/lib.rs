@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 pub mod env;
 pub mod load;
+pub mod measure;
 pub mod report;
 pub mod stress;
 pub mod tier;

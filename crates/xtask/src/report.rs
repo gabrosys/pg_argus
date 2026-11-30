@@ -87,6 +87,11 @@ pub struct Figures {
     pub cpu_all_share: Option<f64>,
     /// CPU of the collectors.
     pub cpu_collectors_share: Option<f64>,
+    /// Error of the CPU figures: CPU time of the children reaped in an idle
+    /// window against the change of the postmaster's `cutime + cstime`.
+    pub cpu_error_s: Option<f64>,
+    /// CPU of the harness's CPU poller.
+    pub poller_cpu_share: Option<f64>,
     /// Peak private memory of the launcher.
     pub launcher_memory_bytes: Option<u64>,
     /// Peak private memory of a collector.
@@ -368,11 +373,13 @@ mod tests {
             "collector_run_p99_s",
             "cpu_all_share",
             "cpu_collectors_share",
+            "cpu_error_s",
             "event_lag_p99_s",
             "failed_transactions",
             "launcher_memory_bytes",
             "longest_query_s",
             "p99_latency_s",
+            "poller_cpu_share",
             "server_log_lag_p99_s",
             "skipped_ticks",
             "snapshot_send_s",

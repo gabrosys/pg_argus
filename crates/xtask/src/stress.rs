@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use crate::env::{EnvError, Environment};
 use crate::load::{self, LoadError, LoadResult};
+use crate::measure::{self, MeasureError, checks::Check};
 use crate::report::Arm;
 use crate::tier::{self, Tier, TierError, TierName};
 
@@ -60,6 +61,8 @@ pub struct Options {
     /// Build the environment, run one load of the tier's pair length in this
     /// arm, check its figures, and stop.
     pub load_only: Option<Arm>,
+    /// Build the environment, run these checks of the measurements, and stop.
+    pub checks: Vec<Check>,
 }
 
 /// A run that cannot go on.
@@ -73,6 +76,8 @@ pub enum StressError {
     Env(EnvError),
     /// The load cannot be run or read.
     Load(LoadError),
+    /// A measurement cannot be taken, or a check failed.
+    Measure(MeasureError),
     /// The part of the run named is not built yet.
     NotBuilt(&'static str),
 }
@@ -84,6 +89,7 @@ impl fmt::Display for StressError {
             Self::Tier(err) => write!(f, "tier: {err}"),
             Self::Env(err) => write!(f, "environment: {err}"),
             Self::Load(err) => write!(f, "load: {err}"),
+            Self::Measure(err) => write!(f, "measurements: {err}"),
             Self::NotBuilt(what) => write!(f, "{what} is not built yet"),
         }
     }
@@ -95,6 +101,7 @@ impl std::error::Error for StressError {
             Self::Tier(err) => Some(err),
             Self::Env(err) => Some(err),
             Self::Load(err) => Some(err),
+            Self::Measure(err) => Some(err),
             Self::Root | Self::NotBuilt(_) => None,
         }
     }
@@ -116,6 +123,11 @@ pub fn run(options: &Options) -> Result<(), StressError> {
     }
     if let Some(arm) = options.load_only {
         return load_only(env, &tier, arm, seed, &options.data_dir);
+    }
+    if !options.checks.is_empty() {
+        let mut env = env;
+        return measure::checks::run(&mut env, &tier, seed, &options.data_dir, &options.checks)
+            .map_err(StressError::Measure);
     }
     // The steps of a run, in order:
     // 1. environment: the package, the server in `options.data_dir`, the

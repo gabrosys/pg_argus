@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 use otlp_receiver::{Receiver, Reply, Stats};
 
+use crate::measure::selfmetrics::{self, SelfMetrics};
 use crate::report::Arm;
 use crate::tier::{QuerySet, Tier};
 use conf::Settings;
@@ -131,11 +132,13 @@ pub struct Environment {
     server: Server,
     receiver: Receiver,
     reply: Arc<Mutex<Reply>>,
+    self_metrics: Arc<Mutex<SelfMetrics>>,
     base_conf: String,
     settings: Settings,
     databases: Vec<String>,
     package: Package,
     arm: Option<Arm>,
+    started: Option<Instant>,
 }
 
 impl fmt::Debug for Environment {
@@ -186,10 +189,18 @@ impl Environment {
 
         let reply = Arc::new(Mutex::new(Reply::Status(200)));
         let answer = Arc::clone(&reply);
+        let self_metrics = Arc::new(Mutex::new(SelfMetrics::default()));
+        let observed = Arc::clone(&self_metrics);
         let receiver = Receiver::start_on(
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             move |_, _| *answer.lock().unwrap_or_else(PoisonError::into_inner),
-            |_| {},
+            move |arrival| {
+                let arrived = Instant::now();
+                observed
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .observe(arrival.request, arrival.started, arrived);
+            },
         )
         .map_err(|err| EnvError::Io(PathBuf::from("the OTLP receiver"), err))?;
 
@@ -201,6 +212,7 @@ impl Environment {
             port: server.port(),
             max_connections: conf::max_connections(tier),
             metrics_file,
+            control_file: None,
             otlp_endpoint: receiver.base_url(),
             interval_s: tier.interval_s,
             limits: tier.limits.clone(),
@@ -213,11 +225,13 @@ impl Environment {
             server,
             receiver,
             reply,
+            self_metrics,
             base_conf,
             settings,
             databases,
             package,
             arm: None,
+            started: None,
         };
         env.start(Arm::Without)?;
         env.create_databases(tier.tables)?;
@@ -265,13 +279,60 @@ impl Environment {
         fs::write(&path, text).map_err(|err| EnvError::Io(path, err))?;
         self.server.start().map_err(EnvError::Server)?;
         self.arm = Some(arm);
+        self.started = Some(Instant::now());
         Ok(())
+    }
+
+    /// When the running arm started.
+    pub fn started(&self) -> Option<Instant> {
+        self.started
+    }
+
+    /// Writes the query file of the positive controls, `text`, and lists it
+    /// in `pg_argus.metrics_files` from the next start; `None` removes it.
+    /// The controls are for the checks of the measurements only, never in a
+    /// comparison run.
+    pub fn set_controls(&mut self, text: Option<&str>) -> Result<(), EnvError> {
+        let path = self.settings.metrics_file.with_file_name("controls.yaml");
+        match text {
+            Some(text) => {
+                conf::check_list_path(&path).map_err(EnvError::Check)?;
+                write_file(&path, text, 0o644)?;
+                self.settings.control_file = Some(path);
+            }
+            None => self.settings.control_file = None,
+        }
+        Ok(())
+    }
+
+    /// Starts a window of the self-metrics that the receiver gets.
+    pub fn reset_self_metrics(&self) {
+        self.self_metrics
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reset();
+    }
+
+    /// The self-metrics figures of the window so far, and the rise of
+    /// `argus_self_query_runs_total` of the query `query` with outcome `ok`.
+    pub fn self_metrics(&self, query: &str) -> (selfmetrics::Figures, f64) {
+        let state = self
+            .self_metrics
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let ok_runs = state.rise(selfmetrics::RUNS, |attributes| {
+            let has =
+                |key: &str, value: &str| attributes.iter().any(|(k, v)| k == key && v == value);
+            has("query", query) && has("outcome", "ok")
+        });
+        (state.figures(), ok_runs)
     }
 
     /// Stops the server.
     pub fn stop(&mut self) -> Result<(), EnvError> {
         self.server.stop().map_err(EnvError::Server)?;
         self.arm = None;
+        self.started = None;
         Ok(())
     }
 

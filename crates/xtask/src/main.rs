@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use xtask::measure::checks::Check;
 use xtask::report::Arm;
 use xtask::stress::{self, FaultSelection, Options};
 use xtask::tier::TierName;
@@ -40,6 +41,16 @@ enum Command {
         /// this arm, without warm-up, and check its TPS and failures.
         #[arg(long, value_enum, value_name = "ARM", conflicts_with = "setup_only")]
         load_only: Option<Arm>,
+        /// Build the environment and run these checks of the measurements
+        /// with pg_argus, each printing its figures and PASS or FAIL.
+        #[arg(
+            long,
+            value_enum,
+            value_delimiter = ',',
+            value_name = "NAME",
+            conflicts_with_all = ["setup_only", "load_only"]
+        )]
+        check: Vec<Check>,
     },
 }
 
@@ -51,6 +62,7 @@ fn main() -> ExitCode {
         faults,
         setup_only,
         load_only,
+        check,
     } = Cli::parse().command;
     let options = Options {
         tier,
@@ -59,6 +71,7 @@ fn main() -> ExitCode {
         faults,
         setup_only,
         load_only,
+        checks: check,
     };
     match stress::run(&options) {
         Ok(()) => ExitCode::SUCCESS,

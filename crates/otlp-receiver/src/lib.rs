@@ -87,6 +87,8 @@ pub struct Arrival<'a> {
     pub number: u64,
     /// The wall clock at arrival.
     pub wall: SystemTime,
+    /// When the request line was read.
+    pub started: Instant,
     /// Whether the body was gzip.
     pub gzip: bool,
     /// The uncompressed size of the body.
@@ -477,6 +479,7 @@ fn serve(stream: TcpStream, shared: &Shared) {
                 (shared.observer)(&Arrival {
                     number,
                     wall,
+                    started,
                     gzip,
                     size,
                     request,

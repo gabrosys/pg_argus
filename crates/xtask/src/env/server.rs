@@ -64,6 +64,17 @@ impl Server {
         self.port
     }
 
+    /// The postmaster's PID, the first line of `postmaster.pid`.
+    pub fn pid(&self) -> Result<u32, String> {
+        let path = self.data.join("postmaster.pid");
+        let text =
+            std::fs::read_to_string(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+        text.lines()
+            .next()
+            .and_then(|line| line.trim().parse().ok())
+            .ok_or_else(|| format!("{}: no PID in {text:?}", path.display()))
+    }
+
     /// The directory of the server's programs.
     pub fn bin(&self) -> &Path {
         &self.bin

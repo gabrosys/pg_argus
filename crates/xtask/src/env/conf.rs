@@ -48,6 +48,9 @@ pub struct Settings {
     pub max_connections: u32,
     /// `pg_argus.metrics_files`: the query file.
     pub metrics_file: PathBuf,
+    /// A second query file, of the positive controls of the measurements;
+    /// never in a comparison run.
+    pub control_file: Option<PathBuf>,
     /// `pg_argus.otlp_endpoint`: the receiver's base URL.
     pub otlp_endpoint: String,
     /// `pg_argus.default_interval` and `pg_argus.export_interval`, the tier's
@@ -77,6 +80,16 @@ pub fn check_list_path(path: &Path) -> Result<&str, String> {
         ));
     }
     Ok(text)
+}
+
+/// `pg_argus.metrics_files`: the query file, then the control file.
+fn metrics_files(settings: &Settings) -> String {
+    let mut files = settings.metrics_file.display().to_string();
+    if let Some(control) = &settings.control_file {
+        files.push(',');
+        files.push_str(&control.display().to_string());
+    }
+    files
 }
 
 /// The lines that the harness adds to initdb's `postgresql.conf` for `arm`.
@@ -113,7 +126,7 @@ pg_argus.export_interval = '{interval}s'
         port = settings.port,
         max_connections = settings.max_connections,
         role = quote(ROLE),
-        metrics_file = quote(&settings.metrics_file.display().to_string()),
+        metrics_file = quote(&metrics_files(settings)),
         endpoint = quote(&settings.otlp_endpoint),
         interval = settings.interval_s,
     );
@@ -160,6 +173,7 @@ mod tests {
             port: 5433,
             max_connections: 30,
             metrics_file: PathBuf::from("/data/stress/queries.yaml"),
+            control_file: None,
             otlp_endpoint: "http://127.0.0.1:4318".to_owned(),
             interval_s: 30,
             limits: Limits {
@@ -219,6 +233,18 @@ mod tests {
                 "{conf:?}"
             );
         }
+    }
+
+    #[test]
+    fn control_file_listed() {
+        let mut with_control = settings();
+        with_control.control_file = Some(PathBuf::from("/data/stress/controls.yaml"));
+        let conf = lines(Arm::With, &with_control);
+        assert!(
+            conf.lines().any(|line| line
+                == "pg_argus.metrics_files = '/data/stress/queries.yaml,/data/stress/controls.yaml'"),
+            "{conf}"
+        );
     }
 
     #[test]
