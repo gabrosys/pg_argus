@@ -16,7 +16,7 @@ const HARNESS_SESSIONS: u32 = 12;
 
 /// `max_connections` for `tier`: its clients, plus once more each client that
 /// reconnects for every transaction (its old backend can still hold its slot
-/// while the next one starts), plus [`HARNESS_SESSIONS`]. The collectors are
+/// while the next one starts), plus `HARNESS_SESSIONS`. The collectors are
 /// background workers, which take `max_worker_processes` slots, not
 /// `max_connections` ones (`InitializeMaxBackends` of `postinit.c`). The load
 /// and the harness connect as the bootstrap superuser, so the

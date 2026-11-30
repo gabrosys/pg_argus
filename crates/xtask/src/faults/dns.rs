@@ -366,7 +366,7 @@ pub fn left_before(found: &[(u32, Option<Mono>)], end: Mono) -> Vec<u32> {
 /// on the wall clock, given the `times` of the accepted exports and the
 /// export `interval`: an accepted export before the window, one in it and
 /// one after it, and no two consecutive ones further apart than
-/// [`GAP_HALVES`] half intervals.
+/// `GAP_HALVES` half intervals.
 pub fn continued(times: &[u64], start_ns: u64, end_ns: u64, interval: Duration) -> Condition {
     let mut times: Vec<u64> = times.to_vec();
     times.sort_unstable();

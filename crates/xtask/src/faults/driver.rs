@@ -275,7 +275,7 @@ pub fn add_activity(activity: &mut Activity, line: &str) -> bool {
     true
 }
 
-/// Samples `pg_stat_activity` of `server` every [`ACTIVITY_PERIOD`] in one
+/// Samples `pg_stat_activity` of `server` every `ACTIVITY_PERIOD` in one
 /// session until `stop`; opens a new session when the server ended one.
 pub fn sample_activity(server: &Server, stop: &AtomicBool) -> Activity {
     let mut activity = Activity::default();

@@ -12,7 +12,7 @@
 //!
 //! An entry is a (query, database) pair of the run and skip counters. It
 //! stops being exported (section 6.9) when a run that does not end `ok`, or
-//! a skip of [`STOPPING_SKIPS`], follows an `ok` run of the same launcher:
+//! a skip of `STOPPING_SKIPS`, follows an `ok` run of the same launcher:
 //! the export that carries the stopping rise also carries the entry's `ok`
 //! counter above 0. Each counter series has a start time of its own, its
 //! first observation (section 6.4), so the `ok` counter's start cannot be
