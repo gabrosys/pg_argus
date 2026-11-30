@@ -10,26 +10,15 @@
 //! The history is on only during the faults; it holds a few hundred bytes
 //! per series and export.
 
-use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::hash::{Hash as _, Hasher as _};
 use std::time::{Duration, Instant, SystemTime};
 
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
-use opentelemetry_proto::tonic::common::v1::{KeyValue, any_value};
-use opentelemetry_proto::tonic::metrics::v1::{NumberDataPoint, metric::Data, number_data_point};
+use opentelemetry_proto::tonic::metrics::v1::metric::Data;
 use otlp_receiver::Reply;
 
+use crate::delivery::{self, DROPPED, Dropped, SNAPSHOT_SERIES, counted, identity, number};
 use crate::measure::selfmetrics::LAST_DURATION;
-
-/// The gauge of the series in the snapshot (design section 10.1).
-pub const SNAPSHOT_SERIES: &str = "argus_self_series";
-
-/// Whether `name` is a self-metric, which the snapshot does not count:
-/// `argus_self_*` and the `otel.sdk.*` metrics of the exporter.
-pub fn is_self_metric(name: &str) -> bool {
-    name.starts_with("argus_self_") || name.starts_with("otel.")
-}
 
 /// The prefix of the metrics of the fault queries.
 pub const FAULT_PREFIX: &str = "argus_fault_";
@@ -59,10 +48,12 @@ pub struct Export {
     pub requests: u64,
     /// The identity of each series.
     pub series: HashSet<u64>,
-    /// Those of the snapshot: every series but the self-metrics.
+    /// Those that `argus_self_series` counts ([`delivery::counted`]).
     pub snapshot: HashSet<u64>,
     /// [`SNAPSHOT_SERIES`]: the series in the snapshot of this export.
     pub snapshot_series: Option<f64>,
+    /// [`DROPPED`], with its start time.
+    pub dropped: Dropped,
     /// The `argus_self_*` sums.
     pub counters: HashMap<Key, f64>,
     /// [`LAST_DURATION`] and the `argus_fault_*` gauges.
@@ -80,24 +71,31 @@ pub struct Answer {
     pub reply: Reply,
 }
 
-impl Answer {
-    /// Whether pg_argus takes the answer as accepted (design section 9.3).
-    pub fn accepted(&self) -> bool {
-        let success = |status: u16| (200..300).contains(&status);
-        match self.reply {
-            Reply::Status(status) | Reply::Delay(_, status) | Reply::RetryAfter(status, _) => {
-                success(status)
-            }
-            Reply::Partial(_) | Reply::RateLimit(_) => true,
-            Reply::Hang | Reply::Reset | Reply::Refuse(_) => false,
+/// Whether pg_argus takes `reply` as accepted (design section 9.3).
+pub fn accepted(reply: Reply) -> bool {
+    let success = |status: u16| (200..300).contains(&status);
+    match reply {
+        Reply::Status(status) | Reply::Delay(_, status) | Reply::RetryAfter(status, _) => {
+            success(status)
         }
+        Reply::Partial(_) | Reply::RateLimit(_) => true,
+        Reply::Hang | Reply::Reset | Reply::Refuse(_) => false,
+    }
+}
+
+impl Answer {
+    /// Whether pg_argus takes the answer as accepted.
+    pub fn accepted(&self) -> bool {
+        accepted(self.reply)
     }
 }
 
 /// The history of the exports.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct History {
     enabled: bool,
+    /// `pg_argus.metric_prefix` of the server.
+    prefix: String,
     exports: BTreeMap<u64, Export>,
     answers: Vec<Answer>,
 }
@@ -108,36 +106,18 @@ pub fn unix_ns(wall: SystemTime) -> u64 {
         .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
 }
 
-fn string_pairs(attributes: &[KeyValue]) -> Vec<(String, String)> {
-    let mut pairs: Vec<(String, String)> = attributes
-        .iter()
-        .map(|kv| {
-            let value = match kv.value.as_ref().and_then(|v| v.value.as_ref()) {
-                Some(any_value::Value::StringValue(s)) => s.clone(),
-                Some(other) => format!("{other:?}"),
-                None => String::new(),
-            };
-            (kv.key.clone(), value)
-        })
-        .collect();
-    pairs.sort();
-    pairs
-}
-
-fn number(point: &NumberDataPoint) -> Option<f64> {
-    match point.value? {
-        number_data_point::Value::AsDouble(v) => Some(v),
-        number_data_point::Value::AsInt(v) => Some(v as f64),
-    }
-}
-
-fn identity(name: &str, resource: &[(String, String)], attributes: &[(String, String)]) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    (name, resource, attributes).hash(&mut hasher);
-    hasher.finish()
-}
-
 impl History {
+    /// An empty history, off, of a server whose `pg_argus.metric_prefix` is
+    /// `prefix`.
+    pub fn new(prefix: &str) -> Self {
+        Self {
+            enabled: false,
+            prefix: prefix.to_owned(),
+            exports: BTreeMap::new(),
+            answers: Vec::new(),
+        }
+    }
+
     /// Starts recording.
     pub fn enable(&mut self) {
         self.enabled = true;
@@ -157,62 +137,40 @@ impl History {
         }
         let wall_ns = unix_ns(wall);
         let mut time_ns = None;
-        for resource_metrics in &request.resource_metrics {
-            let resource = resource_metrics
-                .resource
-                .as_ref()
-                .map(|r| string_pairs(&r.attributes))
-                .unwrap_or_default();
-            for scope in &resource_metrics.scope_metrics {
-                for metric in &scope.metrics {
-                    let (numbers, others): (&[NumberDataPoint], Vec<(u64, &[KeyValue])>) =
-                        match &metric.data {
-                            Some(Data::Gauge(gauge)) => (&gauge.data_points, Vec::new()),
-                            Some(Data::Sum(sum)) => (&sum.data_points, Vec::new()),
-                            Some(Data::Histogram(h)) => (
-                                &[],
-                                h.data_points
-                                    .iter()
-                                    .map(|p| (p.time_unix_nano, p.attributes.as_slice()))
-                                    .collect(),
-                            ),
-                            _ => (&[], Vec::new()),
-                        };
-                    let points = numbers
-                        .iter()
-                        .map(|p| (p.time_unix_nano, p.attributes.as_slice(), Some(p)))
-                        .chain(others.into_iter().map(|(t, a)| (t, a, None)));
-                    for (time, attributes, point) in points {
-                        time_ns.get_or_insert(time);
-                        let entry = self.exports.entry(time).or_insert_with(|| Export {
-                            time_ns: time,
-                            first_ns: wall_ns,
-                            last_ns: wall_ns,
-                            ..Export::default()
-                        });
-                        let pairs = string_pairs(attributes);
-                        let id = identity(&metric.name, &resource, &pairs);
-                        entry.series.insert(id);
-                        if !is_self_metric(&metric.name) {
-                            entry.snapshot.insert(id);
-                        }
-                        if let Some(value) = point.and_then(number) {
-                            let is_sum = matches!(metric.data, Some(Data::Sum(_)));
-                            if is_sum && metric.name.starts_with("argus_self_") {
-                                entry.counters.insert((metric.name.clone(), pairs), value);
-                            } else if metric.name == SNAPSHOT_SERIES {
-                                entry.snapshot_series = Some(value);
-                            } else if !is_sum
-                                && (metric.name == LAST_DURATION
-                                    || metric.name.starts_with(FAULT_PREFIX))
-                            {
-                                entry.gauges.insert((metric.name.clone(), pairs), value);
-                            }
-                        }
-                    }
-                }
+        let (exports, prefix) = (&mut self.exports, self.prefix.as_str());
+        delivery::points(request, |point| {
+            let time = point.time_ns;
+            time_ns.get_or_insert(time);
+            let entry = exports.entry(time).or_insert_with(|| Export {
+                time_ns: time,
+                first_ns: wall_ns,
+                last_ns: wall_ns,
+                ..Export::default()
+            });
+            let metric = point.metric;
+            let pairs = delivery::string_pairs(point.attributes);
+            let id = identity(&metric.name, point.resource, &pairs);
+            entry.series.insert(id);
+            if counted(&metric.name, prefix) {
+                entry.snapshot.insert(id);
             }
-        }
+            let Some(value) = point.number.and_then(number) else {
+                return;
+            };
+            let is_sum = matches!(metric.data, Some(Data::Sum(_)));
+            if metric.name == DROPPED {
+                entry.dropped = point.number.map(|p| (p.start_time_unix_nano, value));
+            }
+            if is_sum && metric.name.starts_with("argus_self_") {
+                entry.counters.insert((metric.name.clone(), pairs), value);
+            } else if metric.name == SNAPSHOT_SERIES {
+                entry.snapshot_series = Some(value);
+            } else if !is_sum
+                && (metric.name == LAST_DURATION || metric.name.starts_with(FAULT_PREFIX))
+            {
+                entry.gauges.insert((metric.name.clone(), pairs), value);
+            }
+        });
         // Every point of an export carries its time: the first is the
         // request's.
         if let Some(entry) = time_ns.and_then(|time| self.exports.get_mut(&time)) {
@@ -253,6 +211,14 @@ impl History {
             .iter()
             .find(|a| a.at >= since && a.accepted())
             .map(|a| a.at.saturating_duration_since(since))
+    }
+
+    /// The time of the export of the first accepted answer after `since`.
+    pub fn accepted_export_after(&self, since: Instant) -> Option<u64> {
+        self.answers
+            .iter()
+            .find(|a| a.at >= since && a.accepted() && a.time_ns.is_some())
+            .and_then(|a| a.time_ns)
     }
 
     /// The value of each series of the counter `name` whose attributes
@@ -338,9 +304,9 @@ pub(crate) mod tests {
     )]
 
     use super::*;
-    use opentelemetry_proto::tonic::common::v1::AnyValue;
+    use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
     use opentelemetry_proto::tonic::metrics::v1::{
-        Gauge, Metric, ResourceMetrics, ScopeMetrics, Sum,
+        Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, Sum, number_data_point,
     };
 
     pub(crate) fn kv(key: &str, value: &str) -> KeyValue {
@@ -363,7 +329,7 @@ pub(crate) mod tests {
     }
 
     /// Points of a test: metric name, attributes, value.
-    type Points<'a> = &'a [(&'a str, &'a [(&'a str, &'a str)], f64)];
+    pub(crate) type Points<'a> = &'a [(&'a str, &'a [(&'a str, &'a str)], f64)];
 
     /// A request of export `time` with these sums and gauges.
     pub(crate) fn request(
@@ -408,7 +374,7 @@ pub(crate) mod tests {
         const RUNS: &str = "argus_self_query_runs_total";
         let at = Instant::now();
         let wall = SystemTime::UNIX_EPOCH;
-        let mut history = History::default();
+        let mut history = History::new("argus");
         let ok = &[("query", "a"), ("outcome", "ok")][..];
         let timeout = &[("query", "a"), ("outcome", "timeout")][..];
         // Off: nothing kept.

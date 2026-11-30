@@ -23,8 +23,11 @@
 //! - S5: the launcher's private memory under 96 MiB;
 //! - S7: every pg_argus collector session in `pg_stat_activity` runs as the
 //!   configured role, with at least one seen;
-//! - delivery, by the verdict of the comparison over the receiver's counts
-//!   of the fault and its recovery;
+//! - delivery, by the per-export rule of the comparison: for a fault that
+//!   cuts delivery by design (the endpoint, the delay, the name server, the
+//!   signals and the stops), over the exports after the first accepted
+//!   export that follows the fault window; for every other fault, over the
+//!   exports of the fault window and its recovery;
 //! - unless the fault stops the server or restarts every backend: no
 //!   application transaction fails during the fault or its recovery, and
 //!   the fault window has at least 99 % of the transactions of the
@@ -150,6 +153,15 @@ impl Name {
     /// that application transactions fail by design.
     pub fn stops_server(self) -> bool {
         matches!(self, Self::Sigkill | Self::Stop)
+    }
+
+    /// Whether the fault cuts the delivery of metrics by design: it acts on
+    /// the endpoint, its answers or its name, or ends pg_argus processes.
+    pub fn cuts_delivery(self) -> bool {
+        matches!(
+            self,
+            Self::Endpoint | Self::Delay | Self::Dns | Self::Sigterm | Self::Sigkill | Self::Stop
+        )
     }
 }
 
@@ -323,7 +335,7 @@ impl fmt::Display for Condition {
     }
 }
 
-/// The TPS rule of section 13.5 (decision 3 of the plan): no application
+/// The TPS rule of section 13.5: no application
 /// transaction fails during the fault window or the recovery, and the fault
 /// window has at least [`RATE_TOLERANCE`] of the `reference` transactions.
 pub fn tps_rule(

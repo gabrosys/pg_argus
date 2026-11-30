@@ -173,7 +173,10 @@ pub fn run(ctx: &mut Context<'_>) -> Result<Vec<Condition>, StressError> {
     all.extend(driver::common(
         ctx,
         Name::Stop,
-        &start,
+        driver::Window {
+            start: &start,
+            end: started_at,
+        },
         measured.memory.as_ref(),
         &activity,
         None,

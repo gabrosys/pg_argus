@@ -59,7 +59,13 @@ pub struct Settings {
     pub interval_s: u32,
     /// The pg_argus limits that the tier raises.
     pub limits: Limits,
+    /// `pg_argus.metric_prefix`, which names the query metrics and the
+    /// built-ins (design section 5).
+    pub metric_prefix: String,
 }
+
+/// `pg_argus.metric_prefix` that the harness writes: its default.
+pub const METRIC_PREFIX: &str = "argus";
 
 /// `pg_argus.role`, its default: the role that the harness creates.
 pub const ROLE: &str = "argus_monitor";
@@ -121,6 +127,7 @@ pg_argus.metrics_files = {metrics_file}
 pg_argus.otlp_endpoint = {endpoint}
 pg_argus.default_interval = '{interval}s'
 pg_argus.export_interval = '{interval}s'
+pg_argus.metric_prefix = {prefix}
 ",
         preload = quote(preload),
         library_dir = quote(&library_dir),
@@ -130,6 +137,7 @@ pg_argus.export_interval = '{interval}s'
         metrics_file = quote(&metrics_files(settings)),
         endpoint = quote(&settings.otlp_endpoint),
         interval = settings.interval_s,
+        prefix = quote(&settings.metric_prefix),
     );
     let limits = &settings.limits;
     for (name, value, unit) in [
@@ -182,6 +190,7 @@ mod tests {
                 max_snapshot_bytes: Some(64 << 20),
                 ..Limits::default()
             },
+            metric_prefix: METRIC_PREFIX.to_owned(),
         }
     }
 
@@ -223,6 +232,10 @@ mod tests {
             );
             assert!(
                 conf.contains(&"pg_argus.export_interval = '30s'"),
+                "{conf:?}"
+            );
+            assert!(
+                conf.contains(&"pg_argus.metric_prefix = 'argus'"),
                 "{conf:?}"
             );
             assert!(

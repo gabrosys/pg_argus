@@ -17,6 +17,7 @@ use otlp_receiver::Stats;
 use super::history::unix_ns;
 use super::{Condition, INJECT, Name, RECOVER, s1, s2};
 use crate::compare;
+use crate::delivery::Count;
 use crate::env::server::Server;
 use crate::env::{Environment, conf};
 use crate::load::LoadResult;
@@ -122,8 +123,6 @@ pub struct Marks {
     pub traces: Vec<(PathBuf, u64)>,
     /// The receiver's counts.
     pub stats: Stats,
-    /// The gaps of each series that has one.
-    pub gapped: Vec<(otlp_receiver::Series, u64)>,
     /// The moment.
     pub at: Instant,
     /// The same on `CLOCK_MONOTONIC`.
@@ -144,7 +143,6 @@ pub fn mark(env: &Environment) -> Marks {
             .map(|path| (path.clone(), size(path)))
             .collect(),
         stats: env.receiver().stats(),
-        gapped: env.receiver().gapped(),
         at: Instant::now(),
         mono: Mono::now(),
         wall_ns: unix_ns(SystemTime::now()),
@@ -560,74 +558,105 @@ pub fn s2_condition(env: &Environment, marks: &Marks) -> Result<Condition, Stres
     ))
 }
 
-/// The delivery condition: the verdict of the comparison over the
-/// receiver's counts from `before` to `after`.
-pub fn delivery(before: &Stats, after: &Stats, gapped: &[String]) -> Condition {
+/// The exports that the delivery of `name` checks: those whose time is in
+/// the range, and the range in words.
+pub type Checked = Option<((u64, u64), String)>;
+
+/// The exports that the delivery of `name` checks, for a fault window that
+/// starts at `start_ns` on the wall clock, and with `first_accepted` the
+/// time of the first accepted export after the window: see [`super`]. None
+/// when a fault that cuts delivery is followed by no accepted export.
+pub fn checked(name: Name, start_ns: u64, first_accepted: impl FnOnce() -> Option<u64>) -> Checked {
+    if !name.cuts_delivery() {
+        return Some((
+            (start_ns, u64::MAX),
+            "the exports of the fault window and its recovery".to_owned(),
+        ));
+    }
+    let first = first_accepted()?;
+    Some((
+        (first.saturating_add(1), u64::MAX),
+        format!(
+            "the exports after the first accepted export that follows the fault window ({first})"
+        ),
+    ))
+}
+
+/// The delivery condition: the per-export rule of the comparison over the
+/// exports of `checked`, and the receiver's counts from `before` to
+/// `after`.
+pub fn delivery(counts: &[Count], checked: &Checked, before: &Stats, after: &Stats) -> Condition {
+    let what = "delivery: each export's series equal its argus_self_series, no dropped point, no counter decrease, schema error or vanished series";
+    let Some((range, words)) = checked else {
+        return Condition::new(
+            what,
+            "no accepted export after the fault window".to_owned(),
+            false,
+        );
+    };
     let delta = Stats {
-        requests: after.requests.saturating_sub(before.requests),
-        points: after.points.saturating_sub(before.points),
-        exports: after.exports.saturating_sub(before.exports),
-        series: after.series,
-        gaps: after.gaps.saturating_sub(before.gaps),
         decreases: after.decreases.saturating_sub(before.decreases),
         vanished: after.vanished.saturating_sub(before.vanished),
         schema_errors: after.schema_errors.saturating_sub(before.schema_errors),
+        ..Stats::default()
     };
-    let verdict = compare::delivery(&delta);
-    Condition::new(
-        "delivery: no gap, counter decrease, schema error or vanished series, at least one export",
-        format!(
-            "{} exports, {} gaps, {} decreases, {} schema errors, {} vanished; gapped {gapped:?}",
-            delta.exports, delta.gaps, delta.decreases, delta.schema_errors, delta.vanished
-        ),
-        verdict.result == Outcome::Pass,
-    )
-}
-
-/// The series that gained gaps since `start`, by name and point attributes,
-/// at most five.
-fn new_gaps(env: &Environment, start: &Marks) -> Vec<String> {
-    env.receiver()
-        .gapped()
-        .into_iter()
-        .filter(|(series, gaps)| {
-            start
-                .gapped
-                .iter()
-                .find(|(s, _)| s == series)
-                .is_none_or(|(_, before)| gaps > before)
-        })
-        .take(5)
-        .map(|(series, gaps)| format!("{gaps} in {} {:?}", series.name, series.attributes))
-        .collect()
+    let delivered = compare::delivery(counts, &[*range], &delta);
+    let mut measured = format!(
+        "over {words}: {} exports, {} failed, {} short while entries were stopped",
+        delivered.checked,
+        delivered.failed.len(),
+        delivered.excused.len()
+    );
+    for line in delivered.failed.iter().chain(&delivered.excused).take(5) {
+        measured.push_str("; ");
+        measured.push_str(line);
+    }
+    Condition::new(what, measured, delivered.verdict.result == Outcome::Pass)
 }
 
 /// A load's result, or why it did not run.
 pub type LoadOutcome = Result<LoadResult, String>;
 
+/// A fault window: where it started, and when it ended.
+#[derive(Clone, Copy, Debug)]
+pub struct Window<'a> {
+    /// The marks at its start.
+    pub start: &'a Marks,
+    /// Its end.
+    pub end: Instant,
+}
+
 /// The checks that every fault shares (see [`super`]), over the time from
-/// `start` to now.
+/// the start of `window` to now.
 pub fn common(
     ctx: &Context<'_>,
     name: Name,
-    start: &Marks,
+    window: Window<'_>,
     memory: Option<&Peaks>,
     activity: &Activity,
     loads: Option<(&LoadOutcome, &LoadOutcome)>,
     expected: &s1::Expected,
 ) -> Result<Vec<Condition>, StressError> {
     let env: &Environment = ctx.env;
+    let start = window.start;
     let log = log_since(env, start)?;
     let mut conditions = vec![
         s1_condition(&log, expected),
         s2_condition(env, start)?,
         s5(memory),
         s7(activity),
-        delivery(&start.stats, &env.receiver().stats(), &new_gaps(env, start)),
+        delivery(
+            &env.delivery_counts(),
+            &checked(name, start.wall_ns, || {
+                env.with_history(|h| h.accepted_export_after(window.end))
+            }),
+            &start.stats,
+            &env.receiver().stats(),
+        ),
     ];
     match loads {
-        Some((window, recovery)) => {
-            conditions.push(super::tps_rule(ctx.reference, window, recovery));
+        Some((fault, recovery)) => {
+            conditions.push(super::tps_rule(ctx.reference, fault, recovery));
         }
         None => conditions.push(Condition::new(
             "TPS rule",
@@ -652,7 +681,10 @@ pub fn common_of<R>(
     common(
         ctx,
         name,
-        &observed.start,
+        Window {
+            start: &observed.start,
+            end: observed.end.at,
+        },
         observed.measured.memory.as_ref(),
         &observed.activity,
         loads,
@@ -824,20 +856,74 @@ mod tests {
 
     #[test]
     fn delivery_over_the_fault() {
+        let count = |time_ns, received, expected| Count {
+            time_ns,
+            received,
+            expected: Some(expected),
+            ..Count::default()
+        };
+        let counts = [count(10, 3, 3.0), count(20, 2, 3.0), count(30, 3, 3.0)];
         let before = Stats {
-            exports: 10,
-            gaps: 6,
+            decreases: 1,
             ..Stats::default()
         };
-        let clean = Stats {
-            exports: 14,
-            gaps: 6,
+        // Lock: the window and the recovery, from the fault's start.
+        let window = checked(Name::Lock, 15, || None);
+        let condition = delivery(&counts, &window, &before, &before);
+        assert!(!condition.pass, "{condition:?}");
+        assert!(
+            condition.measured.starts_with(
+                "over the exports of the fault window and its recovery: 2 exports, 1 failed"
+            ),
+            "{condition:?}"
+        );
+        assert!(delivery(&counts, &checked(Name::Lock, 25, || None), &before, &before).pass);
+        // Endpoint: after the first accepted export that follows the window,
+        // export 20; export 20 itself is not checked.
+        let after = checked(Name::Endpoint, 0, || Some(20));
+        assert_eq!(
+            after.as_ref().map(|(range, _)| *range),
+            Some((21, u64::MAX))
+        );
+        let condition = delivery(&counts, &after, &before, &before);
+        assert!(condition.pass, "{condition:?}");
+        assert!(
+            condition
+                .measured
+                .contains("first accepted export that follows the fault window (20)")
+        );
+        // No accepted export after the window.
+        assert!(
+            !delivery(
+                &counts,
+                &checked(Name::Sigterm, 0, || None),
+                &before,
+                &before
+            )
+            .pass
+        );
+        // A counter decrease during the fault.
+        let decreased = Stats {
+            decreases: 2,
             ..Stats::default()
         };
-        assert!(delivery(&before, &clean, &[]).pass);
-        let gapped = Stats { gaps: 7, ..clean };
-        assert!(!delivery(&before, &gapped, &[]).pass);
-        // No export during the fault and its recovery.
-        assert!(!delivery(&before, &before, &[]).pass);
+        assert!(!delivery(&counts, &after, &before, &decreased).pass);
+        // No export in the range.
+        assert!(!delivery(&counts, &checked(Name::Lock, 31, || None), &before, &before).pass);
+        for name in Name::ALL {
+            assert_eq!(
+                name.cuts_delivery(),
+                matches!(
+                    name,
+                    Name::Endpoint
+                        | Name::Delay
+                        | Name::Dns
+                        | Name::Sigterm
+                        | Name::Sigkill
+                        | Name::Stop
+                ),
+                "{name}"
+            );
+        }
     }
 }

@@ -30,8 +30,13 @@ pub struct Report {
     pub seed: u64,
     /// The figures of every pair, in run order.
     pub pairs: Vec<Pair>,
-    /// The difference of the server without pg_argus against itself.
+    /// The difference of the server without pg_argus against itself at the
+    /// tier's first load: the rate limit, or saturation for a run at
+    /// saturation only.
     pub noise: Noise,
+    /// The same at saturation, for a tier that runs pairs at both loads.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saturation_noise: Option<Noise>,
     /// One per target of section 13.4 that the tier checks.
     pub verdicts: Vec<Verdict>,
     /// Every fault injected.
@@ -330,6 +335,7 @@ mod tests {
                 tps_percent: 0.5,
                 p99_latency_percent: 1.5,
             },
+            saturation_noise: None,
             verdicts: vec![Verdict {
                 target: Target::SkippedTicks,
                 limit: Some(0.0),
@@ -383,6 +389,16 @@ mod tests {
         assert_eq!(json["seed"], 42);
         assert_eq!(json["noisy"], false);
         assert_eq!(keys(&json["noise"]), ["p99_latency_percent", "tps_percent"]);
+        // A tier with pairs at both loads has the noise at saturation too.
+        let both = serde_json::to_value(Report {
+            saturation_noise: Some(Noise {
+                tps_percent: 4.0,
+                p99_latency_percent: 9.0,
+            }),
+            ..report()
+        })
+        .unwrap();
+        assert_eq!(both["saturation_noise"]["tps_percent"], 4.0);
 
         let pair = &json["pairs"][0];
         assert_eq!(keys(pair), ["first", "load", "with", "without"]);

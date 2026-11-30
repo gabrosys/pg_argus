@@ -2,8 +2,8 @@
 //! on tier S.
 //!
 //! Pass conditions, over the exports of the fault window, where an export
-//! is complete when it carries as many series besides the self-metrics as
-//! its `argus_self_series` (decision 8 of the plan):
+//! is complete when it carries as many series as its `argus_self_series`
+//! counts ([`crate::delivery::counted`]):
 //! - each export ends by its deadline, the export time plus 0.9 × the export
 //!   interval (section 9.3): its last request arrived and was answered,
 //!   after the delay, before it;
@@ -21,12 +21,10 @@ use otlp_receiver::Reply;
 use super::driver::{self, Context};
 use super::history::Export;
 use super::{Condition, Name, s1};
+use crate::delivery::dropped_rise;
 use crate::measure::selfmetrics::SKIPS;
 use crate::stress::StressError;
 use crate::tier::TierName;
-
-/// The dropped points counter.
-const DROPPED: &str = "argus_self_export_dropped_points_total";
 
 /// The delay of tier `tier`.
 pub fn delay(tier: TierName) -> Duration {
@@ -55,15 +53,6 @@ pub struct Inputs<'a> {
 
 fn nanos(duration: Duration) -> u64 {
     u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
-}
-
-/// The dropped points counter of `export`, 0 before its first drop.
-fn dropped(export: &Export) -> f64 {
-    export
-        .counters
-        .iter()
-        .find(|((name, _), _)| name == DROPPED)
-        .map_or(0.0, |(_, value)| *value)
 }
 
 /// The series that `export` misses, by its `argus_self_series`.
@@ -113,7 +102,7 @@ pub fn conditions(inputs: &Inputs<'_>) -> Vec<Condition> {
             continue;
         };
         if short > 0.0 {
-            let counted = next.map(|n| dropped(n) - dropped(export));
+            let counted = next.map(|n| dropped_rise(export.dropped, n.dropped));
             if counted.is_none_or(|counted| counted < short) {
                 uncounted.push((export.time_ns, short, counted));
             }
@@ -200,7 +189,7 @@ mod tests {
     const S: u64 = 1_000_000_000;
 
     fn export(time_s: u64, last_after_ms: u64, series: &[u64], dropped: f64) -> Export {
-        let mut export = Export {
+        Export {
             time_ns: time_s * S,
             first_ns: time_s * S,
             last_ns: time_s * S + last_after_ms * 1_000_000,
@@ -208,12 +197,9 @@ mod tests {
             series: series.iter().copied().collect(),
             snapshot: series.iter().copied().collect(),
             snapshot_series: Some(3.0),
+            dropped: Some((1, dropped)),
             ..Export::default()
-        };
-        export
-            .counters
-            .insert((DROPPED.to_owned(), Vec::new()), dropped);
-        export
+        }
     }
 
     fn inputs(exports: &[Export]) -> Inputs<'_> {

@@ -24,7 +24,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use otlp_receiver::{Receiver, Reply, Stats};
 
-use crate::faults::history::History;
+use crate::delivery::{Count, Ledger};
+use crate::faults::history::{self, History};
 
 use crate::measure::selfmetrics::{self, SelfMetrics};
 use crate::report::Arm;
@@ -167,6 +168,7 @@ pub struct Environment {
     reply: Arc<Mutex<Reply>>,
     self_metrics: Arc<Mutex<SelfMetrics>>,
     history: Arc<Mutex<History>>,
+    ledger: Arc<Mutex<Ledger>>,
     base_conf: String,
     settings: Settings,
     databases: Vec<String>,
@@ -223,8 +225,11 @@ impl Environment {
 
         let reply = Arc::new(Mutex::new(Reply::Status(200)));
         let answer = Arc::clone(&reply);
-        let history = Arc::new(Mutex::new(History::default()));
+        let prefix = conf::METRIC_PREFIX;
+        let history = Arc::new(Mutex::new(History::new(prefix)));
         let answered = Arc::clone(&history);
+        let ledger = Arc::new(Mutex::new(Ledger::new(prefix)));
+        let delivered = Arc::clone(&ledger);
         let self_metrics = Arc::new(Mutex::new(SelfMetrics::default()));
         let observed = Arc::clone(&self_metrics);
         let receiver = Receiver::start_on(
@@ -235,6 +240,12 @@ impl Environment {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .record(request, reply, Instant::now(), SystemTime::now());
+                if history::accepted(reply) {
+                    delivered
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .record(request);
+                }
                 reply
             },
             move |arrival| {
@@ -259,6 +270,7 @@ impl Environment {
             otlp_endpoint: receiver.base_url(),
             interval_s: tier.interval_s,
             limits: tier.limits.clone(),
+            metric_prefix: prefix.to_owned(),
         };
         let databases = (1..=tier.databases)
             .map(|n| format!("stress_{n}"))
@@ -270,6 +282,7 @@ impl Environment {
             reply,
             self_metrics,
             history,
+            ledger,
             base_conf,
             settings,
             databases,
@@ -352,6 +365,15 @@ impl Environment {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// Every export that the receiver accepted so far, as the delivery
+    /// check reads it.
+    pub fn delivery_counts(&self) -> Vec<Count> {
+        self.ledger
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .counts()
     }
 
     /// From the next start, runs the server under strace with its files in

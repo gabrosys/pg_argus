@@ -3,19 +3,20 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use time::OffsetDateTime;
 
-use crate::compare::{self, Step, Window};
+use crate::compare::{self, Noises, Step, Window};
 use crate::env::{EnvError, Environment};
+use crate::faults::history::unix_ns;
 use crate::faults::{self, driver};
 use crate::load::{self, LoadError, LoadResult};
 use crate::measure::procfs;
 use crate::measure::procfs::Selector;
 use crate::measure::{self, MeasureError, Probes, checks::Check, cpu, ticks};
 use crate::report::{
-    Arm, Fault, Figures, Load, Machine, Noise, Outcome, Pair, Report, ReportError, Verdict,
+    Arm, Fault, Figures, Load, Machine, Outcome, Pair, Report, ReportError, Verdict,
 };
 use crate::tier::{self, Tier, TierError, TierName};
 
@@ -212,31 +213,40 @@ fn full_run(
     let at = OffsetDateTime::now_utc();
     let runs = options.data_dir.join("stress");
     let steps = compare::order(tier, options.saturation_only);
-    let ((windows, cpu_error_s), noise, noisy) = compare::repeat(options.tier, |attempt| {
-        let windows = comparison(
-            &mut env,
-            tier,
-            &steps,
-            seed,
-            &runs.join(format!("run-{attempt}")),
-        )?;
-        let noise = aa_noise(&windows.0)?;
-        println!(
-            "attempt {attempt}: noise {:.3} % TPS, {:.3} % p99 latency, {}",
-            noise.tps_percent,
-            noise.p99_latency_percent,
-            if compare::is_noisy(options.tier, &noise) {
-                "noisy"
-            } else {
-                "not noisy"
+    let ((windows, cpu_error_s, ranges), noises, noisy) =
+        compare::repeat(options.tier, |attempt| {
+            let run = comparison(
+                &mut env,
+                tier,
+                &steps,
+                seed,
+                &runs.join(format!("run-{attempt}")),
+            )?;
+            let noises = aa_noises(&run.0)?;
+            for (load, noise) in [
+                (Load::Rate, &noises.rate),
+                (Load::Saturation, &noises.saturation),
+            ] {
+                if let Some(noise) = noise {
+                    println!(
+                        "attempt {attempt}: noise {} {:.3} % TPS, {:.3} % p99 latency, {}",
+                        load_name(load),
+                        noise.tps_percent,
+                        noise.p99_latency_percent,
+                        if compare::is_noisy(options.tier, noise) {
+                            "noisy"
+                        } else {
+                            "not noisy"
+                        }
+                    );
+                }
             }
-        );
-        Ok::<_, StressError>((windows, noise))
-    })?;
+            Ok::<_, StressError>((run, noises))
+        })?;
     println!("cpu calibration error: {cpu_error_s:.4} s");
-    // Over every window with pg_argus of the run, warm-ups included.
-    let delivery = env.receiver().stats();
-    let gapped = env.receiver().gapped();
+    // Over the measured windows with pg_argus of the last attempt; the
+    // receiver's own checks over the whole run.
+    let delivery = compare::delivery(&env.delivery_counts(), &ranges, &env.receiver().stats());
     let postgresql_version = env
         .server()
         .psql("postgres", &["SHOW server_version"])
@@ -252,10 +262,19 @@ fn full_run(
     let verdicts = compare::verdicts(&compare::Inputs {
         tier: options.tier,
         pairs: &pairs,
-        noise: &noise,
-        delivery,
+        noises: &noises,
+        delivery: &delivery,
         query_timeout_s: compare::DEFAULT_QUERY_TIMEOUT_S,
     });
+    let (noise, saturation_noise) = match (noises.rate, noises.saturation) {
+        (Some(rate), saturation) => (rate, saturation),
+        (None, Some(saturation)) => (saturation, None),
+        (None, None) => {
+            return Err(StressError::Measure(MeasureError(
+                "the comparison has no A/A run".to_owned(),
+            )));
+        }
+    };
     let report = Report {
         machine: machine(),
         postgresql_version,
@@ -265,25 +284,20 @@ fn full_run(
         seed,
         pairs,
         noise,
+        saturation_noise,
         verdicts,
         faults: fault_results,
         noisy,
     };
     let path = report.write(root, at).map_err(StressError::Report)?;
     println!(
-        "delivery: {} exports, {} series, {} gaps, {} counter decreases, {} schema errors, {} vanished",
-        delivery.exports,
-        delivery.series,
-        delivery.gaps,
-        delivery.decreases,
-        delivery.schema_errors,
-        delivery.vanished
+        "delivery: {} exports checked over the measured windows with pg_argus, {} failed, {} short while entries were stopped",
+        delivery.checked,
+        delivery.failed.len(),
+        delivery.excused.len()
     );
-    for (series, gaps) in gapped {
-        println!(
-            "gap: {gaps} in {} {:?} {:?}",
-            series.name, series.resource, series.attributes
-        );
+    for line in delivery.failed.iter().chain(&delivery.excused) {
+        println!("delivery: {line}");
     }
     let mut failed = Vec::new();
     for verdict in &report.verdicts {
@@ -332,24 +346,33 @@ fn outcome_name(outcome: Outcome) -> &'static str {
     }
 }
 
+/// The windows of one attempt of the comparison: their figures, the CPU
+/// error and the wall-clock spans of the measured windows with pg_argus.
+type Attempt = (Vec<(Step, Figures)>, f64, Vec<(u64, u64)>);
+
 /// The windows of one attempt of the comparison of `tier`, `steps` in
-/// order, with their files under `dir`, and the error of the CPU figures
-/// from the calibration window.
+/// order, with their files under `dir`, the error of the CPU figures from
+/// the calibration window, and the spans of the measured windows with
+/// pg_argus, in nanoseconds since the Unix epoch.
 fn comparison(
     env: &mut Environment,
     tier: &Tier,
     steps: &[Step],
     seed: u64,
     dir: &Path,
-) -> Result<(Vec<(Step, Figures)>, f64), StressError> {
+) -> Result<Attempt, StressError> {
     let mut windows = Vec::new();
     let mut cpu_error_s = None;
+    let mut ranges = Vec::new();
+    let now = || unix_ns(SystemTime::now());
     for (index, step) in steps.iter().copied().enumerate() {
-        let label = match step.window {
-            Window::AaFirst => "aa-1".to_owned(),
-            Window::AaSecond => "aa-2".to_owned(),
-            Window::Calibration => "calibration".to_owned(),
-            Window::Pair(pair) => format!("pair-{pair}-{}", arm_name(step.arm)),
+        let label = match (step.window, step.load) {
+            (Window::AaFirst, Load::Rate) => "aa-1".to_owned(),
+            (Window::AaSecond, Load::Rate) => "aa-2".to_owned(),
+            (Window::AaFirst, Load::Saturation) => "aa-1-saturation".to_owned(),
+            (Window::AaSecond, Load::Saturation) => "aa-2-saturation".to_owned(),
+            (Window::Calibration, _) => "calibration".to_owned(),
+            (Window::Pair(pair), _) => format!("pair-{pair}-{}", arm_name(step.arm)),
         };
         if step.start {
             if env.arm().is_some() {
@@ -370,9 +393,11 @@ fn comparison(
             )?;
         }
         let run_dir = dir.join(format!("{index}-{label}"));
+        let from = now();
         if step.window == Window::Calibration {
             let calibration = measure::calibrate(env.server(), step.seconds, &run_dir)
                 .map_err(StressError::Measure)?;
+            ranges.push((from, now()));
             println!(
                 "calibration: idle {} s, {} pg_argus processes reaped: schedstat {:.4} s, postmaster cutime+cstime {} ticks = {:.4} s, error {:.4} s",
                 step.seconds,
@@ -385,7 +410,10 @@ fn comparison(
             cpu_error_s = Some(calibration.error_s);
             continue;
         }
-        let figures = window(env, tier, seed, &run_dir, step)?;
+        let (figures, to) = window(env, tier, seed, &run_dir, step)?;
+        if step.arm == Arm::With {
+            ranges.push((from, to));
+        }
         println!(
             "{label} {}: {} s, {} TPS, p99 latency {}, {} failed; pg_argus CPU {}, launcher {} B, collector {} B, run p99 {}, start delay p99 {}, skipped ticks {}, snapshot send {}, longest query {}, XIDs {}",
             load_name(step.load),
@@ -410,7 +438,7 @@ fn comparison(
             "the comparison has no calibration window".to_owned(),
         ))
     })?;
-    Ok((windows, cpu_error_s))
+    Ok((windows, cpu_error_s, ranges))
 }
 
 /// The `-R` of `load` for `tier`: its rate, or none at saturation.
@@ -442,14 +470,15 @@ fn arm_name(arm: Arm) -> &'static str {
 /// One measured window of `step` in `env`, which runs its arm: the load of
 /// `tier` and every measurement, the same in both arms, so that both carry
 /// the cost of the probes. The self-metrics and start delays are taken in
-/// the arm with pg_argus only.
+/// the arm with pg_argus only. Also returns the end of the load, in
+/// nanoseconds since the Unix epoch.
 fn window(
     env: &Environment,
     tier: &Tier,
     seed: u64,
     dir: &Path,
     step: Step,
-) -> Result<Figures, StressError> {
+) -> Result<(Figures, u64), StressError> {
     let server = env.server();
     let probes = Probes {
         cpu: Some(
@@ -475,6 +504,7 @@ fn window(
         .map_err(|err| MeasureError(err.to_string()))
     })
     .map_err(StressError::Measure)?;
+    let end = unix_ns(SystemTime::now());
     let mut figures = Figures {
         tps: Some(load.tps),
         p99_latency_s: load.p99_latency_s,
@@ -495,7 +525,7 @@ fn window(
         figures.snapshot_send_s = own.snapshot_send_s;
         figures.start_delay_p99_s = start_delay_p99(env, tier, measured.cpu.as_ref())?;
     }
-    Ok(figures)
+    Ok((figures, end))
 }
 
 /// The p99 delay of the collector starts that `polled` saw; none without a
@@ -526,22 +556,33 @@ fn start_delay_p99(
     Ok(measure::p99(&mut delays.delays_s))
 }
 
-/// The noise of the A/A windows of `windows`.
-fn aa_noise(windows: &[(Step, Figures)]) -> Result<Noise, StressError> {
-    let of = |wanted: Window| {
+/// The noise of each load of the A/A windows of `windows`.
+fn aa_noises(windows: &[(Step, Figures)]) -> Result<Noises, StressError> {
+    let of = |wanted: Window, load: Load| {
         windows
             .iter()
-            .find(|(step, _)| step.window == wanted)
+            .find(|(step, _)| step.window == wanted && step.load == load)
             .map(|(_, figures)| figures)
     };
-    of(Window::AaFirst)
-        .zip(of(Window::AaSecond))
-        .and_then(|(first, second)| compare::noise(first, second))
-        .ok_or_else(|| {
-            StressError::Measure(MeasureError(
-                "the A/A windows have no TPS or p99 latency".to_owned(),
-            ))
-        })
+    let mut noises = Noises::default();
+    for load in [Load::Rate, Load::Saturation] {
+        let (Some(first), second) = (of(Window::AaFirst, load), of(Window::AaSecond, load)) else {
+            continue;
+        };
+        let noise = second
+            .and_then(|second| compare::noise(first, second))
+            .ok_or_else(|| {
+                StressError::Measure(MeasureError(format!(
+                    "the A/A windows {} have no TPS or p99 latency",
+                    load_name(load)
+                )))
+            })?;
+        match load {
+            Load::Rate => noises.rate = Some(noise),
+            Load::Saturation => noises.saturation = Some(noise),
+        }
+    }
+    Ok(noises)
 }
 
 /// The pairs of `windows`, in run order.

@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 
 pub mod compare;
+pub mod delivery;
 pub mod env;
 pub mod faults;
 pub mod load;

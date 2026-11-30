@@ -3,31 +3,33 @@
 //!
 //! # Order
 //!
-//! The server without pg_argus runs first against itself: two windows of the
-//! pair length, the A/A run, whose difference is the noise. Then comes the
-//! calibration: an idle window of the pair length with pg_argus, which gives
-//! the error of the CPU figures (section 13.3). Then come the tier's pairs
-//! in alternating order: without then with, with then without, and so on.
-//! A tier that also runs at saturation runs its pairs at the rate limit
-//! first, then as many pairs without a rate limit, alternating again from
-//! without then with. A run at saturation only, for a machine that cannot
-//! sustain the rate, has only the pairs at saturation, and its A/A and
-//! calibration warm-ups run at saturation too.
+//! Each load of the tier is a group: the rate limit, then saturation for a
+//! tier with saturation pairs; saturation alone for a run at saturation
+//! only, on a machine that cannot sustain the rate. A group starts with the
+//! server without pg_argus against itself: two windows of the pair length,
+//! the A/A run, whose difference is the noise of that load. Then come the
+//! group's pairs in alternating order: without then with, with then
+//! without, and so on. The calibration, an idle window of the pair length
+//! that gives the error of the CPU figures (section 13.3), runs once, right
+//! after the first start with pg_argus, before the first window with it.
 //!
-//! The server starts again where the arm changes, and each start is followed
-//! by the tier's warm-up: its load for `warm_up_s`, not measured. A change of
-//! load without a restart gets a warm-up too. Windows of the same arm and
+//! The server starts again where the arm changes. Each start is followed by
+//! the tier's warm-up: its load for `warm_up_s`, not measured; a change of
+//! load without a restart, and the end of the calibration, get one too. The
+//! calibration itself is idle and needs none. Windows of the same arm and
 //! load that follow each other run on the same start, without another
-//! warm-up. So every measured window comes after a warm-up of its own server
-//! and load, and a tier XS run starts the server five times: A/A, then
-//! calibration, then each arm of the pairs where it changes.
+//! warm-up. So every measured window with load comes after a warm-up of its
+//! own server and load, and a tier XS run starts the server three times:
+//! without pg_argus for the A/A and the first window of pair 0, with it for
+//! the calibration and the pg_argus windows of pairs 0 and 1, and without it
+//! again.
 //!
 //! # Noise
 //!
-//! The noise is the relative difference of the second A/A window against
-//! the first, in TPS and in p99 latency, in percent. A run is noisy when its
-//! TPS noise is above 1 %, or its p99 noise above the p99 target of its tier
-//! in section 13.4. Tiers XS and XL have no figure target, so for them only
+//! The noise of a load is the relative difference of the second A/A window
+//! of that load against the first, in TPS and in p99 latency, in percent. A
+//! run is noisy when the TPS noise of one of its loads is above 1 %, or its
+//! p99 noise above the p99 target of its tier in section 13.4. Tiers XS and XL have no figure target, so for them only
 //! the TPS noise counts. A noisy run is repeated at most three times; the
 //! last attempt is the one reported, with `noisy` when it is still noisy.
 //!
@@ -35,15 +37,29 @@
 //!
 //! A difference between the arms is the mean over the pairs of the relative
 //! difference of each pair, in percent: TPS lost over the pairs at
-//! saturation, the p99 increase over the pairs at the rate limit; without
-//! such pairs the figure is not measured. A difference within the noise
-//! counts as no difference: it is taken as 0. Every other figure is the
+//! saturation, against the TPS noise at saturation, the p99 increase over
+//! the pairs at the rate limit, against the p99 noise at the rate limit;
+//! without such pairs or that noise the figure is not measured. A
+//! difference within the noise counts as no difference: it is taken as 0. Every other figure is the
 //! worst over the windows with pg_argus: the highest one, or the total for
 //! skipped ticks and transaction IDs. A figure that one of those windows did
 //! not take gives the verdict `not_measured`, never a pass.
+//!
+//! # Delivery
+//!
+//! Metrics are checked per export (section 13.5), with R the series
+//! received that `argus_self_series` counts ([`crate::delivery::counted`])
+//! and E that gauge: an export fails when R is above E, when it has no E,
+//! or when `argus_self_export_dropped_points_total` rises to the next
+//! export. R equal to E passes. R below E passes only while at least one
+//! entry is stopped ([`crate::delivery::Ledger`]), and those entries are
+//! named; otherwise it fails and names the series of the export before that
+//! it lacks. The receiver's counter decreases without a new start time,
+//! schema errors and series that should have disappeared fail it too.
 
 use otlp_receiver::Stats;
 
+use crate::delivery::{Count, dropped_rise};
 use crate::report::{Arm, Figures, Load, Noise, Outcome, Pair, Target, Verdict};
 use crate::tier::{Tier, TierName};
 
@@ -99,21 +115,25 @@ pub fn order(tier: &Tier, saturation_only: bool) -> Vec<Step> {
     } else {
         &[Load::Rate]
     };
-    let first = loads.first().copied().unwrap_or(Load::Rate);
-    let mut windows = vec![
-        (Window::AaFirst, Arm::Without, first),
-        (Window::AaSecond, Arm::Without, first),
-        (Window::Calibration, Arm::With, first),
-    ];
+    let mut windows = Vec::new();
     let mut index = 0_u32;
-    for load in loads {
+    let mut calibrated = false;
+    for load in loads.iter().copied() {
+        windows.push((Window::AaFirst, Arm::Without, load));
+        windows.push((Window::AaSecond, Arm::Without, load));
         for nth in 0..tier.pairs {
             let arms = if nth % 2 == 0 {
                 [Arm::Without, Arm::With]
             } else {
                 [Arm::With, Arm::Without]
             };
-            windows.extend(arms.map(|arm| (Window::Pair(index), arm, *load)));
+            for arm in arms {
+                if arm == Arm::With && !calibrated {
+                    windows.push((Window::Calibration, Arm::With, load));
+                    calibrated = true;
+                }
+                windows.push((Window::Pair(index), arm, load));
+            }
             index = index.saturating_add(1);
         }
     }
@@ -121,7 +141,10 @@ pub fn order(tier: &Tier, saturation_only: bool) -> Vec<Step> {
     for (window, arm, load) in windows {
         let previous = steps.last();
         let start = previous.is_none_or(|last| last.arm != arm);
-        let warm = start || previous.is_some_and(|last| last.load != load);
+        let warm = window != Window::Calibration
+            && (start
+                || previous
+                    .is_some_and(|last| last.load != load || last.window == Window::Calibration));
         steps.push(Step {
             window,
             arm,
@@ -147,6 +170,26 @@ pub fn noise(first: &Figures, second: &Figures) -> Option<Noise> {
         tps_percent: relative_percent(first.tps?, second.tps?)?,
         p99_latency_percent: relative_percent(first.p99_latency_s?, second.p99_latency_s?)?,
     })
+}
+
+/// The noise of each load of a run: of its A/A at the rate limit and of
+/// its A/A at saturation.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Noises {
+    /// At the rate limit.
+    pub rate: Option<Noise>,
+    /// At saturation.
+    pub saturation: Option<Noise>,
+}
+
+impl Noises {
+    /// The noise at `load`.
+    pub fn at(&self, load: Load) -> Option<&Noise> {
+        match load {
+            Load::Rate => self.rate.as_ref(),
+            Load::Saturation => self.saturation.as_ref(),
+        }
+    }
 }
 
 /// The figure targets of a tier, in section 13.4.
@@ -225,19 +268,28 @@ pub fn is_noisy(tier: TierName, noise: &Noise) -> bool {
         || p99_target_percent(tier).is_some_and(|target| noise.p99_latency_percent > target)
 }
 
-/// Runs `attempt` (given its number, from 0) until its noise is not noisy
+/// Whether `noises` make a run of `tier` noisy: the noise of one of its
+/// loads does.
+pub fn are_noisy(tier: TierName, noises: &Noises) -> bool {
+    [&noises.rate, &noises.saturation]
+        .into_iter()
+        .flatten()
+        .any(|noise| is_noisy(tier, noise))
+}
+
+/// Runs `attempt` (given its number, from 0) until its noises are not noisy
 /// for `tier`, at most [`MAX_REPEATS`] times after the first; returns the
-/// last attempt, its noise and whether it is noisy.
+/// last attempt, its noises and whether it is noisy.
 pub fn repeat<T, E>(
     tier: TierName,
-    mut attempt: impl FnMut(u32) -> Result<(T, Noise), E>,
-) -> Result<(T, Noise, bool), E> {
+    mut attempt: impl FnMut(u32) -> Result<(T, Noises), E>,
+) -> Result<(T, Noises, bool), E> {
     let mut number = 0;
     loop {
-        let (out, noise) = attempt(number)?;
-        let noisy = is_noisy(tier, &noise);
+        let (out, noises) = attempt(number)?;
+        let noisy = are_noisy(tier, &noises);
         if !noisy || number >= MAX_REPEATS {
-            return Ok((out, noise, noisy));
+            return Ok((out, noises, noisy));
         }
         number = number.saturating_add(1);
     }
@@ -259,25 +311,26 @@ pub struct Inputs<'a> {
     pub tier: TierName,
     /// The pairs, in run order.
     pub pairs: &'a [Pair],
-    /// The noise of the A/A run.
-    pub noise: &'a Noise,
-    /// The receiver's counts over the windows with pg_argus.
-    pub delivery: Stats,
+    /// The noise of each load.
+    pub noises: &'a Noises,
+    /// The delivery over the measured windows with pg_argus.
+    pub delivery: &'a Delivery,
     /// `pg_argus.query_timeout`, in seconds.
     pub query_timeout_s: f64,
 }
 
 impl Inputs<'_> {
     /// The mean over the pairs at `load` of `difference(without, with)`,
-    /// beyond `noise`; none without such a pair or when one lacks the
-    /// figure.
+    /// beyond `noise` of the noise at `load`; none without such a pair or
+    /// that noise, or when a pair lacks the figure.
     fn difference(
         &self,
         load: Load,
         figure: fn(&Figures) -> Option<f64>,
         difference: fn(f64, f64) -> Option<f64>,
-        noise: f64,
+        noise: fn(&Noise) -> f64,
     ) -> Option<f64> {
+        let noise = noise(self.noises.at(load)?);
         let each: Option<Vec<f64>> = self
             .pairs
             .iter()
@@ -338,27 +391,102 @@ fn verdict(target: Target, limit: f64, measured: Option<f64>) -> Verdict {
     }
 }
 
-/// Delivery: no gap, counter decrease, schema error or vanished series, in
-/// at least one export.
-pub fn delivery(stats: &Stats) -> Verdict {
+/// The delivery of a set of exports: its verdict, the exports checked and
+/// what failed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Delivery {
+    /// The verdict: the number of failed exports plus the receiver's
+    /// problems, which must be 0, with at least one export checked.
+    pub verdict: Verdict,
+    /// The exports checked.
+    pub checked: usize,
+    /// Each failed export and each kind of problem of the receiver.
+    pub failed: Vec<String>,
+    /// Each export short of series that passed because entries were
+    /// stopped, with those entries.
+    pub excused: Vec<String>,
+}
+
+/// The delivery of the exports of `counts` whose time is in one of
+/// `ranges` (`from..to`, in nanoseconds since the Unix epoch), and the
+/// receiver's `stats` over the same time: see the module documentation.
+/// The export after each in `counts` gives the rise of its dropped points.
+pub fn delivery(counts: &[Count], ranges: &[(u64, u64)], stats: &Stats) -> Delivery {
+    let mut checked = 0_usize;
+    let mut failed = Vec::new();
+    let mut excused = Vec::new();
+    for (index, count) in counts.iter().enumerate() {
+        if !ranges
+            .iter()
+            .any(|(from, to)| (*from..*to).contains(&count.time_ns))
+        {
+            continue;
+        }
+        checked = checked.saturating_add(1);
+        let next = index.checked_add(1).and_then(|i| counts.get(i));
+        let rise = next.map_or(0.0, |next| dropped_rise(count.dropped, next.dropped));
+        let received = count.received as f64;
+        let short = count.expected.is_some_and(|e| received < e);
+        let pass = match count.expected {
+            None => false,
+            Some(e) if received > e => false,
+            _ if rise > 0.0 => false,
+            _ if short => !count.stopped.is_empty(),
+            Some(_) => true,
+        };
+        let shown = format!(
+            "export {}: {} series received, argus_self_series {}",
+            count.time_ns,
+            count.received,
+            count
+                .expected
+                .map_or_else(|| "none".to_owned(), |e| e.to_string()),
+        );
+        if !pass {
+            failed.push(format!(
+                "{shown}, dropped points +{rise}, stopped entries {:?}, missing {:?}",
+                count.stopped, count.missing
+            ));
+        } else if short {
+            excused.push(format!("{shown}, stopped entries {:?}", count.stopped));
+        }
+    }
+    let exports = u64::try_from(failed.len()).unwrap_or(u64::MAX);
+    for (problems, what) in [
+        (
+            stats.decreases,
+            "counter decreases without a new start time",
+        ),
+        (stats.schema_errors, "schema errors"),
+        (stats.vanished, "points of series that should be gone"),
+    ] {
+        if problems > 0 {
+            failed.push(format!("{problems} {what}"));
+        }
+    }
     let problems = [
-        stats.gaps,
+        exports,
         stats.decreases,
         stats.schema_errors,
         stats.vanished,
     ]
     .into_iter()
     .fold(0_u64, u64::saturating_add);
-    let result = if problems == 0 && stats.exports > 0 {
+    let result = if problems == 0 && checked > 0 {
         Outcome::Pass
     } else {
         Outcome::Fail
     };
-    Verdict {
-        target: Target::Delivery,
-        limit: Some(0.0),
-        measured: Some(problems as f64),
-        result,
+    Delivery {
+        verdict: Verdict {
+            target: Target::Delivery,
+            limit: Some(0.0),
+            measured: Some(problems as f64),
+            result,
+        },
+        checked,
+        failed,
+        excused,
     }
 }
 
@@ -374,20 +502,19 @@ pub fn verdicts(inputs: &Inputs<'_>) -> Vec<Verdict> {
         inputs.worst(|f| f.longest_query_s),
     );
     let xids = verdict(Target::Xids, 0.0, inputs.total(|f| f.xids));
-    let delivered = delivery(&inputs.delivery);
+    let delivered = inputs.delivery.verdict.clone();
     let Some(limits) = limits(inputs.tier) else {
         return match inputs.tier {
             TierName::Xs => vec![skipped, longest, xids, delivered],
             _ => Vec::new(),
         };
     };
-    let noise = inputs.noise;
-    let tps_lost = inputs.difference(Load::Saturation, |f| f.tps, tps_lost, noise.tps_percent);
+    let tps_lost = inputs.difference(Load::Saturation, |f| f.tps, tps_lost, |n| n.tps_percent);
     let p99 = inputs.difference(
         Load::Rate,
         |f| f.p99_latency_s,
         p99_increase,
-        noise.p99_latency_percent,
+        |n| n.p99_latency_percent,
     );
     vec![
         verdict(
@@ -484,14 +611,19 @@ mod tests {
     }
 
     /// The steps follow the rules of the module documentation: a start where
-    /// the arm changes, a warm-up after each start and where the load
-    /// changes, every window of the pair length, pairs alternating within
-    /// each load.
+    /// the arm changes, a warm-up after each start, where the load changes
+    /// and after the calibration, none before the calibration, every window
+    /// of the pair length, one calibration, right after the first start with
+    /// pg_argus.
     fn check_rules(steps: &[Step], tier: &Tier) {
         for (at, current) in steps.iter().enumerate() {
             let previous = at.checked_sub(1).map(|p| steps[p]);
             let starts = previous.is_none_or(|p| p.arm != current.arm);
-            let warms = starts || previous.is_some_and(|p| p.load != current.load);
+            let warms = current.window != Window::Calibration
+                && (starts
+                    || previous.is_some_and(|p| {
+                        p.load != current.load || p.window == Window::Calibration
+                    }));
             assert_eq!(current.start, starts, "window {at}");
             assert_eq!(
                 current.warm_up_s,
@@ -500,6 +632,25 @@ mod tests {
             );
             assert_eq!(current.seconds, tier.pair_length_s, "window {at}");
         }
+        let calibrations: Vec<usize> = steps
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.window == Window::Calibration)
+            .map(|(at, _)| at)
+            .collect();
+        let first_with = steps.iter().position(|s| s.arm == Arm::With);
+        assert_eq!(calibrations.len(), 1);
+        assert_eq!(Some(calibrations[0]), first_with);
+        assert!(steps[calibrations[0]].start);
+    }
+
+    /// The loads of the A/A windows, in run order.
+    fn aa_loads(steps: &[Step]) -> Vec<(Window, Load)> {
+        steps
+            .iter()
+            .filter(|s| matches!(s.window, Window::AaFirst | Window::AaSecond))
+            .map(|s| (s.window, s.load))
+            .collect()
     }
 
     #[test]
@@ -509,29 +660,52 @@ mod tests {
         use Window::{AaFirst, AaSecond, Calibration, Pair};
         let xs = load(TierName::Xs);
         let steps = super::order(&xs, false);
+        // The calibration follows the first start with pg_argus, the one of
+        // pair 0: three starts in all.
         assert_eq!(
             steps,
             [
                 step(AaFirst, Without, Rate, true, Some(30), 60),
                 step(AaSecond, Without, Rate, false, None, 60),
-                step(Calibration, With, Rate, true, Some(30), 60),
-                step(Pair(0), Without, Rate, true, Some(30), 60),
-                step(Pair(0), With, Rate, true, Some(30), 60),
+                step(Pair(0), Without, Rate, false, None, 60),
+                step(Calibration, With, Rate, true, None, 60),
+                step(Pair(0), With, Rate, false, Some(30), 60),
                 step(Pair(1), With, Rate, false, None, 60),
                 step(Pair(1), Without, Rate, true, Some(30), 60),
             ]
         );
+        assert_eq!(steps.iter().filter(|s| s.start).count(), 3);
         check_rules(&steps, &xs);
 
-        // Tier S: A/A, calibration, 5 pairs at the rate limit, then 5 at
-        // saturation.
+        // Tier S: A/A at the rate limit and 5 pairs at it, then A/A at
+        // saturation and 5 pairs at saturation.
         let s = load(TierName::S);
         let steps = super::order(&s, false);
-        assert_eq!(steps.len(), 2 + 1 + 2 * 5 + 2 * 5);
+        assert_eq!(steps.len(), 2 + 1 + 2 * 5 + 2 + 2 * 5);
         assert_eq!(steps[0], step(AaFirst, Without, Rate, true, Some(60), 300));
         assert_eq!(steps[1], step(AaSecond, Without, Rate, false, None, 300));
-        assert_eq!(steps[2].window, Calibration);
-        assert_eq!(steps[2].arm, With);
+        assert_eq!(
+            aa_loads(&steps),
+            [
+                (AaFirst, Rate),
+                (AaSecond, Rate),
+                (AaFirst, Saturation),
+                (AaSecond, Saturation)
+            ]
+        );
+        let saturation_aa = steps
+            .iter()
+            .position(|s| s.window == AaFirst && s.load == Saturation)
+            .unwrap();
+        // Every window at the rate limit comes before it, every one at
+        // saturation after it.
+        assert!(steps[..saturation_aa].iter().all(|s| s.load == Rate));
+        assert!(steps[saturation_aa..].iter().all(|s| s.load == Saturation));
+        let pairs: Vec<(Window, Arm, Load)> = steps
+            .iter()
+            .filter(|s| matches!(s.window, Pair(_)))
+            .map(|s| (s.window, s.arm, s.load))
+            .collect();
         for index in 0..10_u32 {
             let (first, second) = if index % 5 % 2 == 0 {
                 (Without, With)
@@ -539,24 +713,20 @@ mod tests {
                 (With, Without)
             };
             let load = if index < 5 { Rate } else { Saturation };
-            let at = 3 + 2 * usize::try_from(index).unwrap();
-            for (offset, arm) in [(0, first), (1, second)] {
-                let current = steps[at + offset];
-                assert_eq!(
-                    (current.window, current.arm, current.load),
-                    (Pair(index), arm, load),
-                    "window {}",
-                    at + offset
-                );
-            }
+            let at = 2 * usize::try_from(index).unwrap();
+            assert_eq!(pairs[at], (Pair(index), first, load), "pair {index}");
+            assert_eq!(pairs[at + 1], (Pair(index), second, load), "pair {index}");
         }
         check_rules(&steps, &s);
 
-        // Saturation only: A/A and calibration at saturation too, and 5 pairs.
+        // Saturation only: only the A/A at saturation, and 5 pairs.
         let steps = super::order(&s, true);
         assert_eq!(steps.len(), 2 + 1 + 2 * 5);
         assert!(steps.iter().all(|step| step.load == Saturation));
-        assert_eq!(steps[2].window, Calibration);
+        assert_eq!(
+            aa_loads(&steps),
+            [(AaFirst, Saturation), (AaSecond, Saturation)]
+        );
         assert_eq!(steps.last().map(|step| step.window), Some(Pair(4)));
         check_rules(&steps, &s);
     }
@@ -573,6 +743,21 @@ mod tests {
         Noise {
             tps_percent,
             p99_latency_percent,
+        }
+    }
+
+    fn rate_only(noise: Noise) -> Noises {
+        Noises {
+            rate: Some(noise),
+            saturation: None,
+        }
+    }
+
+    /// The same noise at both loads.
+    fn both(noise: &Noise) -> Noises {
+        Noises {
+            rate: Some(noise.clone()),
+            saturation: Some(noise.clone()),
         }
     }
 
@@ -620,37 +805,47 @@ mod tests {
         let mut attempts = Vec::new();
         let (last, reported, still) = repeat(TierName::S, |n| {
             attempts.push(n);
-            Ok::<_, ()>((n, noise_of(2.0, 0.0)))
+            Ok::<_, ()>((n, rate_only(noise_of(2.0, 0.0))))
         })
         .unwrap();
         assert_eq!(attempts, [0, 1, 2, 3]);
         assert_eq!(last, 3);
-        assert_eq!(reported, noise_of(2.0, 0.0));
+        assert_eq!(reported, rate_only(noise_of(2.0, 0.0)));
         assert!(still);
         // Quiet at the second attempt: no more repeats, not noisy.
         let mut attempts = Vec::new();
         let (last, reported, still) = repeat(TierName::S, |n| {
             attempts.push(n);
             let tps = if n == 0 { 5.0 } else { 1.0 };
-            Ok::<_, ()>((n, noise_of(tps, 1.0)))
+            Ok::<_, ()>((n, rate_only(noise_of(tps, 1.0))))
         })
         .unwrap();
         assert_eq!(attempts, [0, 1]);
-        assert_eq!((last, reported, still), (1, noise_of(1.0, 1.0), false));
+        assert_eq!(
+            (last, reported, still),
+            (1, rate_only(noise_of(1.0, 1.0)), false)
+        );
         // Quiet at once: one attempt.
         let mut count = 0;
         let (_, _, still) = repeat(TierName::Xs, |_| {
             count += 1;
-            Ok::<_, ()>(((), noise_of(0.2, 18.0)))
+            Ok::<_, ()>(((), rate_only(noise_of(0.2, 18.0))))
         })
         .unwrap();
         assert_eq!((count, still), (1, false));
+        // Noisy at saturation only: noisy.
+        let loud_saturation = Noises {
+            rate: Some(noise_of(0.0, 0.0)),
+            saturation: Some(noise_of(1.5, 0.0)),
+        };
+        assert!(are_noisy(TierName::S, &loud_saturation));
+        assert!(!are_noisy(TierName::S, &rate_only(noise_of(0.0, 0.0))));
         // An attempt that fails ends the run.
         let failed = repeat(TierName::S, |n| {
             if n == 1 {
                 Err("failed")
             } else {
-                Ok(((), noise_of(3.0, 0.0)))
+                Ok(((), rate_only(noise_of(3.0, 0.0))))
             }
         });
         assert_eq!(failed, Err("failed"));
@@ -692,23 +887,25 @@ mod tests {
         }
     }
 
-    /// Four exports of 250 series, without a problem.
-    fn delivered() -> Stats {
-        Stats {
-            requests: 10,
-            points: 1000,
-            exports: 4,
-            series: 250,
-            ..Stats::default()
-        }
-    }
+    /// A delivery without a problem.
+    static DELIVERED: Delivery = Delivery {
+        verdict: Verdict {
+            target: Target::Delivery,
+            limit: Some(0.0),
+            measured: Some(0.0),
+            result: Outcome::Pass,
+        },
+        checked: 4,
+        failed: Vec::new(),
+        excused: Vec::new(),
+    };
 
-    fn inputs<'a>(tier: TierName, pairs: &'a [Pair], noise: &'a Noise) -> Inputs<'a> {
+    fn inputs<'a>(tier: TierName, pairs: &'a [Pair], noises: &'a Noises) -> Inputs<'a> {
         Inputs {
             tier,
             pairs,
-            noise,
-            delivery: delivered(),
+            noises,
+            delivery: &DELIVERED,
             query_timeout_s: DEFAULT_QUERY_TIMEOUT_S,
         }
     }
@@ -744,7 +941,7 @@ mod tests {
         let loud = noise_of(0.1, 5.0);
         let verdict = |noise: &Noise| {
             find(
-                &super::verdicts(&inputs(TierName::S, &pairs, noise)),
+                &super::verdicts(&inputs(TierName::S, &pairs, &both(noise))),
                 Target::P99LatencyIncrease,
             )
             .clone()
@@ -779,7 +976,7 @@ mod tests {
         ];
         let at = |noise: &Noise, target: Target| {
             find(
-                &super::verdicts(&inputs(TierName::S, &pairs, noise)),
+                &super::verdicts(&inputs(TierName::S, &pairs, &both(noise))),
                 target,
             )
             .clone()
@@ -794,7 +991,7 @@ mod tests {
 
         // Saturation only: no p99 at the rate limit.
         let pairs = [saturated(Arm::Without, figures(1000.0, 0.010), slower)];
-        let verdicts = super::verdicts(&inputs(TierName::S, &pairs, &noise_of(1.0, 0.0)));
+        let verdicts = super::verdicts(&inputs(TierName::S, &pairs, &both(&noise_of(1.0, 0.0))));
         let p99 = find(&verdicts, Target::P99LatencyIncrease);
         assert_eq!((p99.result, p99.measured), (Outcome::NotMeasured, None));
         let lost = find(&verdicts, Target::TpsLostAtSaturation);
@@ -811,7 +1008,7 @@ mod tests {
 
         // Tier S: one verdict per row of section 13.4, in its order, then
         // delivery.
-        let s = super::verdicts(&inputs(TierName::S, &pairs, &noise));
+        let s = super::verdicts(&inputs(TierName::S, &pairs, &both(&noise)));
         let targets: Vec<Target> = s.iter().map(|v| v.target).collect();
         let mut expected = Target::ALL.to_vec();
         expected.push(Target::Delivery);
@@ -844,7 +1041,7 @@ mod tests {
         assert_eq!(find(&s, Target::EventLagP99).measured, None);
 
         // Tier XS: only the targets that are not figures.
-        let xs = super::verdicts(&inputs(TierName::Xs, &pairs, &noise));
+        let xs = super::verdicts(&inputs(TierName::Xs, &pairs, &both(&noise)));
         let targets: Vec<Target> = xs.iter().map(|v| v.target).collect();
         assert_eq!(
             targets,
@@ -860,7 +1057,7 @@ mod tests {
         assert_eq!(find(&xs, Target::LongestQuery).measured, Some(0.3));
 
         // Tier XL has no target.
-        assert!(super::verdicts(&inputs(TierName::Xl, &pairs, &noise)).is_empty());
+        assert!(super::verdicts(&inputs(TierName::Xl, &pairs, &both(&noise))).is_empty());
 
         // The worst window counts: a skipped tick, an XID, a longest query
         // above query_timeout + 1 s, each in one window only.
@@ -886,14 +1083,14 @@ mod tests {
             ),
         ] {
             let pairs = bad(change);
-            let xs = super::verdicts(&inputs(TierName::Xs, &pairs, &noise));
+            let xs = super::verdicts(&inputs(TierName::Xs, &pairs, &both(&noise)));
             let verdict = find(&xs, target);
             assert_eq!(verdict.result, Outcome::Fail, "{target:?}");
             assert_eq!(verdict.measured, Some(measured), "{target:?}");
         }
         // Exactly query_timeout + 1 s passes.
         let pairs = bad(|f| f.longest_query_s = Some(11.0));
-        let xs = super::verdicts(&inputs(TierName::Xs, &pairs, &noise));
+        let xs = super::verdicts(&inputs(TierName::Xs, &pairs, &both(&noise)));
         assert_eq!(find(&xs, Target::LongestQuery).result, Outcome::Pass);
 
         // A figure that a window with pg_argus did not take is not measured,
@@ -902,37 +1099,279 @@ mod tests {
             f.collector_memory_bytes = None;
             f.xids = None;
         });
-        let s = super::verdicts(&inputs(TierName::S, &pairs, &noise));
+        let s = super::verdicts(&inputs(TierName::S, &pairs, &both(&noise)));
         for target in [Target::CollectorMemory, Target::Xids] {
             let verdict = find(&s, target);
             assert_eq!(verdict.result, Outcome::NotMeasured, "{target:?}");
             assert_eq!(verdict.measured, None, "{target:?}");
         }
 
-        // Delivery: each of a gap, a counter decrease, a schema error and a
-        // vanished series fails it.
+        // The delivery verdict is the one given.
+        let failed = Delivery {
+            verdict: Verdict {
+                result: Outcome::Fail,
+                measured: Some(1.0),
+                ..DELIVERED.verdict.clone()
+            },
+            ..DELIVERED.clone()
+        };
+        let noises = both(&noise);
+        let given = Inputs {
+            delivery: &failed,
+            ..inputs(TierName::Xs, &pairs, &noises)
+        };
+        let xs = super::verdicts(&given);
+        assert_eq!(find(&xs, Target::Delivery).result, Outcome::Fail);
+
+        // Saturation pairs against the saturation noise, rate pairs against
+        // the rate noise: p99 4 % higher at the rate limit, TPS 3 % lower at
+        // saturation.
+        let slower = Figures {
+            tps: Some(970.0),
+            ..good()
+        };
+        let higher = Figures {
+            p99_latency_s: Some(0.0104),
+            ..good()
+        };
+        let pairs = [
+            pair(Arm::Without, figures(1000.0, 0.010), higher),
+            saturated(Arm::Without, figures(1000.0, 0.010), slower),
+        ];
+        let judged = |noises: &Noises| {
+            let all = super::verdicts(&inputs(TierName::S, &pairs, noises));
+            (
+                find(&all, Target::P99LatencyIncrease).clone(),
+                find(&all, Target::TpsLostAtSaturation).clone(),
+            )
+        };
+        // Loud p99 at the rate limit, quiet TPS at saturation: the p99 is
+        // within its noise, the TPS loss is not.
+        let (p99, lost) = judged(&Noises {
+            rate: Some(noise_of(5.0, 5.0)),
+            saturation: Some(noise_of(1.0, 0.0)),
+        });
+        assert_eq!((p99.result, p99.measured), (Outcome::Pass, Some(0.0)));
+        assert_eq!(lost.result, Outcome::Fail);
+        assert!((lost.measured.unwrap() - 3.0).abs() < 1e-9);
+        // The other way round: the noise of the other load does not count.
+        let (p99, lost) = judged(&Noises {
+            rate: Some(noise_of(5.0, 1.0)),
+            saturation: Some(noise_of(5.0, 5.0)),
+        });
+        assert_eq!(p99.result, Outcome::Fail);
+        assert!((p99.measured.unwrap() - 4.0).abs() < 1e-9);
+        assert_eq!((lost.result, lost.measured), (Outcome::Pass, Some(0.0)));
+        // Without the noise of a load, its figure is not measured.
+        let (p99, lost) = judged(&Noises {
+            rate: None,
+            saturation: Some(noise_of(5.0, 5.0)),
+        });
+        assert_eq!((p99.result, p99.measured), (Outcome::NotMeasured, None));
+        assert_eq!(lost.result, Outcome::Pass);
+    }
+
+    fn count(time_ns: u64, received: u64, expected: f64, dropped: f64) -> Count {
+        Count {
+            time_ns,
+            received,
+            expected: Some(expected),
+            dropped: Some((1, dropped)),
+            missing: Vec::new(),
+            stopped: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn delivery_per_export() {
+        let all = [(0, u64::MAX)];
+        let clean = Stats::default();
+        // Export 20 equals its argus_self_series, 2, without a drop, though
+        // a series of export 10 is missing from it (the ledger names a
+        // missing series only for a short export): a pass.
+        let counts = [
+            count(10, 3, 3.0, 0.0),
+            count(20, 2, 2.0, 0.0),
+            count(30, 2, 2.0, 0.0),
+        ];
+        let passed = delivery(&counts, &all, &clean);
+        assert_eq!(passed.verdict.result, Outcome::Pass, "{passed:?}");
+        assert_eq!(passed.verdict.measured, Some(0.0));
+        assert_eq!(passed.checked, 3);
+        assert!(passed.failed.is_empty());
+
+        // One series fewer than argus_self_series: a fail naming the series
+        // missing.
+        let mut short = counts.clone();
+        short[1] = Count {
+            missing: vec![r#"argus_q_v [("datname", "b")]"#.to_owned()],
+            ..count(20, 2, 3.0, 0.0)
+        };
+        let failed = delivery(&short, &all, &clean);
+        assert_eq!(failed.verdict.result, Outcome::Fail);
+        assert_eq!(failed.verdict.measured, Some(1.0));
+        assert_eq!(failed.failed.len(), 1);
+        assert!(failed.failed[0].starts_with("export 20: 2 series received, argus_self_series 3"));
+        assert!(
+            failed.failed[0].contains(r#"argus_q_v [(\"datname\", \"b\")]"#),
+            "{failed:?}"
+        );
+
+        // A rise of the dropped points to the next export fails the export.
+        let mut dropped = counts.clone();
+        dropped[2] = count(30, 2, 2.0, 4.0);
+        let failed = delivery(&dropped, &all, &clean);
+        assert_eq!(failed.verdict.result, Outcome::Fail);
+        assert!(failed.failed[0].starts_with("export 20:"), "{failed:?}");
+        assert!(failed.failed[0].contains("dropped points +4"), "{failed:?}");
+        // The counter of another start (a launcher started since) is no rise.
+        dropped[2].dropped = Some((2, 4.0));
+        assert_eq!(
+            delivery(&dropped, &all, &clean).verdict.result,
+            Outcome::Pass
+        );
+
+        // More series than argus_self_series, or no argus_self_series: a fail.
+        let mut more = counts.clone();
+        more[0] = count(10, 4, 3.0, 0.0);
+        assert_eq!(delivery(&more, &all, &clean).verdict.result, Outcome::Fail);
+        more[0].expected = None;
+        assert_eq!(delivery(&more, &all, &clean).verdict.result, Outcome::Fail);
+
+        // Only the exports in the ranges count: export 10 is outside.
+        let only = delivery(&more, &[(15, 35)], &clean);
+        assert_eq!((only.verdict.result, only.checked), (Outcome::Pass, 2));
+        // No export in the ranges: a fail.
+        let none = delivery(&counts, &[(40, 50)], &clean);
+        assert_eq!((none.verdict.result, none.checked), (Outcome::Fail, 0));
+
+        // The receiver's checks: each of a counter decrease, a schema error
+        // and a vanished series fails it.
         for change in [
-            (|d: &mut Stats| d.gaps = 1) as fn(&mut Stats),
-            |d| d.decreases = 1,
+            (|d: &mut Stats| d.decreases = 1) as fn(&mut Stats),
             |d| d.schema_errors = 1,
             |d| d.vanished = 1,
         ] {
-            let mut delivery = delivered();
-            change(&mut delivery);
-            let inputs = Inputs {
-                delivery,
-                ..inputs(TierName::Xs, &pairs, &noise)
-            };
-            let verdict = find(&super::verdicts(&inputs), Target::Delivery).clone();
-            assert_eq!(verdict.result, Outcome::Fail, "{delivery:?}");
-            assert_eq!(verdict.measured, Some(1.0), "{delivery:?}");
+            let mut stats = clean;
+            change(&mut stats);
+            let verdict = delivery(&counts, &all, &stats).verdict;
+            assert_eq!(verdict.result, Outcome::Fail, "{stats:?}");
+            assert_eq!(verdict.measured, Some(1.0), "{stats:?}");
         }
-        // No export at all is no delivery.
-        let inputs = Inputs {
-            delivery: Stats::default(),
-            ..inputs(TierName::Xs, &pairs, &noise)
+        // One series short while an entry is stopped: a pass that names the
+        // entry; the same shortfall without a stopped entry fails.
+        let stopped = vec![("q".to_owned(), "d1".to_owned())];
+        let mut excused = counts.clone();
+        excused[1] = Count {
+            stopped: stopped.clone(),
+            ..count(20, 2, 3.0, 0.0)
         };
-        let xs = super::verdicts(&inputs);
-        assert_eq!(find(&xs, Target::Delivery).result, Outcome::Fail);
+        let passed = delivery(&excused, &all, &clean);
+        assert_eq!(passed.verdict.result, Outcome::Pass, "{passed:?}");
+        assert_eq!(
+            passed.excused,
+            [r#"export 20: 2 series received, argus_self_series 3, stopped entries [("q", "d1")]"#]
+        );
+        // A stopped entry excuses neither more series nor dropped points.
+        excused[1] = Count {
+            stopped: stopped.clone(),
+            ..count(20, 4, 3.0, 0.0)
+        };
+        assert_eq!(
+            delivery(&excused, &all, &clean).verdict.result,
+            Outcome::Fail
+        );
+        excused[1] = Count {
+            stopped,
+            ..count(20, 2, 3.0, 0.0)
+        };
+        excused[2] = count(30, 2, 2.0, 1.0);
+        assert_eq!(
+            delivery(&excused, &all, &clean).verdict.result,
+            Outcome::Fail
+        );
+
+        // From the self-metrics received: entry (q, d1) skipped for no slot
+        // in export 20 is stopped there and in export 30; its ok run in
+        // export 40 ends that, so the shortfall of export 50 fails and names
+        // the series it lacks. Export 60: an ok run and a timeout rise
+        // together, stopped; export 70: a skip in_progress, no change.
+        use crate::delivery::{Ledger, SNAPSHOT_SERIES};
+        use crate::faults::history::tests::{Points, request};
+        use crate::measure::selfmetrics::{RUNS, SKIPS};
+        let a = &[("datname", "a")][..];
+        let b = &[("datname", "b")][..];
+        let ok = &[("query", "q"), ("database", "d1"), ("outcome", "ok")][..];
+        let timeout = &[("query", "q"), ("database", "d1"), ("outcome", "timeout")][..];
+        let no_slot = &[("query", "q"), ("database", "d1"), ("reason", "no_slot")][..];
+        let in_progress = &[
+            ("query", "q"),
+            ("database", "d1"),
+            ("reason", "in_progress"),
+        ][..];
+        let mut ledger = Ledger::new("argus");
+        let export = |ledger: &mut Ledger, time, both: bool, sums: Points<'_>| {
+            let mut gauges = vec![("argus_q_v", a, 1.0), (SNAPSHOT_SERIES, &[][..], 2.0)];
+            if both {
+                gauges.push(("argus_q_v", b, 1.0));
+            }
+            ledger.record(&request(time, sums, &gauges));
+        };
+        export(&mut ledger, 10, true, &[(RUNS, ok, 1.0)]);
+        export(
+            &mut ledger,
+            20,
+            false,
+            &[(RUNS, ok, 1.0), (SKIPS, no_slot, 1.0)],
+        );
+        export(
+            &mut ledger,
+            30,
+            false,
+            &[(RUNS, ok, 1.0), (SKIPS, no_slot, 1.0)],
+        );
+        export(
+            &mut ledger,
+            40,
+            true,
+            &[(RUNS, ok, 2.0), (SKIPS, no_slot, 1.0)],
+        );
+        export(
+            &mut ledger,
+            50,
+            false,
+            &[(RUNS, ok, 2.0), (SKIPS, no_slot, 1.0)],
+        );
+        export(
+            &mut ledger,
+            60,
+            false,
+            &[(RUNS, ok, 3.0), (RUNS, timeout, 1.0)],
+        );
+        export(&mut ledger, 70, false, &[(SKIPS, in_progress, 1.0)]);
+        export(&mut ledger, 80, true, &[(RUNS, ok, 4.0)]);
+        let ledgered = ledger.counts();
+        let entry = vec![("q".to_owned(), "d1".to_owned())];
+        let stopped: Vec<bool> = ledgered.iter().map(|c| c.stopped == entry).collect();
+        assert_eq!(
+            stopped,
+            [false, true, true, false, false, true, true, false]
+        );
+        let judged = delivery(&ledgered, &all, &clean);
+        assert_eq!(judged.verdict.result, Outcome::Fail);
+        assert_eq!(judged.failed.len(), 1, "{judged:?}");
+        assert!(judged.failed[0].starts_with("export 50: 1 series received, argus_self_series 2"));
+        assert!(
+            judged.failed[0].contains(r#"argus_q_v [(\"datname\", \"b\")]"#),
+            "{judged:?}"
+        );
+        assert_eq!(judged.excused.len(), 4, "{judged:?}");
+
+        // Gaps of series are no failure by themselves.
+        let gapped = Stats { gaps: 5, ..clean };
+        assert_eq!(
+            delivery(&counts, &all, &gapped).verdict.result,
+            Outcome::Pass
+        );
     }
 }

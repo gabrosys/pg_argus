@@ -46,8 +46,8 @@ use crate::env::conf;
 use crate::env::server::Server;
 use crate::tier::Share;
 
-/// The share of the rate limit that a run must reach (decision 3 of the
-/// plan, design section 13.5: TPS stays at the rate limit).
+/// The share of the rate limit that a run must reach (design section 13.5:
+/// TPS stays at the rate limit).
 pub const RATE_TOLERANCE: f64 = 0.99;
 
 /// Kept sessions per `pgbench` thread. A `-C` process gets one thread per

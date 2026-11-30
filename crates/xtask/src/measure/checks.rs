@@ -632,7 +632,7 @@ fn delivery(c: &mut Context<'_>) -> Result<bool, MeasureError> {
     let log = c.env.server().log().to_owned();
     let log_from = std::fs::metadata(&log).map_or(0, |m| m.len());
     let before = c.env.receiver().stats();
-    let gapped_before = c.env.receiver().gapped();
+    let from = crate::faults::history::unix_ns(std::time::SystemTime::now());
     c.env.reset_self_metrics();
     let dir = c.run_dir("delivery");
     let (env, tier, seed) = (&*c.env, c.tier, c.seed);
@@ -647,33 +647,25 @@ fn delivery(c: &mut Context<'_>) -> Result<bool, MeasureError> {
         )
         .map_err(env_err)
     })?;
+    let to = crate::faults::history::unix_ns(std::time::SystemTime::now());
     let arrived = env.wait_for_next_export();
     let after = env.receiver().stats();
+    let delta = otlp_receiver::Stats {
+        decreases: after.decreases.saturating_sub(before.decreases),
+        schema_errors: after.schema_errors.saturating_sub(before.schema_errors),
+        vanished: after.vanished.saturating_sub(before.vanished),
+        ..otlp_receiver::Stats::default()
+    };
+    let delivered = crate::compare::delivery(&env.delivery_counts(), &[(from, to)], &delta);
     println!(
-        "delivery: XS load {DELIVERY_WINDOW_S} s ({:.1} TPS), next export {}: {} exports, {} series, {} gaps, {} counter decreases, {} schema errors, {} vanished",
+        "delivery: XS load {DELIVERY_WINDOW_S} s ({:.1} TPS), next export {}: {} exports checked, {} failed",
         load.tps,
         if arrived { "arrived" } else { "did not arrive" },
-        after.exports.saturating_sub(before.exports),
-        after.series,
-        after.gaps.saturating_sub(before.gaps),
-        after.decreases.saturating_sub(before.decreases),
-        after.schema_errors.saturating_sub(before.schema_errors),
-        after.vanished.saturating_sub(before.vanished),
+        delivered.checked,
+        delivered.failed.len(),
     );
-    for (series, gaps) in env.receiver().gapped() {
-        let earlier = gapped_before
-            .iter()
-            .find(|(s, _)| *s == series)
-            .map_or(0, |(_, n)| *n);
-        if gaps > earlier {
-            println!(
-                "gap: {} in {} {:?} {:?}",
-                gaps.saturating_sub(earlier),
-                series.name,
-                series.resource,
-                series.attributes
-            );
-        }
+    for line in delivered.failed.iter().chain(&delivered.excused) {
+        println!("delivery: {line}");
     }
     let state = env.self_metrics_state();
     for name in [
@@ -710,9 +702,5 @@ fn delivery(c: &mut Context<'_>) -> Result<bool, MeasureError> {
     for line in notable.iter().take(30) {
         println!("log: {line}");
     }
-    Ok(arrived
-        && after.gaps == before.gaps
-        && after.decreases == before.decreases
-        && after.schema_errors == before.schema_errors
-        && after.vanished == before.vanished)
+    Ok(arrived && delivered.verdict.result == crate::report::Outcome::Pass)
 }
