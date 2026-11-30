@@ -1,0 +1,3 @@
+a:
+  metrics:
+  - c: {usage: MAPPEDMETRIC, metrics_mapping: {x: y}}

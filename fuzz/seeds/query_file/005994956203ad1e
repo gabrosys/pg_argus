@@ -1,3 +1,0 @@
-a:
-  target_databases:
-  - !!timestamp 2001-01-01

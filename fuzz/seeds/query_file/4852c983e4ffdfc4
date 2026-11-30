@@ -1,0 +1,3 @@
+a: {query: &x q}
+b: {query: *x}
+c: [*x]
