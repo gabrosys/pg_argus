@@ -21,6 +21,11 @@
 //! such a run holds no samples, and nothing of it can be missing. Its next
 //! `ok` run exports it again.
 //!
+//! An entry that pg_argus deletes (section 6.9, a query or database no
+//! longer planned) loses its run and skip counters with its snapshot entry,
+//! and `argus_self_series` no longer counts it. The ledger forgets an entry
+//! that an export carries no counter of, so a deleted entry excuses nothing.
+//!
 //! A stopped entry excuses at most the series that it carried in the last
 //! export where it was exported. A series belongs to the query whose
 //! metric it is: the metric names of each query come from the query files
@@ -469,8 +474,11 @@ impl Ledger {
 /// export carries its `ok` counter above 0 (see the module documentation),
 /// one whose `ok` counter alone rose is not, and the others stay as they
 /// were. A counter with another start time than before belongs to a new
-/// process and rises from 0.
+/// process and rises from 0. An entry that this export carries no counter
+/// of is forgotten (see the module documentation).
 fn apply(open: &Open, entries: &mut HashMap<Entry, EntryState>) {
+    let carried: HashSet<&Entry> = open.counters.iter().map(|(entry, ..)| entry).collect();
+    entries.retain(|entry, _| carried.contains(entry));
     // Per entry: whether its `ok` counter rose, whether a stopping counter
     // rose, and whether this export has its `ok` counter above 0.
     let mut rose: HashMap<&Entry, (bool, bool, bool)> = HashMap::new();
@@ -835,6 +843,61 @@ mod tests {
         let counts = ledger.counts();
         assert_eq!(counts[1].stopped, [("r".to_owned(), POSTGRES.to_owned())]);
         assert_eq!(counts[1].stopped_series, 1);
+    }
+
+    #[test]
+    fn deleted_entry_excuses_nothing() {
+        let (ok_r, err_r, ok_s) = (
+            run("r", POSTGRES, "ok"),
+            run("r", POSTGRES, "error"),
+            run("s", POSTGRES, "ok"),
+        );
+        let (one, two) = (&[("x", "1")][..], &[("x", "2")][..]);
+        let mut ledger = Ledger::new("argus");
+        // Export 10: r carries two series, s one.
+        ledger.record(&request(
+            10,
+            &[(RUNS, ok_r.as_slice(), 1.0), (RUNS, ok_s.as_slice(), 1.0)],
+            &[
+                ("argus_r_v", one, 1.0),
+                ("argus_r_v", two, 1.0),
+                ("argus_s_v", one, 1.0),
+                (SNAPSHOT_SERIES, &[], 3.0),
+            ],
+        ));
+        // Export 20: r stops, its two series are excused.
+        ledger.record(&request(
+            20,
+            &[
+                (RUNS, ok_r.as_slice(), 1.0),
+                (RUNS, err_r.as_slice(), 1.0),
+                (RUNS, ok_s.as_slice(), 2.0),
+            ],
+            &[("argus_s_v", one, 1.0), (SNAPSHOT_SERIES, &[], 3.0)],
+        ));
+        // Export 30: r is deleted, so none of its counters is exported, and
+        // the export is short by two series.
+        ledger.record(&request(
+            30,
+            &[(RUNS, ok_s.as_slice(), 3.0)],
+            &[("argus_s_v", one, 1.0), (SNAPSHOT_SERIES, &[], 3.0)],
+        ));
+        let counts = ledger.counts();
+        assert_eq!(counts[1].stopped, [("r".to_owned(), POSTGRES.to_owned())]);
+        assert_eq!(counts[1].stopped_series, 2);
+        assert!(counts[2].stopped.is_empty(), "{:?}", counts[2]);
+        assert_eq!(counts[2].stopped_series, 0);
+        let checked = crate::compare::delivery(
+            &counts[2..],
+            &[(0, u64::MAX)],
+            &otlp_receiver::Stats::default(),
+            0,
+        );
+        assert_eq!(
+            checked.verdict.result,
+            crate::report::Outcome::Fail,
+            "{checked:?}"
+        );
     }
 
     #[test]
