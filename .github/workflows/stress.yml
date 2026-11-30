@@ -11,6 +11,10 @@ name: stress
 # run on the dedicated machine.
 on:
   pull_request:
+  # Temporary: runs before the workflow is on the default branch; remove before merging.
+  push:
+    branches: [gr/stress-harness]
+    paths: [tools/stress/ci-run.env]
   workflow_dispatch:
     inputs:
       tier:
@@ -55,6 +59,90 @@ env:
   DEV_IMAGE: pg-argus-dev:ci
 
 jobs:
+  # The run settings, checked once: fixed on a pull request, the inputs of a
+  # manual run. The stress entries and their timeout follow them.
+  settings:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      tier: ${{ steps.check.outputs.tier }}
+      major: ${{ steps.check.outputs.major }}
+      faults: ${{ steps.check.outputs.faults }}
+      seed: ${{ steps.check.outputs.seed }}
+      mode: ${{ steps.check.outputs.mode }}
+    env:
+      TIER: ${{ github.event_name == 'pull_request' && 'xs' || inputs.tier }}
+      MAJOR: ${{ github.event_name == 'pull_request' && 'both' || inputs.major }}
+      FAULTS: ${{ github.event_name == 'pull_request' && 'pr' || inputs.faults }}
+      # Empty on a pull request: the harness draws the seed and prints it.
+      SEED: ${{ inputs.seed }}
+      MODE: ${{ github.event_name == 'pull_request' && 'full' || inputs.mode }}
+      EVENT: ${{ github.event_name }}
+    steps:
+      # Temporary: runs before the workflow is on the default branch; remove before merging.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'push'
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/stress/ci-run.env
+          sparse-checkout-cone-mode: false
+      - name: Check the inputs
+        id: check
+        run: |
+          set -euo pipefail
+          # Temporary: runs before the workflow is on the default branch; remove before merging.
+          if [[ $EVENT == push ]]; then
+            TIER=xs MAJOR=both FAULTS=pr SEED="" MODE=full
+            while IFS= read -r line || [[ -n $line ]]; do
+              line=${line%$'\r'}
+              if [[ -z $line || $line == '#'* ]]; then
+                continue
+              fi
+              if [[ ! $line =~ ^([A-Z]+)=(.*)$ ]]; then
+                echo "::error::tools/stress/ci-run.env: not a KEY=value line"
+                exit 1
+              fi
+              value=${BASH_REMATCH[2]}
+              case ${BASH_REMATCH[1]} in
+                TIER) TIER=$value ;;
+                MAJOR) MAJOR=$value ;;
+                FAULTS) FAULTS=$value ;;
+                SEED) SEED=$value ;;
+                MODE) MODE=$value ;;
+                *) echo "::error::tools/stress/ci-run.env: unknown key ${BASH_REMATCH[1]}"; exit 1 ;;
+              esac
+            done < tools/stress/ci-run.env
+          fi
+          if [[ ! $TIER =~ ^(xs|s|m)$ ]]; then
+            echo "::error::tier: xs, s or m"
+            exit 1
+          fi
+          if [[ ! $MAJOR =~ ^(18|19|both)$ ]]; then
+            echo "::error::major: 18, 19 or both"
+            exit 1
+          fi
+          if [[ -n $SEED && ! $SEED =~ ^[0-9]{1,20}$ ]]; then
+            echo "::error::seed: an unsigned integer, or empty for a random one"
+            exit 1
+          fi
+          if [[ ! $FAULTS =~ ^[a-z0-9_]+(,[a-z0-9_]+)*$ ]]; then
+            echo "::error::faults: none, pr, all, or fault names separated by commas"
+            exit 1
+          fi
+          if [[ ! $MODE =~ ^(full|fault-only|saturation-only)$ ]]; then
+            echo "::error::mode: full, fault-only or saturation-only"
+            exit 1
+          fi
+          {
+            echo "tier=$TIER"
+            echo "major=$MAJOR"
+            echo "faults=$FAULTS"
+            echo "seed=$SEED"
+            echo "mode=$MODE"
+          } >> "$GITHUB_OUTPUT"
+
   # Builds the dev image once per change of its files and keeps it in the
   # cache, so that the entries of the stress job only load it.
   image:
@@ -110,27 +198,26 @@ jobs:
   # seccomp profile.
   stress:
     name: stress (${{ matrix.major }})
-    needs: image
+    needs: [settings, image]
     runs-on: ubuntu-24.04
     # A pull request: a guard against a hang, twice the 15 min that section
     # 13.5 gives the suite. Tier XS by hand: one hour. Tiers S and M: under
     # GitHub's 6 h limit of a job.
-    timeout-minutes: ${{ github.event_name == 'pull_request' && 30 || (inputs.tier == 'xs' && 60 || 350) }}
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 30 || (needs.settings.outputs.tier == 'xs' && 60 || 350) }}
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
         major: >-
-          ${{ fromJSON((github.event_name == 'pull_request' || inputs.major == 'both')
-          && '["18", "19"]' || format('["{0}"]', inputs.major)) }}
+          ${{ fromJSON(needs.settings.outputs.major == 'both'
+          && '["18", "19"]' || format('["{0}"]', needs.settings.outputs.major)) }}
     env:
       MAJOR: ${{ matrix.major }}
-      TIER: ${{ github.event_name == 'pull_request' && 'xs' || inputs.tier }}
-      FAULTS: ${{ github.event_name == 'pull_request' && 'pr' || inputs.faults }}
-      # Empty on a pull request: the harness draws the seed and prints it.
-      SEED: ${{ inputs.seed }}
-      MODE: ${{ github.event_name == 'pull_request' && 'full' || inputs.mode }}
+      TIER: ${{ needs.settings.outputs.tier }}
+      FAULTS: ${{ needs.settings.outputs.faults }}
+      SEED: ${{ needs.settings.outputs.seed }}
+      MODE: ${{ needs.settings.outputs.mode }}
       EVENT: ${{ github.event_name }}
     steps:
       # DATA_DIR is the server's data directory, on a local disk of the
@@ -148,17 +235,6 @@ jobs:
         with:
           persist-credentials: false
           path: pg_argus
-      - name: Check the inputs
-        run: |
-          set -euo pipefail
-          if [[ -n $SEED && ! $SEED =~ ^[0-9]{1,20}$ ]]; then
-            echo "::error::seed: an unsigned integer, or empty for a random one"
-            exit 1
-          fi
-          if [[ ! $FAULTS =~ ^[a-z0-9_]+(,[a-z0-9_]+)*$ ]]; then
-            echo "::error::faults: none, pr, all, or fault names separated by commas"
-            exit 1
-          fi
       # The harness reads the ConfigMap at this commit with `git show`, so the
       # checkout must hold the commit itself.
       - name: Read the CNPG commit
