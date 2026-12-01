@@ -123,7 +123,7 @@ The faults ran separately with `--tier xs --faults all --fault-only --seed 7` (h
 Run 46494438597 (commit 4de31c8) ran `--tier s --saturation-only --seed 7` on a GitHub runner. The job failed: the harness ended with `failed: p99_latency_increase, collector_run_p99`.
 
 - `collector_run_p99` failed: measured 0.253398 s against a limit of 0.1 s.
-- `p99_latency_increase` was not measured, because the run is saturation-only and the target applies at the rate limit. The harness counts it as failed.
+- `p99_latency_increase` was not measured, because the run is saturation-only and the target applies at the rate limit. The harness at that commit counted it as failed; since commit 5c1b450 a saturation-only run no longer does (`blocks` in `crates/xtask/src/compare.rs`).
 - `event_lag_p99` and `server_log_lag_p99` were not measured, because the event and server log loads are not built yet.
 - These verdicts passed: `tps_lost_at_saturation`, `cpu_all`, `cpu_collectors`, `launcher_memory`, `collector_memory`, `start_delay_p99`, `skipped_ticks`, `snapshot_send`, `longest_query`, `xids` and `delivery` (60 exports, 0 failed).
 - `noisy: true`: the noise between two runs without pg_argus exceeded the limits in all four attempts.
