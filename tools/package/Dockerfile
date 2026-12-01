@@ -3,7 +3,7 @@
 # never against the assertion-enabled servers of `cargo pgrx init`.
 #   deb: Debian trixie with postgresql-server-dev-<major> from apt.postgresql.org
 #   rpm: Rocky Linux 9 with postgresql<major>-devel from the PGDG yum repository
-#   oci: FROM scratch, the layout of a CNPG image-volume extension
+#   oci: FROM scratch, the layout of an image-volume extension
 # The Rust layers come before PG_MAJOR so that both majors share them.
 
 FROM debian:trixie-slim AS deb

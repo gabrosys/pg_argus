@@ -189,7 +189,7 @@ jobs:
             echo "OUT_DIR=$RUNNER_TEMP/stress-out"
             echo "REGISTRY_DIR=$RUNNER_TEMP/cargo-registry"
           } >> "$GITHUB_ENV"
-      # Two checkouts side by side: pg_argus, and CNPG for the default queries.
+      # Two checkouts side by side: pg_argus, and the one with the default queries.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
