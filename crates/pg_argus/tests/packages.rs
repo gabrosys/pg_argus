@@ -249,7 +249,6 @@ dynamic_library_path = '\\$libdir:/extensions/pg_argus/lib'\"
             files,
             [
                 "./lib/pg_argus.so",
-                "./share/extension/pg_argus--0.2.1--1.0.sql",
                 "./share/extension/pg_argus--1.0.sql",
                 "./share/extension/pg_argus.control"
             ],

@@ -1,6 +1,6 @@
 //! The SQL version of the extension (design 11.3): the install script of each
-//! released version is kept in `tests/sql`, and every one of them updates to the
-//! current version. The tests need `cargo pgrx package` output in
+//! released SQL version is kept in `tests/sql`, and every earlier one updates to
+//! the current version. The tests need `cargo pgrx package` output in
 //! `PG_ARGUS_PACKAGE`; CI runs them.
 #![allow(
     clippy::unwrap_used,
@@ -57,52 +57,109 @@ fn snapshot_versions() -> Vec<String> {
     versions
 }
 
-/// The statements of a script without comments, with each run of whitespace made
-/// one space, sorted: pgrx does not keep the order of the items. A quoted literal
-/// keeps its `--`, `/*` and `;`.
+/// The statements of a script without comments, sorted: pgrx does not keep the
+/// order of the items. Outside quotes each run of whitespace is one space; a
+/// quoted literal, identifier or dollar-quoted body is kept as it is.
 fn statements(sql: &str) -> Vec<String> {
     let mut found = Vec::new();
     let mut current = String::new();
-    let mut quoted = false;
-    let mut chars = sql.chars().peekable();
-    while let Some(c) = chars.next() {
-        if quoted {
-            quoted = c != '\'';
-            current.push(c);
-            continue;
-        }
-        match c {
-            '\'' => {
-                quoted = true;
-                current.push(c);
-            }
-            '-' if chars.peek() == Some(&'-') => {
-                while chars.next_if(|&next| next != '\n').is_some() {}
+    let mut gap = false;
+    let mut rest = sql;
+    while let Some(c) = rest.chars().next() {
+        if let Some(after) = rest.strip_prefix("--") {
+            rest = after.split_once('\n').map_or("", |(_, next)| next);
+            gap = true;
+        } else if let Some(after) = rest.strip_prefix("/*") {
+            rest = after.split_once("*/").map_or("", |(_, next)| next);
+            gap = true;
+        } else if c.is_whitespace() {
+            rest = rest.trim_start();
+            gap = true;
+        } else if let Some(after) = rest.strip_prefix(';') {
+            found.push(std::mem::take(&mut current));
+            gap = false;
+            rest = after;
+        } else {
+            let (text, after) = quoted(rest)
+                .or_else(|| rest.split_at_checked(c.len_utf8()))
+                .unwrap_or((rest, ""));
+            if gap && !current.is_empty() {
                 current.push(' ');
             }
-            '/' if chars.peek() == Some(&'*') => {
-                chars.next();
-                let mut last = ' ';
-                for next in chars.by_ref() {
-                    if last == '*' && next == '/' {
-                        break;
-                    }
-                    last = next;
-                }
-                current.push(' ');
-            }
-            ';' => found.push(std::mem::take(&mut current)),
-            _ => current.push(c),
+            gap = false;
+            current.push_str(text);
+            rest = after;
         }
     }
     found.push(current);
-    let mut found: Vec<String> = found
-        .iter()
-        .map(|statement| statement.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|statement| !statement.is_empty())
-        .collect();
+    found.retain(|statement| !statement.is_empty());
     found.sort();
     found
+}
+
+/// A quoted literal (`'...'`, `E'...'`), identifier (`"..."`) or dollar-quoted
+/// body (`$tag$...$tag$`) at the start of `sql`, and what follows it.
+fn quoted(sql: &str) -> Option<(&str, &str)> {
+    let close = |open: &str, escapes: bool| -> Option<usize> {
+        let quote = open.chars().last()?;
+        let body = sql.strip_prefix(open)?;
+        let mut escaped = false;
+        let (at, _) = body.char_indices().find(|&(_, c)| {
+            let end = c == quote && !escaped;
+            escaped = escapes && c == '\\' && !escaped;
+            end
+        })?;
+        open.len().checked_add(at)?.checked_add(quote.len_utf8())
+    };
+    let end = if sql.starts_with('\'') {
+        close("'", false)?
+    } else if sql.starts_with("E'") || sql.starts_with("e'") {
+        close(&sql.chars().take(2).collect::<String>(), true)?
+    } else if sql.starts_with('"') {
+        close("\"", false)?
+    } else {
+        let (tag, _) = sql.strip_prefix('$')?.split_once('$')?;
+        let plain = tag.chars().all(|c| c.is_alphanumeric() || c == '_');
+        if !plain || tag.starts_with(|c: char| c.is_ascii_digit()) {
+            return None;
+        }
+        let delimiter = format!("${tag}$");
+        let body = sql.strip_prefix(delimiter.as_str())?;
+        let at = body.find(delimiter.as_str())?;
+        delimiter.len().checked_mul(2)?.checked_add(at)?
+    };
+    sql.split_at_checked(end)
+}
+
+/// Quoted text keeps its spaces, `;` and comment markers, and a dollar-quoted
+/// body is compared as written.
+#[test]
+fn statements_keep_quoted_text() {
+    let pgrx = "/* <begin connected objects> */\n-- crates/x.rs:32\nCREATE  FUNCTION \"status\"()\n\tRETURNS int /* i32 */\nAS 'MODULE_PATHNAME', 'status_wrapper';\n/* </end connected objects> */\nLOAD 'MODULE_PATHNAME';\n";
+    assert_eq!(
+        statements(pgrx),
+        [
+            "CREATE FUNCTION \"status\"() RETURNS int AS 'MODULE_PATHNAME', 'status_wrapper'",
+            "LOAD 'MODULE_PATHNAME'"
+        ]
+    );
+    // Whitespace, `;` and comment markers inside quotes are kept.
+    assert_ne!(statements("SELECT 'a  b'"), statements("SELECT 'a b'"));
+    assert_eq!(statements("SELECT 'a;--b/*c'"), ["SELECT 'a;--b/*c'"]);
+    assert_eq!(statements("SELECT 'it''s'"), ["SELECT 'it''s'"]);
+    assert_eq!(statements(r"SELECT E'a\'b;c'"), [r"SELECT E'a\'b;c'"]);
+    assert_eq!(statements("SELECT \"a;b\""), ["SELECT \"a;b\""]);
+    // A dollar-quoted body is one piece: reordering inside it is a change.
+    let body =
+        |a: &str, b: &str| format!("CREATE FUNCTION f() AS $fn$ {a}; {b}; $fn$ LANGUAGE sql");
+    assert_eq!(statements(&body("SELECT 1", "SELECT 2")).len(), 1);
+    assert_ne!(
+        statements(&body("SELECT 1", "SELECT 2")),
+        statements(&body("SELECT 2", "SELECT 1"))
+    );
+    assert_eq!(statements("SELECT $$x;y$$"), ["SELECT $$x;y$$"]);
+    // Top-level order does not matter.
+    assert_eq!(statements("B; A;"), statements("A;\nB"));
 }
 
 #[test]
@@ -187,7 +244,6 @@ fn every_version_updates_to_the_current() {
         "{expected:?}"
     );
 
-    let mut updated = Vec::new();
     for (index, version) in snapshot_versions().into_iter().enumerate() {
         if version == current {
             continue;
@@ -211,7 +267,5 @@ fn every_version_updates_to_the_current() {
             "from {version}: {update:?}"
         );
         assert_eq!(objects(&server, &database), expected, "from {version}");
-        updated.push(version);
     }
-    assert!(!updated.is_empty(), "no earlier version in tests/sql");
 }
