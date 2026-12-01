@@ -47,14 +47,10 @@ fn arch() -> (&'static str, &'static str) {
 
 const PGDG_APT: &str = r#"
 apt-get update -qq
-apt-get install -qq -y --no-install-recommends ca-certificates curl >/dev/null
-install -d /usr/share/postgresql-common/pgdg /etc/postgresql-common
-curl -fsSL --retry 3 --retry-all-errors https://www.postgresql.org/media/keys/ACCC4CF8.asc \
-    -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc
-echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt trixie-pgdg main" \
-    >/etc/apt/sources.list.d/pgdg.list
-echo 'create_main_cluster = false' >/etc/postgresql-common/createcluster.conf
-apt-get update -qq
+apt-get install -qq -y --no-install-recommends postgresql-common ca-certificates >/dev/null
+/usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y >/dev/null
+mkdir -p /etc/postgresql-common/createcluster.d
+echo 'create_main_cluster = false' >/etc/postgresql-common/createcluster.d/tests.conf
 "#;
 
 const PGDG_DNF: &str = r"

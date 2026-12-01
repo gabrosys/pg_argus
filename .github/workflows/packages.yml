@@ -46,8 +46,6 @@ jobs:
       # Equal to CNPG_IMAGES in crates/pg_argus/tests/packages.rs.
       OPERAND_18: ghcr.io/cloudnative-pg/postgresql:18.7-minimal-trixie
       OPERAND_19: ghcr.io/cloudnative-pg/postgresql:19.0-minimal-trixie
-      # The signing key of apt.postgresql.org.
-      PGDG_FINGERPRINT: B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8
     steps:
       # A release builds its tag: the run that creates a release can be one
       # for a later push to main. Empty otherwise, which checks out the event.
@@ -76,15 +74,13 @@ jobs:
       - name: Install the PostgreSQL headers from PGDG
         run: |
           set -euo pipefail
-          dir=$(mktemp -d)
-          curl --fail --silent --show-error --location --retry 3 --retry-all-errors --output "$dir/key.asc" \
-            https://www.postgresql.org/media/keys/ACCC4CF8.asc
-          found=$(gpg --homedir "$dir" --show-keys --with-colons "$dir/key.asc" | awk -F: '$1 == "fpr" { print $10 }')
-          [[ $found == "$PGDG_FINGERPRINT" ]]
-          sudo install -D -m 0644 "$dir/key.asc" /usr/share/keyrings/pgdg.asc
-          echo "deb [signed-by=/usr/share/keyrings/pgdg.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" |
-            sudo tee /etc/apt/sources.list.d/pgdg.list
+          # The automated repository configuration of
+          # https://www.postgresql.org/download/linux/ubuntu/: the signing key
+          # comes with postgresql-common from the Ubuntu archive, so nothing is
+          # fetched from www.postgresql.org.
           sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends postgresql-common ca-certificates
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
           sudo apt-get install -y -qq --no-install-recommends libclang-18-dev postgresql-server-dev-18
       - name: Test the packages
         env:
