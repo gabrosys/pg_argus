@@ -305,7 +305,7 @@ Files are decoded as CNPG's Go decoder (`go.yaml.in/yaml/v4`) does, with unknown
 | `metrics` | List of single-entry maps, column name to column mapping (6.2). |
 | `name` | Overrides the query key in metric names. |
 | `primary`, `master` | Run only while the server is not in recovery. `master` is the deprecated alias. |
-| `runonserver` | Semantic-version range (for example `>=17.0.0`) checked against the version CNPG builds from `server_version_num`: `n / 10000`, `(n / 100) % 100`, `n % 100`, so 18.7 (180007) is `18.0.7`. An invalid range disables the query. |
+| `runonserver` | Semantic-version range (for example `>=19.0.0`) checked against the version CNPG builds from `server_version_num`: `n / 10000`, `(n / 100) % 100`, `n % 100`, so 18.7 (180007) is `18.0.7`. An invalid range disables the query. |
 | `target_databases` | Databases to run in (6.6). Without it the query runs in the default database. |
 | `predicate_query` | SQL whose first row's first column decides whether the query runs. Runs first, in the same transaction and database. The value is read as CNPG reads it, with Go's `driver.Bool` rules: a boolean, the integers 0 and 1, or the text forms `1`, `t`, `T`, `true`, `TRUE`, `True`, `0`, `f`, `F`, `false`, `FALSE`, `False`. False, NULL or no row skips the query with outcome `ok` and no samples; any other value is an `error`. A predicate that returns more than one column is an error in CNPG; pg_argus reads the first. |
 | `cache_seconds` | Ignored, whatever its value. CNPG does not use it either, but refuses a file where it is not an unsigned integer. `pg_argus.query_intervals` sets the interval of a query. |
