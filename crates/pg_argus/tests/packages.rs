@@ -37,7 +37,7 @@ const PGDG_APT: &str = r#"
 apt-get update -qq
 apt-get install -qq -y --no-install-recommends ca-certificates curl >/dev/null
 install -d /usr/share/postgresql-common/pgdg /etc/postgresql-common
-curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+curl -fsSL --retry 3 --retry-all-errors https://www.postgresql.org/media/keys/ACCC4CF8.asc \
     -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc
 echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt trixie-pgdg main" \
     >/etc/apt/sources.list.d/pgdg.list
