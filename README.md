@@ -2,7 +2,7 @@
 
 > This extension was built with AI assistance. Its quality and production readiness are still under review.
 
-A PostgreSQL extension that runs SQL queries on a schedule and pushes their results as OpenTelemetry metrics over OTLP/HTTP. It runs inside the server as background workers, which connect without a password, a `pg_hba.conf` entry or a client connection slot. Query files use the CNPG Monitoring custom-query format, so files written for CloudNativePG work unchanged.
+A PostgreSQL extension that runs SQL queries on a schedule and pushes their results as OpenTelemetry metrics over OTLP/HTTP. It runs inside the server as background workers, which connect without a password, a `pg_hba.conf` entry or a client connection slot. Query files use the custom-query format of [design section 5](docs/design.md#5-query-file-formats).
 
 pg_argus exports metrics today. Events (query rows as log records) and server logs are specified in the [design](docs/design.md) but not built yet.
 
@@ -21,8 +21,7 @@ query files --> launcher --> collectors (one database each) --> launcher --> met
 ## Compatibility
 
 - PostgreSQL 18 and 19.
-- Linux, amd64 (arm64 is planned).
-- CloudNativePG 1.31 (tested with 1.31.0-rc1) as an image-volume extension, which needs PostgreSQL 18 or later.
+- Linux, amd64 and arm64. Pull requests test amd64 only. Pushes to main and manual runs of `ci.yml` also test arm64; the arm64 extension jobs use PGDG packages without assertions.
 
 ## Install
 
@@ -38,26 +37,32 @@ pg_argus.otlp_endpoint = 'https://collector.example.internal:4318'
 pg_argus.metrics_files = '/etc/pg_argus/queries.yaml'
 ```
 
-Raise `max_worker_processes` by 2 + `pg_argus.max_collectors` (default 2) and restart the server. `CREATE EXTENSION pg_argus` is needed only for `argus.status()`. Set `pg_argus.metric_prefix = 'cnpg'` to get the metric names of CNPG Monitoring for existing dashboards and alerts.
-
-On CloudNativePG, the extension image goes in `spec.postgresql.extensions`, and the role is a managed role. CloudNativePG revokes CONNECT from PUBLIC on `app`, `postgres` and `template1`, so the role needs `GRANT CONNECT ON DATABASE app, postgres, template1 TO argus_monitor`. Section 11.2 of the [design](docs/design.md#112-cloudnativepg) has the full `Cluster`.
+Raise `max_worker_processes` by 2 + `pg_argus.max_collectors` (default 2) and restart the server. `CREATE EXTENSION pg_argus` is needed only for `argus.status()`.
 
 ## Documents
 
 - [Design](docs/design.md): scope, safety requirements, architecture, settings, query formats, export, self-metrics, installation and tests.
-- [CNPG fixtures](tools/cnpg-fixtures/README.md): how the conformance fixtures are recorded from CloudNativePG's own code.
+- [Stress harness](docs/stress.md): how to run `cargo xtask stress` and the `stress` workflow, what each tier and fault checks, and the latest results.
 
 ## Development
 
 - Core crate, no PostgreSQL needed: `cargo test --workspace --exclude pg_argus --features test-support`.
 - Extension: `cargo pgrx init`, then `cargo test -p pg_argus --features pg18,test-hooks` (or `pg19`). Most tests start their own servers and need Linux.
 - Packages: `tools/package/deb.sh MAJOR`, `tools/package/rpm.sh MAJOR` and `tools/package/oci.sh MAJOR OPERAND_IMAGE` build in containers.
-- CloudNativePG tests: `tools/cnpg-e2e/kind.sh` creates the kind cluster; the `cnpg`, `cnpg_parity` and `cnpg_failover` tests are ignored by default and need `PG_ARGUS_PACKAGES_DIR` with the image that `oci.sh` saves.
+- Stress harness: `cargo xtask stress --tier xs` (Linux, see [docs/stress.md](docs/stress.md)), or the manual `stress` workflow (Actions, run by hand).
 - Lint: `cargo fmt --all --check`, `cargo clippy --workspace --exclude pg_argus --all-targets --features test-support -- -D warnings` and `cargo clippy -p pg_argus --all-targets --features pg18,test-hooks -- -D warnings`.
 
 ## Releases
 
 release-please opens a release PR with the next semantic version of the core crate, derived from Conventional Commits. Merging it tags the release.
+
+## The name
+
+Argus Panoptes was the hundred-eyed giant of Greek myth. Hera set him to watch Io because some of his eyes were always open. After Hermes killed him, she put his eyes in the peacock's tail. Pronounced "pee-gee AR-gus" (/ˈɑːr.ɡəs/).
+
+## Demos
+
+- [CNPG Integration](tools/cnpg-e2e/README.md): pg_argus as an image-volume extension of a CloudNativePG cluster on kind.
 
 ## License
 
