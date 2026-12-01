@@ -15,12 +15,24 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// The release version, in the names of the packages.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAJORS: [u32; 2] = [18, 19];
 const CNPG_IMAGES: [(u32, &str); 2] = [
     (18, "ghcr.io/cloudnative-pg/postgresql:18.7-minimal-trixie"),
     (19, "ghcr.io/cloudnative-pg/postgresql:19.0-minimal-trixie"),
 ];
+
+/// The SQL version of the extension (design 11.3): `default_version` of the control file.
+fn sql_version() -> String {
+    include_str!("../pg_argus.control")
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once('=')?;
+            (name.trim() == "default_version").then(|| value.trim().trim_matches('\'').to_owned())
+        })
+        .expect("default_version in pg_argus.control")
+}
 
 /// The package architecture names of this host: (deb, rpm).
 fn arch() -> (&'static str, &'static str) {
@@ -105,7 +117,7 @@ fn assert_loads(outputs: &[(String, String)], status: bool) {
             "CREATE EXTENSION",
             "{what}:\n{out}"
         );
-        assert_eq!(step(what, out, "version"), VERSION, "{what}:\n{out}");
+        assert_eq!(step(what, out, "version"), sql_version(), "{what}:\n{out}");
     }
     if status {
         for (what, out) in outputs {
@@ -233,12 +245,12 @@ dynamic_library_path = '\\$libdir:/extensions/pg_argus/lib'\"
             .lines()
             .filter_map(|line| line.strip_prefix("file: "))
             .collect();
-        let sql = format!("./share/extension/pg_argus--{VERSION}.sql");
         assert_eq!(
             files,
             [
                 "./lib/pg_argus.so",
-                sql.as_str(),
+                "./share/extension/pg_argus--0.2.1--1.0.sql",
+                "./share/extension/pg_argus--1.0.sql",
                 "./share/extension/pg_argus.control"
             ],
             "{tag}:\n{out}"

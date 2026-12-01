@@ -1,0 +1,1 @@
+-- The SQL objects of 0.2.1 and 1.0 are the same.

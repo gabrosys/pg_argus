@@ -197,10 +197,19 @@ impl Server {
     }
 
     pub fn psql_within(&self, limit: Duration, sql: &str) -> Result<String, String> {
+        self.psql_to("postgres", limit, sql)
+    }
+
+    /// In `database` instead of `postgres`.
+    pub fn psql_in(&self, database: &str, sql: &str) -> Result<String, String> {
+        self.psql_to(database, LIMIT, sql)
+    }
+
+    fn psql_to(&self, database: &str, limit: Duration, sql: &str) -> Result<String, String> {
         let mut psql = command(self.bin.join("psql"))
             .args(["-X", "-At", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1"])
             .args(["-p", &self.port.to_string(), "-U", "postgres"])
-            .args(["-d", "postgres", "-f", "-"])
+            .args(["-d", database, "-f", "-"])
             // A connection may wait as long as the waits that make it.
             .env("PGCONNECT_TIMEOUT", limit.as_secs().to_string())
             .stdin(Stdio::piped())
