@@ -1,7 +1,7 @@
 #!/bin/sh
-# Builds the extension image of a CNPG operand image (design 11.2): FROM
+# Builds the extension image for a PostgreSQL image (design 11.2): FROM
 # scratch with /lib/pg_argus.so and /share/extension, the library built
-# against the operand's own PostgreSQL package version.
+# against that image's own PostgreSQL package version.
 # Usage: oci.sh MAJOR OPERAND_IMAGE
 # Output: image pg_argus:<version>-pg<major>, saved as
 # $CARGO_TARGET_DIR/packages/pg_argus-<version>-pg<major>.tar; the deb built on
@@ -25,7 +25,8 @@ tree=$out/stage/deb-$major/usr
 # pg_argus.control is another.
 manifest=$here/../../Cargo.toml
 test "$(grep -c '^version = "' "$manifest")" = 1
-version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$manifest")
+version=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' "$manifest")
+test -n "$version"
 stage=$out/stage/oci-$major
 rm -rf "$stage"
 mkdir -p "$stage/lib" "$stage/share/extension"

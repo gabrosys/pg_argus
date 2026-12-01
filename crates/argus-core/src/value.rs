@@ -1,8 +1,7 @@
 //! The value of one result column (design section 6.3).
 
-/// A value as `database/sql` hands it to CNPG: the kinds that pgx has a Go
-/// type for. Anything else (numeric, arrays, infinite dates, uuid) arrives
-/// as [`Value::Text`].
+/// A result value. A type without a variant of its own (numeric, arrays,
+/// infinite dates, uuid) arrives as [`Value::Text`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub enum Value<'a> {
@@ -14,12 +13,10 @@ pub enum Value<'a> {
     Float(f64),
     /// `bool`.
     Bool(bool),
-    /// A `timestamp`, `timestamptz` or `date` as the Unix seconds of Go's
-    /// `time.Time.Unix`.
+    /// A `timestamp`, `timestamptz` or `date` as Unix seconds.
     UnixSeconds(i64),
     /// Text in UTF-8.
     Text(&'a str),
-    /// Bytes that may not be UTF-8: `bytea`, and text that pgx returns as
-    /// bytes.
+    /// Bytes that may not be UTF-8, such as `bytea`.
     Bytes(&'a [u8]),
 }

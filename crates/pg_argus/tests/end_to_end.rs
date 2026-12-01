@@ -45,7 +45,7 @@ fn fixture(name: &str) -> Vec<Value> {
     serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap()
 }
 
-/// CNPG's default queries at the pinned commit (`tools/cnpg-fixtures/commits.env`),
+/// The default queries at the pinned commit (`tools/cnpg-fixtures/commits.env`),
 /// as `yaml.json` holds them.
 fn default_queries() -> Vec<u8> {
     let record = fixture("yaml.json")
@@ -57,7 +57,7 @@ fn default_queries() -> Vec<u8> {
         .unwrap()
 }
 
-/// What CNPG exports for its default queries on a standalone primary of this
+/// What the default queries export on a standalone primary of this
 /// major, from the conformance fixture: name to type and label keys.
 fn expected() -> BTreeMap<String, (Kind, BTreeSet<String>)> {
     let prefix = format!("recorded/default-{}/", harness::MAJOR);

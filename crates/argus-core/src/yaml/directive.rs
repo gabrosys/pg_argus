@@ -1,8 +1,5 @@
 //! Checks of a document prefix: the text before the `---` or the first node
 //! of a document, where the directives stand.
-//!
-//! The parser ignores a directive that it does not know, where Go refuses the
-//! file.
 
 use granit_parser::YamlVersion;
 

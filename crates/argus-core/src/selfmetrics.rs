@@ -424,8 +424,8 @@ impl Table {
     }
 }
 
-/// The value of `<prefix>_collector_postgres_version`: CNPG parses
-/// `major.patch` as a float, so 18.10 is 18.1.
+/// The value of `<prefix>_collector_postgres_version`: `major.patch` as a
+/// float, so 18.10 is 18.1.
 #[must_use]
 pub fn version_value(major: u64, patch: u64) -> (String, f64) {
     let text = format!("{major}.{patch}");

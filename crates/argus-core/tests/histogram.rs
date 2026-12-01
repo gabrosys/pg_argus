@@ -274,10 +274,10 @@ fn arrays_may_come_as_bytes() {
 
 #[test]
 fn elements_follow_the_go_readers() {
-    // Quoted numbers, signs and Go's float forms.
+    // Quoted numbers, signs and float forms.
     let h = build(r#"{"1",0x1p1,1e3}"#, "{+1,02,5}", 9).unwrap();
     assert_eq!(parts(&h), (vec![1.0, 2.0, 1000.0], vec![1, 1, 3, 4], 9));
-    // `{ 1 }` has a blank in its element, which Go refuses.
+    // `{ 1 }` has a blank in its element.
     assert!(build("{ 1 }", "{1}", 1).is_err());
 }
 
@@ -416,7 +416,7 @@ fn the_count_converts_as_cnpg_does() {
         n(Value::Float(f64::NEG_INFINITY)),
         Err(SampleError::Conversion)
     );
-    // Text goes through ParseUint.
+    // Text goes through `parse_uint`.
     assert_eq!(n(Value::Text("7")), Ok(7));
     assert_eq!(n(Value::Bytes(b"18446744073709551615")), Ok(u64::MAX));
     for bad in [
@@ -600,8 +600,8 @@ fn a_missing_column_drops_the_histogram() {
         Value::Int(9),
     ];
     let names = ["h", "h_bucket", "h_sum", "h_count", "g"];
-    // CNPG makes a histogram from the bounds column: without it there is
-    // none to drop. A missing counts, sum or count column drops it.
+    // Without the bounds column there is no histogram to drop. A missing counts,
+    // sum or count column drops it.
     let mut n = names.to_vec();
     n[0] = "x";
     assert_eq!(row_of(&c, &n, &all), []);

@@ -1,5 +1,4 @@
-//! Tests of the query definitions (design sections 5, 6.1 and 6.2) against
-//! CNPG's `ParseQueries`.
+//! Tests of the query definitions (design sections 5, 6.1 and 6.2).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -23,18 +22,18 @@ use common::{
     yaml_documents,
 };
 
-/// How pg_argus differs from CNPG on a document.
+/// How pg_argus differs from the recorded result on a document.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Difference {
-    /// CNPG accepts it; pg_argus refuses it with this error.
+    /// The fixture accepts it; pg_argus refuses it with this error.
     Refused(&'static str),
     /// The queries are equal but for the mappings of columns.
     Mapping,
-    /// CNPG refuses it; pg_argus accepts it, with so many queries.
+    /// The fixture refuses it; pg_argus accepts it, with so many queries.
     Accepted(usize),
 }
 
-/// The documents that CNPG accepts and pg_argus refuses, besides those of
+/// The documents that the fixtures accept and pg_argus refuses, besides those of
 /// [`READER_REFUSES`], with the error and where the specification states it.
 const REFUSED: &[(&str, &str, &str)] = &[
     (
@@ -103,7 +102,7 @@ fn known() -> BTreeMap<&'static str, Difference> {
 struct Document {
     name: String,
     input: Vec<u8>,
-    /// What CNPG reads, or its errors.
+    /// The recorded queries, or the recorded errors.
     result: Result<serde_json::Value, Vec<String>>,
 }
 
@@ -163,7 +162,7 @@ fn go_column(value: &serde_json::Value) -> Column {
     }
 }
 
-/// CNPG's queries. The columns of an element of `metrics` are sorted.
+/// The recorded queries. The columns of an element of `metrics` are sorted.
 fn go_queries(value: &serde_json::Value) -> BTreeMap<String, Query> {
     list(value)
         .iter()
@@ -217,7 +216,7 @@ fn without_mappings(queries: &BTreeMap<String, Query>) -> BTreeMap<String, Query
     queries
 }
 
-/// How `ours` differs from what CNPG reads, or `same`.
+/// How `ours` differs from the recorded result, or `same`.
 fn compare(d: &Document, ours: &Result<QueryFile, String>) -> String {
     match (&d.result, ours) {
         (Err(_), Err(_)) => "same".to_owned(),
@@ -303,10 +302,10 @@ fn definitions_match_go() {
     );
 }
 
-/// The documents that CNPG refuses for `cache_seconds` only.
+/// The documents refused for `cache_seconds` only.
 const CACHE_SECONDS_COUNT: usize = 46;
 
-/// Whether CNPG refuses the document for `cache_seconds` only: a value there,
+/// Whether the fixture refuses the document for `cache_seconds` only: a value there,
 /// or errors that each are a value that is not a `uint64`. Section 6.1 states
 /// that the key is ignored, so pg_argus reads the file as it is without the
 /// key, once the YAML reader takes it (section 5).
@@ -334,11 +333,11 @@ fn without_cache_seconds(d: &Document) -> Vec<u8> {
     lines.join(&b'\n')
 }
 
-/// The files that CNPG refuses for `cache_seconds` only read as the same
-/// files without the key. The stripped text is itself a fixture where CNPG's
+/// The files refused for `cache_seconds` only read as the same files
+/// without the key. The stripped text is itself a fixture where the
 /// recorded result is the reference; where it is not, the reference is
-/// pg_argus's own reading of the stripped text. The file that CNPG refuses for
-/// its aliases has no such key: its queries all have to equal the one that the
+/// pg_argus's own reading of the stripped text. The file refused for its
+/// aliases has no such key: its queries all have to equal the one that the
 /// aliases stand for.
 #[test]
 fn accepted_files_read_as_without_cache_seconds() {
@@ -375,7 +374,7 @@ fn accepted_files_read_as_without_cache_seconds() {
     }
     // The ones without a fixture: `edge/cache_seconds_bad_merge`,
     // `edge/cache_seconds_bad_two`, `edge/cache_seconds_bad_only` and the 11
-    // of `edge/cache_seconds_value_*` that CNPG refuses.
+    // of `edge/cache_seconds_value_*` that are refused.
     assert_eq!(
         (recorded, own),
         (32, 14),
@@ -530,8 +529,7 @@ fn a_file_without_queries() {
 }
 
 /// `unstated`: section 6.3 states this difference for the values of a result,
-/// and nothing states it for the numbers of a file. Go reads a number of more
-/// than 800 digits before the point as a power of ten too small.
+/// and nothing states it for the numbers of a file.
 #[test]
 fn a_number_of_more_than_800_digits_is_read_correctly() {
     let number = format!("531768413308089196798{}e-637", "0".repeat(808));
@@ -540,8 +538,8 @@ fn a_number_of_more_than_800_digits_is_read_correctly() {
     assert_ne!(value.to_bits(), 0x61b7_a3cd_b9a7_75e7, "Go's value");
 }
 
-/// The text of `edge/text_*`, `scalar/name/*` and `edge/usage_*` is compared
-/// with Go; these are the errors of pg_argus.
+/// The text of `edge/text_*`, `scalar/name/*` and `edge/usage_*`: these are
+/// the errors of pg_argus.
 #[test]
 fn text_is_taken_as_written() {
     for (text, message) in [
@@ -571,7 +569,6 @@ fn both_keys_of_the_mapping_are_read() {
     for body in [
         "{metric_mapping: {x: 1}, metrics_mapping: {x: 2, y: 3}}",
         "{metrics_mapping: {x: 2, y: 3}, metric_mapping: {x: 1}}",
-        // CNPG does not know the second one, so it can be there twice.
         "{description: &m metrics_mapping, metrics_mapping: {x: 2}, *m : {x: 1}}",
         // What loses is not read.
         "{metrics_mapping: foo, metric_mapping: {x: 1}}",
@@ -1125,7 +1122,7 @@ fn every_input_is_read_or_refused() {
     assert!(read > 1000, "{read}");
 }
 
-/// The error is the first of the file, as Go decodes the keys in file order.
+/// The error is the first of the file.
 #[test]
 fn the_first_error_is_the_first_in_the_file() {
     for (input, line) in [

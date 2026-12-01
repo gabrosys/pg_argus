@@ -308,7 +308,7 @@ fn other_label_names_are_allowed() {
 
 #[test]
 fn a_label_name_may_also_be_a_value_name() {
-    // CNPG lists every LABEL definition; the column then maps to the later one.
+    // Every LABEL definition is listed; the column maps to the later one.
     let c = built("q:\n  query: q\n  metrics:\n  - a: {usage: LABEL}\n  - a: {usage: GAUGE}\n");
     assert_eq!(c.labels, ["a"]);
     assert_eq!(names(&c), ["argus_q_a"]);

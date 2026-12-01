@@ -1,5 +1,4 @@
-//! The value of a predicate query, read as CNPG reads it (design 6.1): pgx
-//! v5.13.0 `stdlib` into `sql.NullBool`, so `driver.Bool` decides.
+//! The value of a predicate query (design 6.1).
 
 /// Type OIDs of the catalog, fixed in `pg_type.dat` on every major.
 pub mod oid {

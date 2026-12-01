@@ -1,5 +1,5 @@
-//! Series parity with CNPG Monitoring (design 1.1):
-//! per round, scrape A of CNPG's `/metrics`, the pg_argus points observed after
+//! Series parity:
+//! per round, scrape A of `/metrics`, the pg_argus points observed after
 //! A, then scrape B. `PG_ARGUS_PACKAGES_DIR` as in `cnpg.rs`.
 //! `PG_ARGUS_PARITY_RECORD=dir` keeps the inputs of every round;
 //! `PG_ARGUS_PARITY_REPLAY=dir` checks recorded rounds again without kind, and
@@ -212,7 +212,7 @@ impl Bench {
         kind.apply(&yaml);
         let healthy = kind.wait_healthy("pg", Duration::from_secs(300));
         eprintln!("cluster pg healthy after {healthy:?}");
-        // CNPG revokes CONNECT from PUBLIC and grants it to its own role (11.4).
+        // CONNECT is revoked from PUBLIC.
         kind.psql(
             POD,
             "app",
@@ -244,7 +244,7 @@ impl Bench {
         String::from_utf8(out.stdout).unwrap()
     }
 
-    /// CNPG's series now and pg_argus's of the last export that has ended: a
+    /// The scraped series now and pg_argus's of the last export that has ended: a
     /// request of a later export has arrived.
     fn now(&self) -> (Series, Series) {
         let received = self.receiver.received();

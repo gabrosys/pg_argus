@@ -221,7 +221,7 @@ fn the_oci_image_has_the_layout() {
         let tag = format!("pg_argus:{VERSION}-pg{major}");
         let archive = package(&format!("pg_argus-{VERSION}-pg{major}.tar"));
         docker(&["load", "--quiet", "--input", archive.to_str().unwrap()]);
-        // As CNPG mounts an image volume and sets the paths (design 11.2).
+        // Mounted as an image volume, with the paths set (design 11.2).
         let mount = format!("type=image,source={tag},target=/extensions/pg_argus");
         let script = format!(
             "cd /extensions/pg_argus && find . ! -type d | sort | sed 's/^/file: /'
@@ -249,7 +249,6 @@ dynamic_library_path = '\\$libdir:/extensions/pg_argus/lib'\"
             files,
             [
                 "./lib/pg_argus.so",
-                "./share/extension/pg_argus--0.2.1--1.0.sql",
                 "./share/extension/pg_argus--1.0.sql",
                 "./share/extension/pg_argus.control"
             ],
@@ -283,9 +282,9 @@ fn sha256(path: &Path) -> String {
         .to_owned()
 }
 
-/// `oci.sh` builds its deb against the operand's PostgreSQL version in its
+/// `oci.sh` builds its deb against the PostgreSQL image's version in its
 /// own directory: the deb of `deb.sh` is the one its record names, built with
-/// no version pinned, and the record of `oci.sh`'s build names the operand's
+/// no version pinned, and the record of `oci.sh`'s build names that image's
 /// version.
 #[test]
 #[ignore = "needs docker, the network and PG_ARGUS_PACKAGES_DIR"]

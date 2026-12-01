@@ -1,6 +1,6 @@
-//! From the tree of a file to its queries, as Go's decoder does it.
+//! From the tree of a file to its queries.
 //!
-//! The decoder walks the types of CNPG: a mapping of queries, which have a list
+//! The decoder walks the types of a file: a mapping of queries, which have a list
 //! of mappings of columns. It does not recurse. Each node is read at most
 //! once for its own place, so the time grows with the size of the tree.
 
@@ -18,7 +18,6 @@ const TEXT: &str = "text";
 const LIST: &str = "a list";
 const MAPPING: &str = "a mapping";
 
-/// The key that CNPG's documentation has for `metric_mapping`.
 const METRICS_MAPPING: &str = "metrics_mapping";
 
 type Result<T> = std::result::Result<T, Failure>;
@@ -207,7 +206,6 @@ fn column(
     let mapping = match errors.get(mapping, numbers).and_then(Given::value) {
         Some(mapping) => mapping,
         None => {
-            // CNPG does not know the key and accepts whatever it has.
             let mapping = keys.iter().rev().find(|e| &*e.key == METRICS_MAPPING);
             match mapping.map_or(Ok(Given::Null), |e| numbers(e.value, METRICS_MAPPING)) {
                 Ok(mapping) => mapping.value().unwrap_or_default(),
@@ -256,8 +254,7 @@ struct Field<'a> {
     value: &'a Node,
 }
 
-/// The error of a mapping that comes first in the file. Go decodes the keys in
-/// the order of the file and stops at the first error, so the values are read
+/// The error of a mapping that comes first in the file: the values are read
 /// all, and the error that is kept is the one of the first key.
 #[derive(Default)]
 struct Errors(Option<(usize, Failure)>);
@@ -309,8 +306,7 @@ impl Errors {
 }
 
 /// The values of the keys that have these names. A key that is there twice,
-/// the second time through an alias, is an error here: Go's decoder sets a
-/// field once.
+/// the second time through an alias, is an error here.
 fn fields<'a, const N: usize>(
     entries: &[Entry<'a>],
     names: [&'static str; N],
@@ -406,8 +402,7 @@ fn text(node: &Node, key: Key<'_>) -> Result<Given<Arc<str>>> {
     })
 }
 
-/// The text of a usage. It is a type of its own in CNPG, for which Go takes
-/// no unknown tags and no merge keys.
+/// The text of a usage. It takes no unknown tags and no merge keys.
 fn usage_name(node: &Node, key: Key<'_>) -> Result<Given<Arc<str>>> {
     match scalar(node, TEXT, key)? {
         (Scalar::Merge, _) => Ok(Given::Nothing),
@@ -552,7 +547,7 @@ fn mapping_to_merge(node: &Node) -> Result<&Pairs> {
     }
 }
 
-/// What Go compares of two keys.
+/// What is compared of two keys.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum KeyId<'a> {
     Alias(&'a str),

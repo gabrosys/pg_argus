@@ -1,4 +1,4 @@
-//! What a scalar means: the types that Go's resolver finds.
+//! What a scalar means.
 
 use std::borrow::Cow;
 
@@ -20,7 +20,7 @@ pub(crate) enum Scalar {
     Binary(String),
     /// A merge key: a plain `<<`, or any text with the tag `!!merge`.
     Merge,
-    /// A scalar with a tag that Go does not know.
+    /// A scalar with an unknown tag.
     Tagged,
 }
 
@@ -71,8 +71,7 @@ enum Implicit {
     Text,
 }
 
-/// What a plain scalar without a tag means. A timestamp stays text: Go accepts
-/// the one wherever it accepts the other.
+/// What a plain scalar without a tag means. A timestamp stays text.
 fn untagged(text: &str) -> Scalar {
     match implicit(text) {
         Implicit::Null => Scalar::Null,
@@ -168,12 +167,12 @@ fn integer(text: &str) -> Option<f64> {
     (value >= i128::from(i64::MIN)).then(|| to_float(value))
 }
 
-/// The nearest float, as Go's conversion gives.
+/// The nearest float.
 fn to_float(value: i128) -> f64 {
     value as f64
 }
 
-/// Tells whether `text` has one of the forms of a timestamp that Go reads:
+/// Tells whether `text` has one of the forms of a timestamp:
 /// `2001-1-2`, with a time (`3:4:5.6`) after spaces, or with a time and a zone
 /// (`Z` or `+07:00`) after `T` or `t`.
 fn is_timestamp(text: &str) -> bool {
@@ -257,7 +256,7 @@ fn time(text: &[u8]) -> Option<&[u8]> {
     }
 }
 
-/// What follows a zone. Go takes offsets up to 24 hours and 60 minutes.
+/// What follows a zone, with offsets up to 24 hours and 60 minutes.
 fn zone(text: &[u8]) -> Option<&[u8]> {
     match text {
         [b'Z', rest @ ..] => Some(rest),

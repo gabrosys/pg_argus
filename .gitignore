@@ -84,7 +84,7 @@ kubeconfig.*
 /tls/
 headers.secret
 
-# Go helpers that generate the CNPG conformance fixtures
+# Go helpers that generate the conformance fixtures
 /tools/**/bin/
 go.work
 go.work.sum

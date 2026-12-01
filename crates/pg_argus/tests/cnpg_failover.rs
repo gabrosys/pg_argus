@@ -1,4 +1,4 @@
-//! Failover of a three-instance CNPG cluster (design 13.5, S1, S8),
+//! Failover of a three-instance cluster (design 13.5, S1, S8),
 //! without load and without the event conditions. `PG_ARGUS_PACKAGES_DIR` is
 //! `$CARGO_TARGET_DIR/packages` after `tools/package/oci.sh`.
 #![allow(
@@ -32,9 +32,9 @@ const EVERYWHERE: &str = "cnpg_failover_any_value";
 const PROMOTION_BOUND: Duration = Duration::from_secs(3);
 /// The send of the export and its arrival at the receiver.
 const ARRIVAL: Duration = Duration::from_secs(1);
-/// CNPG's `quickDeletionPeriod` (tests/e2e/suite_test.go:74 at 1a61c1ac).
+/// `quickDeletionPeriod`.
 const QUICK_DELETION: u32 = 1;
-/// CNPG's timeout for the new primary and the pg_rewind log (logs_test.go:195).
+/// The timeout for the new primary and the pg_rewind log.
 const REWIND_TIMEOUT: Duration = Duration::from_secs(180);
 
 const CONFIG: &str = "apiVersion: v1
@@ -203,7 +203,7 @@ fn primary_only_queries_follow_the_failover() {
     eprintln!("cluster healthy after {healthy:?}");
     let old = kind.current_primary(CLUSTER);
     kind.psql(&old, "app", "CREATE EXTENSION pg_argus");
-    // CNPG revokes CONNECT on `app` from PUBLIC (design 11.4).
+    // CONNECT on `app` is revoked from PUBLIC (tools/cnpg-e2e/README.md).
     kind.psql(
         &old,
         "app",

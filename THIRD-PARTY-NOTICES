@@ -116,6 +116,8 @@ Source:  https://github.com/cloudnative-pg/cloudnative-pg, commit
 Used in: the default queries of CNPG embedded in or recorded by the fixtures
          (crates/argus-core/tests/fixtures/recorded/ and samples.json), and
          the Go code that tools/cnpg-fixtures builds and runs.
+         The built-in queries of crates/pg_argus/src/builtin.yaml are adapted
+         from CNPG (pg_collector.go, wal.go and probes.go at 1a61c1ac).
 Copyright: contributors to CloudNativePG, established as CloudNativePG a
          Series of LF Projects, LLC.
 Licence: Apache License, Version 2.0. The repository has no NOTICE file.

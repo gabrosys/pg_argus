@@ -17,8 +17,7 @@ use super::{MAX_DEPTH, MAX_NODES, MAX_TAG_BYTES, binary};
 /// The prefix of the tags that `!!` abbreviates.
 const CORE_PREFIX: &str = "tag:yaml.org,2002:";
 
-/// The tokens that Go scans after the end of the first document: it looks two
-/// tokens ahead of the one it reads.
+/// The tokens scanned after the end of the first document.
 const TOKENS_AFTER_FIRST_DOCUMENT: usize = 2;
 
 /// One step of a walk over the tree of a document, with aliases unexpanded.
@@ -101,8 +100,6 @@ fn check_text(input: &[u8]) -> Result<&str, YamlError> {
     }
 }
 
-/// Go reads two of the separators allowed here as line breaks, so they are
-/// refused.
 fn is_allowed(c: char) -> bool {
     matches!(c, '\t' | '\n' | '\r')
         || !(c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{fffe}' | '\u{ffff}'))
@@ -138,7 +135,7 @@ fn last_line(text: &str) -> &str {
 }
 
 /// The byte order marks at the start of `text`, in bytes: the mark of the
-/// encoding, and one more that Go skips.
+/// encoding, and one more.
 fn start_marks(text: &str) -> usize {
     let marks = text.chars().take(2).take_while(|&c| c == '\u{feff}');
     marks.map(char::len_utf8).sum()
@@ -150,12 +147,9 @@ fn is_block_entry(text: &str) -> bool {
 }
 
 fn parser_options(text: &str) -> Options {
-    // Go adds no line feed to a block scalar that ends the file without one,
-    // unless its last line is blank.
     let end = last_line(text);
     let blank = !end.is_empty() && end.trim_matches([' ', '\t']).is_empty();
     options! {
-        // Go reads a mark inside a document as text.
         bom_inside_document_as_content: true,
         block_scalar_eof_without_line_feed: !blank,
         emit_anchor_events: true,
@@ -244,8 +238,6 @@ impl<'a> Reader<'a> {
                 self.check_prefix(prefix..start, version)?;
                 (if explicit { end.start } else { span.start }, true)
             }
-            // Go accepts directives after `...` that no document follows, as
-            // far as it scans them.
             Some(Err(e))
                 if explicit
                     && *e.kind() == ErrorKind::ExpectedDocumentStart
@@ -375,8 +367,7 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Refuses a block collection whose line has a tab before it: the parser
-    /// accepts some of them, Go none.
+    /// Refuses a block collection whose line has a tab before it.
     fn check_indentation(
         &mut self,
         style: StructureStyle,
@@ -430,8 +421,7 @@ impl<'a> Reader<'a> {
         self.flow_depth = self.flow_depth.saturating_sub(1);
     }
 
-    /// Go keeps a byte order mark as text, also in front of a key, or loses it:
-    /// only the text of a quoted or a block scalar may have one.
+    /// Only the text of a quoted or a block scalar may have a byte order mark.
     fn check_marks(&mut self, to: usize) -> Result<(), YamlError> {
         if let Some(at) = part(self.text, self.unmarked..to)?.find('\u{feff}') {
             let before = part(self.text, 0..self.unmarked.saturating_add(at))?;
@@ -479,8 +469,8 @@ fn check_tokens(rest: &str, followed: bool) -> Result<(), YamlError> {
     let tokens = Scanner::with_options(StrInput::new(rest), parser_options(rest));
     // The start of the stream and the marker come first.
     let mut left = TOKENS_AFTER_FIRST_DOCUMENT.saturating_add(2);
-    // Go scans an implicit key before it knows that it is one; the parser gives
-    // the tokens that start it first, with an empty position.
+    // The parser gives the tokens that start an implicit key first, with an
+    // empty position.
     let mut mapping = false;
     for token in tokens {
         if left == 0 && !mapping {
@@ -507,7 +497,6 @@ fn check_tokens(rest: &str, followed: bool) -> Result<(), YamlError> {
                 check_escapes(rest, style, &span)?;
                 continue;
             }
-            // Go reads no more than the name.
             TokenType::Anchor(name) | TokenType::Alias(name)
                 if go_name(&name, part(rest, offset(&span.end)?..rest.len())?).is_none() =>
             {
@@ -524,8 +513,8 @@ fn check_tokens(rest: &str, followed: bool) -> Result<(), YamlError> {
     Ok(())
 }
 
-/// The name that Go reads for the anchor or alias that the parser reads as
-/// `name`; `None` when Go refuses it.
+/// The name read for the anchor or alias that the parser reads as `name`;
+/// `None` when it is refused.
 fn go_name<'n>(name: &'n str, after: &str) -> Option<&'n str> {
     let ascii = name.split(|c: char| !c.is_ascii()).next()?;
     let read = ascii.trim_end_matches(':');
@@ -537,8 +526,8 @@ fn go_name<'n>(name: &'n str, after: &str) -> Option<&'n str> {
     (followed && !read.is_empty()).then_some(read)
 }
 
-/// Go ends the text before a comment; the parser reads over one whose line
-/// has a tab in the indentation of the text.
+/// The parser reads over a comment whose line has a tab in the indentation
+/// of the text.
 fn check_comments(text: &str, span: &Span) -> Result<(), YamlError> {
     let scalar = written(text, span)?;
     for (at, _) in scalar.match_indices(['\n', '\r']) {
@@ -554,7 +543,7 @@ fn check_comments(text: &str, span: &Span) -> Result<(), YamlError> {
 }
 
 /// Refuses an escape of half a surrogate pair in a double-quoted scalar.
-/// The parser reads a pair of them as one character, Go does not.
+/// The parser reads a pair of them as one character.
 fn check_escapes(text: &str, style: ScalarStyle, span: &Span) -> Result<(), YamlError> {
     if style != ScalarStyle::DoubleQuoted {
         return Ok(());
@@ -575,7 +564,7 @@ fn check_escapes(text: &str, style: ScalarStyle, span: &Span) -> Result<(), Yaml
     Ok(())
 }
 
-/// A tag in its short form, as Go writes it.
+/// A tag in its short form.
 fn short_tag(tag: &Tag) -> Arc<str> {
     let full = format!("{}{}", tag.handle(), tag.suffix());
     match full.strip_prefix(CORE_PREFIX) {

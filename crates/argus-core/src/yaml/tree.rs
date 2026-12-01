@@ -10,9 +10,9 @@ use super::{MAX_ALIAS_TEXT, MAX_DEPTH, MAX_NODES};
 ///
 /// The tags and the lines are those of [`Event`]. A node that an alias stands
 /// for has the line of the anchor, and the alias with its own line. That node
-/// alone has it, not what it contains. It is kept because Go does not always
-/// treat an alias as what it stands for: it compares alias keys by name, and
-/// merges no sequence through an alias.
+/// alone has it, not what it contains. It is kept because an alias is not
+/// always treated as what it stands for: alias keys compare by name, and no
+/// sequence merges through an alias.
 ///
 /// The text may have any character, also U+0000 and control characters: they
 /// come from the escapes of a double-quoted scalar. A tag may have them from

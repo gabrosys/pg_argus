@@ -1,20 +1,20 @@
-//! The CNPG default queries (design section 13.3): `data.queries` of
-//! `config/manager/default-monitoring.yaml` in the checkout named by
-//! `CNPG_REPO`, at the target commit.
+//! The default queries (design section 13.3): `data.queries` of
+//! `config/manager/default-monitoring.yaml` in the checkout that the run
+//! names, at the target commit.
 
 use std::path::Path;
 use std::process::Command;
 
 use argus_core::yaml::{self, Node};
 
-/// The file that pins the target commit, `CNPG_COMMIT=<sha>`: the commit of
-/// the conformance fixtures, which is the commit that pg_argus matches.
+/// The file that pins the target commit: the commit of the conformance
+/// fixtures, on its `CNPG_COMMIT=` line.
 pub const COMMIT_FILE: &str = "tools/cnpg-fixtures/commits.env";
 
-/// The ConfigMap in the CNPG checkout.
+/// The ConfigMap in the checkout.
 pub const CONFIG_MAP: &str = "config/manager/default-monitoring.yaml";
 
-/// The target commit, from `CNPG_COMMIT=` of `text`, the content of
+/// The target commit, from the `CNPG_COMMIT=` line of `text`, the content of
 /// [`COMMIT_FILE`].
 pub fn commit(text: &str) -> Result<&str, String> {
     text.lines()

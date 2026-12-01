@@ -1,56 +1,22 @@
-//! Go's number and text rules (design sections 6.1 and 6.3).
+//! Number and text rules (design sections 6.1 and 6.3).
 //!
-//! CNPG reads query results with Go's standard library, so the exporter must
-//! convert, test and print values the way Go does. Each function here ports
-//! one Go function and is checked against the fixtures that CNPG's own build
-//! generates:
-//!
-//! | Function | Go |
-//! |---|---|
-//! | [`parse_float`] | `strconv.ParseFloat(s, 64)` |
-//! | [`parse_uint`] | `strconv.ParseUint(s, 10, 64)` |
-//! | [`format_float`] | `fmt.Sprintf("%v", f)` for a `float64` |
-//! | [`parse_duration_ms`] | `time.ParseDuration`, in whole milliseconds |
-//! | [`parse_bool`] | `driver.Bool.ConvertValue` on text |
-//!
-//! The Go code is Copyright 2009 The Go Authors, under a BSD-style licence;
-//! the notice is in `THIRD-PARTY-NOTICES` at the root of the repository.
-//! Differences from it:
-//!
-//! - Input is `&str`, so text that is not valid UTF-8 has no representation
-//!   here; a caller that holds bytes refuses it first.
-//! - Decimal floats are rounded by `str::parse::<f64>`, which is correctly
-//!   rounded as Go's is, after the text has been checked against Go's
-//!   grammar. Hexadecimal floats use a port of Go's `atofHex`.
-//! - A range error is `None`, as is any syntax error.
-//! - A decimal number with more than 800 digits after leading zeros
-//!   before the decimal point (or without one) can give a different value than Go's.
-//!   When a text is too close to halfway between two floats for Go's fast
-//!   paths, Go falls back to a decimal type of 800 digits whose decimal
-//!   point is capped at 800, so it reads such a number as 10^k times too
-//!   small. [`parse_float`] returns the correctly rounded value there.
+//! Parts derive from the Go standard library, Copyright 2009 The Go Authors,
+//! under a BSD-style licence; the notice is in `THIRD-PARTY-NOTICES` at the
+//! root of the repository.
 
 use std::fmt::Write;
 
-/// Go stops accumulating the exponent once its value reaches this, so the
-/// exponent of a longer number is read as at least this large (`readFloat`).
+/// The exponent stops accumulating once its value reaches this, so the
+/// exponent of a longer number is read as at least this large.
 const EXP_CAP: i64 = 10_000;
 
-/// Parses a float as `strconv.ParseFloat(s, 64)`.
+/// Parses a float.
 ///
 /// Accepts an optional sign, decimal and hexadecimal forms (`0x1p-2`),
 /// `inf`, `infinity` and `nan` in any case (`nan` takes no sign), and
-/// underscores where Go's syntax allows them. The result is correctly
-/// rounded. A value out of range and any text that Go refuses give `None`;
-/// a value that underflows gives zero or a subnormal number, as in Go.
-///
-/// One input class differs from Go: a decimal number with more than 800
-/// digits after leading zeros before the decimal point, or without one. Go's slow
-/// path (reached only when the text is too close to a rounding boundary for
-/// its fast paths) keeps 800 digits and caps the decimal point at 800, so
-/// it reads the number as a power of ten too small. This function returns
-/// the correctly rounded value instead. Up to 800 digits, and for any
-/// number of digits after the point, it agrees with Go.
+/// underscores between digits. The result is correctly rounded. A value out
+/// of range and any text that is refused give `None`; a value that
+/// underflows gives zero or a subnormal number.
 #[must_use]
 pub fn parse_float(s: &str) -> Option<f64> {
     let b = s.as_bytes();
@@ -76,7 +42,7 @@ pub fn parse_float(s: &str) -> Option<f64> {
     Some(if scan.neg { -value } else { value })
 }
 
-/// Go's `special`: `inf`, `infinity` and `nan`. `None` when the text is not
+/// Reads `inf`, `infinity` and `nan`. `None` when the text is not
 /// of that kind, `Some(result)` when it is, with `result` refusing trailing
 /// text.
 fn special(b: &[u8], first: u8) -> Option<Option<f64>> {
@@ -87,7 +53,6 @@ fn special(b: &[u8], first: u8) -> Option<Option<f64>> {
     };
     let rest = b.get(sign_len..)?;
     let lead = rest.first().map(u8::to_ascii_lowercase);
-    // After a sign Go falls through to the `inf` case whatever follows.
     if sign_len == 1 || lead == Some(b'i') {
         let mut n = common_prefix_len_ignore_case(rest, b"infinity");
         if 3 < n && n < 8 {
@@ -134,7 +99,7 @@ enum Number {
     },
 }
 
-/// Go's `readFloat`: checks the grammar of the whole text.
+/// Checks the grammar of the whole text.
 fn read_float(b: &[u8]) -> Option<Scan> {
     let mut i = 0;
     let mut neg = false;
@@ -290,7 +255,7 @@ fn read_float(b: &[u8]) -> Option<Scan> {
     Some(Scan { neg, number })
 }
 
-/// Go's `underscoreOK`: underscores only between digits, or between a base
+/// Underscores only between digits, or between a base
 /// prefix and a digit.
 fn underscore_ok(s: &[u8]) -> bool {
     let mut s = s;
@@ -327,7 +292,7 @@ fn underscore_ok(s: &[u8]) -> bool {
     saw != b'_'
 }
 
-/// Go's `atofHex` for `float64`: `mantissa * 2^exp` rounded to nearest, ties
+/// `mantissa * 2^exp` as a `float64`, rounded to nearest, ties
 /// to even, with `trunc` marking digits cut off below the mantissa.
 fn atof_hex(mut mantissa: u64, mut exp: i64, trunc: bool) -> Option<f64> {
     const MANT_BITS: u32 = 52;
@@ -375,7 +340,7 @@ fn atof_hex(mut mantissa: u64, mut exp: i64, trunc: bool) -> Option<f64> {
     Some(f64::from_bits(bits))
 }
 
-/// Parses an unsigned integer as `strconv.ParseUint(s, 10, 64)`: ASCII
+/// Parses an unsigned integer: ASCII
 /// digits only, no sign, no underscores, no prefix, at most 2^64 - 1.
 #[must_use]
 pub fn parse_uint(s: &str) -> Option<u64> {
@@ -391,7 +356,7 @@ pub fn parse_uint(s: &str) -> Option<u64> {
     })
 }
 
-/// Formats a float as Go's `%v` does for a `float64`: the shortest digits
+/// Formats a float: the shortest digits
 /// that read back to the same value, in the `%e` form when the decimal
 /// exponent is below -4 or at least 6 (`1e+06`) and in the `%f` form
 /// otherwise. NaN is `NaN`, the infinities `+Inf` and `-Inf`, and negative
@@ -409,8 +374,8 @@ pub fn format_float(v: f64) -> String {
         return format!("{sign}0");
     }
     let Some((digits, x)) = shortest_digits(v.abs()) else {
-        // std's `{:e}` changed shape; give its own text, which a test of the
-        // Go fixture would flag.
+        // std's `{:e}` changed shape; give its own text, which a test would
+        // flag.
         return format!("{v:e}");
     };
     let mut out = String::from(sign);
@@ -451,7 +416,7 @@ pub fn format_float(v: f64) -> String {
 /// the decimal exponent of the first digit, from std's `{:e}` (`d.ddde-x`).
 ///
 /// When two candidates of the shortest length are equally near `v`, std
-/// takes the larger and Go the one with the even last digit. So the length
+/// takes the larger; the one with the even last digit is wanted. So the length
 /// is taken from the shortest form, and the digits from `v` rounded exactly
 /// to that length (std rounds an exact tie to even), which is used when it
 /// still reads back as `v`.
@@ -477,7 +442,7 @@ fn split_sci(sci: &str) -> Option<(String, i64)> {
     (!digits.is_empty()).then_some((digits, x))
 }
 
-/// Parses a duration as `time.ParseDuration` and returns whole milliseconds
+/// Parses a duration and returns whole milliseconds
 /// as a `float64`, truncated toward zero.
 ///
 /// The syntax is an optional sign and one or more decimal numbers with a
@@ -544,11 +509,10 @@ pub fn parse_duration_ms(s: &str) -> Option<f64> {
         }
         v = v.checked_mul(unit)?;
         if f > 0 {
-            // As Go: float64 keeps nanosecond accuracy for fractions of
-            // hours. `f` and `unit` are exact in a float64 for the values
-            // that matter, and `as` saturates where Go's conversion has no
-            // defined result, which the product (below `unit`) never
-            // reaches.
+            // float64 keeps nanosecond accuracy for fractions of hours. `f`
+            // and `unit` are exact in a float64 for the values that matter,
+            // and the product (below `unit`) never reaches the saturation of
+            // `as`.
             let extra = (f as f64 * (unit as f64 / scale)) as u64;
             v = v.checked_add(extra)?;
             if v > LIMIT {
@@ -567,11 +531,11 @@ pub fn parse_duration_ms(s: &str) -> Option<f64> {
     } else {
         i128::from(total)
     };
-    // `i128` division truncates toward zero, as Go's does.
+    // `i128` division truncates toward zero.
     Some((nanos / 1_000_000) as f64)
 }
 
-/// Go's `leadingInt`: the digits at the start as an integer and the rest,
+/// The digits at the start as an integer and the rest,
 /// `None` above 2^63.
 fn leading_int(b: &[u8]) -> Option<(u64, &[u8])> {
     let mut x: u64 = 0;
@@ -591,7 +555,7 @@ fn leading_int(b: &[u8]) -> Option<(u64, &[u8])> {
     Some((x, b.get(i..).unwrap_or_default()))
 }
 
-/// Go's `leadingFraction`: the fraction digits as an integer, the scale
+/// The fraction digits as an integer, the scale
 /// `10^digits` and the rest. Digits that would overflow are skipped.
 fn leading_fraction(b: &[u8]) -> (u64, f64, &[u8]) {
     let (mut x, mut scale, mut overflow) = (0u64, 1.0f64, false);
@@ -618,7 +582,7 @@ fn leading_fraction(b: &[u8]) -> (u64, f64, &[u8]) {
     (x, scale, b.get(i..).unwrap_or_default())
 }
 
-/// Reads a boolean from text as `driver.Bool` does: `1`, `t`, `T`, `true`,
+/// Reads a boolean from text: `1`, `t`, `T`, `true`,
 /// `TRUE` and `True` are true; `0`, `f`, `F`, `false`, `FALSE` and `False`
 /// are false; anything else is `None`. Booleans and integers are the
 /// caller's.

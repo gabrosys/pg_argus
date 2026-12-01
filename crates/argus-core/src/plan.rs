@@ -209,7 +209,7 @@ pub fn plan(queries: &QueryTable, databases: &[Database], server: &Server, s: &S
         let mut targets = BTreeSet::new();
         for entry in entries {
             if is_pattern(entry) {
-                // A malformed pattern matches nothing, as in CNPG.
+                // A malformed pattern matches nothing.
                 let Ok(pattern) = Pattern::new(entry) else {
                     continue;
                 };

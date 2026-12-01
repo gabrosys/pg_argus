@@ -16,7 +16,7 @@ pub enum Interest {
     /// Readable or writable.
     ReadWrite,
     /// No descriptor event, as `WaitLatchOrSocket` adds no socket without a
-    /// `WL_SOCKET_*` bit (latch.c, PostgreSQL 16 to 19).
+    /// `WL_SOCKET_*` bit (latch.c, PostgreSQL 18 and 19).
     None,
 }
 

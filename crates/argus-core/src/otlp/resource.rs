@@ -33,7 +33,7 @@ pub struct ResourceInput {
     pub service_name: String,
     /// `OTEL_SERVICE_NAME`.
     pub otel_service_name: String,
-    /// `CLUSTER_NAME`, set by CloudNativePG in the instance pod.
+    /// `CLUSTER_NAME`.
     pub cluster_name_env: String,
     /// The `cluster_name` setting of the server.
     pub cluster_name_setting: String,

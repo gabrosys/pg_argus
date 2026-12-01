@@ -1,6 +1,5 @@
-# The SQL built-ins of design section 6.10, in CNPG's format. The SQL
-# reproduces CNPG at 1a61c1ac: pg_collector.go, wal.go and probes.go of
-# pkg/management/postgres.
+# The SQL built-ins of design section 6.10, in the query file format of
+# section 5.
 
 collector:
   query: |
@@ -67,7 +66,8 @@ builtin_pg_wal_archive_status:
         usage: GAUGE
         description: Number of WAL segments in the 'pg_wal/archive_status' directory (ready, done)
 
-# stats_reset as Go's time.RFC3339Nano in UTC, '-infinity' when NULL.
+# stats_reset in RFC 3339 in UTC, the fraction without trailing zeros,
+# '-infinity' when NULL.
 builtin_wal:
   name: collector
   query: |
@@ -87,30 +87,6 @@ builtin_wal:
     - wal_buffers_full:
         usage: GAUGE
         description: Number of times WAL data was written to disk because WAL buffers became full. Only available on PG 14+
-    - stats_reset:
-        usage: LABEL
-        description: Time at which these statistics were last reset
-
-builtin_wal_io:
-  name: collector
-  runonserver: "<18.0.0"
-  query: |
-    SELECT wal_write, wal_sync, wal_write_time, wal_sync_time,
-      COALESCE(regexp_replace(to_char(stats_reset AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US'), '\.?0+$', '') || 'Z', '-infinity') AS stats_reset
-    FROM pg_catalog.pg_stat_wal
-  metrics:
-    - wal_write:
-        usage: GAUGE
-        description: Number of times WAL buffers were written out to disk via XLogWrite request. Only available on PG 14 to 17.
-    - wal_sync:
-        usage: GAUGE
-        description: Number of times WAL files were synced to disk via issue_xlog_fsync request (if fsync is on and wal_sync_method is either fdatasync, fsync or fsync_writethrough, otherwise zero). Only available on PG 14 to 17.
-    - wal_write_time:
-        usage: GAUGE
-        description: Total amount of time spent writing WAL buffers to disk via XLogWrite request, in milliseconds (if track_wal_io_timing is enabled, otherwise zero). Only available on PG 14 to 17.
-    - wal_sync_time:
-        usage: GAUGE
-        description: Total amount of time spent syncing WAL files to disk via issue_xlog_fsync request, in milliseconds (if track_wal_io_timing is enabled, fsync is on, and wal_sync_method is either fdatasync, fsync or fsync_writethrough, otherwise zero). Only available on PG 14 to 17.
     - stats_reset:
         usage: LABEL
         description: Time at which these statistics were last reset

@@ -1,5 +1,5 @@
-//! The series of a run against the metrics that CNPG's `computeMetrics` made
-//! of the same query and result (design sections 6.2, 6.3 and 6.9): same
+//! The series of a run against the metrics recorded for the same query and
+//! result (design sections 6.2, 6.3 and 6.9): same
 //! names, descriptions, instruments, labels and values by bits, histograms as
 //! design 6.3 converts them.
 //!
@@ -40,7 +40,7 @@ enum Val {
 /// its value.
 type Item = (String, &'static str, Vec<(String, String)>, Val);
 
-/// A metric of CNPG, with what the exceptions need to know about it.
+/// A recorded metric, with what the exceptions need to know about it.
 struct Cnpg {
     item: Item,
     /// A histogram with a NaN bound.
@@ -55,7 +55,7 @@ fn kind_name(kind: Kind) -> &'static str {
     }
 }
 
-/// What CNPG exported, in the order it gave.
+/// What the recording exported, in its order.
 fn expected(sample: &Json) -> Vec<Cnpg> {
     sample["metrics"]
         .as_array()
@@ -132,7 +132,7 @@ fn cells(sample: &Json) -> Vec<Vec<Owned>> {
         .collect()
 }
 
-/// Runs the rows of the sample with no limit: CNPG has none.
+/// Runs the rows of the sample with no limit.
 fn run(c: &Compiled, sample: &Json, rows: &[Vec<Owned>]) -> RunResult {
     let mut b = RunBuilder::new(
         c,
@@ -149,32 +149,32 @@ fn run(c: &Compiled, sample: &Json, rows: &[Vec<Owned>]) -> RunResult {
     b.finish()
 }
 
-/// How pg_argus differs from CNPG on purpose.
+/// How pg_argus differs from the recording on purpose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Why {
-    /// A series that repeats: CNPG exports each row, design 6.3 keeps the
+    /// A series that repeats: the recording exports each row, design 6.3 keeps the
     /// first and counts the others as `duplicate`.
     Duplicate,
     /// A result with its label columns in another order than the mapping:
-    /// CNPG pairs by position, design 6.3 by name.
+    /// the recording pairs by position, design 6.3 by name.
     LabelsByName,
-    /// A result that repeats a label column: CNPG exports the row, design 6.3
+    /// A result that repeats a label column: the recording exports the row, design 6.3
     /// drops it (`label`).
     RepeatedLabelColumn,
-    /// `metrics_mapping`, a key that CNPG does not read (design 6.2).
+    /// `metrics_mapping`, a key that the recording does not read (design 6.2).
     MetricsMappingKey,
-    /// A histogram bound that is NaN: CNPG exports it, design 6.3 drops the
+    /// A histogram bound that is NaN: the recording exports it, design 6.3 drops the
     /// histogram.
     NanBound,
     /// More than 512 elements in the bounds: design 6.3 drops the histogram.
     TooManyBounds,
-    /// A count that Go's `uint64()` wraps or leaves undefined: design 6.3
+    /// A count that is no `u64`: design 6.3
     /// drops the histogram.
     CountOutOfRange,
-    /// A `_sum` or `_count` column that the result lacks: CNPG reads 0,
+    /// A `_sum` or `_count` column that the result lacks: the recording reads 0,
     /// design 6.3 drops the histogram.
     MissingPart,
-    /// A repeated histogram column: CNPG keeps the last, design 6.3 the
+    /// A repeated histogram column: the recording keeps the last, design 6.3 the
     /// first.
     RepeatedColumn,
 }
@@ -190,8 +190,8 @@ impl Why {
 }
 
 /// Every sample that differs: its name, why, and the series that differ. For
-/// a duplicate, a series that CNPG exports and pg_argus does not; for a
-/// histogram drop, a histogram that only CNPG exports; otherwise a series
+/// a duplicate, a series that the recording exports and pg_argus does not;
+/// for a histogram drop, a histogram that only the recording exports; otherwise a series
 /// that is another or that exists on one side only.
 const EXCEPTIONS: &[(&str, Why, usize)] = &[
     ("columns/duplicate_series", Why::Duplicate, 1),
@@ -226,7 +226,7 @@ const EXCEPTIONS: &[(&str, Why, usize)] = &[
     ("usage/mapped_metrics_mapping", Why::MetricsMappingKey, 1),
 ];
 
-/// Every sample that CNPG exports metrics of and pg_argus refuses, with the
+/// Every sample that the recording exports metrics of and pg_argus refuses, with the
 /// section of the design that states it.
 const REFUSED: &[(&str, &str)] = &[
     // `!!binary` text that is not UTF-8.
@@ -283,7 +283,7 @@ fn differences(
         return Ok(BTreeMap::new());
     }
     let mut found: BTreeMap<Why, usize> = BTreeMap::new();
-    // Duplicates: CNPG exports every row; the first stays here.
+    // Duplicates: the recording exports every row; the first stays here.
     let mut seen = Vec::new();
     let mut kept: Vec<Cnpg> = Vec::new();
     for w in want {
@@ -346,7 +346,7 @@ fn differences(
             Err(format!("{name}: not the first bounds"))
         };
     }
-    // The rest: histograms that only CNPG exports.
+    // The rest: histograms that only the recording exports.
     if !only_got.is_empty() {
         return Err(format!("{name}: only pg_argus has {only_got:?}"));
     }
@@ -382,9 +382,9 @@ fn differences(
 /// How the samples were taken in.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Counts {
-    /// CNPG could not decode the file.
+    /// The recording could not decode the file.
     decode_errors: usize,
-    /// CNPG failed the run.
+    /// The recorded run failed.
     cnpg_errors: usize,
     /// pg_argus refuses the file, or disables the query.
     refused: usize,
@@ -394,7 +394,7 @@ struct Counts {
     predicate_not_run: usize,
     /// The result has another number of columns than the query defines.
     column_mismatches: usize,
-    /// Compared with CNPG.
+    /// Compared with the recording.
     compared: usize,
     /// Rows of the compared samples.
     rows: usize,
@@ -467,7 +467,8 @@ fn every_sample_matches_cnpg() {
         let columns = names(sample);
         if columns.len() != c.expected_columns {
             counts.column_mismatches += 1;
-            // The run fails and exports nothing; CNPG exports nothing either.
+            // The run fails and exports nothing; the recording exports nothing
+            // either.
             let mut b = RunBuilder::new(
                 &c,
                 Limits {

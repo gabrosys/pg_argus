@@ -1,5 +1,5 @@
-//! Histograms (design section 6.3): CNPG exports cumulative Prometheus
-//! buckets, and OTLP wants one count per bucket and an overflow bucket.
+//! Histograms (design section 6.3): OTLP wants one count per bucket and an
+//! overflow bucket.
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -208,8 +208,7 @@ impl HistogramColumns {
     }
 }
 
-/// The text of an array column. pgx gives arrays as text; bytes are read as
-/// text when they are UTF-8, as CNPG reads them.
+/// The text of an array column; bytes are read as text when they are UTF-8.
 fn array_text<'a>(v: &'a Value<'a>) -> Option<&'a str> {
     match v {
         Value::Text(t) => Some(t),
@@ -218,7 +217,7 @@ fn array_text<'a>(v: &'a Value<'a>) -> Option<&'a str> {
     }
 }
 
-/// `Float64Array.Scan`, with at most [`MAX_BOUNDS`] elements and no NaN.
+/// The bounds, with at most [`MAX_BOUNDS`] elements and no NaN.
 fn read_bounds(text: &str) -> Result<Vec<f64>, SampleError> {
     let mut out = Vec::new();
     scan(text, MAX_BOUNDS, |e| {
@@ -234,13 +233,11 @@ fn read_bounds(text: &str) -> Result<Vec<f64>, SampleError> {
     Ok(out)
 }
 
-/// Every element is read, so that one that is no number drops the histogram
-/// as in CNPG, but only the first `keep` are held.
+/// Every element is read, so that one that is no number drops the histogram,
+/// but only the first `keep` are held.
 fn read_counts(text: &str, keep: usize) -> Result<Vec<u64>, SampleError> {
     let mut out = Vec::with_capacity(keep);
     scan(text, usize::MAX, |e| {
-        // Rust's integer parser takes what Go's `ParseInt(s, 10, 64)` takes:
-        // a sign, then ASCII digits.
         let Some(n) = e.as_deref().and_then(|s| s.parse::<i64>().ok()) else {
             return false;
         };
@@ -253,8 +250,7 @@ fn read_counts(text: &str, keep: usize) -> Result<Vec<u64>, SampleError> {
     Ok(out)
 }
 
-/// The count of a histogram, as `DBToUint64` converts it, except that what
-/// Go would wrap or leave undefined is refused.
+/// The count of a histogram. A value that is no `u64` is refused.
 fn to_count(v: &Value<'_>) -> Result<u64, SampleError> {
     match v {
         Value::Null => Ok(0),

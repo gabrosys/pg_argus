@@ -1,4 +1,5 @@
-//! pg_argus in a CNPG cluster on kind (design 11.2, 11.4), one major per test binary.
+//! pg_argus in a cluster on kind (design 11.2, tools/cnpg-e2e/README.md),
+//! one major per test binary.
 //! `PG_ARGUS_PACKAGES_DIR` is `$CARGO_TARGET_DIR/packages` after `tools/package/oci.sh`.
 #![allow(
     clippy::unwrap_used,
@@ -102,7 +103,7 @@ stringData: {headers: 'x-test=load'}
         String::from_utf8_lossy(&pids.stderr)
     );
     check("argus.status() PIDs", pids_seen.trim() == "t", &pids_seen);
-    // Design 11.4: CNPG revokes CONNECT from PUBLIC; an administrator grants it to pg_argus.role.
+    // CONNECT is revoked from PUBLIC; an administrator grants it to pg_argus.role.
     kind.psql(pod, "app", "GRANT CONNECT ON DATABASE app TO argus_monitor");
     let collector = kind.try_psql(pod, "app", COLLECTOR_SEEN);
     let log = kind.log(pod);
@@ -282,7 +283,7 @@ stringData: {headers: 'x-test=export'}
         ],
     }
     .yaml()
-    // CNPG's own export variable, which pg_argus must ignore.
+    // The pod's own export variable, which pg_argus must ignore.
     .replace(
         "  env:\n",
         &format!(
@@ -357,7 +358,7 @@ stringData: {headers: 'x-test=export'}
         more.is_some(),
         &format!("{before} then {}", first.count()),
     );
-    // CNPG's instance manager exports its own logs to the variable's endpoint.
+    // The instance manager exports its own logs to the variable's endpoint.
     let others = second.others();
     eprintln!("the env endpoint got, besides metrics: {others:?}");
     check(
