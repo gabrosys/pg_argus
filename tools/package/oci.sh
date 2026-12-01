@@ -25,7 +25,8 @@ tree=$out/stage/deb-$major/usr
 # pg_argus.control is another.
 manifest=$here/../../Cargo.toml
 test "$(grep -c '^version = "' "$manifest")" = 1
-version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$manifest")
+version=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' "$manifest")
+test -n "$version"
 stage=$out/stage/oci-$major
 rm -rf "$stage"
 mkdir -p "$stage/lib" "$stage/share/extension"
