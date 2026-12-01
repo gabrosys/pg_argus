@@ -22,6 +22,17 @@ const CNPG_IMAGES: [(u32, &str); 2] = [
     (19, "ghcr.io/cloudnative-pg/postgresql:19.0-minimal-trixie"),
 ];
 
+/// The package architecture names of this host: (deb, rpm).
+fn arch() -> (&'static str, &'static str) {
+    match std::env::consts::ARCH {
+        "x86_64" => ("amd64", "x86_64"),
+        "aarch64" => ("arm64", "aarch64"),
+        other => panic!(
+            "no package architecture for {other}: the packages are built for x86_64 and aarch64"
+        ),
+    }
+}
+
 const PGDG_APT: &str = r#"
 apt-get update -qq
 apt-get install -qq -y --no-install-recommends ca-certificates curl >/dev/null
@@ -35,7 +46,7 @@ apt-get update -qq
 "#;
 
 const PGDG_DNF: &str = r"
-dnf install -q -y https://download.postgresql.org/pub/repos/yum/reporpms/EL-9-x86_64/pgdg-redhat-repo-latest.noarch.rpm
+dnf install -q -y https://download.postgresql.org/pub/repos/yum/reporpms/EL-9-$(uname -m)/pgdg-redhat-repo-latest.noarch.rpm
 dnf -q -y module disable postgresql
 ";
 
@@ -124,7 +135,7 @@ fn install_and_load(image: &str, file: &str, script: &str) -> String {
 fn the_deb_installs_and_loads() {
     let mut outputs = Vec::new();
     for major in MAJORS {
-        let file = format!("pg-argus-{major}_{VERSION}_amd64.deb");
+        let file = format!("pg-argus-{major}_{VERSION}_{}.deb", arch().0);
         let script = format!(
             "{PGDG_APT}
 apt-get install -qq -y --no-install-recommends /pkgs/{file} >/dev/null 2>&1
@@ -143,13 +154,13 @@ run='runuser -u postgres --' bin=/usr/lib/postgresql/{major}/bin settings=''
 #[ignore = "needs docker, the network and PG_ARGUS_PACKAGES_DIR"]
 fn the_deb_depends_on_its_libraries() {
     for major in MAJORS {
-        let file = format!("pg-argus-{major}_{VERSION}_amd64.deb");
+        let file = format!("pg-argus-{major}_{VERSION}_{}.deb", arch().0);
         let script = format!(
             r#"apt-get update -qq
 apt-get install -qq -y --no-install-recommends dpkg-dev >/dev/null
 echo "depends: $(dpkg-deb -f /pkgs/{file} Depends)"
 mkdir -p /tmp/x/debian && cd /tmp/x
-printf 'Source: pg-argus\n\nPackage: pg-argus-{major}\nArchitecture: amd64\n' >debian/control
+printf 'Source: pg-argus\n\nPackage: pg-argus-{major}\nArchitecture: %s\n' "$(dpkg --print-architecture)" >debian/control
 dpkg-deb -x /pkgs/{file} /tmp/x/root
 vars=$(dpkg-shlibdeps -O -e/tmp/x/root/usr/lib/postgresql/{major}/lib/pg_argus.so)
 echo "$vars" | sed -n 's/^shlibs:Depends=/shlibs: /p'"#
@@ -177,7 +188,7 @@ echo "$vars" | sed -n 's/^shlibs:Depends=/shlibs: /p'"#
 fn the_rpm_installs_and_loads() {
     let mut outputs = Vec::new();
     for major in MAJORS {
-        let file = format!("pg_argus_{major}-{VERSION}.x86_64.rpm");
+        let file = format!("pg_argus_{major}-{VERSION}.{}.rpm", arch().1);
         let script = format!(
             "{PGDG_DNF}
 dnf install -q -y /pkgs/{file} >/dev/null
@@ -268,7 +279,7 @@ fn sha256(path: &Path) -> String {
 #[ignore = "needs docker, the network and PG_ARGUS_PACKAGES_DIR"]
 fn oci_keeps_the_deb() {
     for (major, operand) in CNPG_IMAGES {
-        let name = format!("pg-argus-{major}_{VERSION}_amd64");
+        let name = format!("pg-argus-{major}_{VERSION}_{}", arch().0);
         let deb = package(&format!("{name}.deb"));
         let release = build_record(&packages_dir().join(format!("{name}.build")));
         assert_eq!(

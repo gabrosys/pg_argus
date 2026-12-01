@@ -45,7 +45,7 @@ RUN curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs \
     && rm -rf /usr/local/cargo/registry /usr/local/cargo/git
 ARG PG_MAJOR
 RUN dnf install --assumeyes \
-       https://download.postgresql.org/pub/repos/yum/reporpms/EL-9-x86_64/pgdg-redhat-repo-latest.noarch.rpm \
+       https://download.postgresql.org/pub/repos/yum/reporpms/EL-9-$(uname -m)/pgdg-redhat-repo-latest.noarch.rpm \
     && dnf --quiet --assumeyes module disable postgresql \
     && dnf install --assumeyes "postgresql${PG_MAJOR}-devel" \
     && dnf clean all
