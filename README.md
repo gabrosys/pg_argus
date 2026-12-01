@@ -54,7 +54,7 @@ Raise `max_worker_processes` by 2 + `pg_argus.max_collectors` (default 2) and re
 
 ## Releases
 
-release-please opens a release PR with the next version of the repository, derived from Conventional Commits. Every crate and the extension share that version. Merging the PR tags the release `vX.Y.Z`, attaches the deb and rpm packages for PostgreSQL 18 and 19 on amd64 and arm64 to it, and pushes the extension image `ghcr.io/gabrosys/pg_argus:<version>-pg<major>` for both architectures. The extension's SQL version, `default_version` in `crates/pg_argus/pg_argus.control`, is separate and changes only when its SQL objects change (design 11.3).
+release-please opens a release PR with the next version of the repository, derived from Conventional Commits. Every crate and the packages share that version. Merging the PR tags the release `vX.Y.Z`, attaches the deb and rpm packages for PostgreSQL 18 and 19 on amd64 and arm64 to it, and pushes the extension image `ghcr.io/gabrosys/pg_argus:<version>-pg<major>` for both architectures. The extension's SQL version, `default_version` in `crates/pg_argus/pg_argus.control`, is separate and changes only when its SQL objects change (design 11.3).
 
 ## The name
 
