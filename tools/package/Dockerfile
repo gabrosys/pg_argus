@@ -18,7 +18,7 @@ RUN curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs \
     && CARGO_HOME=/usr/local/cargo cargo install --locked cargo-pgrx --version 0.20.1 \
     && rm -rf /usr/local/cargo/registry /usr/local/cargo/git
 ARG PG_MAJOR
-# Empty: the newest package; the extension image pins its operand's version,
+# Empty: the newest package; the extension image pins its PostgreSQL image's version,
 # and the client package that the headers depend on with it.
 ARG PG_DEV_VERSION=
 RUN install -d /usr/share/postgresql-common/pgdg \

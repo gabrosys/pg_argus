@@ -283,9 +283,9 @@ fn sha256(path: &Path) -> String {
         .to_owned()
 }
 
-/// `oci.sh` builds its deb against the operand's PostgreSQL version in its
+/// `oci.sh` builds its deb against the PostgreSQL image's version in its
 /// own directory: the deb of `deb.sh` is the one its record names, built with
-/// no version pinned, and the record of `oci.sh`'s build names the operand's
+/// no version pinned, and the record of `oci.sh`'s build names that image's
 /// version.
 #[test]
 #[ignore = "needs docker, the network and PG_ARGUS_PACKAGES_DIR"]
