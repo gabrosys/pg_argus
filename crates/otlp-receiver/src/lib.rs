@@ -130,6 +130,8 @@ struct Shared {
     rate: AtomicU64,
     /// When the bytes allowed so far under the rate limit are all through.
     paced_until: Mutex<Instant>,
+    /// Whether the accepting thread holds a listener.
+    listening: AtomicBool,
     stopped: AtomicBool,
 }
 
@@ -226,6 +228,7 @@ impl Receiver {
             refuse_until: Mutex::new(None),
             rate: AtomicU64::new(0),
             paced_until: Mutex::new(Instant::now()),
+            listening: AtomicBool::new(true),
             stopped: AtomicBool::new(false),
         });
         let accepting = Arc::clone(&shared);
@@ -264,6 +267,17 @@ impl Receiver {
     /// request line to the client's close.
     pub fn hung(&self) -> Vec<Duration> {
         lock(&self.shared.hung).clone()
+    }
+
+    /// Whether the receiver holds its listener: false from when a
+    /// `Reply::Refuse` closes it until it is bound again.
+    pub fn listening(&self) -> bool {
+        self.shared.listening.load(SeqCst)
+    }
+
+    /// Ends a refusal now: the listener is bound again within about 10 ms.
+    pub fn end_refusal(&self) {
+        *lock(&self.shared.refuse_until) = None;
     }
 
     /// The most requests that were waiting for an answer at the same time.
@@ -322,7 +336,10 @@ fn accept(listener: TcpListener, shared: &Arc<Shared>) {
                 continue;
             }
             match TcpListener::bind((shared.ip, shared.port)) {
-                Ok(open) => listener = Some(open),
+                Ok(open) => {
+                    listener = Some(open);
+                    shared.listening.store(true, SeqCst);
+                }
                 Err(_) => thread::sleep(Duration::from_millis(10)),
             }
             continue;
@@ -338,6 +355,7 @@ fn accept(listener: TcpListener, shared: &Arc<Shared>) {
         if shared.refusing() {
             drop(stream);
             listener = None;
+            shared.listening.store(false, SeqCst);
             continue;
         }
         let serving = Arc::clone(shared);
