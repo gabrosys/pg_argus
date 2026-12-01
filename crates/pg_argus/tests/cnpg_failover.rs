@@ -203,7 +203,7 @@ fn primary_only_queries_follow_the_failover() {
     eprintln!("cluster healthy after {healthy:?}");
     let old = kind.current_primary(CLUSTER);
     kind.psql(&old, "app", "CREATE EXTENSION pg_argus");
-    // CNPG revokes CONNECT on `app` from PUBLIC (design 11.4).
+    // CNPG revokes CONNECT on `app` from PUBLIC (tools/cnpg-e2e/README.md).
     kind.psql(
         &old,
         "app",

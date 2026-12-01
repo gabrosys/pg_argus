@@ -1,4 +1,5 @@
-//! pg_argus in a CNPG cluster on kind (design 11.2, 11.4), one major per test binary.
+//! pg_argus in a CNPG cluster on kind (design 11.2, tools/cnpg-e2e/README.md),
+//! one major per test binary.
 //! `PG_ARGUS_PACKAGES_DIR` is `$CARGO_TARGET_DIR/packages` after `tools/package/oci.sh`.
 #![allow(
     clippy::unwrap_used,
