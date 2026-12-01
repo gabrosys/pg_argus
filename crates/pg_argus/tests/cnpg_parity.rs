@@ -1,4 +1,4 @@
-//! Series parity (design 1.1):
+//! Series parity:
 //! per round, scrape A of `/metrics`, the pg_argus points observed after
 //! A, then scrape B. `PG_ARGUS_PACKAGES_DIR` as in `cnpg.rs`.
 //! `PG_ARGUS_PARITY_RECORD=dir` keeps the inputs of every round;
@@ -212,7 +212,7 @@ impl Bench {
         kind.apply(&yaml);
         let healthy = kind.wait_healthy("pg", Duration::from_secs(300));
         eprintln!("cluster pg healthy after {healthy:?}");
-        // CONNECT is revoked from PUBLIC (11.4).
+        // CONNECT is revoked from PUBLIC.
         kind.psql(
             POD,
             "app",

@@ -103,7 +103,7 @@ stringData: {headers: 'x-test=load'}
         String::from_utf8_lossy(&pids.stderr)
     );
     check("argus.status() PIDs", pids_seen.trim() == "t", &pids_seen);
-    // Design 11.4: CONNECT is revoked from PUBLIC; an administrator grants it to pg_argus.role.
+    // CONNECT is revoked from PUBLIC; an administrator grants it to pg_argus.role.
     kind.psql(pod, "app", "GRANT CONNECT ON DATABASE app TO argus_monitor");
     let collector = kind.try_psql(pod, "app", COLLECTOR_SEEN);
     let log = kind.log(pod);

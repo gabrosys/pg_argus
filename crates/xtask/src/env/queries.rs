@@ -7,14 +7,14 @@ use std::process::Command;
 
 use argus_core::yaml::{self, Node};
 
-/// The file that pins the target commit, a `<name>=<sha>` line: the commit of
-/// the conformance fixtures, which is the commit that pg_argus matches.
+/// The file that pins the target commit: the commit of the conformance
+/// fixtures, on its `CNPG_COMMIT=` line.
 pub const COMMIT_FILE: &str = "tools/cnpg-fixtures/commits.env";
 
 /// The ConfigMap in the checkout.
 pub const CONFIG_MAP: &str = "config/manager/default-monitoring.yaml";
 
-/// The target commit, from the `<name>=` line of `text`, the content of
+/// The target commit, from the `CNPG_COMMIT=` line of `text`, the content of
 /// [`COMMIT_FILE`].
 pub fn commit(text: &str) -> Result<&str, String> {
     text.lines()

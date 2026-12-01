@@ -600,7 +600,8 @@ fn a_missing_column_drops_the_histogram() {
         Value::Int(9),
     ];
     let names = ["h", "h_bucket", "h_sum", "h_count", "g"];
-    // Without the bounds column there is no histogram to drop. A missing counts, sum or count column drops it.
+    // Without the bounds column there is no histogram to drop. A missing counts,
+    // sum or count column drops it.
     let mut n = names.to_vec();
     n[0] = "x";
     assert_eq!(row_of(&c, &n, &all), []);

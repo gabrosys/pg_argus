@@ -113,7 +113,8 @@ fn start_with(dir: &Path, conf: &[&str], base: Options) -> (Server, Options) {
     (server, opts)
 }
 
-/// RFC 3339 with nanoseconds of a UTC time `YYYY-MM-DDTHH:MI:SS.US`.
+/// RFC 3339 of a UTC time `YYYY-MM-DDTHH:MI:SS.US`, the fraction without
+/// trailing zeros.
 fn rfc3339_nano(text: &str) -> String {
     match text.split_once('.') {
         Some((seconds, fraction)) => {

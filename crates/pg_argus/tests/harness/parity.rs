@@ -1,4 +1,4 @@
-//! The series comparison of the parity test (design 1.1, 1.2): the scrapes
+//! The series comparison of the parity test: the scrapes
 //! and the pg_argus points, keyed by name and labels.
 #![allow(
     dead_code,
@@ -38,10 +38,10 @@ pub fn label<'a>(labels: &'a [(String, String)], key: &str) -> &'a str {
     labels.iter().find(|(k, _)| k == key).map_or("", |(_, v)| v)
 }
 
-/// Series that differ by design or by timing (design 1.2).
+/// Series that differ by design or by timing.
 pub fn excluded((name, labels): &Key) -> bool {
     const NAMES: &[&str] = &[
-        // Cluster-derived (1.2), the deprecated backup timestamps included.
+        // Cluster-derived, the deprecated backup timestamps included.
         "cnpg_collector_replica_mode",
         "cnpg_collector_fencing_on",
         "cnpg_collector_nodes_used",
@@ -50,7 +50,7 @@ pub fn excluded((name, labels): &Key) -> bool {
         "cnpg_collector_first_recoverability_point",
         "cnpg_collector_last_available_backup_timestamp",
         "cnpg_collector_last_failed_backup_timestamp",
-        // Exporter process (1.2) and the query errors of the scrape.
+        // Exporter process and the query errors of the scrape.
         "cnpg_cache_hits",
         "cnpg_cache_miss",
         "cnpg_last_update_timestamp",
