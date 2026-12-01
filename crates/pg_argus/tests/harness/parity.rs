@@ -1,4 +1,4 @@
-//! The series comparison of the parity test (design 1.1, 1.2): CNPG's scrapes
+//! The series comparison of the parity test (design 1.1, 1.2): the scrapes
 //! and the pg_argus points, keyed by name and labels.
 #![allow(
     dead_code,
@@ -55,14 +55,14 @@ pub fn excluded((name, labels): &Key) -> bool {
         "cnpg_cache_miss",
         "cnpg_last_update_timestamp",
         "cnpg_errors_total",
-        // The `collector` label values differ from CNPG's.
+        // The `collector` label values differ.
         "cnpg_collector_collection_errors_total",
-        // CNPG counts its scrapes,
+        // The scraped side counts its scrapes,
         // pg_argus its planning rounds.
         "cnpg_collector_collections_total",
     ];
-    // CNPG's own series are `cnpg_*` and `go_*`. A CNPG-I plugin names its
-    // series freely (`fq_name` in cnpg-i's metrics.proto), so every other name is
+    // The scraped side's own series are `cnpg_*` and `go_*`. A plugin names its
+    // series freely, so every other name is
     // a plugin's; on the pg_argus side, its self-metrics. A pg_argus series that
     // lost its prefix still fails: its `cnpg_*` series is missing.
     NAMES.contains(&name.as_str())

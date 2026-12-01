@@ -113,7 +113,7 @@ fn start_with(dir: &Path, conf: &[&str], base: Options) -> (Server, Options) {
     (server, opts)
 }
 
-/// Go's `time.RFC3339Nano` of a UTC time `YYYY-MM-DDTHH:MI:SS.US`.
+/// RFC 3339 with nanoseconds of a UTC time `YYYY-MM-DDTHH:MI:SS.US`.
 fn rfc3339_nano(text: &str) -> String {
     match text.split_once('.') {
         Some((seconds, fraction)) => {

@@ -115,8 +115,6 @@ const MAX_DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 pub fn resolve(gucs: &Gucs, env: &dyn Fn(&str) -> Option<String>) -> Export {
     let var = |name: &str| env(name).filter(|value| !value.is_empty());
     let mut warnings = Vec::new();
-    // Where an operator runs the instance pod (these three variables are set),
-    // the endpoint variables configure the operator's own export.
     let cnpg = ["POD_NAME", "NAMESPACE", "CLUSTER_NAME"]
         .iter()
         .all(|name| var(name).is_some());

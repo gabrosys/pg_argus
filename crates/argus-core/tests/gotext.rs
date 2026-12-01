@@ -1,5 +1,4 @@
-//! Tests of Go's number and text rules (design sections 6.1 and 6.3) against
-//! `strconv`, `time.ParseDuration`, `fmt` and `database/sql/driver`.
+//! Tests of the number and text rules (design sections 6.1 and 6.3).
 //!
 //! Integration tests use only the public API and read the generated fixtures
 //! of `tests/fixtures`. The crate denies `unwrap`, `expect`, `panic` and
@@ -184,10 +183,9 @@ fn parse_bool_matches_driver_bool() {
     assert_eq!((tested, by_caller, skipped), (39, 13, 2));
 }
 
-/// A decimal number with more than 800 digits before the point, which Go's
-/// slow path reads wrong (it caps the decimal point at 800 digits): ours is
-/// the correctly rounded value, as `float(s)` in Python and exact decimal
-/// arithmetic give. Go (1.27.4) gives 0x61b7a3cdb9a775e7.
+/// A decimal number with more than 800 digits before the point: ours is the
+/// correctly rounded value, as `float(s)` in Python and exact decimal
+/// arithmetic give.
 #[test]
 fn parse_float_beyond_800_digits_is_correctly_rounded_unlike_go() {
     let s = format!("531768413308089196798{}e-637", "0".repeat(808));

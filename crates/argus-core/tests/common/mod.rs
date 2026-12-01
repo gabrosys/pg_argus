@@ -1,5 +1,5 @@
-//! What the integration tests share: the samples of CNPG's `computeMetrics`,
-//! the YAML documents of Go, and how to read them.
+//! What the integration tests share: the samples, the YAML documents, and
+//! how to read them.
 #![allow(
     dead_code,
     clippy::unwrap_used,
@@ -79,7 +79,7 @@ pub fn scaled(limit: Duration) -> Duration {
 const SAMPLES: &str = include_str!("../fixtures/samples.json");
 
 /// The samples: each has the query, the result that the database gave, and
-/// the metrics that CNPG made of it.
+/// the metrics recorded for it.
 pub fn samples() -> Json {
     serde_json::from_str(SAMPLES).unwrap()
 }
@@ -92,7 +92,7 @@ pub fn options() -> CompileOptions {
     }
 }
 
-/// The query of a sample, compiled, when CNPG ran it without error and
+/// The query of a sample, compiled, when it ran without error and
 /// pg_argus reads and compiles it.
 pub fn compiled(sample: &Json) -> Option<Compiled> {
     let yaml = sample["yaml"].as_str()?;
@@ -169,7 +169,7 @@ pub fn bits(hex: &Json) -> f64 {
     f64::from_bits(u64::from_str_radix(hex.as_str().unwrap(), 16).unwrap())
 }
 
-/// A Go `string` that is not UTF-8 reaches the converters as bytes: the host
+/// A text that is not UTF-8 reaches the converters as bytes: the host
 /// checks the encoding before it makes a `Value::Text`.
 pub fn owned(v: &Json) -> Owned {
     if v.is_null() {
@@ -190,7 +190,7 @@ pub fn owned(v: &Json) -> Owned {
     }
 }
 
-/// The labels of a metric of CNPG, sorted by name.
+/// The labels of a recorded metric, sorted by name.
 pub fn cnpg_labels(metric: &Json) -> Vec<(String, String)> {
     let mut l: Vec<(String, String)> = metric["labels"]
         .as_array()
@@ -208,7 +208,7 @@ pub fn cnpg_labels(metric: &Json) -> Vec<(String, String)> {
 }
 
 /// Whether `runonserver` lets the query run on the server that the sample was
-/// recorded on. A sample with no server runs. CNPG asks an excluded query
+/// recorded on. A sample with no server runs. An excluded query is asked
 /// nothing, not even its predicate, so such a sample has no result set.
 pub fn server_allows(c: &Compiled, sample: &Json) -> bool {
     let num = &sample["server_version_num"];
@@ -227,8 +227,8 @@ pub fn server_allows(c: &Compiled, sample: &Json) -> bool {
     allowed
 }
 
-/// Whether CNPG runs the query: there is no predicate, or its first row has a
-/// true value (`sql.NullBool`, which converts as `driver.Bool`). A predicate
+/// Whether the query runs: there is no predicate, or its first row has a
+/// true value. A predicate
 /// that fails is an error of the run, and the sample is skipped before.
 pub fn query_runs(predicate: &Json) -> bool {
     if predicate.is_null() {
@@ -268,14 +268,14 @@ pub fn shape(h: &HistogramValue) -> Shape {
     )
 }
 
-/// A histogram of CNPG, as per-bucket counts.
+/// A recorded histogram, as per-bucket counts.
 pub struct Want {
     pub shape: Shape,
     pub has_nan_bound: bool,
     pub buckets: usize,
 }
 
-/// CNPG's cumulative counts as design section 6.3 converts them: no
+/// The recorded cumulative counts as design section 6.3 converts them: no
 /// `+Inf` entry, differences, an overflow bucket, the count raised to the
 /// sum of the buckets.
 pub fn from_cnpg(metric: &Json) -> Want {
@@ -313,7 +313,7 @@ pub fn from_cnpg(metric: &Json) -> Want {
     }
 }
 
-/// Whether Go's `uint64()` of this cell is not the count that design 6.3
+/// Whether the recorded count of this cell is not the count that design 6.3
 /// reads.
 pub fn count_differs(cell: &Owned) -> bool {
     match cell {
@@ -382,7 +382,7 @@ impl Planned for Snapshot {
 
 const YAML: &str = include_str!("../fixtures/yaml.json");
 
-/// The documents of `yaml.json`: Go's tree and CNPG's queries of each.
+/// The documents of `yaml.json`: the recorded tree and queries of each.
 pub fn yaml_documents() -> Vec<Json> {
     match serde_json::from_str(YAML).unwrap() {
         Json::Array(rows) => rows,
@@ -405,7 +405,7 @@ pub fn on_small_stack(f: impl FnOnce() + Send + 'static) {
         .unwrap();
 }
 
-// Where the design states how the reader differs from Go.
+// Where the design states a difference of the reader.
 pub const CONTROL: &str = "section 5: a control character anywhere in the file is refused";
 pub const UTF8: &str = "section 5: invalid UTF-8 anywhere in the file is refused";
 pub const UTF16: &str = "section 5: UTF-16 is refused";
@@ -429,7 +429,7 @@ pub const ENCODING: &str = "section 5 and appendix D: UTF-16, a control characte
 
 /// Groups of documents of `yaml.json`, named by a prefix and a number, that
 /// the reader refuses, with the error when the group has one, without its
-/// line: where Go reads one, it is a difference that the design states.
+/// line: where the fixture reads one, it is a difference that the design states.
 pub const READER_REFUSES_GROUPS: &[(&str, &str, &str)] = &[
     ("edge/anchor_alias_key_", "", ANCHOR_COLON),
     (
@@ -473,7 +473,7 @@ pub fn group_refusal(error: &str, ours: Result<(), String>) -> Option<String> {
     }
 }
 
-/// The documents of `yaml.json` that Go reads and CNPG decodes, and that the
+/// The documents of `yaml.json` that the fixtures read and decode, and that the
 /// reader refuses: the error, and where the design states it.
 pub const READER_REFUSES: &[(&str, &str, &str)] = &[
     (

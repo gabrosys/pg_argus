@@ -50,7 +50,7 @@ fn matches_go_path_match() {
             }
         }
     }
-    // A malformed pattern has one row: Go reports it for every name.
+    // A malformed pattern has one row.
     assert_eq!(bad, 33, "bad patterns");
     assert_eq!(matched_rows, 696, "matched rows");
 }

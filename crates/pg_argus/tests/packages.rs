@@ -198,7 +198,7 @@ fn the_oci_image_has_the_layout() {
         let tag = format!("pg_argus:{VERSION}-pg{major}");
         let archive = package(&format!("pg_argus-{VERSION}-pg{major}.tar"));
         docker(&["load", "--quiet", "--input", archive.to_str().unwrap()]);
-        // As CNPG mounts an image volume and sets the paths (design 11.2).
+        // Mounted as an image volume, with the paths set (design 11.2).
         let mount = format!("type=image,source={tag},target=/extensions/pg_argus");
         let script = format!(
             "cd /extensions/pg_argus && find . ! -type d | sort | sed 's/^/file: /'

@@ -1,4 +1,4 @@
-//! Tests of the YAML reader (design section 5) against Go's `yaml.Node` tree.
+//! Tests of the YAML reader (design section 5).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -22,10 +22,10 @@ use common::{
     yaml_documents,
 };
 
-/// How the reader differs from Go on a document.
+/// How the reader differs from the recorded tree on a document.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Difference {
-    /// Go reads it; the reader refuses it with this error.
+    /// The fixture reads it; the reader refuses it with this error.
     Refused(&'static str),
     /// The trees are equal but for the lines of nodes that the document
     /// leaves out.
@@ -33,7 +33,7 @@ enum Difference {
 }
 use Difference::{Lines, Refused};
 
-/// The documents whose tree is not Go's, besides those of
+/// The documents whose tree is not the recorded one, besides those of
 /// [`READER_REFUSES`], with what differs and where the specification states
 /// it.
 const KNOWN_DIFFERENCES: &[(&str, Difference, &str)] = &[
@@ -191,9 +191,9 @@ const KNOWN_DIFFERENCES: &[(&str, Difference, &str)] = &[
 struct Document {
     name: String,
     input: Vec<u8>,
-    /// Go's tree, one line per event; `None` when Go reports an error.
+    /// The recorded tree, one line per event; `None` for a recorded error.
     tree: Option<Vec<String>>,
-    /// The anchor of each event of Go's tree.
+    /// The anchor of each event of the recorded tree.
     anchors: Vec<Option<String>>,
 }
 
@@ -216,9 +216,9 @@ fn documents() -> Vec<Document> {
         .collect()
 }
 
-/// One event of Go's tree. A tag Go resolves from the text is left out: the
-/// reader keeps only the tags of the document. `!` is a tag of the document
-/// that Go does not count as explicit. The reader keeps no anchor: an alias
+/// One event of the recorded tree. A tag resolved from the text is left out:
+/// the reader keeps only the tags of the document. `!` is a tag of the
+/// document that does not count as explicit. The reader keeps no anchor: an alias
 /// names the event it stands for, see [`check_targets`].
 fn go_line(event: &serde_json::Value) -> String {
     let text = |key: &str| event[key].as_str();
@@ -285,7 +285,7 @@ fn without_absent_lines(tree: &[String]) -> Vec<String> {
 }
 
 /// Checks that each alias stands for an earlier node that has its name as
-/// the anchor in Go's tree, the last of that name before it.
+/// the anchor in the recorded tree, the last of that name before it.
 fn check_targets(name: &str, events: &[Event], anchors: &[Option<String>]) {
     for (i, event) in events.iter().enumerate() {
         if let Event::Alias { alias, target } = event {
@@ -423,7 +423,7 @@ fn root(input: &str) -> Node {
         .unwrap()
 }
 
-/// The directives of `edge/directive_*` are compared with Go; these are the
+/// The directives of `edge/directive_*`: these are the
 /// errors of the reader.
 #[test]
 fn directives() {
@@ -437,7 +437,7 @@ fn directives() {
     );
 }
 
-/// The inputs of `edge/encoding_*` are compared with Go; these are the
+/// The inputs of `edge/encoding_*`: these are the
 /// errors of the reader.
 #[test]
 fn encodings_and_control_characters() {
@@ -552,14 +552,14 @@ fn alias_chain_is_limited_after_expansion() {
     }
 }
 
-/// The names of `edge/anchor_*` are compared with Go; this is the error of
+/// The names of `edge/anchor_*`: this is the error of
 /// the reader.
 #[test]
 fn anchor_names_are_those_of_go() {
     assert_eq!(error_text(b"&a: x"), "line 1: invalid anchor or alias name");
 }
 
-/// The inputs of `edge/property_colon_*` are compared with Go; this is the
+/// The inputs of `edge/property_colon_*`: this is the
 /// error of the reader.
 #[test]
 fn a_colon_after_a_property_in_a_flow_collection_is_refused() {
@@ -569,7 +569,7 @@ fn a_colon_after_a_property_in_a_flow_collection_is_refused() {
     );
 }
 
-/// The inputs of `edge/plain_comment_*` are compared with Go; this is the
+/// The inputs of `edge/plain_comment_*`: this is the
 /// error of the reader, at the line of the comment.
 #[test]
 fn a_comment_inside_plain_text_is_refused() {
@@ -587,7 +587,7 @@ fn a_comment_inside_plain_text_is_refused() {
     }
 }
 
-/// The inputs of `edge/bom_*` are compared with Go; this is the error of the
+/// The inputs of `edge/bom_*`: this is the error of the
 /// reader.
 #[test]
 fn a_byte_order_mark_is_at_the_start_or_in_quoted_or_block_text() {
@@ -764,7 +764,7 @@ fn aliases_stand_for_their_anchor() {
     error_text(b"- &a x\n- &b *a\n");
 }
 
-/// The repeated keys of a mapping as Go finds them (`checkMappingKeys`): two
+/// The repeated keys of a mapping: two
 /// keys of the same kind with the same value, where the value of an alias is
 /// its name. Each is the name of the key with the lines of the second and the
 /// first.
@@ -789,8 +789,8 @@ fn repeated_keys(map: &Node) -> Vec<(String, u32, u32)> {
 
 #[test]
 fn alias_keys_can_be_compared_as_go_does() {
-    // The errors are those of go.yaml.in/yaml/v4 4.0.0, "line 3: mapping key
-    // "a" already defined at line 2" for the second.
+    // The error is "line 3: mapping key "a" already defined at line 2" for
+    // the second.
     for (input, repeated) in [
         // Two anchors with the same text: accepted, the last wins.
         ("x: {p: &a k, q: &b k}\n*a : 1\n*b : 2\n", vec![]),

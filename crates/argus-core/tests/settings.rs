@@ -91,7 +91,8 @@ fn endpoint_precedence() {
         Endpoint::full("http://guc:4318/v1/logs").unwrap()
     );
 
-    // CNPG: the endpoint variables are ignored, a setting still counts.
+    // With the pod variables: the endpoint variables are ignored, a setting
+    // still counts.
     let mut cnpg = CNPG.to_vec();
     cnpg.push(ENV_BASE);
     assert_eq!(url(&with(&gucs(), &cnpg)), None);

@@ -1,5 +1,5 @@
-//! A reader of the Prometheus text format 0.0.4 as CNPG's endpoint writes it:
-//! `# TYPE` lines, samples with or without a timestamp (CNPG writes none). No
+//! A reader of the Prometheus text format 0.0.4: `# TYPE` lines, samples with
+//! or without a timestamp. No
 //! maintained crate for it is in the lock file.
 #![allow(dead_code, reason = "each test binary uses a part of it")]
 

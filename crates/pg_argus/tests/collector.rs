@@ -605,13 +605,13 @@ fn rows_are_converted_in_bounded_memory() {
         job("predicate_true", "SELECT 'ran'").predicate("SELECT true"),
         job("predicate_null", "SELECT 1 / 0").predicate("SELECT NULL::bool"),
         job("predicate_error", "SELECT 'not run'").predicate("SELECT 1 / 0"),
-        // Design 6.1: the value is read as CNPG reads it.
+        // Design 6.1.
         job("predicate_no_row", "SELECT 1 / 0").predicate("SELECT true WHERE false"),
         job("predicate_int_one", "SELECT 'ran'").predicate("SELECT 1"),
         job("predicate_text_true", "SELECT 'ran'").predicate("SELECT 'True'::text"),
         job("predicate_type", "SELECT 'not run'").predicate("SELECT 1.0::float8"),
-        // CNPG's driver hands every type it has no own rule for to
-        // driver.Bool as text, oid as an integer, and bytea as bytes.
+        // A type without a rule of its own is read as text, oid as an
+        // integer, and bytea as bytes.
         job("predicate_bytea", "SELECT 'ran'").predicate("SELECT 'true'::bytea"),
         job("last", "SELECT 'last'"),
     ];
@@ -1379,7 +1379,7 @@ fn the_collector_session_has_the_application_name() {
     server.assert_no_crash_restart();
 }
 
-/// Design 6.1: CNPG reads the predicate's rows to the end.
+/// Design 6.1: the predicate's rows are read to the end.
 #[test]
 fn a_predicate_failing_after_its_first_batch_is_an_error() {
     let server = &primary(&options(&[]));

@@ -1,4 +1,4 @@
-//! A kind cluster with the CNPG operator, driven through `tools/cnpg-e2e/kind.sh`
+//! A kind cluster, driven through `tools/cnpg-e2e/kind.sh`
 //! and kubectl. Every kubectl call names the context: other kind clusters may run.
 #![allow(
     dead_code,
@@ -25,7 +25,7 @@ pub const OPERAND: &str = if cfg!(feature = "pg19") {
 } else {
     "ghcr.io/cloudnative-pg/postgresql:18.7-minimal-trixie"
 };
-/// How long an apply is tried again: the operator's rollout can end before its
+/// How long an apply is tried again: the rollout can end before its
 /// webhook answers, and etcd can time out, on a loaded host.
 const APPLY_TIMEOUT: Duration = Duration::from_secs(180);
 /// `kind delete` can fail under load ("did not receive an exit event").
@@ -108,7 +108,7 @@ pub struct Kind {
 }
 
 impl Kind {
-    /// The cluster with the operator running.
+    /// Creates the cluster.
     pub fn create(name: &str) -> Kind {
         let kind = Kind {
             name: name.to_owned(),

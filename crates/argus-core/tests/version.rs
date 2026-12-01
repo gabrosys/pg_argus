@@ -117,7 +117,6 @@ fn number_overflow_is_an_error() {
 
 #[test]
 fn whitespace_is_that_of_go() {
-    // Go's \s has no vertical tab.
     assert!(Constraint::parse("\x0b>=17").is_err());
     assert!(Constraint::parse(">=17\x0b").is_err());
     assert!(Constraint::parse("\t>=17\n").is_ok());
