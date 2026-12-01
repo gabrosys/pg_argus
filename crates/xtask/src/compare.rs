@@ -401,15 +401,18 @@ fn verdict(target: Target, limit: f64, measured: Option<f64>) -> Verdict {
 /// Whether `verdict` fails a run: a fail, or a figure not measured for a
 /// target that the run must meet. The event and server log lags are not
 /// measured before the phases that build their loads (3 and 4), and fail
-/// nothing then.
-pub fn blocks(verdict: &Verdict) -> bool {
+/// nothing then. A run at saturation only (`saturation_only`) has no
+/// window at the rate limit, so the p99 latency increase, taken only
+/// there, fails nothing either.
+pub fn blocks(verdict: &Verdict, saturation_only: bool) -> bool {
     match verdict.result {
         Outcome::Pass => false,
         Outcome::Fail => true,
-        Outcome::NotMeasured => !matches!(
-            verdict.target,
-            Target::EventLagP99 | Target::ServerLogLagP99
-        ),
+        Outcome::NotMeasured => match verdict.target {
+            Target::EventLagP99 | Target::ServerLogLagP99 => false,
+            Target::P99LatencyIncrease => !saturation_only,
+            _ => true,
+        },
     }
 }
 
@@ -1219,21 +1222,63 @@ mod tests {
             measured: None,
             result,
         };
-        assert!(!blocks(&of(Target::SkippedTicks, Outcome::Pass)));
-        assert!(blocks(&of(Target::SkippedTicks, Outcome::Fail)));
+        for saturation_only in [false, true] {
+            assert!(!blocks(
+                &of(Target::SkippedTicks, Outcome::Pass),
+                saturation_only
+            ));
+            // A fail always blocks, in both modes.
+            for target in Target::ALL.into_iter().chain([Target::Delivery]) {
+                assert!(
+                    blocks(&of(target, Outcome::Fail), saturation_only),
+                    "{target:?} {saturation_only}"
+                );
+            }
+        }
         // A target that the run must meet, not measured: never a pass.
         for target in Target::ALL
             .into_iter()
             .chain([Target::Delivery])
             .filter(|t| !matches!(t, Target::EventLagP99 | Target::ServerLogLagP99))
         {
-            assert!(blocks(&of(target, Outcome::NotMeasured)), "{target:?}");
+            assert!(
+                blocks(&of(target, Outcome::NotMeasured), false),
+                "{target:?}"
+            );
         }
+        // At saturation only, the p99 at the rate limit is never measured
+        // and does not block; every other target still does.
+        for target in Target::ALL
+            .into_iter()
+            .chain([Target::Delivery])
+            .filter(|t| {
+                !matches!(
+                    t,
+                    Target::P99LatencyIncrease | Target::EventLagP99 | Target::ServerLogLagP99
+                )
+            })
+        {
+            assert!(
+                blocks(&of(target, Outcome::NotMeasured), true),
+                "{target:?}"
+            );
+        }
+        assert!(!blocks(
+            &of(Target::P99LatencyIncrease, Outcome::NotMeasured),
+            true
+        ));
         // The lags of the event and server log loads, built in phases 3
         // and 4, stay not measured without failing.
-        assert!(!blocks(&of(Target::EventLagP99, Outcome::NotMeasured)));
-        assert!(!blocks(&of(Target::ServerLogLagP99, Outcome::NotMeasured)));
-        assert!(blocks(&of(Target::EventLagP99, Outcome::Fail)));
+        for saturation_only in [false, true] {
+            assert!(!blocks(
+                &of(Target::EventLagP99, Outcome::NotMeasured),
+                saturation_only
+            ));
+            assert!(!blocks(
+                &of(Target::ServerLogLagP99, Outcome::NotMeasured),
+                saturation_only
+            ));
+        }
     }
 
     fn count(time_ns: u64, received: u64, expected: f64, dropped: f64) -> Count {
