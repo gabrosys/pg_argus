@@ -837,7 +837,7 @@ Each tier is a file, `tools/stress/tiers/<tier>.toml`, so the tiers differ only 
 | Tier | Databases × tables | Metric work | Series | Application load | Extra load |
 |---|---|---|---|---|---|
 | XS | 2 × 10 | Reference default queries every 30 s | 500 | 100 TPS, 20 clients | 10 event rows/s, 10 server log records/s |
-| S | 10 × 50 | Reference default queries every 30 s | 5 000 | 1 000 TPS, then saturation | 100 event rows/s, 100 server log records/s |
+| S | 10 × 50 | Reference default queries every 30 s | about 700 | 1 000 TPS, then saturation | 100 event rows/s, 100 server log records/s |
 | M | 100 × 200 | 50 queries every 15 s: 10 in every database, 40 cluster-wide | 400 000 | 1 000 TPS, then saturation | 1 000 event rows/s, 2 000 server log records/s |
 | L | 500 × 50 | 10 queries in every database and 40 cluster-wide, every 30 s | 500 000 | 1 000 TPS, then saturation | 1 000 event rows/s, 10 000 server log records/s |
 | XL | 1 000 × 20 | as L, then shorter intervals until runs are skipped | 400 000 | 1 000 TPS | database and table churn |

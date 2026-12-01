@@ -316,7 +316,7 @@ mod tests {
         let s = Tier {
             databases: 10,
             tables: 50,
-            series: 5_000,
+            series: 700,
             rate_tps: 1_000,
             saturation: true,
             clients: 200,
