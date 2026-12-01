@@ -15,7 +15,7 @@ On CNPG, pg_argus is loaded as an image-volume extension. Elsewhere it is instal
 1. Run unmodified CNPG custom-query files and export the series that CNPG documents for the same input: same metric names (with `pg_argus.metric_prefix = 'cnpg'`), label sets, metric types and values (section 6). The parity target is the CNPG Monitoring page of 1.31.0-rc1, commit `1a61c1ac` (<https://cloudnative-pg.io/docs/devel/monitoring/>), and of 1.31.0 once it is released. Where this document states a rule, the document applies; where it is silent, the page applies; and where the page gives no detail, the exporter code of the same commit decides.
 2. Export the rows of any configured SQL query as OTLP log records, either as a snapshot on every run or incrementally with a persisted cursor (section 7).
 3. Ship PostgreSQL server logs from `jsonlog` files on servers not managed by CNPG (section 8).
-4. Need no sidecar, no database password, no `pg_hba.conf` entry and no client connection slot.
+4. Need no database password, no `pg_hba.conf` entry and no client connection slot.
 5. Meet the safety requirements in section 2 on every supported platform.
 
 ### 1.2 Out of scope for v1
