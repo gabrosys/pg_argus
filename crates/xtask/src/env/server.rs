@@ -46,13 +46,13 @@ pub fn run(command: &mut Command) -> Result<String, String> {
 /// How long a SIGSTOP may take to stop a process.
 const STOP_BOUND: Duration = Duration::from_secs(1);
 
-/// Whether `pid` runs: it exists and is no zombie.
+/// Whether `pid` runs: it exists and is neither a zombie nor dead.
 fn alive(pid: u32) -> bool {
     i32::try_from(pid)
         .ok()
         .and_then(Pid::from_raw)
         .is_some_and(|target| test_kill_process(target).is_ok())
-        && procfs::read_state(pid).is_ok_and(|state| state != 'Z')
+        && procfs::read_state(pid).is_ok_and(procfs::runs)
 }
 
 /// SIGKILL of the process `pm` and of every child it has, then waits at
@@ -344,7 +344,7 @@ mod tests {
 
     use super::*;
 
-    /// The processes of process group `group` that are not zombies.
+    /// The processes of process group `group` that run.
     fn in_group(group: u32) -> Vec<u32> {
         let mut found = Vec::new();
         for entry in fs::read_dir("/proc").unwrap().flatten() {
@@ -368,7 +368,7 @@ mod tests {
                 .skip(1)
                 .collect();
             // Fields 3 (state) and 5 (process group).
-            if fields.first() != Some(&"Z")
+            if procfs::parse_state(&text).is_some_and(procfs::runs)
                 && fields.get(2).and_then(|g| g.parse().ok()) == Some(group)
             {
                 found.push(pid);

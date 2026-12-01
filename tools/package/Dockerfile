@@ -21,12 +21,12 @@ ARG PG_MAJOR
 # Empty: the newest package; the extension image pins its PostgreSQL image's version,
 # and the client package that the headers depend on with it.
 ARG PG_DEV_VERSION=
-RUN install -d /usr/share/postgresql-common/pgdg \
-    && curl -fsSL --retry 3 --retry-all-errors https://www.postgresql.org/media/keys/ACCC4CF8.asc \
-       -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
-    && echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt trixie-pgdg main" \
-       > /etc/apt/sources.list.d/pgdg.list \
-    && apt-get update \
+# The automated repository configuration of
+# https://www.postgresql.org/download/linux/debian/: the signing key comes with
+# postgresql-common from the Debian archive.
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends postgresql-common \
+    && /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y \
     && apt-get install --yes --no-install-recommends libicu-dev \
        "postgresql-server-dev-${PG_MAJOR}${PG_DEV_VERSION:+=$PG_DEV_VERSION}" \
        ${PG_DEV_VERSION:+"postgresql-client-${PG_MAJOR}=$PG_DEV_VERSION"} \

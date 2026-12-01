@@ -120,37 +120,18 @@ fn replies() {
     assert_eq!(error.kind(), ErrorKind::ConnectionReset, "{error}");
 
     // Refuse: connections are refused, then accepted again on the same port.
-    *next.lock().unwrap() = Reply::Refuse(Duration::from_secs(2));
+    // The refusal outlasts the test and ends on request, and the waits follow
+    // the receiver's state, so no step depends on how fast a runner is.
+    *next.lock().unwrap() = Reply::Refuse(Duration::from_secs(3600));
     let mut client = Client::connect(to).unwrap();
     assert!(client.post(&small()).is_err());
     *next.lock().unwrap() = Reply::Status(200);
-    let deadline = Instant::now() + Duration::from_secs(1);
-    // A connection still in the handshake when the listener closes is reset,
-    // not refused: wait for a refusal.
-    let refused = loop {
-        let early = Instant::now() < deadline;
-        match TcpStream::connect(to) {
-            Err(e) if e.kind() == ErrorKind::ConnectionReset && early => {
-                sleep(Duration::from_millis(10));
-            }
-            Err(e) => break e,
-            Ok(_) if early => sleep(Duration::from_millis(10)),
-            Ok(_) => panic!("connections still accepted"),
-        }
-    };
+    wait_until("the listener is closed", || !receiver.listening());
+    let refused = TcpStream::connect(to).expect_err("a refusal");
     assert_eq!(refused.kind(), ErrorKind::ConnectionRefused, "{refused}");
-    sleep(Duration::from_secs(2));
-    let deadline = Instant::now() + Duration::from_secs(1);
-    let mut client = loop {
-        match Client::connect(to) {
-            Ok(client) => break client,
-            Err(e) if Instant::now() < deadline => {
-                assert_eq!(e.kind(), ErrorKind::ConnectionRefused, "{e}");
-                sleep(Duration::from_millis(10));
-            }
-            Err(e) => panic!("not listening again: {e}"),
-        }
-    };
+    receiver.end_refusal();
+    wait_until("the listener is bound again", || receiver.listening());
+    let mut client = Client::connect(to).unwrap();
     assert_eq!(client.post(&small()).unwrap().status, 200);
 
     // RateLimit(1 Mbit/s): 1 MiB takes at least 8 s.
@@ -194,4 +175,13 @@ fn a_recording_counts_what_it_holds() {
     assert_eq!(client.join().unwrap().status, 200);
     assert_eq!(recording.count(), 1);
     assert_eq!(recording.received().len(), 1);
+}
+
+/// Waits until `done`; the 60 s limit only stops a test that would hang.
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let limit = Instant::now() + Duration::from_secs(60);
+    while !done() {
+        assert!(Instant::now() < limit, "{what}: not within 60 s");
+        sleep(Duration::from_millis(10));
+    }
 }

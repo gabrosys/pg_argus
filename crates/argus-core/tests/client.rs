@@ -617,10 +617,11 @@ fn each_failure_of_a_post_has_its_class() {
     let (garbage, g) = raw_server(b"not http at all\r\n\r\n");
     let (length, l) = raw_server(b"HTTP/1.1 200 OK\r\nContent-Length: ten\r\n\r\n");
     let (cut, c) = raw_server_with(b"HTTP/1.1 200", true);
+    let (nobody, _held) = refused();
     for (what, url, timeout, want) in [
         (
             "refused",
-            format!("http://{}/v1/metrics", refused()),
+            format!("http://{nobody}/v1/metrics"),
             5 * SECOND,
             "connect",
         ),
@@ -1565,7 +1566,7 @@ fn a_server_that_does_not_speak_tls_is_a_tls_error() {
 fn nothing_secret_is_in_debug_or_errors() {
     let _l = lock();
     let f = fx();
-    let a = refused();
+    let (a, _held) = refused();
     let url = format!("http://{a}/token-in-path-ZZZ/v1/metrics");
     let o = options(&url);
     let c = client_of(&f, o.clone());
