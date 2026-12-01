@@ -2,7 +2,8 @@ name: release
 
 # A push to main runs the full CI, then release-please opens or updates the
 # release pull request, or tags and creates the release when that pull
-# request is merged. Phase 1 publishes nothing (no package, no image).
+# request is merged. A created release gets its packages and image from
+# packages.yml.
 on:
   push:
     branches: [main]
@@ -33,14 +34,25 @@ jobs:
       contents: write
       issues: write
       pull-requests: write
-    # The action prefixes the outputs of a package with its path.
     outputs:
-      release_created: ${{ steps.release.outputs['crates/argus-core--release_created'] }}
-      tag_name: ${{ steps.release.outputs['crates/argus-core--tag_name'] }}
-      version: ${{ steps.release.outputs['crates/argus-core--version'] }}
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+      version: ${{ steps.release.outputs.version }}
     steps:
       - id: release
         uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         with:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
+
+  packages:
+    needs: release-please
+    if: needs.release-please.outputs.release_created == 'true'
+    # The called workflow's publish job attaches to the release and pushes to
+    # ghcr.io; its build job narrows this to a read.
+    permissions:
+      contents: write
+      packages: write
+    uses: ./.github/workflows/packages.yml
+    with:
+      tag: ${{ needs.release-please.outputs.tag_name }}

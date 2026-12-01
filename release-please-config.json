@@ -1,14 +1,36 @@
 {
   "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
-  "release-type": "rust",
   "bump-minor-pre-major": true,
+  "last-release-sha": "a2fb04eef95358c5b29b8ddd7481320db768eae2",
   "packages": {
-    "crates/argus-core": {
+    ".": {
+      "release-type": "simple",
+      "include-component-in-tag": false,
       "extra-files": [
+        {
+          "type": "toml",
+          "path": "Cargo.toml",
+          "jsonpath": "$.workspace.package.version"
+        },
         {
           "type": "toml",
           "path": "/Cargo.lock",
           "jsonpath": "$.package[?(@.name.value=='argus-core')].version"
+        },
+        {
+          "type": "toml",
+          "path": "/Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value=='otlp-receiver')].version"
+        },
+        {
+          "type": "toml",
+          "path": "/Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value=='pg_argus')].version"
+        },
+        {
+          "type": "toml",
+          "path": "/Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value=='xtask')].version"
         },
         {
           "type": "toml",

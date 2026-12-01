@@ -1,0 +1,156 @@
+name: packages
+
+# The deb, the rpm and the extension image for 18 and 19, on amd64 and arm64,
+# built and tested with crates/pg_argus/tests/packages.rs. A pull request that
+# changes the packaging runs it directly; release.yml calls it with the tag of
+# a created release, and only then is anything published.
+on:
+  pull_request:
+    paths:
+      - tools/package/**
+      - crates/pg_argus/tests/packages.rs
+      - .github/workflows/packages.yml
+      - release-please-config.json
+      - Cargo.toml
+      - Cargo.lock
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      tag:
+        description: The release tag to publish under; empty builds and tests only.
+        type: string
+        default: ""
+
+permissions: {}
+
+# As in ci.yml: a pull-request run cancels its predecessor; any other run has a
+# group of its own. The prefix keeps it apart from the groups of ci.yml and
+# release.yml.
+concurrency:
+  group: packages-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # Both majors in one job, as each test of packages.rs iterates 18 and 19.
+  build:
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    env:
+      CARGO_TERM_COLOR: always
+      # Equal to CNPG_IMAGES in crates/pg_argus/tests/packages.rs.
+      OPERAND_18: ghcr.io/cloudnative-pg/postgresql:18.7-minimal-trixie
+      OPERAND_19: ghcr.io/cloudnative-pg/postgresql:19.0-minimal-trixie
+      # The signing key of apt.postgresql.org.
+      PGDG_FINGERPRINT: B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8
+    steps:
+      # A release builds its tag: the run that creates a release can be one
+      # for a later push to main. Empty otherwise, which checks out the event.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+      # Outside the checkout, which the build containers mount read-only.
+      - name: Build the packages
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/target
+        run: |
+          set -euo pipefail
+          for major in 18 19; do
+            tools/package/deb.sh "$major"
+            tools/package/rpm.sh "$major"
+          done
+          tools/package/oci.sh 18 "$OPERAND_18"
+          tools/package/oci.sh 19 "$OPERAND_19"
+          # The build trees and the registry are not needed by the tests, and
+          # the runner's disk is small.
+          rm -rf "$CARGO_TARGET_DIR/packages/build" "$CARGO_TARGET_DIR/packages/cargo"
+      - name: Install the toolchain
+        run: rustup toolchain install --profile minimal
+      # The test crate links pg_argus, so it builds against a server's headers.
+      - name: Install the PostgreSQL headers from PGDG
+        run: |
+          set -euo pipefail
+          dir=$(mktemp -d)
+          curl --fail --silent --show-error --location --retry 3 --retry-all-errors --output "$dir/key.asc" \
+            https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          found=$(gpg --homedir "$dir" --show-keys --with-colons "$dir/key.asc" | awk -F: '$1 == "fpr" { print $10 }')
+          [[ $found == "$PGDG_FINGERPRINT" ]]
+          sudo install -D -m 0644 "$dir/key.asc" /usr/share/keyrings/pgdg.asc
+          echo "deb [signed-by=/usr/share/keyrings/pgdg.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" |
+            sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends libclang-18-dev postgresql-server-dev-18
+      - name: Test the packages
+        env:
+          PGRX_HOME: ${{ runner.temp }}/pgrx-home
+          PGRX_PG_CONFIG_PATH: /usr/lib/postgresql/18/bin/pg_config
+          PG_ARGUS_PACKAGES_DIR: ${{ runner.temp }}/target/packages
+        run: |
+          set -euo pipefail
+          mkdir -p "$PGRX_HOME"
+          cargo test -p pg_argus --locked --features pg18 --test packages -- --ignored
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/target/packages/*.deb
+            ${{ runner.temp }}/target/packages/*.rpm
+            ${{ runner.temp }}/target/packages/pg_argus-*-pg*.tar
+          retention-days: 7
+          if-no-files-found: error
+
+  # inputs.tag is empty for a pull request and a manual run, so only a call
+  # from release.yml publishes.
+  publish:
+    needs: build
+    if: inputs.tag != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      packages: write
+    env:
+      TAG: ${{ inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      # One directory per artifact: the image archives of both architectures
+      # have the same name.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: packages-*
+          path: dist
+      - name: Check the files against the tag
+        run: |
+          set -euo pipefail
+          version=${TAG#v}
+          files=(dist/*/*)
+          # Per architecture: a deb, an rpm and an image for each major.
+          [[ ${#files[@]} -eq 12 ]] || { echo "::error::expected 12 files, found ${#files[@]}"; exit 1; }
+          for file in "${files[@]}"; do
+            [[ ${file##*/} == *"$version"* ]] || { echo "::error::$file is not version $version"; exit 1; }
+          done
+      - name: Attach the deb and rpm packages to the release
+        run: gh release upload "$TAG" dist/*/*.deb dist/*/*.rpm --repo "$GITHUB_REPOSITORY" --clobber
+      - name: Push the extension images
+        run: |
+          set -euo pipefail
+          version=${TAG#v}
+          image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/pg_argus
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          for major in 18 19; do
+            local_tag=pg_argus:$version-pg$major
+            # Both archives hold the same local tag: one at a time.
+            for arch in amd64 arm64; do
+              docker load --quiet --input "dist/packages-$arch/pg_argus-$version-pg$major.tar"
+              docker tag "$local_tag" "$image:$version-pg$major-$arch"
+              docker push --quiet "$image:$version-pg$major-$arch"
+            done
+            docker buildx imagetools create --tag "$image:$version-pg$major" \
+              "$image:$version-pg$major-amd64" "$image:$version-pg$major-arm64"
+          done
