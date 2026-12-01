@@ -1,11 +1,11 @@
 {
   "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
   "bump-minor-pre-major": true,
+  "last-release-sha": "a2fb04eef95358c5b29b8ddd7481320db768eae2",
   "packages": {
     ".": {
       "release-type": "simple",
       "include-component-in-tag": false,
-      "last-release-sha": "a2fb04eef95358c5b29b8ddd7481320db768eae2",
       "extra-files": [
         {
           "type": "toml",

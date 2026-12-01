@@ -49,8 +49,11 @@ jobs:
       # The signing key of apt.postgresql.org.
       PGDG_FINGERPRINT: B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8
     steps:
+      # A release builds its tag: the run that creates a release can be one
+      # for a later push to main. Empty otherwise, which checks out the event.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.tag }}
           persist-credentials: false
       # Outside the checkout, which the build containers mount read-only.
       - name: Build the packages

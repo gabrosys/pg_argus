@@ -57,7 +57,7 @@ On CloudNativePG, the extension image goes in `spec.postgresql.extensions`, and 
 
 ## Releases
 
-release-please opens a release PR with the next semantic version of the core crate, derived from Conventional Commits. Merging it tags the release.
+release-please opens a release PR with the next version of the repository, derived from Conventional Commits. Every crate and the extension share that version. Merging the PR tags the release `vX.Y.Z`, attaches the deb and rpm packages for PostgreSQL 18 and 19 on amd64 and arm64 to it, and pushes the extension image `ghcr.io/gabrosys/pg_argus:<version>-pg<major>` for both architectures.
 
 ## License
 
