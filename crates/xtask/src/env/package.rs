@@ -12,8 +12,6 @@ use std::process::Command;
 pub struct Package {
     /// The directory of `pg_argus.so`.
     pub library_dir: PathBuf,
-    /// `default_version` of `pg_argus.control`.
-    pub version: String,
 }
 
 /// The major of `pg_config --version` output `version`, such as
@@ -79,27 +77,12 @@ pub fn build(root: &Path, pg_config: &Path, major: u32, out: &Path) -> Result<Pa
         return Err(format!("{line}: {status}"));
     }
     let library = find_one(out, "pg_argus.so")?;
-    let control = find_one(out, "pg_argus.control")?;
-    let text =
-        std::fs::read_to_string(&control).map_err(|err| format!("{}: {err}", control.display()))?;
-    let version = default_version(&text)
-        .ok_or_else(|| format!("{}: no default_version", control.display()))?;
+    find_one(out, "pg_argus.control")?;
     let library_dir = library
         .parent()
         .ok_or_else(|| format!("{}: no directory", library.display()))?
         .to_owned();
-    Ok(Package {
-        library_dir,
-        version: version.to_owned(),
-    })
-}
-
-/// `default_version` of a control file.
-fn default_version(control: &str) -> Option<&str> {
-    control.lines().find_map(|line| {
-        let (key, value) = line.split_once('=')?;
-        (key.trim() == "default_version").then(|| value.trim().trim_matches('\''))
-    })
+    Ok(Package { library_dir })
 }
 
 /// The one file named `name` under `dir`.
@@ -163,13 +146,6 @@ mod tests {
             out_dir_from(Some("/p".into()), Some("/t".into()), root, 19),
             Path::new("/p")
         );
-    }
-
-    #[test]
-    fn control_version() {
-        let control = "comment = 'x'\ndefault_version = '0.0.0'\nrelocatable = false\n";
-        assert_eq!(default_version(control), Some("0.0.0"));
-        assert_eq!(default_version("comment = 'x'\n"), None);
     }
 
     #[test]

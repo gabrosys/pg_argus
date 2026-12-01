@@ -16,7 +16,8 @@ use crate::measure::procfs;
 use crate::measure::procfs::Selector;
 use crate::measure::{self, MeasureError, Probes, checks::Check, cpu, ticks};
 use crate::report::{
-    Arm, Fault, Figures, Load, Machine, Outcome, Pair, Report, ReportError, Verdict,
+    Arm, Fault, Figures, Load, Machine, Outcome, PG_ARGUS_VERSION, Pair, Report, ReportError,
+    Verdict,
 };
 use crate::tier::{self, Tier, TierError, TierName};
 
@@ -316,7 +317,7 @@ fn full_run(
     let report = Report {
         machine: machine(),
         postgresql_version,
-        pg_argus_version: env.package().version.clone(),
+        pg_argus_version: PG_ARGUS_VERSION.to_owned(),
         commit: commit(root),
         tier: options.tier,
         seed,

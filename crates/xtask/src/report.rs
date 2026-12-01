@@ -13,6 +13,10 @@ use time::{OffsetDateTime, UtcOffset};
 
 use crate::tier::TierName;
 
+/// The release version of pg_argus, which every crate of the workspace shares.
+/// The SQL version in `pg_argus.control` is separate (design section 11.3).
+pub const PG_ARGUS_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// The report of one run.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Report {
@@ -20,7 +24,7 @@ pub struct Report {
     pub machine: Machine,
     /// `server_version` of the server.
     pub postgresql_version: String,
-    /// `extversion` of pg_argus.
+    /// The release version of pg_argus.
     pub pg_argus_version: String,
     /// The commit of pg_argus that was built.
     pub commit: String,
@@ -307,6 +311,17 @@ mod tests {
     use regex_lite::Regex;
     use serde_json::Value;
     use time::{Date, Month, Time, UtcOffset};
+
+    #[test]
+    fn pg_argus_version_is_the_release_version() {
+        let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.toml");
+        let text = std::fs::read_to_string(manifest).unwrap();
+        let workspace: toml::Table = toml::from_str(&text).unwrap();
+        assert_eq!(
+            workspace["workspace"]["package"]["version"].as_str(),
+            Some(PG_ARGUS_VERSION)
+        );
+    }
 
     fn report() -> Report {
         let figures = Figures {
