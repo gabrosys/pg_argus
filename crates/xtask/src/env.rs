@@ -41,7 +41,7 @@ pub const PGBENCH_TABLES: u32 = 4;
 pub enum EnvError {
     /// An environment variable that the run needs is not set.
     Var(&'static str, &'static str),
-    /// The CNPG default queries cannot be read.
+    /// The default queries cannot be read.
     Cnpg(String),
     /// The package cannot be built or read.
     Package(String),

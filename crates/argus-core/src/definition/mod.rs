@@ -1,4 +1,4 @@
-//! Query definitions: the metric files of CNPG (design sections 5 and 6).
+//! Query definitions: the metric files of the Go implementation (design sections 5 and 6).
 
 mod compile;
 mod decode;

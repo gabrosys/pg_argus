@@ -1,6 +1,6 @@
 //! Name patterns with the semantics of Go's `path.Match` (design section 6.6).
 //!
-//! CNPG matches `target_databases` with `path.Match`; so do the query
+//! `target_databases` is matched with `path.Match`; so are the query
 //! intervals and the exclusion lists. The syntax is:
 //!
 //! - `*` matches any run of characters except `/`, also an empty one;

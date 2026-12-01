@@ -1,6 +1,5 @@
-# The SQL built-ins of design section 6.10, in CNPG's format. The SQL
-# reproduces CNPG at 1a61c1ac: pg_collector.go, wal.go and probes.go of
-# pkg/management/postgres.
+# The SQL built-ins of design section 6.10, in the query file format of
+# section 5.
 
 collector:
   query: |

@@ -95,7 +95,7 @@ pub struct Tier {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum QuerySet {
-    /// `config/manager/default-monitoring.yaml` of the CNPG checkout.
+    /// `config/manager/default-monitoring.yaml` of the checkout of the default queries.
     CnpgDefault,
     /// Queries that the harness writes.
     Generated {

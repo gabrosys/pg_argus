@@ -33,8 +33,8 @@
 //! configured query (the faults' own queries) belongs to the query seen in
 //! the counters whose `<prefix>_<query>_` is its longest prefix. A query
 //! that runs in more than one database is split by the series' `datname`
-//! attribute, which the queries of every database carry (CNPG's
-//! `pg_extensions` and the built-in `collector` take it from
+//! attribute, which the queries of every database carry (the
+//! `pg_extensions` default query and the built-in `collector` take it from
 //! `current_database()`). The mapping is an approximation where it cannot
 //! be exact, always towards a larger bound: a metric that two queries
 //! define counts for both, and a series of such a query without `datname`
@@ -666,8 +666,8 @@ mod tests {
         ] {
             assert!(!counted(name, "argus"), "{name}");
         }
-        // The prefix is the server's: with `cnpg`, the built-ins of the
-        // launcher are `cnpg_*`, and an `argus_collector_up` is a query's.
+        // The prefix is the server's: the built-ins of the launcher carry it,
+        // and an `argus_collector_up` is then a query's.
         assert!(!counted("cnpg_collector_up", "cnpg"));
         assert!(!counted("cnpg_last_error", "cnpg"));
         assert!(counted("argus_collector_up", "cnpg"));

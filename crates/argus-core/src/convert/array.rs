@@ -1,7 +1,7 @@
 //! PostgreSQL array text (design section 6.3).
 //!
 //! The rules follow `parseArray` and `scanLinearArray` of lib/pq v1.12.3
-//! (MIT, `array.go`), which CNPG reads arrays with. The licence notice is in
+//! (MIT, `array.go`), which the Go implementation reads arrays with. The licence notice is in
 //! `THIRD-PARTY-NOTICES`.
 
 use std::borrow::Cow;
@@ -48,7 +48,7 @@ pub fn parse_array(src: &str, max: usize) -> Result<Vec<Option<Cow<'_, str>>>, A
 /// Hands each element to `f`, which returns whether it accepts it.
 ///
 /// The syntax is that of lib/pq's `parseArray` for one dimension, which is
-/// what CNPG reads arrays with: an unquoted element runs to the next comma or
+/// what the Go implementation reads arrays with: an unquoted element runs to the next comma or
 /// closing brace and may hold blanks, a quoted one has backslash escapes, the
 /// bare word `NULL` is a NULL, and a text that does not start with `{`
 /// (a dimension prefix such as `[0:2]=` included), has anything after the

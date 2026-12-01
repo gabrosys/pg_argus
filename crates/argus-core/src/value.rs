@@ -1,6 +1,6 @@
 //! The value of one result column (design section 6.3).
 
-/// A value as `database/sql` hands it to CNPG: the kinds that pgx has a Go
+/// A value as `database/sql` hands it to the Go implementation: the kinds that pgx has a Go
 /// type for. Anything else (numeric, arrays, infinite dates, uuid) arrives
 /// as [`Value::Text`].
 #[derive(Debug, Clone, Copy, PartialEq)]

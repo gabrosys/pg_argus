@@ -258,7 +258,7 @@ const SELF_SERIES_PER_JOB: u64 = selfmetrics::SERIES_PER_JOB;
 /// The SQL built-ins of design section 6.10.
 const BUILTIN_FILE: &[u8] = include_bytes!("builtin.yaml");
 
-/// The built-in whose failed run reports -1, as CNPG does.
+/// The built-in whose failed run reports -1, as the Go implementation does.
 const SYNC_REPLICAS: &str = "builtin_sync_replicas";
 
 /// A condition of the role, held with the role that it was logged for (design
@@ -1187,7 +1187,7 @@ impl Launcher {
     }
 }
 
-/// `sync_replicas{value="observed"}` -1, as CNPG reports a failed count.
+/// `sync_replicas{value="observed"}` -1, as the Go implementation reports a failed count.
 fn sync_replicas_failed(table: &QueryTable, query: &str) -> RunResult {
     let metric = table
         .get(query)

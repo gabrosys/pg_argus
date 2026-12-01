@@ -1,8 +1,8 @@
 //! Version ranges with the semantics of `github.com/Masterminds/semver/v3`
 //! (design section 6.1).
 //!
-//! CNPG checks `runonserver` with this library, so a range here must give the
-//! answer it gives. This is a port of `constraints.go` and of the parts of
+//! The Go implementation checks `runonserver` with this library, so a range
+//! here must give the answer it gives. This is a port of `constraints.go` and of the parts of
 //! `version.go` that it needs, at v3.5.0, with the same regular expressions
 //! on `regex-lite`. That source is Copyright (C) 2014-2019, Matt Butcher and
 //! Matt Farina, under the MIT licence; the notice is in `THIRD-PARTY-NOTICES`
@@ -36,7 +36,7 @@ const MAX_CONSTRAINT_GROUPS: usize = 32;
 /// The longest version text inside a range, in bytes.
 const MAX_VERSION_LEN: usize = 256;
 
-/// A server version as CNPG builds it from `server_version_num`.
+/// A server version as the Go implementation builds it from `server_version_num`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PgVersion {
     /// The major version.
@@ -48,7 +48,7 @@ pub struct PgVersion {
 }
 
 impl PgVersion {
-    /// Builds the version of `server_version_num` as CNPG does: `n / 10000`,
+    /// Builds the version of `server_version_num` the way the Go implementation does: `n / 10000`,
     /// `(n / 100) % 100` and `n % 100`, so 180007 is `18.0.7`.
     #[must_use]
     pub fn from_num(n: u32) -> Self {

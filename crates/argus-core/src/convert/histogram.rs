@@ -1,4 +1,4 @@
-//! Histograms (design section 6.3): CNPG exports cumulative Prometheus
+//! Histograms (design section 6.3): the Go implementation exports cumulative Prometheus
 //! buckets, and OTLP wants one count per bucket and an overflow bucket.
 
 use std::cmp::Ordering;
@@ -209,7 +209,7 @@ impl HistogramColumns {
 }
 
 /// The text of an array column. pgx gives arrays as text; bytes are read as
-/// text when they are UTF-8, as CNPG reads them.
+/// text when they are UTF-8, as the Go implementation reads them.
 fn array_text<'a>(v: &'a Value<'a>) -> Option<&'a str> {
     match v {
         Value::Text(t) => Some(t),
@@ -235,7 +235,7 @@ fn read_bounds(text: &str) -> Result<Vec<f64>, SampleError> {
 }
 
 /// Every element is read, so that one that is no number drops the histogram
-/// as in CNPG, but only the first `keep` are held.
+/// as in the Go implementation, but only the first `keep` are held.
 fn read_counts(text: &str, keep: usize) -> Result<Vec<u64>, SampleError> {
     let mut out = Vec::with_capacity(keep);
     scan(text, usize::MAX, |e| {

@@ -1,6 +1,6 @@
 //! From the tree of a file to its queries, as Go's decoder does it.
 //!
-//! The decoder walks the types of CNPG: a mapping of queries, which have a list
+//! The decoder walks the types of the Go implementation: a mapping of queries, which have a list
 //! of mappings of columns. It does not recurse. Each node is read at most
 //! once for its own place, so the time grows with the size of the tree.
 
@@ -18,7 +18,7 @@ const TEXT: &str = "text";
 const LIST: &str = "a list";
 const MAPPING: &str = "a mapping";
 
-/// The key that CNPG's documentation has for `metric_mapping`.
+/// The key that the Go implementation's documentation has for `metric_mapping`.
 const METRICS_MAPPING: &str = "metrics_mapping";
 
 type Result<T> = std::result::Result<T, Failure>;
@@ -207,7 +207,7 @@ fn column(
     let mapping = match errors.get(mapping, numbers).and_then(Given::value) {
         Some(mapping) => mapping,
         None => {
-            // CNPG does not know the key and accepts whatever it has.
+            // The Go implementation does not know the key and accepts whatever it has.
             let mapping = keys.iter().rev().find(|e| &*e.key == METRICS_MAPPING);
             match mapping.map_or(Ok(Given::Null), |e| numbers(e.value, METRICS_MAPPING)) {
                 Ok(mapping) => mapping.value().unwrap_or_default(),
@@ -406,7 +406,7 @@ fn text(node: &Node, key: Key<'_>) -> Result<Given<Arc<str>>> {
     })
 }
 
-/// The text of a usage. It is a type of its own in CNPG, for which Go takes
+/// The text of a usage. It is a type of its own in the Go implementation, for which Go takes
 /// no unknown tags and no merge keys.
 fn usage_name(node: &Node, key: Key<'_>) -> Result<Given<Arc<str>>> {
     match scalar(node, TEXT, key)? {

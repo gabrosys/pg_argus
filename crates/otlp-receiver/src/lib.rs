@@ -479,7 +479,7 @@ fn serve(stream: TcpStream, shared: &Shared) {
         if shared.refusing() {
             return;
         }
-        // Logs and traces, from pg_argus or CNPG's instance manager, are not metrics.
+        // Logs and traces, from pg_argus or an operator's instance manager, are not metrics.
         if path.ends_with("/v1/logs") || path.ends_with("/v1/traces") {
             lock(&shared.others).push((path, user_agent));
             let ok = "HTTP/1.1 200 X\r\nContent-Length: 0\r\n\r\n";

@@ -1,9 +1,9 @@
 //! Go's number and text rules (design sections 6.1 and 6.3).
 //!
-//! CNPG reads query results with Go's standard library, so the exporter must
-//! convert, test and print values the way Go does. Each function here ports
-//! one Go function and is checked against the fixtures that CNPG's own build
-//! generates:
+//! The Go implementation reads query results with Go's standard library, so
+//! the exporter must convert, test and print values the way Go does. Each
+//! function here ports one Go function and is checked against the fixtures
+//! that the conformance fixtures' Go build generates:
 //!
 //! | Function | Go |
 //! |---|---|

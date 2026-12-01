@@ -1,6 +1,7 @@
 //! Reader of YAML files (design section 5).
 //!
-//! CNPG reads its query files with `go.yaml.in/yaml/v4`. This reader gives
+//! The Go implementation reads query files with `go.yaml.in/yaml/v4`. This
+//! reader gives
 //! the tree that Go gives, except for the differences that section 5 and
 //! appendix D state, and leaves what a node means (null, numbers, merge keys,
 //! repeated keys) to its user. It stands on the events of `granit-parser`.
