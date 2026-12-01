@@ -208,6 +208,12 @@ pub fn read_state(pid: u32) -> io::Result<char> {
     })
 }
 
+/// Whether a task in `state` runs: it is neither a zombie (`Z`) nor dead
+/// (`X`, while its parent reaps it).
+pub fn runs(state: char) -> bool {
+    !matches!(state, 'Z' | 'X')
+}
+
 /// Field 3 of `/proc/<pid>/stat`, after the command name in parentheses.
 pub fn parse_state(text: &str) -> Option<char> {
     let after = text.rfind(')')?.checked_add(1)?;
@@ -260,6 +266,17 @@ mod tests {
         assert_eq!(parse_state(text), Some('S'));
         assert_eq!(parse_state("7 (sh) t 1"), Some('t'));
         assert_eq!(parse_state("7 (sh)"), None);
+    }
+
+    #[test]
+    fn a_zombie_or_a_dead_task_does_not_run() {
+        // `X` shows while the parent reaps a zombie (proc(5)).
+        for state in ['R', 'S', 'D', 'T', 't', 'I'] {
+            assert!(runs(state), "{state}");
+        }
+        for state in ['Z', 'X'] {
+            assert!(!runs(state), "{state}");
+        }
     }
 
     #[test]
