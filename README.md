@@ -49,7 +49,7 @@ Raise `max_worker_processes` by 2 + `pg_argus.max_collectors` (default 2) and re
 - Core crate, no PostgreSQL needed: `cargo test --workspace --exclude pg_argus --features test-support`.
 - Extension: `cargo pgrx init`, then `cargo test -p pg_argus --features pg18,test-hooks` (or `pg19`). Most tests start their own servers and need Linux.
 - Packages: `tools/package/deb.sh MAJOR`, `tools/package/rpm.sh MAJOR` and `tools/package/oci.sh MAJOR OPERAND_IMAGE` build in containers.
-- Stress harness: `cargo xtask stress --tier xs` (Linux, see [docs/stress.md](docs/stress.md)), or the manual `stress` workflow (Actions, run by hand).
+- Stress harness: `cargo xtask stress --tier xs --data-dir <dir>` (Linux, see [docs/stress.md](docs/stress.md)), or the manual `stress` workflow (Actions, run by hand).
 - Lint: `cargo fmt --all --check`, `cargo clippy --workspace --exclude pg_argus --all-targets --features test-support -- -D warnings` and `cargo clippy -p pg_argus --all-targets --features pg18,test-hooks -- -D warnings`.
 
 ## Releases

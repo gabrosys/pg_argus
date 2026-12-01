@@ -27,7 +27,7 @@ It is installed as a package, or loaded from an OCI extension image (section 11.
 | Capturing logs with `emit_log_hook` | Planned after v1, for trace correlation. Misses records written before the library loads and loses queued records on a crash restart. |
 | Managed services that do not accept native extensions (Amazon RDS and Aurora, Google Cloud SQL and AlloyDB, Azure Database for PostgreSQL Flexible Server) | A customer cannot install a shared library. `shared_preload_libraries` takes only the provider's own libraries: RDS and Aurora list the values it accepts ([RDS](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Appendix.PostgreSQL.CommonDBATasks.Parameters.html), [Aurora](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/Appendix.PostgreSQL.CommonDBATasks.html)), Azure has an allowed list per version ([Azure](https://learn.microsoft.com/en-us/azure/postgresql/flexible-server/server-parameters-table-client-connection-defaults-shared-library-preloading)), and Cloud SQL and AlloyDB manage it through their own flags ([Cloud SQL](https://docs.cloud.google.com/sql/docs/postgres/replication/configure-logical-replication), [AlloyDB](https://docs.cloud.google.com/alloydb/docs/reference/extensions)). |
 | A Prometheus scrape endpoint | OTLP push only. |
-| PostgreSQL 15 and older | pgrx 0.20 supports PostgreSQL 15 to 19; 15 is not planned. |
+| PostgreSQL 17 and older | pgrx 0.20 supports PostgreSQL 15 to 19; pg_argus supports 18 and 19 (section 1.3). |
 
 ### 1.3 Supported platforms
 
@@ -284,7 +284,7 @@ All limits are `sighup` integers or intervals. `max_bytes_per_query` exists beca
 
 The headers file and `OTEL_EXPORTER_OTLP_HEADERS` follow the same rules. Blanks around a name and a value are trimmed, a repeated name sends every pair in order, and a list that is empty or holds only blanks gives no header. One bad element refuses the whole list: an empty element (a trailing comma included), one without `=`, an empty name or one that is not an HTTP token (RFC 9110, section 5.6.2), a bad percent escape, a value that is not UTF-8 or holds a control character once decoded, and a name that the client sets itself, in any case: `Content-Type`, `Content-Encoding`, `Content-Length`, `Host`, `Transfer-Encoding`, `Connection`, `User-Agent`, `Expect`, `Accept-Encoding`, `TE`, `Trailer`, `Upgrade`, `Keep-Alive` and `Proxy-Connection`. A user `Content-Length` or `Transfer-Encoding` would break the framing of the request, and a control character in a value would let it end the header line. The error names the element by its number and never shows a value.
 
-`OTEL_SDK_DISABLED=true` makes pg_argus ignore the endpoint variables of the environment, so a signal is exported only when its endpoint is set with `pg_argus.otlp_endpoint` or the signal's endpoint GUC. When `OTEL_EXPORTER_OTLP_PROTOCOL`, or the signal's `..._METRICS_PROTOCOL` or `..._LOGS_PROTOCOL`, is set to anything other than `http/protobuf`, the endpoint from the environment is ignored for that signal and a warning is logged, so pg_argus never sends OTLP/HTTP to a gRPC port. A signal's `..._PROTOCOL` variable takes precedence over `OTEL_EXPORTER_OTLP_PROTOCOL`, as in the OpenTelemetry SDKs. The headers, compression, timeout, CA and client certificate are read only from the generic `OTEL_EXPORTER_OTLP_*` variables. When `POD_NAME`, `NAMESPACE` and `CLUSTER_NAME` are all set, as in a pod managed by a Kubernetes operator, the endpoint variables are ignored: the postmaster inherits the pod's environment, where they can configure the operator's own log export, and export starts only when `pg_argus.otlp_endpoint` or a signal's endpoint GUC is set. An endpoint with user information, a query or a fragment is rejected, so credentials come only from the headers file or from `OTEL_EXPORTER_OTLP_HEADERS`.
+`OTEL_SDK_DISABLED=true` makes pg_argus ignore the endpoint variables of the environment, so a signal is exported only when its endpoint is set with `pg_argus.otlp_endpoint` or the signal's endpoint GUC. When `OTEL_EXPORTER_OTLP_PROTOCOL`, or the signal's `..._METRICS_PROTOCOL` or `..._LOGS_PROTOCOL`, is set to anything other than `http/protobuf`, the endpoint from the environment is ignored for that signal and a warning is logged, so pg_argus never sends OTLP/HTTP to a gRPC port. A signal's `..._PROTOCOL` variable takes precedence over `OTEL_EXPORTER_OTLP_PROTOCOL`, as in the OpenTelemetry SDKs. The headers, compression, timeout, CA and client certificate are read only from the generic `OTEL_EXPORTER_OTLP_*` variables. When `POD_NAME`, `NAMESPACE` and `CLUSTER_NAME` are all set, as some Kubernetes operators set them, the endpoint variables are ignored: the postmaster inherits the pod's environment, where they can configure the operator's own log export, and export starts only when `pg_argus.otlp_endpoint` or a signal's endpoint GUC is set. An endpoint with user information, a query or a fragment is rejected, so credentials come only from the headers file or from `OTEL_EXPORTER_OTLP_HEADERS`.
 
 ## 5. Query file formats
 
@@ -939,7 +939,7 @@ Paired comparisons run on a dedicated machine; shared runners are used for funct
 
 Section 14.2 lists the exit criteria of phases 2 and 5 that need more than a development machine.
 
-The order of the phases is 1, 2, 5, 3, 4. Phases 3 and 4 run their tests on PostgreSQL 18 and 19, and phase 4 also checks the log shape of section 8.3 on kind. Tier XL and the 7-day soak run once, after phase 4 and before the first full release.
+The order of the phases is 1, 2, 5, 3, 4. Phases 3 and 4 run their tests on PostgreSQL 18 and 19, and phase 4 also checks on kind that exported server log records have the shape of section 8.3. Tier XL and the 7-day soak run once, after phase 4 and before the first full release.
 
 ### 14.2 Checks run later
 
@@ -1053,6 +1053,7 @@ Versions: PostgreSQL `REL_18_STABLE` (facts not checked by the prototype were ch
 | SELinux lets `postgresql_t` run ordinary binaries | `policy/modules/services/postgresql.te`: refpolicy `main` line 341, Fedora `rawhide` line 352 |
 | Schema and role names starting with `pg_` are rejected | `src/backend/commands/schemacmds.c:106-110`; `src/backend/commands/user.c:351-356` |
 | `jsonlog` keys | `src/backend/utils/error/jsonlog.c` |
+| otelzap maps the zap logger name to the scope, the message to the body and the fields to attributes | `opentelemetry-go-contrib` `bridges/otelzap/v0.21.0` `core.go:218-266` |
 | pgrx `enable_spi_access()` forces `RecoveryFinished`; `worker_continue()` always returns true; `connect_worker_to_spi` passes no flags | `pgrx/src/bgworkers.rs:543-548, 190, 195-209` |
 | The postmaster treats an unknown child's exit status other than 0 or 1 as a crash | 18.7 `postmaster.c:2543-2547`; 19.0 `postmaster.c:2581-2585` |
 | OTLP histograms: the count equals the sum of the bucket counts | `opentelemetry-proto` `src/proto/tonic/opentelemetry.proto.metrics.v1.rs:480` |

@@ -98,7 +98,7 @@ All runs below use seed 7 unless stated, on 2026-11-30. Runs on shared runners a
 
 ### Tier XS, local, PostgreSQL 18 and 19
 
-Command: `cargo xtask stress --tier xs --faults none --seed 7`, in the development container, with assertion-enabled servers. Harness at a5e5cc8 plus 2bf328d. Both runs exit 0.
+Command: `cargo xtask stress --tier xs --faults none --seed 7`, in the development container, with assertion-enabled servers. Harness from the branch of pull request #9, merged as cdc4a9d. Both runs exit 0.
 
 | Verdict | Limit | 18 | 19 |
 |---|---|---|---|
@@ -108,19 +108,19 @@ Command: `cargo xtask stress --tier xs --faults none --seed 7`, in the developme
 | `delivery` | 0 failed exports | pass (0 of 6) | pass (0 of 6) |
 | Noise at the rate limit | TPS 1 %, p99 within the tier's p99 target | not noisy | not noisy |
 
-The faults ran separately with `--tier xs --faults all --fault-only --seed 7` (harness at eef9967). All 11 faults pass on 18 and on 19, both runs exit 0, and no condition fails.
+The faults ran separately with `--tier xs --faults all --fault-only --seed 7` (harness from the same branch). All 11 faults pass on 18 and on 19, both runs exit 0, and no condition fails.
 
 ### GitHub Actions runs
 
 | Run | Commit | What ran | Result |
 |---|---|---|---|
-| 46489329035 | 85db977 | `--tier xs --faults pr --seed 7` on 18 and 19; drawn faults `lock` and `hostile_queries` | Every verdict passes on both majors, both faults pass, `noisy: false`. |
-| 46494311974 | ad547d1 | `--tier xs --faults all --fault-only --seed 7` on 18 | All 11 faults pass. |
+| 46489329035 | branch of #9 | `--tier xs --faults pr --seed 7` on 18 and 19; drawn faults `lock` and `hostile_queries` | Every verdict passes on both majors, both faults pass, `noisy: false`. |
+| 46494311974 | branch of #9 | `--tier xs --faults all --fault-only --seed 7` on 18 | All 11 faults pass. |
 | 46533281261 | cdc4a9d | The manual workflow with `--tier xs --faults pr` and a random seed per major. 18: seed 11723405488073595427, drawn `sigterm` and `churn`. 19: seed 12995350427672433810, drawn `dns` and `churn`. | Every verdict passes on both majors, both faults pass on each, `noisy: false`. |
 
 ### Tier S, indicative, PostgreSQL 18
 
-Run 46494438597 (commit 4de31c8) ran `--tier s --saturation-only --seed 7` on a GitHub runner. The job failed: the harness ended with `failed: p99_latency_increase, collector_run_p99`.
+Run 46494438597 (branch of #9) ran `--tier s --saturation-only --seed 7` on a GitHub runner. The job failed: the harness ended with `failed: p99_latency_increase, collector_run_p99`.
 
 - `collector_run_p99` failed: measured 0.253398 s against a limit of 0.1 s.
 - `p99_latency_increase` was not measured, because the run is saturation-only and the target applies at the rate limit. The harness at that commit counted it as failed; since commit 5c1b450 a saturation-only run no longer does (`blocks` in `crates/xtask/src/compare.rs`).
