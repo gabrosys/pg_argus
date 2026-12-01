@@ -20,8 +20,12 @@ pg_version=$(docker run --rm --entrypoint dpkg-query "$operand" -W -f '${Version
 # the newest version, stays in packages.
 "$here/deb.sh" "$major" "$pg_version" "stage/oci-deb-$major"
 tree=$out/stage/deb-$major/usr
-version=$(sed -n "s/^default_version = '\\(.*\\)'$/\\1/p" \
-    "$tree/share/postgresql/$major/extension/pg_argus.control")
+# The release version of the workspace, as in the names of the deb and the
+# rpm, read without a toolchain on the host; the SQL version of
+# pg_argus.control is another.
+manifest=$here/../../Cargo.toml
+test "$(grep -c '^version = "' "$manifest")" = 1
+version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$manifest")
 stage=$out/stage/oci-$major
 rm -rf "$stage"
 mkdir -p "$stage/lib" "$stage/share/extension"

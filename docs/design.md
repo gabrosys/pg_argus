@@ -786,7 +786,7 @@ A deployment that mounts the image as a volume at `<mount>` points `extension_co
 
 ### 11.3 Upgrades
 
-A new version of the library needs a server restart, because it is preloaded. That means a restart in a maintenance window, or a rolling update of the instances of a replicated cluster. Configuration names are stable within v1; a removed or renamed GUC is a major-version change. The SQL objects of section 10.3 follow the usual `ALTER EXTENSION pg_argus UPDATE` path.
+A new version of the library needs a server restart, because it is preloaded. That means a restart in a maintenance window, or a rolling update of the instances of a replicated cluster. Configuration names are stable within v1; a removed or renamed GUC is a major-version change. The SQL objects of section 10.3 follow the usual `ALTER EXTENSION pg_argus UPDATE` path. Their version, `default_version` in `pg_argus.control`, is separate from the release version: it changes only when those objects change, and each change ships `pg_argus--<old>--<new>.sql`, so a server updates from any earlier version. A release that leaves them unchanged needs no `ALTER EXTENSION`.
 
 ## 12. Security
 

@@ -125,10 +125,16 @@ fn replies() {
     assert!(client.post(&small()).is_err());
     *next.lock().unwrap() = Reply::Status(200);
     let deadline = Instant::now() + Duration::from_secs(1);
+    // A connection still in the handshake when the listener closes is reset,
+    // not refused: wait for a refusal.
     let refused = loop {
+        let early = Instant::now() < deadline;
         match TcpStream::connect(to) {
+            Err(e) if e.kind() == ErrorKind::ConnectionReset && early => {
+                sleep(Duration::from_millis(10));
+            }
             Err(e) => break e,
-            Ok(_) if Instant::now() < deadline => sleep(Duration::from_millis(10)),
+            Ok(_) if early => sleep(Duration::from_millis(10)),
             Ok(_) => panic!("connections still accepted"),
         }
     };

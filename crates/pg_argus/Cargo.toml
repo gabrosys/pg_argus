@@ -1,8 +1,6 @@
 [package]
 name = "pg_argus"
-# Not released: release-please manages argus-core only, so this version stays
-# as written. The control file takes it as the extension version.
-version = "0.0.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

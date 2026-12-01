@@ -1,6 +1,7 @@
 #!/bin/sh
-# Builds pg_argus_<major>-<version>.x86_64.rpm in a Rocky Linux 9 container,
-# against the headers of PGDG's postgresql<major>-devel (design 11.1).
+# Builds pg_argus_<major>-<version>.<arch>.rpm (x86_64, aarch64) in a Rocky
+# Linux 9 container, against the headers of PGDG's postgresql<major>-devel
+# (design 11.1).
 # Usage: rpm.sh MAJOR
 # Output in $CARGO_TARGET_DIR/packages.
 set -eu
