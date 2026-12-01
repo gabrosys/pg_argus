@@ -205,8 +205,8 @@ fn body(job: &JobSpec<'_>, sink: &mut dyn RowSink, in_step_6: &Cell<bool>) -> Ou
 
 fn predicate_holds(predicate: &CStr) -> bool {
     let mut holds = false;
-    // The Go implementation reads the predicate's rows to the end, where a later row can
-    // still raise.
+    // The predicate's rows are read to the end, where a later row can still
+    // raise.
     with_cursor(predicate, true, |tuples, tupdesc, _count| {
         // SAFETY: `tupdesc` is the descriptor of the fetched rows. A query
         // without columns gives InvalidOid, which is refused below.

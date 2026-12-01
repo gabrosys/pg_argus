@@ -1,6 +1,4 @@
-//! Name patterns with the semantics of Go's `path.Match` (design section 6.6).
-//!
-//! `target_databases` is matched with `path.Match`; so are the query
+//! Name patterns (design section 6.6), for `target_databases`, the query
 //! intervals and the exclusion lists. The syntax is:
 //!
 //! - `*` matches any run of characters except `/`, also an empty one;
@@ -10,10 +8,8 @@
 //! - `\` makes the next character literal, inside and outside a class;
 //! - every other character matches itself.
 //!
-//! A pattern is checked in full by [`Pattern::new`]. Go reports a malformed
-//! pattern lazily, but the Go version the fixtures record (1.27.4) reports it
-//! for every name, so a pattern that is refused here matches no name there
-//! either. Matching never fails after that.
+//! A pattern is checked in full by [`Pattern::new`]. Matching never fails
+//! after that.
 //!
 //! Matching is iterative, allocates nothing and takes time proportional to
 //! the product of the pattern and name lengths at worst: only the last `*`

@@ -1,10 +1,7 @@
 //! Reader of YAML files (design section 5).
 //!
-//! The Go implementation reads query files with `go.yaml.in/yaml/v4`. This
-//! reader gives
-//! the tree that Go gives, except for the differences that section 5 and
-//! appendix D state, and leaves what a node means (null, numbers, merge keys,
-//! repeated keys) to its user. It stands on the events of `granit-parser`.
+//! The reader leaves what a node means (null, numbers, merge keys, repeated
+//! keys) to its user. It stands on the events of `granit-parser`.
 //!
 //! The reader runs inside PostgreSQL, where an overflow of the stack or an
 //! abort restarts every backend, so its input is bounded in every direction:
@@ -24,7 +21,7 @@
 //!
 //! Only the first document is read. What follows it is checked just far
 //! enough to know that it starts another document; its first two tokens are
-//! scanned, as Go does. Invalid UTF-8, control characters, noncharacters and
+//! scanned. Invalid UTF-8, control characters, noncharacters and
 //! the separators U+2028 and U+2029 are refused in the whole input. They can
 //! still come from escapes: see [`Node`].
 

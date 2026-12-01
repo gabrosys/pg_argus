@@ -1125,7 +1125,7 @@ fn every_input_is_read_or_refused() {
     assert!(read > 1000, "{read}");
 }
 
-/// The error is the first of the file, as Go decodes the keys in file order.
+/// The error is the first of the file.
 #[test]
 fn the_first_error_is_the_first_in_the_file() {
     for (input, line) in [

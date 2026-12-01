@@ -1,7 +1,7 @@
 //! PostgreSQL array text (design section 6.3).
 //!
 //! The rules follow `parseArray` and `scanLinearArray` of lib/pq v1.12.3
-//! (MIT, `array.go`), which the Go implementation reads arrays with. The licence notice is in
+//! (MIT, `array.go`). The licence notice is in
 //! `THIRD-PARTY-NOTICES`.
 
 use std::borrow::Cow;
@@ -47,13 +47,12 @@ pub fn parse_array(src: &str, max: usize) -> Result<Vec<Option<Cow<'_, str>>>, A
 
 /// Hands each element to `f`, which returns whether it accepts it.
 ///
-/// The syntax is that of lib/pq's `parseArray` for one dimension, which is
-/// what the Go implementation reads arrays with: an unquoted element runs to the next comma or
+/// An unquoted element runs to the next comma or
 /// closing brace and may hold blanks, a quoted one has backslash escapes, the
 /// bare word `NULL` is a NULL, and a text that does not start with `{`
 /// (a dimension prefix such as `[0:2]=` included), has anything after the
 /// closing brace or has an empty element is refused. The only array of
-/// several levels that is read is an empty one (`{{}}`), as in lib/pq.
+/// several levels that is read is an empty one (`{{}}`).
 ///
 /// The count of elements is checked before an element is read, and `f` sees
 /// each one when it is complete, so the memory held is that of the longest
@@ -78,7 +77,6 @@ pub(super) fn scan<'a>(
         };
     }
     if depth > 1 {
-        // lib/pq refuses it whether or not the rest is well formed.
         return Err(ArrayError::MultiDimensional);
     }
     let mut i = depth;
@@ -106,7 +104,7 @@ fn element(src: &str, start: usize) -> Result<(Option<Cow<'_, str>>, usize), Arr
     let b = src.as_bytes();
     let text = |from: usize, to: usize| src.get(from..to).ok_or(ArrayError::Malformed);
     match b.get(start) {
-        // A nested array: lib/pq stops reading and then refuses the text.
+        // A nested array.
         Some(b'{') | None => Err(ArrayError::Malformed),
         Some(b'"') => {
             let content = start.saturating_add(1);

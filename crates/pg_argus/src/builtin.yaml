@@ -66,7 +66,7 @@ builtin_pg_wal_archive_status:
         usage: GAUGE
         description: Number of WAL segments in the 'pg_wal/archive_status' directory (ready, done)
 
-# stats_reset as Go's time.RFC3339Nano in UTC, '-infinity' when NULL.
+# stats_reset in RFC 3339 with nanoseconds, in UTC, '-infinity' when NULL.
 builtin_wal:
   name: collector
   query: |

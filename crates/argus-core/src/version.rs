@@ -1,25 +1,13 @@
 //! Version ranges with the semantics of `github.com/Masterminds/semver/v3`
 //! (design section 6.1).
 //!
-//! The Go implementation checks `runonserver` with this library, so a range
-//! here must give the answer it gives. This is a port of `constraints.go` and of the parts of
+//! This is a port of `constraints.go` and of the parts of
 //! `version.go` that it needs, at v3.5.0, with the same regular expressions
 //! on `regex-lite`. That source is Copyright (C) 2014-2019, Matt Butcher and
 //! Matt Farina, under the MIT licence; the notice is in `THIRD-PARTY-NOTICES`
 //! at the root of the repository.
 //!
-//! Differences from the Go code, none of which changes an answer:
-//!
-//! - The server version has three numbers and no prerelease, so the checks
-//!   that skip prereleases never fire; a prerelease in a range still compares
-//!   as in Go.
-//! - Go's `\s` is `[\t\n\f\r ]`, which `regex-lite` spells the same way; its
-//!   own `\s` also accepts a vertical tab, so it is not used.
-//! - A number that overflows 64 bits is an error, as in Go.
-//! - The regular expressions compile once; a failure to compile is an
-//!   error, not a panic.
-//!
-//! A range is at most 512 bytes with at most 32 `||` alternatives, as in Go,
+//! A range is at most 512 bytes with at most 32 `||` alternatives,
 //! and the regular expressions match in time proportional to the text.
 
 use std::cmp::Ordering;
@@ -36,7 +24,7 @@ const MAX_CONSTRAINT_GROUPS: usize = 32;
 /// The longest version text inside a range, in bytes.
 const MAX_VERSION_LEN: usize = 256;
 
-/// A server version as the Go implementation builds it from `server_version_num`.
+/// A server version built from `server_version_num`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PgVersion {
     /// The major version.
@@ -48,7 +36,7 @@ pub struct PgVersion {
 }
 
 impl PgVersion {
-    /// Builds the version of `server_version_num` the way the Go implementation does: `n / 10000`,
+    /// Builds the version of `server_version_num`: `n / 10000`,
     /// `(n / 100) % 100` and `n % 100`, so 180007 is `18.0.7`.
     #[must_use]
     pub fn from_num(n: u32) -> Self {
@@ -169,7 +157,6 @@ pub struct Constraint {
     groups: Vec<Vec<Comparison>>,
 }
 
-// The grammar of constraints.go and version.go. Go's `\s` is spelled out.
 const WS: &str = r"[\t\n\f\r ]";
 const OPS: &str = r"=||!=|>|<|>=|=>|<=|=<|~|~>|\^";
 const CV: &str = r"v?([0-9|x|X|\*]+)(\.[0-9|x|X|\*]+)?(\.[0-9|x|X|\*]+)?(-([0-9A-Za-z\-]+(\.[0-9A-Za-z\-]+)*))?(\+([0-9A-Za-z\-]+(\.[0-9A-Za-z\-]+)*))?";
@@ -211,7 +198,7 @@ fn grammar() -> Result<&'static Grammar, ConstraintError> {
         .map_err(|e| ConstraintError::Internal(e.clone()))
 }
 
-/// The text of group `i`, empty when it did not take part, as Go reports it.
+/// The text of group `i`, empty when it did not take part.
 fn group<'a>(caps: &Captures<'a>, i: usize) -> &'a str {
     caps.get(i).map_or("", |m| m.as_str())
 }
@@ -222,8 +209,6 @@ fn is_x(s: &str) -> bool {
 
 impl Constraint {
     /// Parses a range such as `>=17.0.0`, `16 - 18 || 19` or `~17.x`.
-    ///
-    /// An empty string is an error, as in Go.
     ///
     /// # Errors
     ///
@@ -272,9 +257,7 @@ impl Constraint {
     }
 }
 
-/// Rewrites each `a - b` into `>= a, <= b `, as `rewriteRange` does. Go
-/// replaces the first occurrence of the matched text, not the match itself;
-/// that is kept.
+/// Rewrites each `a - b` into `>= a, <= b `.
 fn rewrite_range(g: &Grammar, text: &str) -> String {
     let mut out = text.to_owned();
     for caps in g.range.captures_iter(text) {

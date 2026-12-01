@@ -12,8 +12,6 @@ use crate::definition::{Compiled, CompiledColumn, Role, Usage};
 use crate::gotext;
 use crate::value::Value;
 
-/// Go's `math.NaN()`, which `DBToFloat64` gives for a NULL. Its payload is
-/// the one that the Go implementation exports.
 const GO_NAN: u64 = 0x7ff8_0000_0000_0001;
 
 /// Why a row is dropped.
@@ -157,7 +155,7 @@ pub struct ResultPlan<'c> {
 
 impl<'c> ResultPlan<'c> {
     /// Plans a result with the column names `columns` of the query `c`. Labels
-    /// go by name, where the Go implementation pairs them by position (design section 6.3).
+    /// go by name (design section 6.3).
     #[must_use]
     pub fn new(c: &'c Compiled, columns: &[&str]) -> Self {
         let resolved = columns.iter().map(|name| c.column(name)).collect();
@@ -165,8 +163,7 @@ impl<'c> ResultPlan<'c> {
         let mut found = Vec::with_capacity(c.labels.len());
         let mut verdict = None;
         for name in &c.labels {
-            // A name that a later definition took over is no label column:
-            // The Go implementation collects no value for it and exports nothing.
+            // A name that a later definition took over is no label column.
             if !c.column(name).is_some_and(|m| m.role == Role::Label) {
                 missing = true;
                 continue;
@@ -199,8 +196,7 @@ impl<'c> ResultPlan<'c> {
         self.resolved.get(index).copied().flatten()
     }
 
-    /// The values of the label columns of a row, converted as the Go
-    /// implementation's `DBToString`.
+    /// The values of the label columns of a row.
     pub fn labels(&self, row: &[Value<'_>], max_len: usize) -> Result<LabelSet, RowError> {
         let columns = self.label_columns.as_ref().map_err(|e| *e)?;
         if row.len() < self.min_row_len {
@@ -282,12 +278,11 @@ fn push_limited(out: &mut String, t: &str, max_len: usize) -> Result<(), RowErro
     Ok(())
 }
 
-/// The number of a value column, as the Go implementation converts it.
+/// The number of a value column.
 pub fn number(m: &CompiledColumn, v: &Value<'_>) -> Result<f64, SampleError> {
     match m.usage {
         Usage::Counter | Usage::Gauge => to_float(v),
         Usage::MappedMetric => match v {
-            // Go's YAML decoder reads `.nan` as `math.NaN()`.
             Value::Text(t) => m
                 .mapping
                 .get(*t)
@@ -310,10 +305,8 @@ pub fn number(m: &CompiledColumn, v: &Value<'_>) -> Result<f64, SampleError> {
     }
 }
 
-/// `DBToFloat64`.
 fn to_float(v: &Value<'_>) -> Result<f64, SampleError> {
     let parsed = match v {
-        // `float64(v)` rounds to nearest, as `as` does.
         #[allow(clippy::cast_precision_loss, reason = "rounds to nearest, as Go")]
         Value::Int(i) | Value::UnixSeconds(i) => Some(*i as f64),
         Value::Float(f) => Some(*f),
@@ -325,7 +318,6 @@ fn to_float(v: &Value<'_>) -> Result<f64, SampleError> {
     parsed.ok_or(SampleError::Conversion)
 }
 
-/// `strconv.ParseFloat`, whose NaN is always `math.NaN()`.
 fn parse_text(t: &str) -> Option<f64> {
     gotext::parse_float(t).map(go_nan)
 }

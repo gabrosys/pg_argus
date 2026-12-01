@@ -2,8 +2,7 @@
 //! 6.1 to 6.3).
 //!
 //! [`compile`] derives the metric names, the labels and the number of result
-//! columns as the Go implementation's `ToMetricMap` does, and refuses a query that gets no
-//! metric.
+//! columns, and refuses a query that gets no metric.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
@@ -102,8 +101,8 @@ pub struct Compiled {
     ///
     /// [`columns`]: Self::columns
     pub expected_columns: usize,
-    /// The names of the label columns, in the order of the file. The Go
-    /// implementation lists every `LABEL` definition, also one that a later definition of the same
+    /// The names of the label columns, in the order of the file: every
+    /// `LABEL` definition, also one that a later definition of the same
     /// name replaced. A name that [`column`](Self::column) does not give as a
     /// [`Role::Label`] (shadowed) has no column to take its value from: every
     /// row is dropped and the query exports nothing.
@@ -401,8 +400,8 @@ fn role_of(
 }
 
 /// The names of the result with what stands for each, in the order of the
-/// definition that has it last. A column without a known usage is skipped, as
-/// the Go implementation's map has no entry for it, and a histogram sets its four names.
+/// definition that has it last. A column without a known usage is skipped,
+/// and a histogram sets its four names.
 fn last_definitions(q: &Query) -> Vec<(String, Slot<'_>)> {
     let mut by_name: HashMap<String, (usize, Slot<'_>)> = HashMap::new();
     let mut seq = 0_usize;

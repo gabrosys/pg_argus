@@ -4,7 +4,7 @@ use base64::Engine;
 use base64::alphabet::STANDARD;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 
-/// Go's `base64.StdEncoding`: the padding is required, and the bits it
+/// Standard base64: the padding is required, and the bits it
 /// leaves over are ignored.
 const GO_STD: GeneralPurpose = GeneralPurpose::new(
     &STANDARD,
@@ -13,7 +13,7 @@ const GO_STD: GeneralPurpose = GeneralPurpose::new(
         .with_decode_padding_mode(DecodePaddingMode::RequireCanonical),
 );
 
-/// Decodes base64 as Go's decoder of `!!binary` does: line breaks are
+/// Decodes the base64 of `!!binary`: line breaks are
 /// skipped first. `None` when the text is not base64.
 pub(super) fn decode(text: &str) -> Option<Vec<u8>> {
     let text: Vec<u8> = text
