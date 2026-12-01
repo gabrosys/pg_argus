@@ -91,30 +91,6 @@ builtin_wal:
         usage: LABEL
         description: Time at which these statistics were last reset
 
-builtin_wal_io:
-  name: collector
-  runonserver: "<18.0.0"
-  query: |
-    SELECT wal_write, wal_sync, wal_write_time, wal_sync_time,
-      COALESCE(regexp_replace(to_char(stats_reset AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US'), '\.?0+$', '') || 'Z', '-infinity') AS stats_reset
-    FROM pg_catalog.pg_stat_wal
-  metrics:
-    - wal_write:
-        usage: GAUGE
-        description: Number of times WAL buffers were written out to disk via XLogWrite request. Only available on PG 14 to 17.
-    - wal_sync:
-        usage: GAUGE
-        description: Number of times WAL files were synced to disk via issue_xlog_fsync request (if fsync is on and wal_sync_method is either fdatasync, fsync or fsync_writethrough, otherwise zero). Only available on PG 14 to 17.
-    - wal_write_time:
-        usage: GAUGE
-        description: Total amount of time spent writing WAL buffers to disk via XLogWrite request, in milliseconds (if track_wal_io_timing is enabled, otherwise zero). Only available on PG 14 to 17.
-    - wal_sync_time:
-        usage: GAUGE
-        description: Total amount of time spent syncing WAL files to disk via issue_xlog_fsync request, in milliseconds (if track_wal_io_timing is enabled, fsync is on, and wal_sync_method is either fdatasync, fsync or fsync_writethrough, otherwise zero). Only available on PG 14 to 17.
-    - stats_reset:
-        usage: LABEL
-        description: Time at which these statistics were last reset
-
 builtin_sync_replicas:
   name: collector
   primary: true
