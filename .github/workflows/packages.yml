@@ -77,7 +77,7 @@ jobs:
         run: |
           set -euo pipefail
           dir=$(mktemp -d)
-          curl --fail --silent --show-error --location --retry 3 --output "$dir/key.asc" \
+          curl --fail --silent --show-error --location --retry 3 --retry-all-errors --output "$dir/key.asc" \
             https://www.postgresql.org/media/keys/ACCC4CF8.asc
           found=$(gpg --homedir "$dir" --show-keys --with-colons "$dir/key.asc" | awk -F: '$1 == "fpr" { print $10 }')
           [[ $found == "$PGDG_FINGERPRINT" ]]
