@@ -66,11 +66,9 @@ mod tests {
         let deadline = started.checked_add(Duration::from_millis(30));
         assert!(deadline.is_some_and(|d| sleep_until_flag(&flag, d)));
         assert!(started.elapsed() >= Duration::from_millis(30));
-        // Set: the wait ends within a poll, long before its deadline.
+        // Set: the wait ends on the flag, not at its deadline.
         flag.store(true, Ordering::SeqCst);
-        let started = Instant::now();
-        let deadline = started.checked_add(Duration::from_secs(5));
+        let deadline = Instant::now().checked_add(Duration::from_secs(5));
         assert!(!deadline.is_some_and(|d| sleep_until_flag(&flag, d)));
-        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

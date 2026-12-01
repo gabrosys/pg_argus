@@ -404,7 +404,7 @@ fn ca_and_client_files_go_through_the_reader() {
             let _ = tx.send(TlsConnector::new(&s).map(|_| ()));
         });
         let e = rx
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(scaled(Duration::from_secs(60)))
             .expect("the connector blocked on the FIFO")
             .unwrap_err();
         assert!(

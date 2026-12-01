@@ -30,6 +30,7 @@ mod common;
 
 use argus_core::http::socket::{SocketConnector, SocketTransport, is_interrupted};
 use argus_core::http::wait::{Interest, Interrupt, TestWait, Wait, Woken};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::net::{AddressFamily, SocketType, bind, listen, socket, sockopt};
 use ureq::config::Config;
 use ureq::http::Uri;
@@ -184,6 +185,25 @@ fn listen_on(addr: SocketAddr, backlog: i32, rcvbuf: Option<usize>) -> TcpListen
     TcpListener::from(fd)
 }
 
+/// Waits until what the peer sent or its close has reached the socket of `c`,
+/// without reading it.
+fn arrived(c: &Conn) {
+    until_polled(c, PollFlags::IN);
+}
+
+/// Waits until the peer's reset has reached the socket of `c`: poll(2) then
+/// reports an error, whatever the events asked for.
+fn reset(c: &Conn) {
+    until_polled(c, PollFlags::empty());
+}
+
+/// Polls the socket of `c` for `events`; the limit only stops a hung test.
+fn until_polled(c: &Conn, events: PollFlags) {
+    let limit = Timespec::try_from(scaled(Duration::from_secs(60))).unwrap();
+    let mut fds = [PollFd::new(c, events)];
+    assert_eq!(poll(&mut fds, Some(&limit)).unwrap(), 1, "nothing arrived");
+}
+
 fn local() -> (TcpListener, SocketAddr) {
     let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let a = l.local_addr().unwrap();
@@ -309,16 +329,17 @@ fn the_share_of_an_address_is_capped_by_the_time_left() {
 #[test]
 fn connect_refused() {
     let r = rig();
-    let e = r.connect(&[refused()], Duration::from_secs(5)).unwrap_err();
+    let (a, _held) = refused();
+    let e = r.connect(&[a], Duration::from_secs(5)).unwrap_err();
     assert_eq!(io_kind(&e), Some(io::ErrorKind::ConnectionRefused), "{e:?}");
 }
 
 #[test]
 fn every_address_refused_reports_the_last_error() {
     let r = rig();
-    let e = r
-        .connect(&[refused(), refused()], Duration::from_secs(5))
-        .unwrap_err();
+    let (a, _held_a) = refused();
+    let (b, _held_b) = refused();
+    let e = r.connect(&[a, b], Duration::from_secs(5)).unwrap_err();
     assert_eq!(io_kind(&e), Some(io::ErrorKind::ConnectionRefused), "{e:?}");
 }
 
@@ -511,7 +532,7 @@ fn descriptor_is_not_inherited_by_a_child() {
 #[test]
 fn failed_and_timed_out_connects_leak_no_descriptor() {
     let r = rig();
-    let a = refused();
+    let (a, _nobody) = refused();
     let (_c, bad, _held) = clogged();
     let before = open_fds();
     for _ in 0..20 {
@@ -780,7 +801,7 @@ fn a_peer_that_resets_is_an_error() {
     let (s, _) = l.accept().unwrap();
     sockopt::set_socket_linger(&s, Some(Duration::ZERO)).unwrap();
     drop(s);
-    thread::sleep(Duration::from_millis(50));
+    reset(&c);
     let e = c.await_input(timeout(Duration::from_secs(5))).unwrap_err();
     // Not `ConnectionReset`, which ureq reads as the end of a body: the
     // kind is `Other` and the source is the reset.
@@ -801,7 +822,7 @@ fn a_send_to_a_reset_peer_is_an_error_of_the_read_and_not_a_signal() {
     let (s, _) = l.accept().unwrap();
     sockopt::set_socket_linger(&s, Some(Duration::ZERO)).unwrap();
     drop(s);
-    thread::sleep(Duration::from_millis(50));
+    reset(&c);
     for _ in 0..4 {
         c.buffers().output()[0] = b'x';
         c.transmit_output(1, timeout(Duration::from_secs(5)))
@@ -826,7 +847,7 @@ fn what_a_peer_sent_before_a_reset_is_read_after_the_send_failed() {
     s.write_all(b"abc").unwrap();
     sockopt::set_socket_linger(&s, Some(Duration::ZERO)).unwrap();
     drop(s);
-    thread::sleep(Duration::from_millis(50));
+    reset(&c);
     send_all(&mut c, b"xyz", Duration::from_secs(5)).unwrap();
     assert!(!c.is_open());
     let got = recv_n(&mut c, 3, Duration::from_secs(5), Duration::ZERO).unwrap();
@@ -979,7 +1000,7 @@ fn a_closed_idle_connection_is_not_open() {
     let mut c = r.ok(a);
     let (s, _) = l.accept().unwrap();
     drop(s);
-    thread::sleep(Duration::from_millis(50));
+    arrived(&c);
     assert!(!c.is_open());
 }
 
@@ -990,7 +1011,7 @@ fn pending_data_on_an_idle_connection_is_not_open() {
     let mut c = r.ok(a);
     let (mut s, _) = l.accept().unwrap();
     s.write_all(b"junk").unwrap();
-    thread::sleep(Duration::from_millis(50));
+    arrived(&c);
     assert!(!c.is_open());
 }
 
@@ -1001,7 +1022,7 @@ fn the_probe_does_not_consume_data() {
     let mut c = r.ok(a);
     let (mut s, _) = l.accept().unwrap();
     s.write_all(b"junk").unwrap();
-    thread::sleep(Duration::from_millis(50));
+    arrived(&c);
     assert!(!c.is_open());
     let _ = c.is_open();
     let got = recv_n(&mut c, 4, Duration::from_secs(5), Duration::ZERO);

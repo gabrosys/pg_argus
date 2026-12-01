@@ -3,6 +3,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -234,11 +235,15 @@ pub fn raw_server_with(bytes: &'static [u8], close: bool) -> (SocketAddr, JoinHa
     (addr, h)
 }
 
-pub fn refused() -> SocketAddr {
-    let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let a = l.local_addr().unwrap();
-    drop(l);
-    a
+/// An address where nothing listens, and the socket that holds its port: it
+/// is bound and does not listen, so a connect to it is refused (connect(2):
+/// ECONNREFUSED, "found no one listening") and no other socket takes the port.
+pub fn refused() -> (SocketAddr, OwnedFd) {
+    use rustix::net::{AddressFamily, SocketType, bind, getsockname, socket};
+    let fd = socket(AddressFamily::INET, SocketType::STREAM, None).unwrap();
+    bind(&fd, &SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+    let a = SocketAddr::try_from(getsockname(&fd).unwrap()).unwrap();
+    (a, fd)
 }
 
 /// A lookup that answers 127.0.0.1 for every name and counts.
