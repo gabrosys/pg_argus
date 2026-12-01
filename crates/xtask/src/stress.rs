@@ -352,7 +352,7 @@ fn full_run(
                 .limit
                 .map_or_else(|| "none".to_owned(), |v| v.to_string()),
         );
-        if compare::blocks(verdict) {
+        if compare::blocks(verdict, options.saturation_only) {
             failed.push(name);
         }
     }
