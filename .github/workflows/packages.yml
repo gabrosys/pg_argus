@@ -3,7 +3,8 @@ name: packages
 # The deb, the rpm and the extension image for 18 and 19, on amd64 and arm64,
 # built and tested with crates/pg_argus/tests/packages.rs. A pull request that
 # changes the packaging runs it directly; release.yml calls it with the tag of
-# a created release, and only then is anything published.
+# a created release, and a manual run with a tag publishes that release again.
+# Only a run with a tag publishes anything.
 on:
   pull_request:
     paths:
@@ -14,6 +15,11 @@ on:
       - Cargo.toml
       - Cargo.lock
   workflow_dispatch:
+    inputs:
+      tag:
+        description: The release tag to publish under; empty builds and tests only.
+        type: string
+        default: ""
   workflow_call:
     inputs:
       tag:
@@ -101,8 +107,8 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-  # inputs.tag is empty for a pull request and a manual run, so only a call
-  # from release.yml publishes.
+  # inputs.tag is empty for a pull request, so only a call from release.yml or
+  # a manual run with a tag publishes.
   publish:
     needs: build
     if: inputs.tag != ''

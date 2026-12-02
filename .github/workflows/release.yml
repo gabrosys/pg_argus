@@ -1,9 +1,12 @@
 name: release
 
-# A push to main runs the full CI, then release-please opens or updates the
-# release pull request, or tags and creates the release when that pull
-# request is merged. A created release gets its packages and image from
-# packages.yml.
+# A push to main runs release-please and the full CI side by side.
+# release-please opens or updates the release pull request, or tags and creates
+# the release when that pull request is merged. It runs at once because the
+# token of a workflow may only tag a commit whose workflow files match the head
+# of main: later, a merged change to .github/workflows would block the tag. A
+# created release gets its packages and image from packages.yml once CI has
+# passed; after a failed CI, re-running the failed jobs publishes them.
 on:
   push:
     branches: [main]
@@ -19,7 +22,6 @@ jobs:
     uses: ./.github/workflows/ci.yml
 
   release-please:
-    needs: ci
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     # One release job at a time, and none cancelled while it may be tagging.
@@ -46,7 +48,7 @@ jobs:
           manifest-file: .release-please-manifest.json
 
   packages:
-    needs: release-please
+    needs: [ci, release-please]
     if: needs.release-please.outputs.release_created == 'true'
     # The called workflow's publish job attaches to the release and pushes to
     # ghcr.io; its build job narrows this to a read.
