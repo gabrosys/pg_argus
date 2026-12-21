@@ -1,6 +1,3 @@
-# Working notes, not part of the project
-/.draft/
-
 # Rust. Cargo.lock is committed: the extension is built as a library that ships.
 /target/
 **/target/

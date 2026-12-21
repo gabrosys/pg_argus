@@ -41,7 +41,7 @@ prost = { version = "=0.14.6", default-features = false, features = ["std"], opt
 [dev-dependencies]
 # The end-to-end test reads the conformance fixtures: JSON, the queries in base64.
 base64 = { version = "=0.23.1", default-features = false, features = ["alloc"] }
-serde_json = "=1.0.154"
+serde_json = "=1.0.157"
 opentelemetry-proto = { version = "=0.33.1", default-features = false, features = ["gen-tonic-messages", "metrics"] }
 # The receiver of the tests.
 otlp-receiver = { path = "../otlp-receiver" }
