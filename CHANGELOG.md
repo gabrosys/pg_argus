@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/gabrosys/pg_argus/compare/v0.3.0...v0.3.1) (2026-12-21)
+
+
+### Bug Fixes
+
+* **deps:** bump serde crates, trim claude.md ([#17](https://github.com/gabrosys/pg_argus/issues/17)) ([f0ac97f](https://github.com/gabrosys/pg_argus/commit/f0ac97f7944282407b266d123414f8e503753516))
+
 ## [0.3.0](https://github.com/gabrosys/pg_argus/compare/argus-core-v0.2.0...v0.3.0) (2026-12-01)
 
 
